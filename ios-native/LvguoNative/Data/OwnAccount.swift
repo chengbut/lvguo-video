@@ -49,6 +49,11 @@ struct OwnAccountState {
     /// 自有账号追剧合并记录（kind=follow 原始行，
     /// 含墓碑）：追剧不源隔离，跨端合并显示
     var syncedFollows: [[String: Any]] = []
+    /// 待推队列落盘（181）：username -> 记录行。
+    /// 旧版只在内存，杀进程后收藏取消/删除墓碑
+    /// 丢失、其他设备复活。按账号分开，换账号
+    /// 不把旧账号记录推到新账号名下
+    var pendingPushByUser: [String: [[String: Any]]] = [:]
 
     static let fileName = "own-account.json"
 
@@ -76,6 +81,14 @@ struct OwnAccountState {
         state.syncedFollows =
             (dict["syncedFollows"] as? [Any] ?? [])
                 .compactMap { $0 as? [String: Any] }
+        if let raw = dict["pendingPushByUser"]
+            as? [String: Any] {
+            for (user, rows) in raw {
+                state.pendingPushByUser[user] =
+                    (rows as? [Any] ?? [])
+                        .compactMap { $0 as? [String: Any] }
+            }
+        }
         return state
     }
 
@@ -88,6 +101,7 @@ struct OwnAccountState {
             "syncedFavoriteIds": syncedFavoriteIds,
             "pullWatermarkMs": pullWatermarkMs,
             "syncedFollows": syncedFollows,
+            "pendingPushByUser": pendingPushByUser,
         ]
         if let tokenIssuedAt {
             dict["tokenIssuedAt"] = AppData.isoString(tokenIssuedAt)
@@ -308,6 +322,9 @@ final class OwnAccountStore: ObservableObject {
     /// 反复读 Keychain）
     @Published private(set) var hasToken =
         !OwnSyncKeychain.readToken().isEmpty
+    /// 最近同步异常（181）：连不上/401 不再只进
+    /// 日记，我的页/账号页据此明说，成功后清除
+    @Published private(set) var syncError: String?
 
     private init() {}
 
@@ -325,6 +342,18 @@ final class OwnAccountStore: ObservableObject {
     }
 
     private func persist() { state.save() }
+
+    /// 会话同步侧收到 401 时统一标过期（181）
+    func markSessionExpired() {
+        guard hasToken || !state.sessionExpired else { return }
+        OwnSyncKeychain.writeToken("")
+        hasToken = false
+        state.sessionExpired = true
+        state.tokenIssuedAt = nil
+        syncError = "登录已过期，请重新登录"
+        persist()
+        DiaryUploader.shared.reportDeviceBinding()
+    }
 
     // MARK: 端点
 
@@ -449,7 +478,12 @@ final class OwnAccountStore: ObservableObject {
         state.syncedFavoriteIds = []
         state.lastSyncAt = nil
         state.pullWatermarkMs = 0
+        // 内存待推清掉（落盘队列按账号保留，
+        // 同账号重登继续推）；会话同步节流重置
+        pendingPush = [:]
+        syncError = nil
         persist()
+        SessionSyncCoordinator.shared.noteAccountChanged()
         DiaryStore.shared.add(hasToken
             ? "绿果账号：退出时钥匙串令牌删除失败"
             : "绿果账号：已退出登录（本机）")
@@ -471,10 +505,19 @@ final class OwnAccountStore: ObservableObject {
         // 换账号登录：上个账号的同步状态不带过来
         // （本机历史会并入新账号，属用户登录动作）
         if !state.username.isEmpty, state.username != username {
+            // 换账号残留全清（181）：追剧合并记录/
+            // 内存待推/水位不带到新账号防串号
+            // （落盘待推按账号分开保留）
             state.syncedFavoriteIds = []
+            state.syncedFollows = []
             state.lastSyncAt = nil
             state.pullWatermarkMs = 0
+            pendingPush = [:]
+            lastPullAt = nil
+            SessionSyncCoordinator.shared
+                .noteAccountChanged()
         }
+        syncError = nil
         hasToken = true
         state.username = username
         state.phone = JSON.dictString(dict["phone"])
@@ -576,7 +619,8 @@ final class OwnAccountStore: ObservableObject {
                 self.state.pullWatermarkMs = serverTime
             }
             let applied = self.applyPulled(
-                records, historyStore: historyStore)
+                records, historyStore: historyStore,
+                fullSnapshot: true)
             summary.pulledApplied = applied.applied
             summary.pulledDeleted = applied.deleted
 
@@ -621,10 +665,12 @@ final class OwnAccountStore: ObservableObject {
         } catch {
             // 手动/自动同步失败都留日记（自动同步无
             // UI 反馈，没日记就无从诊断）
+            syncError = error.localizedDescription
             DiaryStore.shared.add(
                 "绿果账号同步失败：\(error.localizedDescription)")
             throw error
         }
+        syncError = nil
         DiaryStore.shared.add(
             "绿果账号同步：并入 \(summary.pulledApplied) 条、"
                 + "删除 \(summary.pulledDeleted) 条、"
@@ -639,7 +685,8 @@ final class OwnAccountStore: ObservableObject {
     /// 把拉到的记录合并进本机历史表，返回实际
     /// 并入/删除条数。
     private func applyPulled(
-        _ records: [OwnSyncRecord], historyStore: HistoryStore
+        _ records: [OwnSyncRecord], historyStore: HistoryStore,
+        fullSnapshot: Bool
     ) -> (applied: Int, deleted: Int) {
         var newestWatch: [String: OwnSyncRecord] = [:]
         var newestProgress: [String: OwnSyncRecord] = [:]
@@ -680,9 +727,24 @@ final class OwnAccountStore: ObservableObject {
                 continue
             }
         }
-        // 已知服务端收藏集合以拉取结果为准刷新
-        state.syncedFavoriteIds = newestFavorite.values
-            .filter { !$0.deleted }.map { $0.compositeId }
+        // 已知服务端收藏集合（181）：全量拉以结果
+        // 为准；增量拉只是子集，必须并集增删——
+        // 旧版增量拉把集合冲成最近一天的，之后
+        // 取消旧收藏发不出墓碑、其他设备复活
+        if fullSnapshot {
+            state.syncedFavoriteIds = newestFavorite.values
+                .filter { !$0.deleted }.map { $0.compositeId }
+        } else {
+            var known = Set(state.syncedFavoriteIds)
+            for favorite in newestFavorite.values {
+                if favorite.deleted {
+                    known.remove(favorite.compositeId)
+                } else {
+                    known.insert(favorite.compositeId)
+                }
+            }
+            state.syncedFavoriteIds = Array(known)
+        }
 
         // 墓碑批量删（一次落盘）；墓碑不旧于本机
         // 条目才删，本机更新（删后又看了）保留，
@@ -978,7 +1040,9 @@ final class OwnAccountStore: ObservableObject {
         cover: String, knownEpisodes: Int, latestEpisodes: Int,
         alternates: [String]
     ) {
-        guard isLoggedIn, !source.isEmpty, !sourceId.isEmpty,
+        // 未登录也落本机合并记录（181）：登录后
+        // 全量同步带上，不因当时没登录就丢
+        guard !source.isEmpty, !sourceId.isEmpty,
               !title.isEmpty else { return }
         let record = OwnSyncRecord(
             kind: "follow", source: source, dramaId: sourceId,
@@ -995,7 +1059,8 @@ final class OwnAccountStore: ObservableObject {
     }
 
     func pushFollowTombstone(title: String) {
-        guard isLoggedIn else { return }
+        // 未登录删除也记墓碑（181）：旧版直接丢弃，
+        // 登录拉取后追剧在其他设备复活
         let key = Self.followTitleKey(title)
         guard !key.isEmpty else { return }
         let record = OwnSyncRecord(
@@ -1049,30 +1114,32 @@ final class OwnAccountStore: ObservableObject {
         do {
             let dict = try await request(
                 path: "sync/pull?since=\(since)", method: "GET",
-                body: nil, authed: true, timeout: 5)
+                body: nil, authed: true, timeout: 10)
             guard let rows = dict["records"] as? [Any]
             else { return }
             let records = Array(rows.suffix(20000)).compactMap {
                 ($0 as? [String: Any]).flatMap(OwnSyncRecord.fromJSON)
             }
-            _ = applyPulled(records, historyStore: historyStore)
+            _ = applyPulled(
+                records, historyStore: historyStore,
+                fullSnapshot: false)
             let serverTime = JSON.dictInt64(dict["serverTime"])
             if serverTime > state.pullWatermarkMs {
                 state.pullWatermarkMs = serverTime
             }
             lastPullAt = Date()
             persist()
-            // 拉完顺手重试待推队列
+            syncError = nil
+            // 拉完顺手重试待推队列（含落盘恢复）
             flushPendingPush()
         } catch {
-            // 静默：下次触发再拉；401 由 request 侧
-            // 统一清令牌（run 外路径在此补）
+            // 失败明说但不挡播放（181）：401 统一标
+            // 过期，连不上记 syncError 待界面提示，
+            // 下次回前台/触发再拉自愈
             if case OwnAccountError.unauthorized = error {
-                OwnSyncKeychain.writeToken("")
-                hasToken = false
-                state.sessionExpired = true
-                persist()
-                DiaryUploader.shared.reportDeviceBinding()
+                markSessionExpired()
+            } else {
+                syncError = "连不上绿果同步服务，稍后自动重试"
             }
         }
     }
@@ -1152,7 +1219,8 @@ final class OwnAccountStore: ObservableObject {
     }
 
     private func enqueue(_ record: OwnSyncRecord) {
-        guard record.isSendable else { return }
+        guard record.isSendable, isLoggedIn else { return }
+        restorePendingPushIfNeeded()
         let key = "\(record.kind)|\(record.source)|"
             + "\(record.dramaId)|\(record.chapterId)"
         if let old = pendingPush[key],
@@ -1160,10 +1228,57 @@ final class OwnAccountStore: ObservableObject {
             return
         }
         pendingPush[key] = record
+        persistPendingPush()
         flushPendingPush()
     }
 
+    /// 落盘待推队列恢复（181）：进程重启后首次
+    /// 入队/拉取时把本账号未推记录捡回来
+    private var pendingRestoredFor: String?
+    private func restorePendingPushIfNeeded() {
+        let username = state.username
+        guard !username.isEmpty,
+              pendingRestoredFor != username else { return }
+        pendingRestoredFor = username
+        for row in state.pendingPushByUser[username] ?? [] {
+            guard let record = OwnSyncRecord.fromJSON(row)
+            else { continue }
+            let key = "\(record.kind)|\(record.source)|"
+                + "\(record.dramaId)|\(record.chapterId)"
+            if let old = pendingPush[key],
+               old.updatedAtMs > record.updatedAtMs {
+                continue
+            }
+            pendingPush[key] = record
+        }
+    }
+
+    private func persistPendingPush() {
+        let username = state.username
+        guard !username.isEmpty else { return }
+        state.pendingPushByUser[username] =
+            Array(pendingPush.values.prefix(1000))
+                .map { $0.toJSON() }
+        persist()
+    }
+
+    /// 推送失败退避重试（181）：30 秒后自动再推
+    /// 一轮，不等用户下次触发；代次防重复排队
+    private var pushRetryGeneration = 0
+    private func schedulePushRetry() {
+        pushRetryGeneration += 1
+        let generation = pushRetryGeneration
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 30_000_000_000)
+            guard generation == pushRetryGeneration,
+                  isLoggedIn else { return }
+            flushPendingPush()
+        }
+    }
+
     private func flushPendingPush() {
+        restorePendingPushIfNeeded()
         guard isLoggedIn, !pushInFlight,
               !pendingPush.isEmpty, busyAction == nil
         else { return }
@@ -1193,15 +1308,16 @@ final class OwnAccountStore: ObservableObject {
                         == record.updatedAtMs {
                     pendingPush.removeValue(forKey: key)
                 }
+                persistPendingPush()
+                syncError = nil
             } catch {
                 if case OwnAccountError.unauthorized = error {
-                    OwnSyncKeychain.writeToken("")
-                    hasToken = false
-                    state.sessionExpired = true
-                    persist()
-                    DiaryUploader.shared.reportDeviceBinding()
+                    markSessionExpired()
+                } else {
+                    syncError = "连不上绿果同步服务，稍后自动重试"
+                    schedulePushRetry()
                 }
-                // 失败留队列，下次触发重试
+                // 失败留队列（已落盘），退避后自动重试
             }
         }
     }
@@ -1297,12 +1413,42 @@ final class OwnAccountStore: ObservableObject {
             request.httpBody = try JSONSerialization.data(
                 withJSONObject: body, options: [.sortedKeys])
         }
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await URLSession.shared.data(
-                for: request)
-        } catch {
+        // 连不上自愈（181）：GET 与 sync/push 幂等
+        // 可退避重试；登录/注册/绑手机不重试
+        // （邀请码/绑定结果歧义不能重打）
+        let retryable = method == "GET"
+            || path.hasPrefix("sync/push")
+        var data: Data?
+        var response: URLResponse?
+        // 代理（181 合并核验）：自有账号请求走
+        // 全局代理设置，不再 URLSession.shared
+        let session = ProxySettings.makeSession(
+            ephemeral: true)
+        defer { session.finishTasksAndInvalidate() }
+        for attempt in 0..<(retryable ? 3 : 1) {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds:
+                    UInt64(attempt) * 800_000_000)
+            }
+            do {
+                let result = try await session
+                    .data(for: request)
+                if let http = result.1 as? HTTPURLResponse,
+                   http.statusCode >= 500,
+                   attempt < 2, retryable {
+                    continue
+                }
+                data = result.0
+                response = result.1
+                break
+            } catch {
+                if attempt == (retryable ? 2 : 0) {
+                    throw OwnAccountError.message(
+                        "连不上同步服务，请检查网络或服务地址")
+                }
+            }
+        }
+        guard let data, let response else {
             throw OwnAccountError.message(
                 "连不上同步服务，请检查网络或服务地址")
         }

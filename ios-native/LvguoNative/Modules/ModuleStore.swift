@@ -280,6 +280,15 @@ final class ModuleStore: ObservableObject {
             try? FileManager.default.removeItem(at: file)
         }
         ModuleWebDataStore.clear(moduleId: id)
+        SessionSyncCoordinator.shared.clearModuleState(
+            moduleId: id)
+        for slot in ["tencent", "iqiyi", "youku"] {
+            ModuleProvider.clearSlotSnapshot(
+                moduleId: id, slotId: slot)
+            UserDefaults.standard.removeObject(
+                forKey: "webSessionReported:"
+                    + id + ":" + slot)
+        }
         ModuleProvider.invalidateAccountProfileCache(
             moduleId: id)
         ModuleProvider.invalidateShortCommentCache(
@@ -304,18 +313,32 @@ final class ModuleStore: ObservableObject {
     /// 断在此拦下（调用方换下一条线路重试）；nil/空
     /// 串表示无校验值，跳过、靠包内 manifest 兜底。
     func installFromURL(
-        _ urlString: String, expectedSHA256: String? = nil
+        _ urlString: String, expectedSHA256: String? = nil,
+        expectedId: String? = nil,
+        expectedVersion: String? = nil,
+        progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> ModuleManifest {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
+              let scheme = url.scheme?.lowercased() else {
             throw ModuleValidationError(message: "模块包地址无效")
+        }
+        // 模块包是可执行代码：http 明文可被中间人
+        // 换包。无 sha256 校验时只许 https；带校验
+        // 值（商店清单）才放行 http
+        let hasSHA = !(expectedSHA256 ?? "")
+            .trimmingCharacters(in: .whitespaces).isEmpty
+        guard scheme == "https" || (scheme == "http" && hasSHA)
+        else {
+            throw ModuleValidationError(
+                message: "模块包只支持 https 地址（http 无校验不安装）")
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         let data = try await PackageDownloader.download(
-            request: request, limit: Self.packageLimit
+            request: request, limit: Self.packageLimit,
+            progress: progress
         )
         // 仓库清单给了 sha256 就先校验包本体再解压：
         // 对不上说明这条线路的包被篡改/截断，不进安
@@ -345,7 +368,9 @@ final class ModuleStore: ObservableObject {
         let modulesDirectory = self.modulesDirectory
         let manifest = try await Task.detached(priority: .userInitiated) {
             try Self.preparePackage(
-                data: data, modulesDirectory: modulesDirectory
+                data: data, modulesDirectory: modulesDirectory,
+                expectedId: expectedId,
+                expectedVersion: expectedVersion
             )
         }.value
         finishInstall(manifest)
@@ -401,11 +426,45 @@ final class ModuleStore: ObservableObject {
         return manifest
     }
 
+    /// 本地文件安装（异步版）：大小先查上限再读，
+    /// 读包+解压+落盘全在后台——旧入口调用方在
+    /// 主线程 Data(contentsOf:) 整读 + 同步解压，
+    /// 大包/慢盘冻屏且无上限。security-scoped
+    /// 访问在本函数内持有到装完
+    func installPackage(fileURL: URL) async throws -> ModuleManifest {
+        let scoped = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                fileURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        let size = (try? fileURL.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size > 0, size <= Self.packageLimit else {
+            throw ModuleValidationError(
+                message: size > Self.packageLimit
+                    ? "安装包超过 8 MB" : "无法读取模块包文件")
+        }
+        let modulesDirectory = self.modulesDirectory
+        let manifest = try await Task.detached(
+            priority: .userInitiated
+        ) {
+            let data = try Data(contentsOf: fileURL)
+            try Task.checkCancellation()
+            return try Self.preparePackage(
+                data: data, modulesDirectory: modulesDirectory)
+        }.value
+        finishInstall(manifest)
+        return manifest
+    }
+
     /// 安装包校验+解压+落盘（批次 D）：不碰任何
     /// @MainActor 状态，可在后台线程跑；installFromURL
     /// 走 detached，文件导入的同步入口保持原签名
     nonisolated private static func preparePackage(
-        data: Data, modulesDirectory: URL
+        data: Data, modulesDirectory: URL,
+        expectedId: String? = nil,
+        expectedVersion: String? = nil
     ) throws -> ModuleManifest {
         guard data.count <= packageLimit else {
             throw ModuleValidationError(message: "安装包超过 8 MB")
@@ -441,6 +500,19 @@ final class ModuleStore: ObservableObject {
             "manifest.json", limit: manifestLimit
         )
         let manifest = try ModuleManifest.parse(manifestData)
+        // 落盘前核对 id/版本（商店安装）：镜像回了
+        // 别的模块/旧版包时在此拦下，不装错源、
+        // 不顶掉已装新版（旧版装完才发现 id 对不上）
+        if let expectedId, !expectedId.isEmpty,
+           manifest.id != expectedId {
+            throw ModuleValidationError(
+                message: "模块包标识不一致（清单 \(expectedId)，包内 \(manifest.id)），已拒绝安装")
+        }
+        if let expectedVersion, !expectedVersion.isEmpty,
+           isVersion(manifest.version, olderThan: expectedVersion) {
+            throw ModuleValidationError(
+                message: "模块包版本过旧（清单 v\(expectedVersion)，包内 v\(manifest.version)），请换一条线路重试")
+        }
         let codeData = try entryData("main.js", limit: entryLimit)
         let directory = modulesDirectory.appendingPathComponent(manifest.id)
         // 拒降级：已装版本更新时不许旧包覆盖
@@ -638,12 +710,17 @@ private final class PackageDownloader: NSObject, URLSessionDataDelegate {
     private var limit = 0
     private var finished = false
     private var session: URLSession?
+    private var progress: (@Sendable (Double) -> Void)?
+    private var expectedBytes: Int64 = 0
+    private var lastPercent = -1
     private let stateLock = NSLock()
 
     static func download(
-        request: URLRequest, limit: Int
+        request: URLRequest, limit: Int,
+        progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> Data {
         let downloader = PackageDownloader()
+        downloader.progress = progress
         // 响应调用方取消（批次 D 并发取消）：旧版取消
         // 后仍要等下载自己结束才返回，界面取消了安装
         // 后台还在跑；取消即终止会话并抛 CancellationError
@@ -667,8 +744,11 @@ private final class PackageDownloader: NSObject, URLSessionDataDelegate {
         self.continuation = continuation
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
+        // 走代理设置（旧版 .default 不读快照，
+        // 手动/直连对模块包下载不生效）
         let session = URLSession(
-            configuration: .default, delegate: self, delegateQueue: queue
+            configuration: ProxySettings.sessionConfiguration(),
+            delegate: self, delegateQueue: queue
         )
         self.session = session
         session.dataTask(with: request).resume()
@@ -707,6 +787,7 @@ private final class PackageDownloader: NSObject, URLSessionDataDelegate {
             )))
             return
         }
+        expectedBytes = response.expectedContentLength
         completionHandler(.allow)
     }
 
@@ -716,7 +797,16 @@ private final class PackageDownloader: NSObject, URLSessionDataDelegate {
         stateLock.lock()
         buffer.append(data)
         let over = buffer.count > limit
+        let received = buffer.count
         stateLock.unlock()
+        if expectedBytes > 0 {
+            let percent = Int(
+                Double(received) / Double(expectedBytes) * 100)
+            if percent >= lastPercent + 2 || percent >= 100 {
+                lastPercent = percent
+                progress?(min(1, Double(percent) / 100))
+            }
+        }
         if over {
             finish(with: .failure(ModuleValidationError(
                 message: "安装包超过 8 MB"

@@ -35,6 +35,7 @@ extension View {
 private struct CoverFrameContent: View {
     let coverURL: String
     let cornerRadius: CGFloat
+    var maxPixelSize: CGFloat = 384
 
     var body: some View {
         ZStack {
@@ -44,7 +45,9 @@ private struct CoverFrameContent: View {
                 Image(systemName: "play.rectangle.on.rectangle")
                     .foregroundStyle(.secondary)
             } else {
-                CoverImageView(url: CoverURL.make(coverURL))
+                CoverImageView(
+                        url: CoverURL.make(coverURL),
+                        maxPixelSize: maxPixelSize)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
             }
@@ -64,13 +67,15 @@ private struct CoverFrameContent: View {
 struct CoverFrame: View {
     let coverURL: String
     var cornerRadius: CGFloat = 14
+    var maxPixelSize: CGFloat = 384
 
     var body: some View {
         Color.clear
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .overlay {
                 CoverFrameContent(
-                    coverURL: coverURL, cornerRadius: cornerRadius
+                    coverURL: coverURL, cornerRadius: cornerRadius,
+                    maxPixelSize: maxPixelSize
                 )
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius))

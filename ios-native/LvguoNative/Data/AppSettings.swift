@@ -1,6 +1,8 @@
 import CFNetwork
 import Foundation
+import Network
 import SwiftUI
+import UIKit
 
 // MARK: - 代理（线程安全快照）
 
@@ -66,12 +68,86 @@ enum ProxySettings {
         }
     }
 
+    /// 按当前全局代理建会话配置（商店/更新/日记/
+    /// 自有账号等非模块网络共用）：每次新建会话时
+    /// 读快照，代理改完下一次请求即生效，不再各处
+    /// 用 URLSession.shared 绕过手动/直连设置
+    static func sessionConfiguration(
+        ephemeral: Bool = false, moduleId: String? = nil
+    ) -> URLSessionConfiguration {
+        let configuration = ephemeral
+            ? URLSessionConfiguration.ephemeral
+            : URLSessionConfiguration.default
+        configure(
+            configuration,
+            effective: effective(forModule: moduleId))
+        return configuration
+    }
+
+    static func makeSession(
+        ephemeral: Bool = false, moduleId: String? = nil
+    ) -> URLSession {
+        URLSession(configuration: sessionConfiguration(
+            ephemeral: ephemeral, moduleId: moduleId))
+    }
+
+    /// WebView 代理配置（WKWebsiteDataStore
+    /// .proxyConfigurations 用）：WKWebView 不吃
+    /// URLSession 的 connectionProxyDictionary，
+    /// 登录/网页播放须单独挂。空数组 = 跟随系
+    /// 统代理（Apple 口径，不是直连）——auto 与
+    /// direct 都回空数组，direct 在 WebView 侧
+    /// 无 API 强制绕系统代理（残余）；manual
+    /// 返回一条配置。调用方必须无条件赋值，
+    /// 否则 manual 切回 auto 时旧配置残留在
+    /// 数据存储上继续走旧代理
+    static func webProxyConfigurations(
+        moduleId: String? = nil
+    ) -> [ProxyConfiguration] {
+        let effective = effective(forModule: moduleId)
+        switch effective.mode {
+        case "direct":
+            return []
+        case "manual":
+            let trimmed = effective.url
+                .trimmingCharacters(in: .whitespaces)
+            guard dictionary(from: trimmed) != nil,
+                  let components = URLComponents(string: trimmed),
+                  let host = components.host else {
+                return []
+            }
+            let scheme = (components.scheme ?? "http").lowercased()
+            let defaultPort = scheme == "https" ? 443
+                : (scheme.hasPrefix("socks") ? 1080 : 80)
+            let port = components.port ?? defaultPort
+            guard let nwPort = NWEndpoint.Port(
+                rawValue: UInt16(port)) else { return [] }
+            let endpoint = NWEndpoint.hostPort(
+                host: NWEndpoint.Host(host), port: nwPort)
+            if scheme.hasPrefix("socks") {
+                return [ProxyConfiguration(
+                    socksv5Proxy: endpoint)]
+            }
+            return [ProxyConfiguration(
+                httpCONNECTProxy: endpoint)]
+        default:
+            return []
+        }
+    }
+
     static func dictionary(from urlString: String) -> [String: Any]? {
         let trimmed = urlString.trimmingCharacters(in: .whitespaces)
         guard var components = URLComponents(string: trimmed),
               let host = components.host, !host.isEmpty else { return nil }
         let scheme = (components.scheme ?? "http").lowercased()
-        let port = components.port ?? (scheme == "https" ? 443 : 1080)
+        guard ["http", "https", "socks5", "socks"]
+            .contains(scheme),
+              components.user == nil,
+              components.password == nil else { return nil }
+        let defaultPort = scheme == "https" ? 443
+            : (scheme.hasPrefix("socks") ? 1080 : 80)
+        let port = components.port ?? defaultPort
+        guard (1...65535).contains(port) else { return nil }
         if scheme == "socks5" || scheme == "socks" {
             return [
                 "SOCKSEnable": true,
@@ -236,6 +312,7 @@ final class AppearanceStore: ObservableObject {
 
     private let file: URL
     private var loading = true
+    private var pendingSave: DispatchWorkItem?
 
     static let themeModes: [(String, String)] = [
         ("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"),
@@ -295,6 +372,20 @@ final class AppearanceStore: ObservableObject {
         }
     }
 
+    /// 界面模式消费点：pad/television 用大布局
+    /// （网格列更宽、海报更高），phone 用紧凑，
+    /// auto 按设备形态。首页网格/海报读它，
+    /// 不再是只落盘不生效的假设置
+    var prefersLargeLayout: Bool {
+        switch displayMode {
+        case "pad", "television": return true
+        case "phone": return false
+        default:
+            let idiom = UIDevice.current.userInterfaceIdiom
+            return idiom == .pad || idiom == .tv
+        }
+    }
+
     var themeColor: ThemeColorOption {
         ThemeColorOption(rawValue: themeColorName) ?? .orange
     }
@@ -310,7 +401,14 @@ final class AppearanceStore: ObservableObject {
 
     private func save() {
         guard !loading else { return }
-        AppData.writeJSON([
+        Haptics.update(
+            enabled: hapticsEnabled, intensity: hapticsIntensity
+        )
+        // 合并落盘：震动强度滑杆每 tick 都 didSet，
+        // 旧版每 tick 整份写 JSON 堵主线程；0.3 秒
+        // 内只写最后一版快照
+        pendingSave?.cancel()
+        let snapshot: [String: Any] = [
             "themeMode": themeMode,
             "pureBlack": pureBlack,
             "themeColor": themeColorName,
@@ -322,10 +420,14 @@ final class AppearanceStore: ObservableObject {
             "launchOnFavorites": launchOnFavorites,
             "hapticsEnabled": hapticsEnabled,
             "hapticsIntensity": hapticsIntensity,
-        ], to: file)
-        Haptics.update(
-            enabled: hapticsEnabled, intensity: hapticsIntensity
-        )
+        ]
+        let target = file
+        let work = DispatchWorkItem {
+            AppData.writeJSON(snapshot, to: target)
+        }
+        pendingSave = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.3, execute: work)
     }
 }
 

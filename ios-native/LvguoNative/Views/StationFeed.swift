@@ -50,8 +50,26 @@ enum HomeCatalogCache {
     /// 纠正（期间点旧分类取流必慢/必错）
     static func invalidate(moduleId: String) {
         memo[moduleId] = nil
-        try? FileManager.default.removeItem(
-            at: fileURL(moduleId: moduleId))
+        // deleteJSON 连 .bak 一起删（181 合并核
+        // 验）：只删主文件 readJSON 回落 .bak
+        // 把已失效的旧首页整表复活
+        AppData.deleteJSON(fileURL(moduleId: moduleId))
+    }
+
+    /// 清缓存全清：备忘 + 全部 home-cache-*.json
+    /// （含 .bak），冷启动不再顶旧首页
+    static func clearAll() {
+        memo = [:]
+        let names = (try? FileManager.default
+            .contentsOfDirectory(
+                atPath: AppData.directory.path)) ?? []
+        for name in names
+        where name.hasPrefix("home-cache-")
+            && name.hasSuffix(".json") {
+            AppData.deleteJSON(
+                AppData.directory
+                    .appendingPathComponent(name))
+        }
     }
 
     static func load(moduleId: String) -> Payload? {
@@ -222,9 +240,16 @@ enum StationPlaybackFactory {
         guard !chapters.isEmpty else { return 0 }
         guard let entry else { return 0 }
         let episodeNumber = entry.episodeNumber
+        // preferredIndex/season（181 合并核验）：
+        // 多季集号重复时取离历史下标最近的命中、
+        // 源给季号先按季过滤，不无条件命中第一季
         return HistoryResume.chapterIndex(
             chapters: chapters, episodeNumber: episodeNumber,
-            finished: entry.finished
+            finished: entry.finished,
+            preferredIndex: entry.episodeIndex,
+            season: chapters.indices.contains(
+                entry.episodeIndex)
+                ? chapters[entry.episodeIndex].season : 0
         ) ?? 0
     }
 
@@ -246,7 +271,8 @@ enum StationPlaybackFactory {
     /// 播放计划 → 播放请求（与详情页 requestFromPlan 一致）
     static func requestFromPlan(
         _ plan: MediaPlan, provider: ModuleProvider,
-        title: String, start: Double
+        title: String, start: Double,
+        platformId: String = ""
     ) -> PlaybackRequest? {
         guard plan.isPlayable else { return nil }
         let variants = plan.variants.filter(\.isPlayable).map { variant in
@@ -274,6 +300,7 @@ enum StationPlaybackFactory {
             variants: variants,
             quality: plan.quality,
             sourceId: provider.manifest.id,
+            platformId: platformId,
             expectedDuration: Double(plan.durationMs) / 1000,
             decryptionKeyHex: plan.decryptionKeyHex,
             // 本工厂只供推荐流（详情页有自己的组装）：
@@ -353,43 +380,45 @@ enum StationPlaybackFactory {
                 historyStore.record(entry, immediate: true)
             }
         }
-        session.onNext = { session in
-            let next = session.index + 1
-            guard chapters.indices.contains(next) else { return nil }
-            session.index = next
-            session.canPrevious = true
-            session.canNext = next < chapters.count - 1
+        // 切集回滚（181 合并核验）：取址失败恢
+        // 复原 index/canNext/canPrevious——馈流
+        // 自动连播/历史对齐不经播放页快照，旧版
+        // 失败后会话停在没播成的集，进度/选集/
+        // 连播全串集（播放页另有快照回滚，同值
+        // 重复回滚无害）
+        let switchTo: (PlaybackSession, Int) async
+            -> PlaybackRequest? = { session, target in
+            guard chapters.indices.contains(target)
+            else { return nil }
+            let oldIndex = session.index
+            let oldCanNext = session.canNext
+            let oldCanPrevious = session.canPrevious
+            session.index = target
+            session.canPrevious = target > 0
+            session.canNext = target < chapters.count - 1
             // 预解析命中（修复轮 25）：切集跳过取址
-            if let cached = session.cachedEpisode(next) { return cached }
-            return await resolveRequest(
-                provider: provider, drama: drama, chapters: chapters,
-                index: next, startPosition: 0, session: session
-            )
+            if let cached = session.cachedEpisode(target) {
+                return cached
+            }
+            let request = await resolveRequest(
+                provider: provider, drama: drama,
+                chapters: chapters, index: target,
+                startPosition: 0, session: session)
+            if request == nil {
+                session.index = oldIndex
+                session.canNext = oldCanNext
+                session.canPrevious = oldCanPrevious
+            }
+            return request
+        }
+        session.onNext = { session in
+            await switchTo(session, session.index + 1)
         }
         session.onPrevious = { session in
-            let previous = session.index - 1
-            guard chapters.indices.contains(previous) else { return nil }
-            session.index = previous
-            session.canPrevious = previous > 0
-            session.canNext = true
-            // 预解析命中（修复轮 25）：切集跳过取址
-            if let cached = session.cachedEpisode(previous) { return cached }
-            return await resolveRequest(
-                provider: provider, drama: drama, chapters: chapters,
-                index: previous, startPosition: 0, session: session
-            )
+            await switchTo(session, session.index - 1)
         }
         session.onSelectEpisode = { session, index in
-            guard chapters.indices.contains(index) else { return nil }
-            session.index = index
-            session.canPrevious = index > 0
-            session.canNext = index < chapters.count - 1
-            // 预解析命中（修复轮 25）：选集跳过取址
-            if let cached = session.cachedEpisode(index) { return cached }
-            return await resolveRequest(
-                provider: provider, drama: drama, chapters: chapters,
-                index: index, startPosition: 0, session: session
-            )
+            await switchTo(session, index)
         }
         session.onRefresh = { session in
             await resolveRequest(
@@ -402,11 +431,17 @@ enum StationPlaybackFactory {
         session.onPrefetchEpisode = { session, index in
             guard chapters.indices.contains(index),
                   session.cachedEpisode(index) == nil else { return }
+            let savedError = session.lastError
+            let savedLocked = session.lastLockedEpisode
             if let request = await resolveRequest(
                 provider: provider, drama: drama, chapters: chapters,
                 index: index, startPosition: 0, session: session
             ) {
                 session.episodeCache[index] = (request, Date())
+            } else {
+                // 预解析失败不污染当前集提示（181）
+                session.lastError = savedError
+                session.lastLockedEpisode = savedLocked
             }
         }
         // 弹幕数据源：模块声明弹幕能力才注入（流内不
@@ -476,7 +511,7 @@ enum StationPlaybackFactory {
             guard let request = requestFromPlan(
                 plan, provider: provider,
                 title: "\(item.title) · \(chapter.episodeLabel)",
-                start: start
+                start: start, platformId: item.platform
             ) else {
                 session.lastError = "模块没有返回可播放地址"
                 return nil
@@ -508,7 +543,8 @@ enum StationPlaybackFactory {
                 plan,
                 provider: provider,
                 title: "\(drama.title) · \(chapters[index].episodeLabel)",
-                start: startPosition
+                start: startPosition,
+                platformId: drama.platform
             ) else {
                 session.lastError = "模块没有返回可播放地址"
                 return nil
@@ -626,6 +662,16 @@ enum FeedSeenStore {
     }
 
     static func seenIDs() -> Set<String> { Set(loadIDs()) }
+
+    /// 清缓存全清（181 合并核验）：内存+待落盘
+    /// 任务+文件（含 .bak）一起清，防清完后台
+    /// drain 又写回来
+    static func clear() {
+        cachedIDs = []
+        pendingWrite?.cancel()
+        pendingWrite = nil
+        AppData.deleteJSON(fileURL)
+    }
 
     /// 已看 id 按最近优先（刷新 seen 组装用：封顶
     /// 截断时先保最近看过的）
@@ -3095,6 +3141,7 @@ private struct FeedCellView: View {
                     request: fullRequest, session: session,
                     initialResolve: pendingFullResolve
                 )
+                .coverSwipeBack()
             } else {
                 // 兜底（修复轮 34，同历史页轮 16 口径）：
                 // 请求没备好时不留空白盖，给关闭出口，
@@ -3106,6 +3153,7 @@ private struct FeedCellView: View {
                 } actions: {
                     Button("关闭") { showPlayer = false }
                 }
+                .coverSwipeBack()
             }
         }
         .onChange(of: showPlayer) { _, shown in

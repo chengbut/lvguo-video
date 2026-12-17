@@ -15,6 +15,8 @@ struct MineView: View {
     /// 绿果自有账号（我的页预备）：顶部入口副标题
     /// 跟随登录/同步状态刷新
     @ObservedObject private var ownAccount = OwnAccountStore.shared
+    @ObservedObject private var sessionSync =
+        SessionSyncCoordinator.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// 红果昵称/头像（绿果卡展示用）：独立于当前源
     @State private var hongguoProfile: ModuleAccountProfile?
@@ -27,6 +29,8 @@ struct MineView: View {
     /// 用户口径「登录了就抓取」）：唤起登录时若模块声
     /// 明了 historySyncEntry 就登记，网页页一关就同步
     @State private var syncAfterLoginId: String?
+    @State private var syncAfterLoginSlotId: String = ""
+    @State private var syncAfterLoginSlotName: String = ""
     /// 本次登录页的会话收集盒（关页后 cookie 全量交
     /// 模块；target 置 nil 后靠它留住快照）
     @State private var lastLoginSession: ModuleLoginSessionBox?
@@ -96,7 +100,11 @@ struct MineView: View {
     /// 登录页开着时又唤起的登录目标排队，关页后
     /// 链式打开，不覆盖正在呈现的登录页
     @State private var pendingLoginTarget:
-        (target: ModuleLoginWebTarget, moduleId: String)?
+        (target: ModuleLoginWebTarget, moduleId: String,
+         slotId: String, slotName: String)?
+    /// 头像昵称缺失已强制重试过的源（181 防循环）
+    @State private var profileRetrySourceId: String?
+    @State private var showRestoreRestart = false
 
     var body: some View {
         NavigationStack {
@@ -205,13 +213,10 @@ struct MineView: View {
             // 就显示模块给的头像 + 账号名
             .onAppear {
                 Task { await refreshLoginProfile() }
-                Task {
-                    if let profile = await moduleStore
-                        .provider(for: "lvguo")?
-                        .accountProfile(force: false),
-                       profile.loggedIn {
-                        hongguoProfile = profile
-                    }
+                Task { await refreshHongguoProfile() }
+                if UserDefaults.standard.bool(
+                    forKey: BackupService.restartPendingKey) {
+                    showRestoreRestart = true
                 }
                 ownAccount.reload()
                 // 已登录且距上次同步超半小时：后台
@@ -229,6 +234,19 @@ struct MineView: View {
                 }
             }
             // 切源后账号卡跟随当前源刷新（只显示当前源登录）
+            .onChange(of: sessionSync.importRevision) { _, _ in
+                Task { await refreshLoginProfile(force: true) }
+                Task { await refreshHongguoProfile(force: true) }
+            }
+            .alert("备份已恢复", isPresented: $showRestoreRestart) {
+                Button("知道了", role: .cancel) {
+                    UserDefaults.standard.set(
+                        false,
+                        forKey: BackupService.restartPendingKey)
+                }
+            } message: {
+                Text("请从后台划掉绿果后重新打开，恢复的数据才完整生效。")
+            }
             .onChange(of: moduleStore.moduleRevision) { old, new in
                 // 当前源刚更新：账号卡按新源 status 重刷
                 let current = moduleStore.currentSourceId
@@ -390,6 +408,15 @@ struct MineView: View {
     private var ownAccountSubtitle: String {
         if ownAccount.busyAction == "同步" {
             return "同步中…"
+        }
+        if ownAccount.isLoggedIn,
+           let error = ownAccount.syncError
+               ?? sessionSync.syncNotice {
+            return error
+        }
+        if ownAccount.isLoggedIn,
+           sessionSync.needsKeyAlignment {
+            return "爱优腾免登待对齐，点开输入密码对齐"
         }
         if ownAccount.isLoggedIn {
             if let last = ownAccount.state.lastSyncAt {
@@ -907,7 +934,10 @@ struct MineView: View {
         HStack(spacing: 8) {
             // 每平台头像+昵称：源给头像才显示，
             // 没给回落通用图标，不编造
-            if let avatarURL = slot.avatarURL {
+            // 已确认未登录不显旧头像（181 防串人）：
+            // 快照头像只在已登录/状态未确认时展示
+            if let avatarURL = slot.avatarURL,
+               slot.loggedIn || !slot.known {
                 AsyncImage(url: avatarURL) { phase in
                     switch phase {
                     case .success(let image):
@@ -929,21 +959,31 @@ struct MineView: View {
             VStack(alignment: .leading, spacing: 1) {
                 // 昵称作主行（源给才显，没给回落平台
                 // 名），平台名+登录态作副行
-                Text(slot.loggedIn && !slot.accountName.isEmpty
-                     ? slot.accountName : slot.name)
+                Text(slot.loggedIn
+                     ? (slot.accountName.isEmpty
+                        ? "\(slot.name)账号" : slot.accountName)
+                     : slot.name)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                 Text((accountSlotsStale ? "状态待确认 · " : "")
                      + slot.name + " · "
-                     + (slot.sessionExpired
+                     + (!slot.known
+                     ? "状态确认中…"
+                     : (slot.sessionExpired
                      ? "登录已失效"
                      : (slot.sessionStale
                         ? "登录可能已失效"
                         : (slot.loggedIn
-                           ? "已登录" : "未登录"))))
+                           ? "已登录" : "未登录")))))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if !slot.sessionHint.isEmpty {
+                    Text(slot.sessionHint)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             Spacer(minLength: 8)
             // 刷新同步+同步历史逐平台统一一个按钮：
@@ -977,7 +1017,16 @@ struct MineView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(accountBusy)
-            } else if profileKnown {
+            } else if profileKnown, slot.known {
+                Button {
+                    Task {
+                        await refreshLoginProfile(force: true)
+                    }
+                } label: {
+                    capsuleLabel("刷新", busy: false)
+                }
+                .buttonStyle(.plain)
+                .disabled(accountBusy)
                 Button {
                     Task { await invokeSlotLogin(module, slot) }
                 } label: {
@@ -1002,6 +1051,30 @@ struct MineView: View {
         syncingAccountId = slot.id
         defer { syncingAccountId = nil }
         await refreshLoginProfile(force: true)
+        if let fresh = accountSlots.first(
+            where: { $0.id == slot.id }),
+           fresh.known, !fresh.loggedIn {
+            presentLoginNotice(
+                "\(slot.name)登录已失效，请重新登录后再同步。")
+            return
+        }
+        // 刷新同步也推会话（181）：页内刷新过的
+        // cookie 靠这里同步到其他端，旧版只同步
+        // 历史、会话永远停在登录那一刻
+        if let provider = moduleStore.provider(
+            for: module.id) {
+            SessionSyncCoordinator.shared
+                .exportAndPush(provider: provider)
+        }
+        // 无 history 能力的源不打 history 动作
+        // （181 triple『未知的账号操作：history』）：
+        // 只刷新资料+推会话，明说不冒充同步历史
+        guard module.manifest?.hasHistoryCapability == true
+        else {
+            presentLoginNotice(
+                "\(slot.name)资料已刷新，会话已同步到其他设备。")
+            return
+        }
         let text = await HistorySyncRunner.run(
             module: module,
             provider: moduleStore.provider(for: module.id),
@@ -1023,6 +1096,13 @@ struct MineView: View {
         }
         busyAccountId = slot.id
         defer { busyAccountId = nil }
+        await refreshLoginProfile(force: true)
+        if let fresh = accountSlots.first(
+            where: { $0.id == slot.id }),
+           fresh.known, fresh.loggedIn {
+            presentLoginNotice("\(slot.name)已登录，无需重复登录。")
+            return
+        }
         do {
             let result = try await provider.login(accountId: slot.id)
             handleLoginResult(
@@ -1050,9 +1130,22 @@ struct MineView: View {
             // 挤掉官方 App。三家共用一个数据存储，
             // 退一家只删这一家的 cookie，整库清会
             // 把另两家一起踢掉
-            let domains = slot.cookieDomains
-            _ = try await provider.logout(accountId: slot.id)
-            if !domains.isEmpty {
+            var domains = slot.cookieDomains
+            if domains.isEmpty {
+                domains = SessionSyncCoordinator.shared
+                    .cachedCookieDomains(
+                        moduleId: module.id, slotId: slot.id)
+            }
+            let loggedOut = try await provider.logout(
+                accountId: slot.id)
+            if loggedOut {
+                ModuleProvider.clearSlotSnapshot(
+                    moduleId: module.id, slotId: slot.id)
+                UserDefaults.standard.removeObject(
+                    forKey: "webSessionReported:"
+                        + module.id + ":" + slot.id)
+            }
+            if loggedOut, !domains.isEmpty {
                 let store = ModuleWebDataStore.store(
                     for: module.id).httpCookieStore
                 let normalized = domains.map {
@@ -1071,8 +1164,19 @@ struct MineView: View {
                     }
                 }
             }
+            // 退出墓碑必推（181）：不只靠源
+            // shouldExport 提示，漏推其他端会复活
+            if loggedOut,
+               let provider = moduleStore.provider(
+                   for: module.id) {
+                SessionSyncCoordinator.shared
+                    .exportAndPush(provider: provider)
+            }
             await refreshLoginProfile(force: true)
-            if domains.isEmpty {
+            if !loggedOut {
+                presentLoginNotice(
+                    "\(slot.name)退出未确认，仍显示已登录，请刷新查看。")
+            } else if domains.isEmpty {
                 // 拿不到域名就清不了网页 cookie：
                 // 不报完全成功，残留登录态可能被
                 // 下次 pullSession 交回，明说
@@ -1109,82 +1213,56 @@ struct MineView: View {
         }
     }
 
-    /// 登录命令返回值的通用解读（与资源页一致）：字典
-    /// 带 url → 打开模块自有登录页（并登记关页后自动
-    /// 同步）；带 message 或纯字符串 → 展示文案；其
-    /// 余 → 视为流程已由模块接管
+    /// 登录命令返回值的通用解读：共享解释器
+    /// （LoginResultInterpreter，与资源页同口径：
+    /// https+清单域名、qrHints 通用兜底）
     private func handleLoginResult(
         _ result: Any?, module: InstalledModule,
         accountId: String = ""
     ) {
-        if let dict = result as? [String: Any] {
-            // 防互踢（抖音 1.0.11）：已登录不开登录页
-            if (dict["alreadyLoggedIn"] as? Bool) == true
-                || (dict["skipLoginPage"] as? Bool) == true
-                || (dict["doNotOpen"] as? Bool) == true
-                || (dict["shouldOpen"] as? Bool) == false {
-                Haptics.success()
-                presentLoginNotice("模块「\(module.name)」已登录，无需重复登录。"
-                )
-                Task {
-                    await refreshLoginProfile(force: true)
-                }
-                return
+        switch LoginResultInterpreter.interpret(
+            result, module: module, accountId: accountId) {
+        case .alreadyLoggedIn:
+            Haptics.success()
+            presentLoginNotice(
+                "模块「\(module.name)」已登录，无需重复登录。")
+            Task { await refreshLoginProfile(force: true) }
+        case .open(let target, let slotId):
+            let slotName = accountSlots.first {
+                $0.id == slotId
+            }?.name ?? slotId
+            if loginWebTarget != nil {
+                pendingLoginTarget = (
+                    target, module.id, slotId, slotName)
+            } else {
+                syncAfterLoginId = module.id
+                syncAfterLoginSlotId = slotId
+                syncAfterLoginSlotName = slotName
+                lastLoginSession = target.session
+                loginWebTarget = target
             }
-            let urlText = JSON.nativeText(dict["url"])
-            if let url = URL(string: urlText),
-               let scheme = url.scheme?.lowercased(),
-               scheme == "https" || scheme == "http" {
-                // 登录关页必调 pullSession（去 history
-                // 门控）：无历史能力的模块也要把登录会
-                // 话与 cookie 交回去
-                // 多账号：accountId 以槽位传入为准，
-                // 登录返回自带 accountId/platform 兜底；
-                // 关页 pullSession 必须带回（爱优腾缺
-                // 了必抛错、登录存不进去）
-                let slotId = accountId.isEmpty
-                    ? JSON.dictString(
-                        dict["accountId"] ?? dict["platform"])
-                    : accountId
-                let target = ModuleLoginWebTarget(
-                    url: url, moduleId: module.id,
-                    title: module.name,
-                    userAgent: JSON.dictString(dict["userAgent"]),
-                    accountId: slotId,
-                    cookieDomains: JSON.dictStringArray(
-                        dict["cookieDomains"]),
-                    // 爱优腾 1.0.5 qrHints：能力+
-                    // 域名+平台三重门控才注入自动
-                    // 调二维码，旧源 nil 行为不变
-                    qrHints: LoginQrHints.gated(
-                        loginPage: dict,
-                        manifest: module.manifest,
-                        loginURL: url,
-                        expectedPlatform: slotId)
-                )
-                if loginWebTarget != nil {
-                    // 已有登录页在呈现：排队等关页后
-                    // 链式打开，不覆盖丢弃
-                    pendingLoginTarget = (target, module.id)
-                } else {
-                    syncAfterLoginId = module.id
-                    lastLoginSession = target.session
-                    loginWebTarget = target
-                }
-                return
-            }
-            let text = JSON.dictString(dict["message"])
-            if !text.isEmpty {
-                presentLoginNotice(text)
-                return
-            }
-        }
-        if let text = result as? String, !text.isEmpty {
+        case .message(let text):
             presentLoginNotice(text)
+        case .invoked:
+            presentLoginNotice(
+                "模块「\(module.name)」的登录流程已唤起。")
+        }
+    }
+
+    /// 红果资料刷新（181）：未登录/查不到一律清
+    /// 掉，绿果卡不残留旧头像昵称串人
+    private func refreshHongguoProfile(
+        force: Bool = false
+    ) async {
+        guard let provider = moduleStore.provider(for: "lvguo")
+        else {
+            hongguoProfile = nil
             return
         }
-        presentLoginNotice("模块「\(module.name)」的登录流程已唤起。"
-        )
+        let profile = await provider.accountProfile(
+            force: force)
+        hongguoProfile = profile?.loggedIn == true
+            ? profile : nil
     }
 
     /// 刷新顶部账号资料（2.2.20）：逐个读登录模块
@@ -1303,6 +1381,33 @@ struct MineView: View {
         loggedInProfile = firstProfile
         socialProvider = firstSocialProvider
         loggedInModuleIds = loggedInIds
+        // longLogin 能力接住（181）：声明长久登录
+        // 的源刷新资料后顺手推会话，页内续命的
+        // cookie 同步到其他端，不等下次登录
+        if let module = modules.first,
+           module.manifest?.capabilities
+               .contains("longLogin") == true,
+           obtainedProfile.accounts.contains(
+               where: { $0.loggedIn })
+               || obtainedProfile.loggedIn,
+           let provider = moduleStore.provider(
+               for: module.id) {
+            SessionSyncCoordinator.shared
+                .exportAndPush(provider: provider)
+        }
+        // 头像昵称缺失兜底（181）：已登录槽位缺
+        // 昵称/头像且本轮非强制时，强制重查一次
+        // （每源只重试一次防循环打 status）
+        let missingProfile = accountSlots.contains {
+            $0.loggedIn
+                && ($0.accountName.isEmpty
+                    || $0.avatarURL == nil)
+        }
+        if missingProfile, !force,
+           profileRetrySourceId != sourceId {
+            profileRetrySourceId = sourceId
+            Task { await refreshLoginProfile(force: true) }
+        }
     }
 
     /// 退出登录：调数据层 provider.logout()（模块
@@ -1336,6 +1441,17 @@ struct MineView: View {
             DiaryStore.shared.add(
                 "退出登录清登录页 cookie：模块 \(module.id)（\(cleared ? "残留会话盒已清" : "无残留会话盒")）"
             )
+            if loggedOut,
+               let provider = moduleStore.provider(
+                   for: module.id) {
+                SessionSyncCoordinator.shared
+                    .exportAndPush(provider: provider)
+            }
+            if module.id == "lvguo" {
+                // 红果退出绿果卡立刻清旧头像昵称
+                // （181），不等下次进页
+                hongguoProfile = nil
+            }
             await refreshLoginProfile(force: true)
             presentLoginNotice(loggedOut
                     ? "已退出模块「\(module.name)」的账号。"
@@ -1355,7 +1471,11 @@ struct MineView: View {
     /// 历史到本机
     private func handleLoginSheetDismiss() {
         let moduleId = syncAfterLoginId
+        let slotId = syncAfterLoginSlotId
+        let slotName = syncAfterLoginSlotName
         syncAfterLoginId = nil
+        syncAfterLoginSlotId = ""
+        syncAfterLoginSlotName = ""
         let payload = lastLoginSession?.payload
         // payload 已取出（值拷贝），清登录页 cookie
         // 库与快照，不留旧会话给下次 pullSession
@@ -1365,6 +1485,8 @@ struct MineView: View {
         if let pending = pendingLoginTarget {
             pendingLoginTarget = nil
             syncAfterLoginId = pending.moduleId
+            syncAfterLoginSlotId = pending.slotId
+            syncAfterLoginSlotName = pending.slotName
             lastLoginSession = pending.target.session
             loginWebTarget = pending.target
         }
@@ -1401,17 +1523,36 @@ struct MineView: View {
             // 刚登上的账号头像 + 名字立即显示出来，
             // 不拿登录前缓存
             await refreshLoginProfile(force: true)
-            if loggedInModuleIds.contains(module.id)
-                || (module.id == moduleStore.currentSourceId
-                    && accountSlots.contains(where: \.loggedIn)) {
+            if slotId.isEmpty {
+                if loggedInModuleIds.contains(module.id) {
+                    loggedIn = true
+                }
+            } else if accountSlots.first(
+                where: { $0.id == slotId })?.loggedIn == true {
                 loggedIn = true
+            } else {
+                loggedIn = false
             }
             if loggedIn {
                 Haptics.success()
+                // 登录后必推会话（181）+ 红果卡刷新
+                SessionSyncCoordinator.shared
+                    .exportAndPush(provider: provider)
+                Task { await refreshHongguoProfile(force: true) }
                 // 登录后自动同步一次（只认 history 能力，
                 // 无账号同步的源不触发）；同步结果前
                 // 缀登录成功，一条文案说清两件事
-                if module.manifest?.hasHistoryCapability == true {
+                if !slotId.isEmpty {
+                    let text = await HistorySyncRunner.run(
+                        module: module,
+                        provider: provider,
+                        historyStore: historyStore,
+                        manual: false,
+                        accountId: slotId,
+                        accountName: slotName)
+                    presentLoginNotice(
+                        "\(slotName.isEmpty ? module.name : slotName)登录成功。" + text)
+                } else if module.manifest?.hasHistoryCapability == true {
                     await invokeSyncHistory(
                         module,
                         noticePrefix: "模块「\(module.name)」登录成功。")

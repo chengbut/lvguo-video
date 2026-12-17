@@ -261,7 +261,10 @@ final class ModuleHostBridge {
     /// 握手/连接级失败是否可换变体重试：握手失败说明请求
     /// 字节根本没送达，非幂等方法也可安全重试；超时与连接
     /// 丢失可能已送达，只重试 GET/HEAD。
-    private static func isRetryable(code: Int?, idempotent: Bool) -> Bool {
+    private static func isRetryable(
+        code: Int?, idempotent: Bool,
+        authenticated: Bool = false
+    ) -> Bool {
         guard let code else { return false }
         switch code {
         case NSURLErrorSecureConnectionFailed,
@@ -270,7 +273,11 @@ final class ModuleHostBridge {
              NSURLErrorDNSLookupFailed:
             return true
         case NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost:
-            return idempotent
+            // 带会话的请求超时不换变体重打（181
+            // 防封扇出）：请求可能已送达平台，
+            // status/账号类 GET 换变体连打等于
+            // 探活扇出；无会话的幂等请求照常
+            return idempotent && !authenticated
         default:
             return false
         }
@@ -538,8 +545,16 @@ final class ModuleHostBridge {
                 return outcome
             case .failure(_, let code):
                 lastOutcome = outcome
+                let authenticated =
+                    request.value(
+                        forHTTPHeaderField: "Cookie") != nil
+                    || request.value(
+                        forHTTPHeaderField: "Authorization")
+                        != nil
                 guard index + 1 < order.count,
-                      Self.isRetryable(code: code, idempotent: idempotent) else {
+                      Self.isRetryable(
+                          code: code, idempotent: idempotent,
+                          authenticated: authenticated) else {
                     return outcome
                 }
                 // 诊断只记主机名与错误类型，不记 URL/参数
@@ -569,6 +584,19 @@ final class ModuleHostBridge {
         }
         guard manifest.allowsHost(host) else {
             return envelope(["error": "模块清单未声明访问 \(host)"])
+        }
+        // 带凭据不许 http（181）：cookie/授权头
+        // 明文出网等于交会话；无凭据的 http
+        // 目录请求保持旧行为
+        if url.scheme?.lowercased() == "http",
+           let headers = payload["headers"]
+               as? [String: Any],
+           headers.keys.contains(where: {
+               ["cookie", "authorization"].contains(
+                   $0.lowercased())
+           }) {
+            return envelope([
+                "error": "带登录凭据的请求不许走 http"])
         }
         var request = URLRequest(url: url)
         let method = JSON.dictString(payload["method"]).uppercased()

@@ -233,18 +233,35 @@ final class DownloadManager: ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private var pathIsWiFi: Bool?
     private lazy var sessionDelegate = DownloadSessionDelegate(manager: self)
-    private lazy var session: URLSession = {
+    private var cachedSession: URLSession?
+    private var cachedSessionGeneration = -1
+
+    /// 直链下载会话跟随代理代次重建（旧版 lazy
+    /// 一次建死，改代理后直链下载仍走旧代理；
+    /// HLS 路径已按模块+代次建会话）。旧会话
+    /// finishTasks 不打断在途下载
+    private var session: URLSession {
+        let generation = ProxySettings.generation
+        if let cachedSession,
+           cachedSessionGeneration == generation {
+            return cachedSession
+        }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 3600
-        // 直链下载走全局代理（委托会话全局共享；HLS 路径按模块代理）
         ProxySettings.configure(
             config, effective: ProxySettings.effective(forModule: nil)
         )
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
-        return URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: queue)
-    }()
+        let created = URLSession(
+            configuration: config, delegate: sessionDelegate,
+            delegateQueue: queue)
+        cachedSession?.finishTasksAndInvalidate()
+        cachedSession = created
+        cachedSessionGeneration = generation
+        return created
+    }
 
     /// 站源重新取址（App 启动时 installResolvers 注入）
     var stationResolver: ((DownloadJob) async -> (url: String, headers: [String: String])?)?
@@ -424,6 +441,23 @@ final class DownloadManager: ObservableObject {
 
     // MARK: - 入队
 
+    /// 任务与剧目是否同剧：dramaJSON 的
+    /// source/sourceId 对号，旧任务无 JSON 时
+    /// 按标题兜底
+    private static func sameDrama(
+        _ job: DownloadJob, drama: DramaItem
+    ) -> Bool {
+        if let data = job.dramaJSON.data(using: .utf8),
+           let dict = (try? JSONSerialization.jsonObject(
+               with: data)) as? [String: Any] {
+            let sourceId = JSON.dictString(dict["sourceId"])
+            if !sourceId.isEmpty {
+                return sourceId == drama.sourceId
+            }
+        }
+        return job.title == drama.title
+    }
+
     @discardableResult
     func enqueueStation(
         provider: ModuleProvider,
@@ -432,6 +466,18 @@ final class DownloadManager: ObservableObject {
         index: Int,
         total: Int
     ) async throws -> DownloadJob {
+        // 去重（181 合并核验）：同源同剧同集已有
+        // 任务（排队/下载/暂停/完成）直接回已有
+        // 任务，不重复 resolveMedia 打源、不下两
+        // 份；失败任务允许重新入队重试
+        if let existing = jobs.first(where: {
+            $0.state != "failed"
+                && $0.moduleId == provider.manifest.id
+                && $0.episodeIndex == index
+                && Self.sameDrama($0, drama: drama)
+        }) {
+            return existing
+        }
         let plan = try await provider.resolveMedia(
             drama: drama, chapter: chapter, index: index, total: total
         )

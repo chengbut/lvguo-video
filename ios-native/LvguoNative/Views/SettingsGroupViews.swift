@@ -261,6 +261,8 @@ struct SettingsNavRow<Destination: View>: View {
             .contentShape(RoundedRectangle(cornerRadius: 20))
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(
+            TapGesture().onEnded { Haptics.tap() })
         .liquidGlassCard()
     }
 }
@@ -677,11 +679,26 @@ enum StorageService {
         return usage
     }
 
+    /// 内存缓存全清（主线程，181 合并核验）：
+    /// 页面数据/首页目录/推荐流已看与磁盘缓存
+    /// 同一口径清，旧版清完缓存分类详情仍顶旧
+    @MainActor
+    static func clearMemoryCaches() {
+        PageDataCache.clearAll()
+        HomeCatalogCache.clearAll()
+        FeedSeenStore.clear()
+    }
+
     /// 清理缓存：URLCache（封面/目录/榜单的网络缓存）整清，
-    /// 自建封面加载器的内存缓存一并清（修复轮 15，F1 口径对齐）
+    /// 自建封面加载器的内存缓存一并清（修复轮 15，F1 口径对齐）；
+    /// 最近搜索记录文件走 deleteJSON 连 .bak 删
+    /// （181 合并核验，防 .bak 复活）
     static func clearCache() {
         URLCache.shared.removeAllCachedResponses()
         CoverImageCache.clear()
+        AppData.deleteJSON(AppData.directory
+            .appendingPathComponent(
+                "recent-searches.json"))
         let fileManager = FileManager.default
         for name in (try? fileManager.contentsOfDirectory(
             atPath: cachesDirectory.path
@@ -752,6 +769,8 @@ struct StorageSettingsView: View {
     /// 已是自定义位置时选完新文件夹直接迁移，同样
     /// 等 importer 关闭后再跑（迁移结果要弹 alert）
     @State private var pendingFolderRelocate = false
+    /// 清缓存/删数据进行中（后台执行，主线程不冻）
+    @State private var storageBusy = false
 
     private var dataDirectory: URL { AppData.directory }
 
@@ -856,9 +875,20 @@ struct StorageSettingsView: View {
                         "海报、目录和榜单会重新加载",
                     ].compactMap { $0 }.joined(separator: " · "),
                     action: {
-                        StorageService.clearCache()
-                        storageAlert = .message("缓存已清理")
-                        Task { await measure() }
+                        guard !storageBusy else { return }
+                        storageBusy = true
+                        Task {
+                            StorageService.clearMemoryCaches()
+                            // 大缓存删除挪后台：旧版主线程
+                            // 同步删数百 MB 封面冻屏
+                            await Task.detached(priority: .utility) {
+                                StorageService.clearCache()
+                            }.value
+                            storageBusy = false
+                            Haptics.success()
+                            storageAlert = .message("缓存已清理")
+                            await measure()
+                        }
                     }
                 )
                 SettingsRowDivider()
@@ -910,15 +940,23 @@ struct StorageSettingsView: View {
                         ? downloadManager.downloadsDirectory
                         : downloadManager.downloadsDirectory
                             .deletingLastPathComponent()
-                    StorageService.deleteAllData(
-                        dataDirectory: dataDirectory,
-                        downloadsBase: downloadsBase
-                    )
-                    showStorageMessage(
-                        "数据已删除，请从后台划掉应用后重新打开。",
-                        afterAlert: true
-                    )
-                    Task { await measure() }
+                    let dataDir = dataDirectory
+                    storageBusy = true
+                    Task {
+                        await Task.detached(priority: .utility) {
+                            StorageService.deleteAllData(
+                                dataDirectory: dataDir,
+                                downloadsBase: downloadsBase
+                            )
+                        }.value
+                        storageBusy = false
+                        Haptics.success()
+                        showStorageMessage(
+                            "数据已删除，请从后台划掉应用后重新打开。",
+                            afterAlert: true
+                        )
+                        await measure()
+                    }
                 }
             case .message:
                 Button("好", role: .cancel) {}
@@ -1421,6 +1459,7 @@ struct DiagnosticsView: View {
     @State private var updateInfo: AppUpdateInfo?
     @State private var updateStatus: String?
     @State private var updateBusy = false
+    @State private var updateTask: Task<Void, Never>?
     @State private var mergedIPAURL: URL?
 
     private var versionText: String {
@@ -1463,10 +1502,14 @@ struct DiagnosticsView: View {
                     HStack {
                         Text("应用更新")
                         Spacer()
-                        Button(updateBusy ? "处理中…" : "检查更新") {
-                            checkAppUpdate()
+                        Button(updateBusy ? "取消" : "检查更新") {
+                            if updateBusy {
+                                updateTask?.cancel()
+                            } else {
+                                Haptics.tap()
+                                checkAppUpdate()
+                            }
                         }
-                        .disabled(updateBusy)
                         .font(.subheadline)
                     }
                     if let updateStatus {
@@ -1481,6 +1524,7 @@ struct DiagnosticsView: View {
                                info.deltaFromBuild
                                    == AppUpdate.currentBuild {
                                 Button("增量更新") {
+                                    Haptics.tap()
                                     downloadDelta(info)
                                 }
                                 .disabled(updateBusy)
@@ -1510,6 +1554,7 @@ struct DiagnosticsView: View {
                         Spacer()
                         if !kernelMemory.entries.isEmpty {
                             Button("清除") {
+                                Haptics.tap()
                                 kernelMemory.clearAll()
                             }
                             .font(.subheadline)
@@ -1576,7 +1621,7 @@ struct DiagnosticsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("导出备份")
                                     .foregroundStyle(.primary)
-                                Text("备份已生成，点此再次分享。包含本地用户、追剧、观看记录、设置、站源开关和已安装模块，不含视频文件")
+                                Text("备份已生成，点此再次分享。包含设置、外观、观看记录、下载记录和站源开关；不含已安装模块、源账号会话、绿果账号和视频文件，模块需从商店重装")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -1593,7 +1638,7 @@ struct DiagnosticsView: View {
                 } else {
                     ValueSettingsRow(
                         title: "导出备份",
-                        subtitle: "包含本地用户、追剧、观看记录、设置、站源开关和已安装模块，不含视频文件",
+                        subtitle: "包含设置、外观、观看记录、下载记录和站源开关；不含已安装模块、源账号会话、绿果账号和视频文件，模块需从商店重装",
                         action: {
                             do {
                                 exportURL = try BackupService.exportArchive(
@@ -1612,7 +1657,7 @@ struct DiagnosticsView: View {
                 SettingsRowDivider()
                 ValueSettingsRow(
                     title: "恢复备份",
-                    subtitle: "替换本机的用户、追剧、观看记录、设置和站源开关，已下载视频保留，完成后重启应用生效",
+                    subtitle: "替换本机的设置、外观、观看记录、下载记录和站源开关；不恢复模块与账号会话，已下载视频保留，完成后重启应用生效",
                     action: { showImporter = true }
                 )
             }
@@ -1663,7 +1708,7 @@ struct DiagnosticsView: View {
     private func checkAppUpdate() {
         updateBusy = true
         updateStatus = "检查中…"
-        Task {
+        updateTask = Task {
             do {
                 let info = try await AppUpdate.check()
                 updateInfo = info
@@ -1677,32 +1722,49 @@ struct DiagnosticsView: View {
                 } else {
                     updateStatus = "已是最新版本"
                 }
+            } catch is CancellationError {
+                updateStatus = "已取消检查"
             } catch {
-                updateStatus = "检查失败："
-                    + error.localizedDescription
+                if Task.isCancelled {
+                    updateStatus = "已取消检查"
+                } else {
+                    Haptics.error()
+                    updateStatus = "检查失败："
+                        + error.localizedDescription
+                }
             }
             updateBusy = false
+            updateTask = nil
         }
     }
 
     private func downloadDelta(_ info: AppUpdateInfo) {
         updateBusy = true
         mergedIPAURL = nil
-        Task {
+        updateTask = Task {
             do {
                 let url = try await AppUpdate.downloadDeltaIPA(
                     info) { status in
                     Task { @MainActor in updateStatus = status }
                 }
                 mergedIPAURL = url
+                Haptics.success()
                 updateStatus = "增量包已合并，发送到 SideStore "
                     + "覆盖安装（数据保留）"
+            } catch is CancellationError {
+                updateStatus = "增量更新已取消"
             } catch {
-                updateStatus = "增量失败（"
-                    + error.localizedDescription
-                    + "），请用全量下载"
+                if Task.isCancelled {
+                    updateStatus = "增量更新已取消"
+                } else {
+                    Haptics.error()
+                    updateStatus = "增量失败（"
+                        + error.localizedDescription
+                        + "），请用全量下载"
+                }
             }
             updateBusy = false
+            updateTask = nil
         }
     }
 
@@ -1805,6 +1867,7 @@ struct PlaybackDiaryView: View {
                     }
                 }
                 Button(role: .destructive) {
+                    Haptics.tap()
                     diary.clear()
                     exportURL = nil
                 } label: {

@@ -108,7 +108,7 @@ final class CoverDownloadGate {
 final class CoverImageCache {
     static let shared = CoverImageCache()
 
-    private let cache = NSCache<NSURL, UIImage>()
+    private let cache = NSCache<NSString, UIImage>()
     /// 在途合并表（修复轮 26）：同一 URL 并发只发一
     /// 次请求——旧版每个格子各拉一遍，整页封面互相
     /// 抢带宽（2.0.9 真机历史页整页灰格的一环）
@@ -117,7 +117,7 @@ final class CoverImageCache {
     /// 旧版每个等待者醒来都无条件清表——先醒者清掉
     /// 后新登记的请求会被后醒者误删，同一封面随即
     /// 重复下载（滚动快滑时整页封面互相抢带宽）
-    private var inFlight: [NSURL: (token: UUID, task: Task<UIImage?, Never>)] = [:]
+    private var inFlight: [String: (token: UUID, bucket: Int, task: Task<UIImage?, Never>)] = [:]
 
     private init() {
         cache.countLimit = 300
@@ -137,7 +137,18 @@ final class CoverImageCache {
     /// 层一并清
     static func clear() {
         shared.cache.removeAllObjects()
-        try? FileManager.default.removeItem(at: diskDirectory)
+        // 磁盘层可能数百 MB：先改名隔离（主线程只付
+        // 一次 rename），后台再删，不冻设置页
+        let dir = diskDirectory
+        let trash = dir.deletingLastPathComponent()
+            .appendingPathComponent(
+                "cover-cache-trash-\(UUID().uuidString)")
+        if (try? FileManager.default.moveItem(
+            at: dir, to: trash)) != nil {
+            Task.detached(priority: .background) {
+                try? FileManager.default.removeItem(at: trash)
+            }
+        }
     }
 
     /// 只清内存层（内存警告让位用）：磁盘层保留，
@@ -146,16 +157,53 @@ final class CoverImageCache {
         shared.cache.removeAllObjects()
     }
 
-    func image(for url: URL) -> UIImage? {
-        cache.object(forKey: url as NSURL)
+    /// 尺寸分桶：小格(384)与海报/背景(540/720)
+    /// 分开缓存——旧版只按 URL 键，先到的小图顶给
+    /// 大图糊、先到的大图顶给小格白吃内存
+    static func bucket(for maxPixelSize: CGFloat) -> Int {
+        switch maxPixelSize {
+        case ...320: return 320
+        case ...448: return 384
+        case ...640: return 540
+        default: return 720
+        }
     }
 
-    private func store(_ image: UIImage, for url: URL) {
+    private static func cacheKey(_ url: URL, bucket: Int) -> NSString {
+        "\(bucket)|\(url.absoluteString)" as NSString
+    }
+
+    func image(for url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        let bucket = Self.bucket(for: maxPixelSize)
+        if let hit = cache.object(
+            forKey: Self.cacheKey(url, bucket: bucket)) {
+            return hit
+        }
+        // 已有更大桶直接复用（显示时系统缩放），
+        // 不为小格再解一遍；小桶绝不顶大图
+        for larger in [720, 540, 384] where larger > bucket {
+            if let hit = cache.object(
+                forKey: Self.cacheKey(url, bucket: larger)) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    func image(for url: URL) -> UIImage? {
+        image(for: url, maxPixelSize: 384)
+    }
+
+    private func store(
+        _ image: UIImage, for url: URL, bucket: Int
+    ) {
         let cost = Int(
             image.size.width * image.size.height
                 * image.scale * image.scale * 4
         )
-        cache.setObject(image, forKey: url as NSURL, cost: cost)
+        cache.setObject(
+            image, forKey: Self.cacheKey(url, bucket: bucket),
+            cost: cost)
     }
 
     /// 取图：内存 → 自建磁盘层 → 网络（回填两层）。
@@ -167,14 +215,24 @@ final class CoverImageCache {
         url: URL, maxPixelSize: CGFloat,
         priority: TaskPriority = .userInitiated
     ) async -> UIImage? {
-        if let cached = image(for: url) {
+        let bucket = Self.bucket(for: maxPixelSize)
+        if let cached = image(for: url, maxPixelSize: maxPixelSize) {
             return cached
         }
-        let key = url as NSURL
+        let key = url.absoluteString
         lock.lock()
-        if let existing = inFlight[key] {
+        if let existing = inFlight[key], existing.bucket >= bucket {
             lock.unlock()
             return await existing.task.value
+        }
+        if let existing = inFlight[key] {
+            // 在途的是小桶：等它落盘后再按大桶解，
+            // 不并发重复下载同一封面
+            lock.unlock()
+            _ = await existing.task.value
+            return await load(
+                url: url, maxPixelSize: maxPixelSize,
+                priority: priority)
         }
         let token = UUID()
         let task = Task.detached(priority: priority) {
@@ -222,11 +280,18 @@ final class CoverImageCache {
             // 缓存已就绪，后续同 URL 请求直接命中，
             // 不再依赖某个等待者醒来后补写
             if let image {
-                store(image, for: url)
+                store(image, for: url, bucket: bucket)
             }
+            // 任务内先摘登记：等小桶的等待者醒来递归
+            // 大桶时不会再撞见已完成的旧登记打转
+            lock.lock()
+            if inFlight[key]?.token == token {
+                inFlight[key] = nil
+            }
+            lock.unlock()
             return image
         }
-        inFlight[key] = (token, task)
+        inFlight[key] = (token, bucket, task)
         lock.unlock()
         let loaded = await task.value
         lock.lock()
@@ -317,11 +382,35 @@ final class CoverImageCache {
     /// 上时 shared 会话证书校验必拒、整片灰格；
     /// 且 CoverURL 会把 http 升 https，IP 封面
     /// 更躲不开。域名封面照常校验
-    private static let coverSession = URLSession(
-        configuration: .default,
-        delegate: IPLiteralTLS.sharedDelegate,
-        delegateQueue: nil
-    )
+    private static let sessionLock = NSLock()
+    private static var cachedSession: URLSession?
+    private static var cachedGeneration = -1
+
+    /// 封面会话跟随代理设置：代理代次变化即重建
+    /// （旧版静态会话永不读 ProxySettings，手动/
+    /// 直连对封面不生效）。旧会话 finishTasks 不
+    /// 打断在途封面
+    private static func coverSession() -> URLSession {
+        let generation = ProxySettings.generation
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let cachedSession, cachedGeneration == generation {
+            return cachedSession
+        }
+        let configuration = URLSessionConfiguration.default
+        ProxySettings.configure(
+            configuration,
+            effective: ProxySettings.effective(forModule: nil))
+        let session = URLSession(
+            configuration: configuration,
+            delegate: IPLiteralTLS.sharedDelegate,
+            delegateQueue: nil
+        )
+        cachedSession?.finishTasksAndInvalidate()
+        cachedSession = session
+        cachedGeneration = generation
+        return session
+    }
 
     private static func downloadOnce(
         _ url: URL, variant: CoverRequestVariant
@@ -349,7 +438,7 @@ final class CoverImageCache {
         // 缓冲整读：旧版 AsyncBytes 逐字节 append，
         // 一张几百 KB 封面几十万次迭代，整页并发时
         // CPU 全耗在拼字节上、封面迟迟不上屏
-        guard let (data, response) = try? await coverSession
+        guard let (data, response) = try? await coverSession()
             .data(for: request) else {
             return nil
         }
@@ -382,7 +471,7 @@ final class CoverImageCache {
 
     /// 预取（修复轮 15，F4）：可见区外的封面先入缓存，
     /// 快滑时不再白格等网络
-    static func prefetch(urls: [URL]) {
+    static func prefetch(urls: [URL], maxPixelSize: CGFloat = 384) {
         // 去重 + 只取未缓存的。滑动窗口 6 路：旧版
         // 4 张一批整批等最慢一张才推进下一批，慢图
         // 堵住整条管线；改任一完成即补下一张，管线
@@ -390,7 +479,7 @@ final class CoverImageCache {
         // （见 CoverFrame），命中即用不二次解码
         var seen = Set<URL>()
         let pending = urls.filter {
-            seen.insert($0).inserted && shared.image(for: $0) == nil
+            seen.insert($0).inserted && shared.image(for: $0, maxPixelSize: maxPixelSize) == nil
         }
         guard !pending.isEmpty else { return }
         let generation = nextPrefetchGeneration()
@@ -403,7 +492,7 @@ final class CoverImageCache {
                     nextIndex += 1
                     group.addTask {
                         _ = await shared.load(
-                            url: url, maxPixelSize: 384,
+                            url: url, maxPixelSize: maxPixelSize,
                             priority: .background
                         )
                     }
@@ -420,7 +509,7 @@ final class CoverImageCache {
                         nextIndex += 1
                         group.addTask {
                             _ = await shared.load(
-                                url: url, maxPixelSize: 384,
+                                url: url, maxPixelSize: maxPixelSize,
                                 priority: .background
                             )
                         }
@@ -569,6 +658,8 @@ struct CoverImageView: View {
     /// 下载/解码让位当前条播放与影子预热
     var priority: TaskPriority = .userInitiated
 
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
     @State private var image: UIImage?
     @State private var fadedIn = false
 
@@ -583,7 +674,8 @@ struct CoverImageView: View {
         // 调度才赋值，滚动中每格先闪占位图标再换图，
         // 多一轮 body+布局；同步初值零闪烁零等待
         let cached = url.flatMap {
-            CoverImageCache.shared.image(for: $0)
+            CoverImageCache.shared.image(
+                for: $0, maxPixelSize: maxPixelSize)
         }
         _image = State(initialValue: cached)
         _fadedIn = State(initialValue: cached != nil)
@@ -601,7 +693,7 @@ struct CoverImageView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .task(id: url) { await load() }
+        .task(id: "\(url?.absoluteString ?? "")|\(Int(maxPixelSize))") { await load() }
     }
 
     @MainActor
@@ -611,7 +703,8 @@ struct CoverImageView: View {
             fadedIn = false
             return
         }
-        if let cached = CoverImageCache.shared.image(for: url) {
+        if let cached = CoverImageCache.shared.image(
+            for: url, maxPixelSize: maxPixelSize) {
             image = cached
             fadedIn = true
             return
@@ -627,8 +720,12 @@ struct CoverImageView: View {
         )
         guard !Task.isCancelled, let loaded else { return }
         image = loaded
-        withAnimation(.easeOut(duration: 0.25)) {
+        if reduceMotion {
             fadedIn = true
+        } else {
+            withAnimation(.easeOut(duration: 0.25)) {
+                fadedIn = true
+            }
         }
     }
 }

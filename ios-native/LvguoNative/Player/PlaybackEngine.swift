@@ -4,6 +4,22 @@ import Foundation
 import UIKit
 import UniformTypeIdentifiers
 
+/// 秒数转 Int 的安全口（181）：inf/NaN/超大有限值
+/// 直接 Int(Double) 会运行时崩溃（直播无限时长、
+/// 内核换址窗口的 inf 时长都真实出现过）。所有把
+/// 位置/时长/缓冲写进日记与界面的转换走这里钳制
+func safeSecondsInt(_ value: Double) -> Int {
+    guard value.isFinite else { return 0 }
+    return Int(min(max(value, -86400), 86400 * 7))
+}
+
+/// 时长/位置净化（181）：非有限或负数归 0，超大
+/// 有限值钳到一周，防后续 Int 转换与进度比例溢出
+func sanitizedSeconds(_ value: Double) -> Double {
+    guard value.isFinite, value > 0 else { return 0 }
+    return min(value, 86400 * 7)
+}
+
 /// 一个可选画质（对应模块播放计划里的一个 variant）：
 /// 自带地址/播放列表文本/请求头，切换画质与恢复时的
 /// 「备用线路」都直接用它重开，不必再问模块。
@@ -48,6 +64,12 @@ struct PlaybackRequest {
     var isLocal: Bool = false
     /// 来源模块 id（站源播放时有值）：资源代理按它取单独代理设置
     var sourceId: String = ""
+    /// 平台 id（181）：爱优腾三平台共用一个模块
+    /// sourceId，内核记忆只按模块会三平台互相污染
+    /// （腾讯播成功的内核被爱奇艺/优酷直接套用）。
+    /// 截流/网页源组装请求时填 tencent/iqiyi/youku，
+    /// KernelMemoryStore.key 据此分键；普通源为空
+    var platformId: String = ""
     /// 计划声明的时长（秒，模块 durationMs）：用于识别「提前结束」
     var expectedDuration: Double = 0
     /// 当前所选变体自带的 CENC 密钥（hex；只在内存
@@ -2300,7 +2322,16 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
                 finishFailure("结构探针：步进卡在偏移 \(at)（\(type) 盒 largesize 头不全，\(bytes.count) 字节）", note: "盒头不全")
                 return
             }
-            size = Int64(Self.u64(bytes, 8))
+            // largesize 是 UInt64：直接 Int64(UInt64)
+            // 在高位为 1 时溢出崩溃（181）。超过
+            // Int64.max 的盒子尺寸必是脏数据/伪造头，
+            // 按盒头异常收尾，不步进
+            let large = Self.u64(bytes, 8)
+            guard large <= UInt64(Int64.max) else {
+                finishFailure("结构探针：步进卡在偏移 \(at)（\(type) 盒 largesize 溢出：\(large)）", note: "盒头尺寸异常")
+                return
+            }
+            size = Int64(large)
             header = 16
         } else if size == 0 {
             // 盒子延伸到文件尾：其后不可能再有盒子
@@ -2320,7 +2351,10 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
             return
         }
         if step == 0, type == "ftyp" {
-            ftypSummary = Self.ftypSummary(bytes, boxSize: Int(size))
+            // size 可达 Int64 量级，Int(size) 在
+            // 64 位虽不溢出但无意义：钳到已到字节
+            ftypSummary = Self.ftypSummary(
+                bytes, boxSize: Int(min(size, Int64(bytes.count))))
         }
         if type == "moov" {
             beginMoovFetch(start: at, size: size, header: header)
@@ -2328,6 +2362,12 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
         }
         chain.append(type == "mdat" ? "mdat(\(size / 1_048_576)MB)" : type)
         step += 1
+        // at + size 溢出守卫（181）：脏 largesize
+        // 接近 Int64.max 时加法直接崩溃
+        guard size <= Int64.max - at else {
+            finishFailure("结构探针：步进卡在偏移 \(at)（\(type) 盒尺寸溢出：\(size)）", note: "盒头尺寸异常")
+            return
+        }
         offset = at + size
         if step >= Self.maxSteps {
             finishFailure("结构探针：\(summaryPrefix)步进 \(Self.maxSteps) 个盒子仍未找到 moov（链：\(chainText)，停在偏移 \(offset)）", note: "moov 未定位")
@@ -2347,7 +2387,10 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
         mode = 1
         if size > 0 {
             let fetchSize = min(size, Int64(Self.moovFetchCap))
-            fetch(range: "bytes=\(start)-\(start + fetchSize - 1)")
+            // start + fetchSize 溢出守卫（181）
+            let end = fetchSize - 1 <= Int64.max - start
+                ? start + fetchSize - 1 : Int64.max
+            fetch(range: "bytes=\(start)-\(end)")
         } else {
             // moov 大小未知（size=0 且总长未知）：开区间拉
             fetch(range: "bytes=\(start)-")
@@ -2432,9 +2475,13 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
             | Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3])
     }
 
-    private static func u64(_ bytes: [UInt8], _ offset: Int) -> Int {
-        let hi = u32(bytes, offset)
-        let lo = u32(bytes, offset + 4)
+    /// 64 位大端读（181）：旧版返回 Int 且
+    /// hi << 32 在 hi >= 2^31 时溢出崩溃——
+    /// largesize 高位为 1 的脏/伪造盒头即可触发。
+    /// 改 UInt64 全程无符号，调用方再判范围
+    private static func u64(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
+        let hi = UInt64(u32(bytes, offset))
+        let lo = UInt64(u32(bytes, offset + 4))
         return hi << 32 | lo
     }
 
@@ -2454,7 +2501,12 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
             let type = typeName(bytes, cursor + 4)
             var header = 8
             if size == 1 {
-                size = u64(bytes, cursor + 8)
+                // largesize 超出本机 Int 范围即截断
+                // 盒：钳到 Int.max 走下方 truncated
+                // 分支，不做溢出转换（181）
+                let large = u64(bytes, cursor + 8)
+                size = large > UInt64(Int.max)
+                    ? Int.max : Int(large)
                 header = 16
             } else if size == 0 {
                 size = to - cursor
@@ -2855,6 +2907,21 @@ final class PlaybackEngine: ObservableObject {
     /// 式条此标记为假，离窗重建不复活的修复不受影响
     var feedShadowPreheatNeedsFrame = false
     private var wasPlayingBeforeInterruption = false
+    /// 外部暂停保持（181）：音频中断进行中置真，
+    /// 期间一切程序性 play()（stall 自愈/回前台
+    /// 续播/托管看守）一律落空，不顶掉来电等外部
+    /// 暂停；用户显式点播（toggle/远程命令）清掉
+    private var externalPauseHold = false
+    /// 小窗进行中（181）：播放页/托管方同步。系统
+    /// 内核在小窗里被用户点暂停时 player 直接停、
+    /// intentToPlay 还真，旧版 timeControl 自愈
+    /// 立刻 play() 顶掉，用户在小窗里根本暂停不了
+    var pictureInPictureActive = false
+    /// 音频中断/路由观察者（181）：引擎级常驻，
+    /// 不再挂在 AV 条目观察里——纯软件内核从未装
+    /// 过 AV 条目时旧版根本没有中断观察者，来电
+    /// 时 FFmpeg 照常出声
+    private var audioSessionObservers: [NSObjectProtocol] = []
 
     // 恢复预算（Flutter PlaybackRecoveryBudget）
     private var recoveryAttempts = 0
@@ -3365,6 +3432,14 @@ final class PlaybackEngine: ObservableObject {
                 guard let self else { return }
                 let playingNow = player.timeControlStatus == .playing
                 if self.isPlaying != playingNow { self.isPlaying = playingNow }
+                // 小窗里用户点播放（181）：系统直接拉起
+                // player、intent 还停在暂停态——同步意图，
+                // 否则看门狗/续播判据全按暂停处理
+                if playingNow, self.pictureInPictureActive,
+                   !self.intentToPlay, !self.externalPauseHold,
+                   self.phase == .ready {
+                    self.intentToPlay = true
+                }
                 let stalledNow = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
                     && self.intentToPlay
                 if self.isStalled != stalledNow { self.isStalled = stalledNow }
@@ -3372,8 +3447,20 @@ final class PlaybackEngine: ObservableObject {
                    self.intentToPlay,
                    player.currentItem?.status == .readyToPlay,
                    !self.recovering {
-                    // 非用户意图的暂停（路由变化 / 系统回收等）：恢复播放
-                    self.play()
+                    if self.externalPauseHold {
+                        // 音频中断中（来电等）：绝不自愈顶掉
+                    } else if self.pictureInPictureActive,
+                              !self.playbackEnded {
+                        // 小窗里用户点暂停（181）：player 被
+                        // 系统直接停住、意图还真——落意图为
+                        // 暂停并落历史，不自愈顶掉
+                        self.intentToPlay = false
+                        self.onPaused?(self.currentTime, self.duration)
+                        DiaryStore.shared.add("小窗内暂停：按用户意图停住，不自愈顶掉")
+                    } else {
+                        // 非用户意图的暂停（系统回收等）：恢复播放
+                        self.play()
+                    }
                 }
             }
         }
@@ -3384,9 +3471,113 @@ final class PlaybackEngine: ObservableObject {
             guard let self else { return }
             self.tick(time)
         }
+        observeAudioSession()
+    }
+
+    /// 音频中断 + 路由变化观察（181，引擎级常驻，
+    /// 双内核共用）：中断开始保持暂停（软件内核
+    /// 主动停、系统内核系统已停），中断结束只看
+    /// shouldResume 决定续播——旧版无 shouldResume
+    /// 也按意图续播，来电挂断/别的 App 抢音频后
+    /// 会自己出声；耳机拔出/蓝牙断开
+    /// （oldDeviceUnavailable）落暂停意图，不自愈
+    /// 顶掉、不外放续播
+    private func observeAudioSession() {
+        let center = NotificationCenter.default
+        audioSessionObservers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let raw = note.userInfo?[
+                    AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(
+                    rawValue: raw) else { return }
+            switch type {
+            case .began:
+                self.wasPlayingBeforeInterruption =
+                    self.intentToPlay && !self.didShutdown
+                    && !self.loadRetired
+                if self.wasPlayingBeforeInterruption {
+                    self.externalPauseHold = true
+                    // 软件内核系统不会替我们停：主动停
+                    // 住但保留意图，等中断结束裁决
+                    if self.activeKernel == .software {
+                        self.softwareControl?.kernelPause()
+                        self.isPlaying = false
+                    }
+                }
+                DiaryStore.shared.add(
+                    "音频中断开始（中断前\(self.intentToPlay ? "在播" : "未在播")，保持暂停）")
+            case .ended:
+                let optionsRaw = note.userInfo?[
+                    AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let options = AVAudioSession.InterruptionOptions(
+                    rawValue: optionsRaw)
+                let wasPlaying = self.wasPlayingBeforeInterruption
+                self.wasPlayingBeforeInterruption = false
+                self.externalPauseHold = false
+                guard wasPlaying, self.intentToPlay,
+                      !self.didShutdown, !self.loadRetired
+                else {
+                    DiaryStore.shared.add("音频中断结束：不续播")
+                    return
+                }
+                if options.contains(.shouldResume) {
+                    Self.activateAudioSession()
+                    DiaryStore.shared.add(
+                        "音频中断结束：系统建议续播，恢复播放")
+                    self.play()
+                } else {
+                    // 无 shouldResume 不续播（181）：落
+                    // 暂停意图+落历史，等用户点播
+                    self.intentToPlay = false
+                    self.isPlaying = false
+                    self.onPaused?(self.currentTime, self.duration)
+                    DiaryStore.shared.add(
+                        "音频中断结束：系统未建议续播，保持暂停")
+                }
+            @unknown default:
+                break
+            }
+        })
+        audioSessionObservers.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let raw = note.userInfo?[
+                    AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(
+                    rawValue: raw),
+                  reason == .oldDeviceUnavailable,
+                  self.intentToPlay, !self.didShutdown,
+                  !self.loadRetired else { return }
+            // 耳机拔出/蓝牙断开（181）：落暂停意图，
+            // 不自愈顶掉、不切外放续播
+            DiaryStore.shared.add("音频路由变化：输出设备断开，保持暂停")
+            self.pause()
+        })
+    }
+
+    /// 外部用户播停同步（181）：软件小窗 setPlaying
+    /// 等外部控件直接命令内核时同步意图——暂停落
+    /// 意图防自愈顶掉，播放立意图防看门狗误判
+    func noteExternalUserPlayState(_ playing: Bool) {
+        if playing {
+            externalPauseHold = false
+            if phase == .ready { intentToPlay = true }
+        } else if intentToPlay {
+            intentToPlay = false
+            isPlaying = false
+            onPaused?(currentTime, duration)
+        }
     }
 
     deinit {
+        audioSessionObservers.forEach {
+            NotificationCenter.default.removeObserver($0)
+        }
         notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
@@ -3732,8 +3923,10 @@ final class PlaybackEngine: ObservableObject {
         // （失败/首帧/结束）都按过期处理
         softwareSessionGeneration = -1
         intentToPlay = autoplay
+        externalPauseHold = false
+        wasPlayingBeforeInterruption = false
         currentRequest = request
-        pendingStartPosition = request.startPosition
+        pendingStartPosition = sanitizedSeconds(request.startPosition)
         // 残留 seek 状态随新装载作废（日记 311）：
         // 旧装载的 seek 超时/完成回调迟到时不许对
         // 新内容再发一记旧目标 seek 把位置拽走
@@ -4501,6 +4694,10 @@ final class PlaybackEngine: ObservableObject {
     private struct VariantAuditTarget {
         var number: Int
         var label: String
+        /// 画质（181）：门控改选按画质降序挑，不按
+        /// 计划序号——序号靠前可能是低档，改选到
+        /// 低档等于无故降画质
+        var quality: Int = 0
         var url: URL?
         var playlistText: String?
         var headers: [String: String]
@@ -4540,6 +4737,7 @@ final class PlaybackEngine: ObservableObject {
             targets.append(VariantAuditTarget(
                 number: targets.count + 1,
                 label: variant.label,
+                quality: variant.quality,
                 url: variant.url,
                 playlistText: variant.playlistText,
                 headers: variant.headers,
@@ -4552,6 +4750,7 @@ final class PlaybackEngine: ObservableObject {
             targets.insert(VariantAuditTarget(
                 number: 0,
                 label: request.quality > 0 ? "\(request.quality)P" : "默认",
+                quality: request.quality,
                 url: url,
                 playlistText: nil,
                 headers: request.headers,
@@ -5077,8 +5276,13 @@ final class PlaybackEngine: ObservableObject {
                 return
             }
             let urlTargets = targets.filter { Self.isHTTP($0.url) }
+            // 改选按画质降序（181）：同画质再按序号
             let plaintext = urlTargets
-                .sorted(by: { $0.number < $1.number })
+                .sorted(by: {
+                    $0.quality != $1.quality
+                        ? $0.quality > $1.quality
+                        : $0.number < $1.number
+                })
                 .first { target in
                     if case .plaintext = verdicts[target.number] ?? .unknown("") {
                         return true
@@ -5099,7 +5303,11 @@ final class PlaybackEngine: ObservableObject {
             // 无明文变体时再退一步：改选自带密钥的
             // 加密变体（软件内核带钥打开）
             let keyed = urlTargets
-                .sorted(by: { $0.number < $1.number })
+                .sorted(by: {
+                    $0.quality != $1.quality
+                        ? $0.quality > $1.quality
+                        : $0.number < $1.number
+                })
                 .first { target in
                     guard target.hasKey, target.variant != nil else {
                         return false
@@ -5488,7 +5696,9 @@ final class PlaybackEngine: ObservableObject {
         // 目就绪后换直连条目，小窗才成为可能；已是直
         // 连条目时内部守门跳过
         maybeSwapToDirectAssetForPiP(generation: generation)
-        if pendingStartPosition > 1 {
+        // 续播点 ≤1 秒也续（181）：旧版 >1 才 seek，
+        // 0~1 秒的续播点被静默忽略从头播
+        if pendingStartPosition > 0 {
             let target = pendingStartPosition
             pendingStartPosition = 0
             // 续播 seek 走守卫路径（日记 311）：seek
@@ -5946,7 +6156,7 @@ final class PlaybackEngine: ObservableObject {
                 > (self.currentRequest?.startPosition ?? 0) + 1,
                Date().timeIntervalSince(self.lastProgressAt) <= 35 {
                 DiaryStore.shared.add(
-                    "软件内核加载兜底：位置已推进至 \(Int(self.currentTime)) 秒且近期有进度，30 秒超时撤销（装载实际已起播）"
+                    "软件内核加载兜底：位置已推进至 \(safeSecondsInt(self.currentTime)) 秒且近期有进度，30 秒超时撤销（装载实际已起播）"
                 )
                 self.noteSoftwareReady()
                 return
@@ -6397,7 +6607,7 @@ final class PlaybackEngine: ObservableObject {
         softwareReadyAt = nil
         softwareFirstFrameSeen = false
         DiaryStore.shared.add(
-            "软件表面强制重建（\(reason)，位置 \(Int(currentTime)) 秒续播）"
+            "软件表面强制重建（\(reason)，位置 \(safeSecondsInt(currentTime)) 秒续播）"
         )
         softwareSurfaceEpoch += 1
     }
@@ -6536,11 +6746,18 @@ final class PlaybackEngine: ObservableObject {
         time: Double, duration: Double, buffered: Double, playing: Bool
     ) {
         guard activeKernel == .software else { return }
+        // 净化（181）：内核 inf/NaN/超大时长与缓冲
+        // 不进状态，防 Int 转换崩溃与缓冲条高估
+        // （缓冲不许超过总长）
+        let time = sanitizedSeconds(time)
+        let duration = sanitizedSeconds(duration)
+        var buffered = sanitizedSeconds(buffered)
+        if duration > 0 { buffered = min(buffered, duration) }
         // 掉帧修复：软件内核进度约 10Hz 回调，@Published
         // 无等值去重、同值重写也失效整页。时长/缓冲/播放态
         // 只在真变化时发布，位置量化到 0.25 秒（10Hz→4Hz，
         // 弹幕本地插值、进度条拖动量化本就是 0.25 秒）
-        if duration.isFinite, duration > 0,
+        if duration > 0,
            abs(self.duration - duration) > 0.01 {
             self.duration = duration
         }
@@ -6575,7 +6792,7 @@ final class PlaybackEngine: ObservableObject {
         if buffered > 0, !softwareBufferedLogged {
             softwareBufferedLogged = true
             DiaryStore.shared.add(
-                "软件内核缓冲推进：已缓冲 \(Int(buffered)) 秒（位置 \(Int(time)) / 总长 \(Int(duration))）"
+                "软件内核缓冲推进：已缓冲 \(safeSecondsInt(buffered)) 秒（位置 \(safeSecondsInt(time)) / 总长 \(safeSecondsInt(duration))）"
             )
         }
         if time > lastPosition + 0.25 {
@@ -6613,7 +6830,7 @@ final class PlaybackEngine: ObservableObject {
             clearBackgroundHardwareDecodeSnapshot()
             DiaryStore.shared.add(
                 "回前台后硬解会话健康（位置已推进至 "
-                    + "\(Int(time)) 秒且画面上屏），清切后台快照"
+                    + "\(safeSecondsInt(time)) 秒且画面上屏），清切后台快照"
             )
         }
         // 呈现检查（修复轮 6）：已就绪 5 秒后仍未满足
@@ -6656,7 +6873,7 @@ final class PlaybackEngine: ObservableObject {
             let presented = softwareFirstFrameSeen
                 && (softwareControl?.kernelIsPresented() ?? false)
             DiaryStore.shared.add(
-                "软件内核心跳：位置 \(Int(time)) / 总长 \(Int(duration)) · 缓冲 \(Int(buffered)) · \(presented ? "已上屏" : "未上屏")"
+                "软件内核心跳：位置 \(safeSecondsInt(time)) / 总长 \(safeSecondsInt(duration)) · 缓冲 \(safeSecondsInt(buffered)) · \(presented ? "已上屏" : "未上屏")"
             )
         }
         if Date().timeIntervalSince(lastProgressCallbackAt) > 5 {
@@ -6752,7 +6969,7 @@ final class PlaybackEngine: ObservableObject {
             : "凭据头 \(request.headers.keys.sorted().joined(separator: "/"))")
         if request.isLocal { parts.append("本地文件") }
         if request.expectedDuration > 0 {
-            parts.append("声明时长 \(Int(request.expectedDuration))s")
+            parts.append("声明时长 \(safeSecondsInt(request.expectedDuration))s")
         }
         return parts.joined(separator: " · ")
     }
@@ -6878,7 +7095,7 @@ final class PlaybackEngine: ObservableObject {
         let isDecode = bufferedAhead >= 10 || decodeErrors >= 20
             || (bufferFull
                 && (decodeErrors >= 20 || bufferedAhead >= 10))
-        let evidence = "缓冲领先 \(Int(bufferedAhead)) 秒"
+        let evidence = "缓冲领先 \(safeSecondsInt(bufferedAhead)) 秒"
             + (bufferFull ? "（已缓冲至片尾）" : "")
             + " · 硬解错误计数 \(decodeErrors)"
         return (isDecode, evidence)
@@ -7622,11 +7839,22 @@ final class PlaybackEngine: ObservableObject {
 
     // MARK: 播放控制
 
+    /// 用户显式点播（181）：清外部暂停保持后播放，
+    /// 远程命令/暂停标记等明确用户动作走这里；
+    /// 程序性续播走 play() 受保持门控
+    func playFromUserCommand() {
+        externalPauseHold = false
+        play()
+    }
+
     func play() {
         // 关停门：迟到的续播（中断结束/stall 自愈/看门
         // 狗）不许把已关停引擎拉回出声；显式 load 已清
         // 标记，正常复用不受影响
         guard !didShutdown, !loadRetired else { return }
+        // 外部暂停保持门（181）：音频中断中程序性
+        // 续播一律落空，不顶掉来电暂停
+        guard !externalPauseHold else { return }
         // 全局单声音：任何新播放开始前先停掉其他有
         // 出声意图的引擎（含缓冲中未 isPlaying 的），
         // 不靠各调用方记得 claim
@@ -7675,6 +7903,8 @@ final class PlaybackEngine: ObservableObject {
 
     func pause() {
         intentToPlay = false
+        // 中断中用户明确暂停：中断结束不再续播
+        wasPlayingBeforeInterruption = false
         // 用户暂停即结束租约（2.3.7，R1）：无播放
         // 意图，后台恢复不必再留时间
         endPlaybackBackgroundLease()
@@ -7704,7 +7934,16 @@ final class PlaybackEngine: ObservableObject {
     private var avSeekSerial = 0
 
     func seek(to seconds: Double) {
-        let target = max(0, seconds)
+        // 钳制（181）：NaN/inf 直接落空；已知时长时
+        // 不许 seek 到时长之外（旧版只钳下限，拖过
+        // 片尾/远程命令给超大位置会把位置钉在片外、
+        // 触发假播完或 seek 永不落地）。上限留
+        // 0.5 秒不贴片尾终点
+        guard seconds.isFinite else { return }
+        var target = max(0, seconds)
+        if duration.isFinite, duration > 0 {
+            target = min(target, max(0, duration - 0.5))
+        }
         lastProgressAt = Date()
         // 拖回进度即续播（2.2.12）：播完后拖回片头/
         // 片中是重看，清除已播完标记、恢复停滞判定
@@ -7801,6 +8040,25 @@ final class PlaybackEngine: ObservableObject {
             }
             completion?()
         }
+        // 系统 seek 硬超时 6 秒（181，与软件内核同
+        // 口径）：旧版完成回调不来时 avSeekTarget
+        // 守卫永不撤、tick 位置被钉死在目标位、续播
+        // completion 永不触发。超时撤守卫、推进串号
+        // 使迟到回调落空、补发 completion 让续播
+        // 链继续，意图在播则 play() 抢恢复
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            [weak self] in
+            guard let self, self.avSeekSerial == serial,
+                  self.avSeekTarget != nil else { return }
+            DiaryStore.shared.add(
+                "系统内核 seek 超时 6 秒，撤守卫按实报位置继续")
+            self.avSeekTarget = nil
+            self.avSeekSerial += 1
+            completion?()
+            if self.intentToPlay, self.phase == .ready {
+                self.play()
+            }
+        }
     }
 
     /// 软件内核 seek 入口（优化轮 ㉔）：一串 seek 只
@@ -7830,7 +8088,7 @@ final class PlaybackEngine: ObservableObject {
                   self.softwareSeekSerial == serial else { return }
             DiaryStore.shared.add(
                 "软件内核 seek 超时 6 秒，放弃并回原位 "
-                    + "\(Int(self.softwareSeekOrigin)) 秒续播"
+                    + "\(safeSecondsInt(self.softwareSeekOrigin)) 秒续播"
             )
             self.softwareSeekInFlight = false
             self.softwareSeekSerial += 1
@@ -7895,7 +8153,7 @@ final class PlaybackEngine: ObservableObject {
             play()
             return
         }
-        if intentToPlay { pause() } else { play() }
+        if intentToPlay { pause() } else { playFromUserCommand() }
     }
 
     var isPaused: Bool { !intentToPlay }
@@ -9309,8 +9567,8 @@ final class PlaybackEngine: ObservableObject {
         case .failed: phaseText = "failed"
         }
         let kernelName: String = activeKernel.displayName
-        let positionSeconds: Int = Int(currentTime)
-        let durationSeconds: Int = Int(duration)
+        let positionSeconds: Int = safeSecondsInt(currentTime)
+        let durationSeconds: Int = safeSecondsInt(duration)
         var exitLine = "用户退出播放页（当时状态："
         exitLine += kernelName
         exitLine += " · 阶段 "
@@ -9393,9 +9651,9 @@ final class PlaybackEngine: ObservableObject {
             }
             if let item = player.currentItem {
                 let itemDuration = item.duration.seconds
-                if itemDuration.isFinite,
-                   abs(duration - itemDuration) > 0.01 {
-                    duration = itemDuration
+                if itemDuration.isFinite, itemDuration > 0,
+                   abs(duration - sanitizedSeconds(itemDuration)) > 0.01 {
+                    duration = sanitizedSeconds(itemDuration)
                 }
             }
             return
@@ -9406,15 +9664,24 @@ final class PlaybackEngine: ObservableObject {
         }
         if let item = player.currentItem {
             let itemDuration = item.duration.seconds
-            if itemDuration.isFinite,
-               abs(duration - itemDuration) > 0.01 {
-                duration = itemDuration
+            if itemDuration.isFinite, itemDuration > 0,
+               abs(duration - sanitizedSeconds(itemDuration)) > 0.01 {
+                duration = sanitizedSeconds(itemDuration)
             }
-            if let range = item.loadedTimeRanges.last?.timeRangeValue {
-                let buffered = (range.start + range.duration).seconds
-                if abs(bufferedPosition - buffered) >= 0.5 {
-                    bufferedPosition = buffered
+            // 缓冲取包含当前位的那段（181）：旧版取
+            // loadedTimeRanges.last，seek 缓存/预取
+            // 的远端区间会让缓冲条高估到片尾。无包含
+            // 段时缓冲只到当前位置，不假报
+            let containingEnds = item.loadedTimeRanges
+                .map { $0.timeRangeValue }
+                .filter {
+                    $0.start.seconds <= position + 0.5
+                        && $0.end.seconds > position
                 }
+                .map { sanitizedSeconds($0.end.seconds) }
+            let buffered = containingEnds.max() ?? position
+            if abs(bufferedPosition - buffered) >= 0.5 {
+                bufferedPosition = buffered
             }
         }
         progressTick += 1
@@ -9740,49 +10007,8 @@ final class PlaybackEngine: ObservableObject {
             }
         })
 
-        notificationObservers.append(center.addObserver(
-            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            guard let self,
-                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-            switch type {
-            case .began:
-                self.wasPlayingBeforeInterruption = self.intentToPlay
-                    && !self.didShutdown && !self.loadRetired
-                DiaryStore.shared.add(
-                    "音频中断开始（中断前\(self.intentToPlay ? "在播" : "未在播")）"
-                )
-            case .ended:
-                let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
-                // 中断结束续播前先激活（2.3.3，问题 3 顺带）：
-                // 中断方可能已使会话失活，不先激活续播
-                // 可能无声；只在中断前在播时补调，失败
-                // 也不拦续播（activate 内部已记日记）
-                if self.wasPlayingBeforeInterruption, self.intentToPlay,
-                   !self.didShutdown, !self.loadRetired {
-                    Self.activateAudioSession()
-                }
-                if self.wasPlayingBeforeInterruption, self.intentToPlay,
-                   !self.didShutdown, !self.loadRetired,
-                   options.contains(.shouldResume) {
-                    DiaryStore.shared.add("音频中断结束：系统建议续播，恢复播放")
-                    self.play()
-                } else if self.wasPlayingBeforeInterruption, self.intentToPlay,
-                          !self.didShutdown, !self.loadRetired {
-                    // 无 shouldResume 也按意图续播（2.2.4
-                    // 线 A）：系统不给建议不等于用户想停，
-                    // 中断前在播、意图仍在就接着播——原先
-                    // 此路静默不播且无日记，是排查盲区
-                    DiaryStore.shared.add("音频中断结束：按播放意图续播")
-                    self.play()
-                } else {
-                    DiaryStore.shared.add("音频中断结束：不续播")
-                }
-            @unknown default:
-                break
-            }
-        })
+        // 音频中断观察已上移引擎级常驻（181，
+        // observeAudioSession）：挂条目观察里时纯
+        // 软件内核没有观察者、且每换条目重复注册
     }
 }

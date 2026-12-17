@@ -15,6 +15,7 @@ struct FollowDramaItem: Identifiable, Equatable {
     /// 同剧在其它源的追剧条目（合并显示用）
     var alternates: [FollowDramaItem] = []
     var sourceId = ""
+    var platform = ""
     var title = ""
     var coverURL = ""
     var totalEpisodes = 0
@@ -27,7 +28,7 @@ struct FollowDramaItem: Identifiable, Equatable {
     var pendingSync = false
     /// 跨源合并后 id 必须带源：不同源 sourceId
     /// 可能撞号，只用 sourceId 会让 ForEach 串格
-    var id: String { "\(source):\(sourceId)" }
+    var id: String { "\(source):\(platform):\(sourceId)" }
 
     /// 主条目 + 其它源同剧条目（取消/清角标全量）
     var allEntries: [FollowDramaItem] { [self] + alternates }
@@ -71,6 +72,13 @@ struct FollowDramaItem: Identifiable, Equatable {
     static func parse(_ dict: [String: Any]) -> FollowDramaItem? {
         var item = FollowDramaItem()
         item.sourceId = JSON.dictString(dict["sourceId"])
+        item.platform = JSON.dictString(dict["platform"])
+        if item.platform.isEmpty {
+            item.platform = JSON.dictString(dict["accountId"])
+        }
+        // 平台不在 parse 猜前缀（181）：宿主不
+        // 硬编码平台名，provider 按 manifest
+        // 槽位声明派生（followList 里补）
         if item.sourceId.isEmpty {
             item.sourceId = JSON.dictString(dict["seriesId"])
         }
@@ -95,7 +103,8 @@ struct FollowDramaItem: Identifiable, Equatable {
     func dramaItem(source: String) -> DramaItem {
         DramaItem(
             id: "\(source):\(sourceId)", source: source,
-            sourceId: sourceId, title: title, desc: "",
+            sourceId: sourceId, platform: platform,
+            title: title, desc: "",
             coverURL: coverURL,
             totalEpisodes: max(totalEpisodes, latestEpisode)
         )
@@ -138,6 +147,11 @@ struct FollowView: View {
     @State private var seenUpdateIds: Set<String> = []
     /// 顶部检查行 busy 态：检查中禁用防连点
     @State private var checking = false
+    /// 上次成功拉取时刻：切回追剧页/回前台
+    /// 超过节流窗才重拉（181 切回不刷新；
+    /// 节流防频繁切页扇出打各源）
+    @State private var lastLoadedAt: Date?
+    @Environment(\.scenePhase) private var scenePhase
 
     /// 全部支持追剧的源（当前源排第一，合并时
     /// 主条目优先当前源，点开进当前源详情）
@@ -308,6 +322,10 @@ struct FollowView: View {
             .task(id: loadKey) {
                 await load(force: false)
             }
+            .onAppear { refreshIfStale() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { refreshIfStale() }
+            }
         }
     }
 
@@ -398,6 +416,15 @@ struct FollowView: View {
         }
     }
 
+    private func refreshIfStale() {
+        guard !checking else { return }
+        if let lastLoadedAt,
+           Date().timeIntervalSince(lastLoadedAt) < 60 {
+            return
+        }
+        Task { await load(force: false) }
+    }
+
     private func showNotice(_ text: String) {
         noticeSeq += 1
         notice = text
@@ -424,13 +451,13 @@ struct FollowView: View {
         // 全部源并发拉取（追剧不隔离），结果按
         // providers 序（当前源第一）合并
         let results = await withTaskGroup(
-            of: (Int, [FollowDramaItem]?).self
+            of: (Int, String, [FollowDramaItem]?).self
         ) { group in
             for (index, provider) in providers.enumerated() {
                 group.addTask {
                     guard let result = await provider
                         .followList(force: force) else {
-                        return (index, nil)
+                        return (index, provider.manifest.id, nil)
                     }
                     let tagged = result.items.map { item in
                         var item = item
@@ -438,16 +465,19 @@ struct FollowView: View {
                         item.sourceName = provider.manifest.name
                         return item
                     }
-                    return (index, tagged)
+                    return (index, provider.manifest.id, tagged)
                 }
             }
-            var collected: [(Int, [FollowDramaItem]?)] = []
+            var collected:
+                [(Int, String, [FollowDramaItem]?)] = []
             for await entry in group { collected.append(entry) }
             return collected.sorted { $0.0 < $1.0 }
         }
+        let failedSources = Set(
+            results.filter { $0.2 == nil }.map(\.1))
         guard generation == loadGeneration, loadKey == key
         else { return }
-        let succeeded = results.compactMap { $0.1 }
+        let succeeded = results.compactMap { $0.2 }
         if succeeded.isEmpty {
             // 全源都失败才算加载失败；保留旧列表
             loadFailed = true
@@ -462,15 +492,54 @@ struct FollowView: View {
             for entry in succeeded.flatMap({ $0 }) {
                 if let index = indexByKey[entry.mergeKey],
                    !merged[index].allEntries.contains(
-                       where: { $0.source == entry.source }) {
-                    // 只跨源合并：同源同名是两部剧
-                    // （如不同季同名），不许并掉一条
+                       where: {
+                           $0.source == entry.source
+                               && $0.platform == entry.platform
+                       }) {
+                    // 跨源/同源不同平台合并（180 爱
+                    // 优腾三平台同剧一条）；同源同平
+                    // 台同名不并
                     merged[index].merge(entry)
                 } else if indexByKey[entry.mergeKey] != nil {
                     merged.append(entry)
                 } else {
                     indexByKey[entry.mergeKey] = merged.count
                     merged.append(entry)
+                }
+            }
+            // 部分源失败不整批消失（181）：失败源
+            // 的旧条目保留并入（同剧已在新合并里
+            // 的把失败源条目补回 alternates），
+            // 只成功源的新结果替换其旧条目
+            if !failedSources.isEmpty {
+                for old in items {
+                    let retained = old.allEntries.filter {
+                        failedSources.contains($0.source)
+                    }
+                    guard !retained.isEmpty else { continue }
+                    if let index = merged.firstIndex(
+                        where: { $0.mergeKey == old.mergeKey }) {
+                        for entry in retained
+                        where !merged[index].allEntries.contains(
+                            where: {
+                                $0.source == entry.source
+                                    && $0.platform
+                                        == entry.platform
+                                    && $0.sourceId
+                                        == entry.sourceId
+                            }) {
+                            merged[index].merge(entry)
+                        }
+                    } else {
+                        var kept = retained[0]
+                        kept.alternates =
+                            Array(retained.dropFirst())
+                        kept.hasUpdate = old.hasUpdate
+                        kept.newEpisodeCount =
+                            old.newEpisodeCount
+                        kept.updateBadge = old.updateBadge
+                        merged.append(kept)
+                    }
                 }
             }
             // 追剧自有账号合并（159）：先增量拉，
@@ -500,17 +569,43 @@ struct FollowView: View {
                 merged.append(item)
             }
             items = merged
+            lastLoadedAt = Date()
+            // 只推变化（181 全量 push 刷时间戳复活
+            // 取消）：与本机已同步记录逐项比对，
+            // 无变化不 push——旧版每次进页全量
+            // push 把 updatedAt 刷成现在，他设备
+            // 刚取消的墓碑被旧活记录盖回去
+            let syncedByKey = Dictionary(
+                OwnAccountStore.shared.syncedFollowRecords()
+                    .map {
+                        (OwnAccountStore.followTitleKey(
+                            $0.title), $0)
+                    },
+                uniquingKeysWith: { first, _ in first })
             for item in merged {
+                let alternates = item.alternates.map {
+                    "\($0.source):\($0.sourceId)"
+                }
+                let latest = max(
+                    item.latestEpisode, item.totalEpisodes)
+                if let old = syncedByKey[item.mergeKey],
+                   old.source == item.source,
+                   old.dramaId == item.sourceId,
+                   Int(old.positionMs) == item.episode,
+                   Int(old.durationMs) == latest,
+                   old.cover == item.coverURL,
+                   old.chapterId == String(
+                       alternates.joined(separator: ",")
+                           .prefix(256)) {
+                    continue
+                }
                 OwnAccountStore.shared.pushFollow(
                     source: item.source,
                     sourceId: item.sourceId,
                     title: item.title, cover: item.coverURL,
                     knownEpisodes: item.episode,
-                    latestEpisodes: max(
-                        item.latestEpisode, item.totalEpisodes),
-                    alternates: item.alternates.map {
-                        "\($0.source):\($0.sourceId)"
-                    })
+                    latestEpisodes: latest,
+                    alternates: alternates)
             }
             // 角标按合并后有更新的剧数算：同剧多源
             // 更新只算一部，不重复计数
@@ -537,7 +632,8 @@ struct FollowView: View {
         // 另一源的 hasUpdate 又把角标顶回来
         for entry in item.allEntries {
             await moduleStore.provider(for: entry.source)?
-                .followSeen(sourceId: entry.sourceId)
+.followSeen(sourceId: entry.sourceId,
+                            accountId: entry.platform)
         }
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index].hasUpdate = false

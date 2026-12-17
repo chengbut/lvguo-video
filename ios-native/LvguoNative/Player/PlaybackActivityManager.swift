@@ -40,6 +40,11 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     private var activityUpdateTask: Task<Void, Never>?
     private var pendingActivityState:
         PlaybackActivityAttributes.ContentState?
+    /// 上下集远程命令回调（181）：播放页注入，
+    /// 锁屏/耳机上下集走会话切集；未注入时命令
+    /// 禁用，不摆点了没反应的钮
+    var onNextEpisode: (() -> Void)?
+    var onPreviousEpisode: (() -> Void)?
 
     /// 点岛回播认领：2 秒内只放行一次
     static func claimIslandReturn() -> Bool {
@@ -170,7 +175,7 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
             begin(title: pending.title, episodeLabel: pending.episodeLabel)
             return
         }
-        let second = Int(elapsed)
+        let second = safeSecondsInt(elapsed)
         let episodeChanged = episodeLabel != self.episodeLabel
         let playingChanged = lastReportedIsPlaying != isPlaying
         // 总长后到（装载完成才知）也要放行：同秒内
@@ -207,7 +212,8 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
             }
         }
         guard let activity else { return }
-        let progress = duration > 0
+        let progress = duration > 0 && duration.isFinite
+            && elapsed.isFinite
             ? min(max(elapsed / duration, 0), 1) : 0
         let state = PlaybackActivityAttributes.ContentState(
             isPlaying: isPlaying, episodeLabel: episodeLabel,
@@ -279,6 +285,9 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
             self.activity = nil
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        // 远程命令一并禁用+摘除（181）：旧版 end
+        // 只摘 target，命令 isEnabled 还真，锁屏
+        // 残留可点但无反应的控件
         unwireRemoteCommands()
     }
 
@@ -287,6 +296,10 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     private func updateNowPlaying(
         isPlaying: Bool, elapsed: Double, duration: Double
     ) {
+        // 净化（181）：inf/NaN 进 NowPlaying 会让
+        // 锁屏进度推算异常
+        let elapsed = sanitizedSeconds(elapsed)
+        let duration = sanitizedSeconds(duration)
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: episodeLabel,
@@ -306,9 +319,15 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     }
 
     private func wireRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        // 上下集可用性随回调注入刷新（181）：已
+        // wire 时也要更新 isEnabled
+        center.nextTrackCommand.isEnabled =
+            onNextEpisode != nil
+        center.previousTrackCommand.isEnabled =
+            onPreviousEpisode != nil
         guard !commandsWired else { return }
         commandsWired = true
-        let center = MPRemoteCommandCenter.shared()
         center.playCommand.addTarget(
             self, action: #selector(handlePlay)
         )
@@ -321,27 +340,71 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         center.changePlaybackPositionCommand.addTarget(
             self, action: #selector(handleSeek)
         )
+        // 远程命令补齐（181）：上下集/快进快退/
+        // 倍速旧版全缺，锁屏与耳机只能播停拖进度
+        center.nextTrackCommand.addTarget(
+            self, action: #selector(handleNext)
+        )
+        center.previousTrackCommand.addTarget(
+            self, action: #selector(handlePrevious)
+        )
+        center.skipForwardCommand.addTarget(
+            self, action: #selector(handleSkipForward)
+        )
+        center.skipBackwardCommand.addTarget(
+            self, action: #selector(handleSkipBackward)
+        )
+        center.skipForwardCommand.preferredIntervals =
+            [NSNumber(value: 15)]
+        center.skipBackwardCommand.preferredIntervals =
+            [NSNumber(value: 15)]
+        center.changePlaybackRateCommand.addTarget(
+            self, action: #selector(handleRate)
+        )
+        center.changePlaybackRateCommand.supportedPlaybackRates =
+            [0.5, 0.75, 1.0, 1.25, 1.5, 2.0].map {
+                NSNumber(value: $0)
+            }
         center.playCommand.isEnabled = true
         center.pauseCommand.isEnabled = true
         center.togglePlayPauseCommand.isEnabled = true
         center.changePlaybackPositionCommand.isEnabled = true
+        center.skipForwardCommand.isEnabled = true
+        center.skipBackwardCommand.isEnabled = true
+        center.changePlaybackRateCommand.isEnabled = true
     }
 
     private func unwireRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        // 先禁用再摘 target（181）：PiP 关闭/退页
+        // 后锁屏不残留可点控件
+        center.playCommand.isEnabled = false
+        center.pauseCommand.isEnabled = false
+        center.togglePlayPauseCommand.isEnabled = false
+        center.changePlaybackPositionCommand.isEnabled = false
+        center.nextTrackCommand.isEnabled = false
+        center.previousTrackCommand.isEnabled = false
+        center.skipForwardCommand.isEnabled = false
+        center.skipBackwardCommand.isEnabled = false
+        center.changePlaybackRateCommand.isEnabled = false
         guard commandsWired else { return }
         commandsWired = false
-        let center = MPRemoteCommandCenter.shared()
         center.playCommand.removeTarget(self)
         center.pauseCommand.removeTarget(self)
         center.togglePlayPauseCommand.removeTarget(self)
         center.changePlaybackPositionCommand.removeTarget(self)
+        center.nextTrackCommand.removeTarget(self)
+        center.previousTrackCommand.removeTarget(self)
+        center.skipForwardCommand.removeTarget(self)
+        center.skipBackwardCommand.removeTarget(self)
+        center.changePlaybackRateCommand.removeTarget(self)
     }
 
     @objc private func handlePlay(
         _ event: MPRemoteCommandEvent
     ) -> MPRemoteCommandHandlerStatus {
         guard sessionActive else { return .commandFailed }
-        engine?.play()
+        engine?.playFromUserCommand()
         return .success
     }
 
@@ -360,7 +423,7 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         if engine.isPlaying {
             engine.pause()
         } else {
-            engine.play()
+            engine.playFromUserCommand()
         }
         return .success
     }
@@ -373,6 +436,59 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
                 as? MPChangePlaybackPositionCommandEvent
         else { return .commandFailed }
         engine?.seek(to: positionEvent.positionTime)
+        return .success
+    }
+
+    @objc private func handleNext(
+        _ event: MPRemoteCommandEvent
+    ) -> MPRemoteCommandHandlerStatus {
+        guard sessionActive, let onNextEpisode
+        else { return .commandFailed }
+        onNextEpisode()
+        return .success
+    }
+
+    @objc private func handlePrevious(
+        _ event: MPRemoteCommandEvent
+    ) -> MPRemoteCommandHandlerStatus {
+        guard sessionActive, let onPreviousEpisode
+        else { return .commandFailed }
+        onPreviousEpisode()
+        return .success
+    }
+
+    @objc private func handleSkipForward(
+        _ event: MPRemoteCommandEvent
+    ) -> MPRemoteCommandHandlerStatus {
+        guard sessionActive, let engine
+        else { return .commandFailed }
+        let interval = (event as? MPSkipIntervalCommandEvent)?
+            .interval ?? 15
+        engine.seek(to: engine.currentTime + interval)
+        return .success
+    }
+
+    @objc private func handleSkipBackward(
+        _ event: MPRemoteCommandEvent
+    ) -> MPRemoteCommandHandlerStatus {
+        guard sessionActive, let engine
+        else { return .commandFailed }
+        let interval = (event as? MPSkipIntervalCommandEvent)?
+            .interval ?? 15
+        engine.seek(to: engine.currentTime - interval)
+        return .success
+    }
+
+    @objc private func handleRate(
+        _ event: MPRemoteCommandEvent
+    ) -> MPRemoteCommandHandlerStatus {
+        guard sessionActive, let engine,
+              let rateEvent = event
+                as? MPChangePlaybackRateCommandEvent,
+              rateEvent.playbackRate.isFinite,
+              rateEvent.playbackRate > 0
+        else { return .commandFailed }
+        engine.playbackRate = rateEvent.playbackRate
         return .success
     }
 }

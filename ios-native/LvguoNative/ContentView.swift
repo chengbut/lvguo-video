@@ -34,6 +34,8 @@ struct ContentView: View {
     @EnvironmentObject private var settingsStore: SettingsStore
     @StateObject private var tabSelection: TabSelectionStore
     @ObservedObject private var followBadge = FollowBadgeStore.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var badgeRefreshedAt: Date?
 
     /// initialTab 只在启动时由 App 传入一次（见
     /// TabSelectionStore.init 的注释）；运行中切页
@@ -108,9 +110,15 @@ struct ContentView: View {
         // 下方 onChange 的 Haptics.selection()
         .background(
             TabBarSwipeInstaller(
+                // 5 Tab 全计入（181 合并核验）：旧版
+                // 只给 4 个，底栏实际 5 个按钮（含独
+                // 立搜索圆钮）时 buttons.count 守门
+                // 恒不等，缩放/点按补发全失效
                 visibleTags: [TabSelectionStore.home,
                     TabSelectionStore.favorites,
-                    TabSelectionStore.follow, TabSelectionStore.mine],
+                    TabSelectionStore.follow,
+                    TabSelectionStore.mine,
+                    TabSelectionStore.search],
                 selected: tabSelection.selected,
                 onSwitch: { tabSelection.selected = $0 }
             )
@@ -124,13 +132,20 @@ struct ContentView: View {
         .preferredColorScheme(appearance.colorScheme)
         .onAppear { applyWindowBackground() }
         .task(id: "\(moduleStore.currentSourceId)|\(moduleStore.revision(for: moduleStore.currentSourceId))") {
-            if let provider = moduleStore.currentProvider(),
-               provider.supportsFollow,
-               let result = await provider.followList(force: false) {
-                followBadge.updateCount = result.updateCount
-            } else {
-                followBadge.updateCount = 0
+            await refreshFollowBadge()
+        }
+        // 回前台刷新角标（181：旧版只算当前源
+        // 且回前台不刷新，切源还清零抹掉其它
+        // 源更新数）。60 秒节流防频繁回前台
+        // 扇出打各源；force=false 走源内节流
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            if let badgeRefreshedAt,
+               Date().timeIntervalSince(badgeRefreshedAt)
+                   < 60 {
+                return
             }
+            Task { await refreshFollowBadge() }
         }
         .onChange(of: appearance.pureBlack) { _, _ in
             applyWindowBackground()
@@ -146,6 +161,61 @@ struct ContentView: View {
                 tabSelection.selected = TabSelectionStore.favorites
             }
         }
+    }
+
+    /// 追剧角标全源合并（181）：全部支持追剧
+    /// 的源一起拉，同剧跨源（mergeKey）只算
+    /// 一部；某源失败保留它上次的贡献不整批
+    /// 清零——全源失败才不动旧角标
+    @MainActor
+    private func refreshFollowBadge() async {
+        badgeRefreshedAt = Date()
+        let providers = moduleStore.modules
+            .filter { $0.enabled && $0.isUsable }
+            .compactMap { module -> ModuleProvider? in
+                guard module.manifest?
+                    .hasFollowCapability == true
+                else { return nil }
+                return moduleStore.provider(for: module.id)
+            }
+        guard !providers.isEmpty else {
+            followBadge.updateCount = 0
+            return
+        }
+        let results = await withTaskGroup(
+            of: [FollowDramaItem]?.self
+        ) { group in
+            for provider in providers {
+                group.addTask {
+                    guard let result = await provider
+                        .followList(force: false)
+                    else { return nil }
+                    return result.items.map { item in
+                        var item = item
+                        item.source = provider.manifest.id
+                        return item
+                    }
+                }
+            }
+            var collected: [[FollowDramaItem]?] = []
+            for await entry in group {
+                collected.append(entry)
+            }
+            return collected
+        }
+        let succeeded = results.compactMap { $0 }
+        guard !succeeded.isEmpty else { return }
+        // 部分源失败时角标只增不减到成功源的
+        // 合并数以下：失败源的更新数未知，宁可
+        // 保留旧角标下限，不误报已清
+        let mergedCount = Set(
+            succeeded.flatMap { $0 }
+                .filter(\.hasUpdate)
+                .map(\.mergeKey)).count
+        followBadge.updateCount =
+            succeeded.count < providers.count
+            ? max(followBadge.updateCount, mergedCount)
+            : mergedCount
     }
 
     /// 纯黑深色模式的窗口级落地：深色生效时把窗口底色压成
@@ -242,8 +312,23 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
             return buttons.sorted { $0.frame.minX < $1.frame.minX }
         }
 
-        private var selectedIndex: Int? {
-            visibleTags.firstIndex(of: selected)
+        /// 与底栏实际按钮数对齐的标签表（181 合
+        /// 并核验）：搜索圆钮在 iOS 26 可能不在
+        /// tabBar 子视图里（按钮比标签少一个），
+        /// 缩放/点按补发按去掉搜索的 4 钮对齐；
+        /// 横滑切页仍按 5 标签走（含搜索）
+        private func effectiveTags(
+            buttonCount: Int
+        ) -> [Int] {
+            if buttonCount == visibleTags.count {
+                return visibleTags
+            }
+            if buttonCount == visibleTags.count - 1 {
+                return visibleTags.filter {
+                    $0 != TabSelectionStore.search
+                }
+            }
+            return []
         }
 
         /// 动态缩放：选中按钮放大 1.08；横滑进度中
@@ -252,8 +337,11 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
         /// progress: -1...1，负=左滑去下一个。
         func applyScales(progress: CGFloat, animated: Bool) {
             let buttons = tabButtons()
-            guard buttons.count == visibleTags.count,
-                  let current = selectedIndex else { return }
+            let tags = effectiveTags(
+                buttonCount: buttons.count)
+            guard !tags.isEmpty,
+                  let current = tags.firstIndex(
+                      of: selected) else { return }
             let amount = min(abs(progress), 1)
             let target = progress < 0 ? current + 1 : current - 1
             let apply = {
@@ -287,8 +375,11 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
         /// 回到 1.08，其余回到 1.0。
         func animateSelectionScale() {
             let buttons = tabButtons()
-            guard buttons.count == visibleTags.count,
-                  let current = selectedIndex else { return }
+            let tags = effectiveTags(
+                buttonCount: buttons.count)
+            guard !tags.isEmpty,
+                  let current = tags.firstIndex(
+                      of: selected) else { return }
             for (i, button) in buttons.enumerated() {
                 let peak: CGFloat = i == current ? 1.16 : 1
                 button.transform = CGAffineTransform(
@@ -368,12 +459,14 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
                 let location = gesture.location(
                     in: gesture.view)
                 let buttons = tabButtons()
-                if buttons.count == visibleTags.count,
+                let tags = effectiveTags(
+                    buttonCount: buttons.count)
+                if !tags.isEmpty,
                    let hit = buttons.firstIndex(where: {
                        $0.frame.insetBy(dx: -4, dy: -8)
                            .contains(location)
-                   }), visibleTags[hit] != selected {
-                    onSwitch?(visibleTags[hit])
+                   }), tags[hit] != selected {
+                    onSwitch?(tags[hit])
                 } else {
                     applyScales(progress: 0, animated: true)
                 }

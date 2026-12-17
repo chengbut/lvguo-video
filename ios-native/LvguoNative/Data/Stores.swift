@@ -56,6 +56,22 @@ enum AppData {
     private static var pendingWrites: [String: (object: Any, url: URL)] = [:]
     private static var writeInFlight: Set<String> = []
 
+    /// 真删 JSON 文件（181 清缓存不清复活）：
+    /// 先刷挂起写入，再删主文件与 .bak——只删
+    /// 主文件时 readJSON 回落 .bak 把已清数据
+    /// 整表复活；挂起的合并写入也要摘掉，
+    /// 否则清完后台 drain 又写回来
+    static func deleteJSON(_ url: URL) {
+        flushPendingWrites(for: url)
+        writeLock.lock()
+        pendingWrites.removeValue(forKey: url.path)
+        writeLock.unlock()
+        let fileManager = FileManager.default
+        try? fileManager.removeItem(at: url)
+        try? fileManager.removeItem(
+            at: URL(fileURLWithPath: url.path + ".bak"))
+    }
+
     static func writeJSON(_ object: Any, to url: URL) {
         let key = url.path
         writeLock.lock()
@@ -401,13 +417,51 @@ enum HistoryResume {
     /// Chapter.currentEpisode / Flutter 的 episode.number），
     /// 非数字标签（如「番外」）不参与匹配，与 Flutter 一致。
     static func chapterIndex(
-        chapters: [ChapterItem], episodeNumber: Int, finished: Bool
+        chapters: [ChapterItem], episodeNumber: Int, finished: Bool,
+        preferredIndex: Int? = nil, season: Int = 0
     ) -> Int? {
         guard !chapters.isEmpty else { return nil }
+        // 多季错季（181）：集号每季从 1 重排，
+        // 只按集号先命中第一季同集号。源给了
+        // 季号先按季过滤；没给季号但集号重复时
+        // 取离历史下标最近的命中（历史下标是
+        // 当时选集位置），不无条件取第一个
+        let numbered: [(index: Int, number: Int)] =
+            chapters.enumerated().compactMap { index, chapter in
+                let label = chapter.episodeLabel
+                    .trimmingCharacters(in: .whitespaces)
+                guard let number = Int(label) else {
+                    return nil
+                }
+                if season > 0, chapter.season > 0,
+                   chapter.season != season {
+                    return nil
+                }
+                return (index, number)
+            }
+        let exact = numbered.filter {
+            $0.number == episodeNumber
+        }.map(\.index)
+        if exact.count > 1, let preferredIndex {
+            let nearest = exact.min {
+                abs($0 - preferredIndex)
+                    < abs($1 - preferredIndex)
+            }
+            if let nearest {
+                if !finished { return nearest }
+                // 看完取同季下一集：最近命中之后
+                // 第一个集号更大的，无则回命中本身
+                if let next = numbered.first(where: {
+                    $0.index > nearest
+                        && $0.number > episodeNumber
+                }) {
+                    return next.index
+                }
+                return nearest
+            }
+        }
         var foundCurrent: Int?
-        for (index, chapter) in chapters.enumerated() {
-            let label = chapter.episodeLabel.trimmingCharacters(in: .whitespaces)
-            guard let number = Int(label) else { continue }
+        for (index, number) in numbered {
             if number == episodeNumber {
                 if !finished {
                     return index
@@ -471,6 +525,13 @@ struct StationHistoryEntry: Identifiable {
     /// 自有账号已同步标记（159 冲突自有优先）：
     /// 模块官方同步不许覆盖这类条目的观看/收藏
     var ownSynced: Bool = false
+    /// 自有账号记录时间（181 合并核验）：ownSynced
+    /// 闩锁改时间比较——源条目 updatedAt 不新于
+    /// 本时间才挡，源有更新的观看记录照常并入，
+    /// 不再一次自有同步后源历史永远进不来。
+    /// nil = 旧数据未记，按无闩锁处理（仍有
+    /// updatedAt 新旧守门）
+    var ownSyncedAt: Date?
 
     var id: String { dramaId }
     var finished: Bool { duration > 1 && position >= duration - 1 }
@@ -500,6 +561,10 @@ struct StationHistoryEntry: Identifiable {
             "hasPlaybackRecord": hasPlaybackRecord,
             "ownSynced": ownSynced,
         ]
+        if let ownSyncedAt {
+            dict["ownSyncedAt"] =
+                AppData.isoString(ownSyncedAt)
+        }
         if let favoriteUpdatedAt {
             dict["favoriteUpdatedAt"] = AppData.isoString(favoriteUpdatedAt)
         }
@@ -530,8 +595,8 @@ struct StationHistoryEntry: Identifiable {
             // 认会整体差一集）
             "episode": episodeNumber,
             "episodeIndex": episodeIndex,
-            "positionMs": Int(position * 1000),
-            "durationMs": Int(duration * 1000),
+            "positionMs": Int(sanitizedSeconds(position) * 1000),
+            "durationMs": Int(sanitizedSeconds(duration) * 1000),
             "positionSeconds": position,
             "durationSeconds": duration,
             "updatedAt": AppData.isoString(updatedAt),
@@ -568,6 +633,8 @@ struct StationHistoryEntry: Identifiable {
             JSON.dictBool(dict["hasPlaybackRecord"])
             || entry.position > 0 || entry.duration > 0
         entry.ownSynced = JSON.dictBool(dict["ownSynced"])
+        entry.ownSyncedAt =
+            AppData.parseISODate(dict["ownSyncedAt"])
         entry.updatedAt = AppData.parseISODate(dict["updatedAt"]) ?? Date(timeIntervalSince1970: 0)
         return entry
     }
@@ -600,10 +667,15 @@ struct StationHistoryEntry: Identifiable {
     /// 源+平台区分不靠调用方逐处传
     mutating func normalizePlatform() {
         guard platform.isEmpty else { return }
+        // 平台认该源 manifest 槽位声明（181），
+        // 宿主不硬编码平台名；源未声明槽位时
+        // 不猜前缀（sourceId 冒号可能是源内
+        // 命名空间，猜错会串历史/收藏）
         let sid = resolvedSourceId
-        for known in ["tencent", "iqiyi", "youku"]
-        where sid.hasPrefix(known + ":") {
-            platform = known
+        for slot in ModuleManifest.accountSlotIds(
+            moduleId: source)
+        where sid.hasPrefix(slot + ":") {
+            platform = slot
             return
         }
     }
@@ -613,6 +685,7 @@ struct StationHistoryEntry: Identifiable {
             id: dramaId,
             source: source,
             sourceId: resolvedSourceId,
+            platform: platform,
             title: title,
             desc: "",
             coverURL: coverURL,
@@ -635,7 +708,8 @@ struct StationHistoryEntry: Identifiable {
 enum ModuleHistorySync {
     static func entries(
         from payload: Any?, moduleId: String,
-        accountId: String = ""
+        accountId: String = "",
+        accountSlotIds: [String] = []
     ) -> [StationHistoryEntry] {
         // 信封形 {items:[...]} / {history:[...]} 与
         // 裸数组同认（与安卓 mergeSyncedHistory 同口径）
@@ -679,14 +753,32 @@ enum ModuleHistorySync {
             // 同步的平台；源内 id 没带平台前缀时补
             // 上（爱优腾口径 tencent:<rawId>），同剧
             // 不同平台不串历史/收藏
-            let platform = [
+            let declared = [
                 JSON.dictString(dict["platform"]),
                 JSON.dictString(dict["accountId"]),
-                accountId,
             ].first { !$0.isEmpty } ?? ""
+            var platform = accountId.isEmpty
+                ? declared : accountId
+            // 平台候选只认槽位声明（181）：本次
+            // 同步平台/条目声明/槽位前缀三者对
+            // 齐，宿主不硬编码平台名
+            let slotIds = accountSlotIds.isEmpty
+                ? ModuleManifest.accountSlotIds(
+                    moduleId: moduleId)
+                : accountSlotIds
+            if !accountId.isEmpty, !declared.isEmpty,
+               declared != accountId,
+               slotIds.contains(declared) {
+                continue
+            }
+            for known in slotIds
+            where sourceId.hasPrefix(known + ":") {
+                if platform.isEmpty { platform = known }
+                sourceId = String(
+                    sourceId.dropFirst(known.count + 1))
+            }
             entry.platform = platform
-            if !platform.isEmpty,
-               !sourceId.hasPrefix(platform + ":") {
+            if !platform.isEmpty {
                 sourceId = platform + ":" + sourceId
             }
             entry.sourceId = sourceId
@@ -877,6 +969,9 @@ final class HistoryStore: ObservableObject {
             }
             if entry.videoId.isEmpty { entry.videoId = old.videoId }
             entry.ownSynced = entry.ownSynced || old.ownSynced
+            entry.ownSyncedAt = [entry.ownSyncedAt,
+                                 old.ownSyncedAt]
+                .compactMap { $0 }.max()
             entry.furthestEpisodeIndex = old.furthestEpisodeIndex
             entry.furthestPosition = old.furthestPosition
             if entry.totalEpisodes <= 0 {
@@ -991,7 +1086,13 @@ final class HistoryStore: ObservableObject {
             guard !entry.dramaId.isEmpty else { continue }
             entry.normalizeSourceId()
             entry.normalizePlatform()
-            if fromOwnAccount { entry.ownSynced = true }
+            if fromOwnAccount {
+                entry.ownSynced = true
+                entry.ownSyncedAt = [
+                    entry.ownSyncedAt, entry.updatedAt,
+                    oldById[entry.dramaId]?.ownSyncedAt,
+                ].compactMap { $0 }.max()
+            }
             let old = oldById[entry.dramaId]
             // 本地更新的进度不被旧同步覆盖（进度取
             // 新，与安卓同口径）；同步条目没给时间
@@ -1005,7 +1106,10 @@ final class HistoryStore: ObservableObject {
             // 冲突自有账号优先（159）：自有已同步
             // 条目不被源官方同步覆盖观看/收藏，
             // 只补缺失的标题/封面/总集数/videoId
-            if let old, old.ownSynced, !fromOwnAccount {
+            if let old, old.ownSynced, !fromOwnAccount,
+               entry.updatedAt
+                   <= (old.ownSyncedAt
+                       ?? .distantPast) {
                 var filled = old
                 if filled.title.isEmpty { filled.title = entry.title }
                 if filled.coverURL.isEmpty {
@@ -1023,9 +1127,9 @@ final class HistoryStore: ObservableObject {
                     || filled.videoId != old.videoId {
                     if syncedById[filled.dramaId] == nil {
                         syncedOrder.append(filled.dramaId)
+                        merged += 1
                     }
                     syncedById[filled.dramaId] = filled
-                    merged += 1
                 }
                 continue
             }
@@ -1060,6 +1164,9 @@ final class HistoryStore: ObservableObject {
                     entry.favorite = old.favorite
                 }
                 entry.ownSynced = entry.ownSynced || old.ownSynced
+                entry.ownSyncedAt = [entry.ownSyncedAt,
+                                     old.ownSyncedAt]
+                    .compactMap { $0 }.max()
                 // 最远进度只进不退（跨设备取更远）
                 if old.furthestEpisodeIndex
                         > entry.furthestEpisodeIndex
@@ -1086,14 +1193,14 @@ final class HistoryStore: ObservableObject {
                 }
             }
             guard !entry.title.isEmpty else { continue }
-            if entry.favoriteFromModule && entry.favorite {
-                favoriteCount += 1
-            }
             if syncedById[entry.dramaId] == nil {
                 syncedOrder.append(entry.dramaId)
+                merged += 1
+                if entry.favoriteFromModule && entry.favorite {
+                    favoriteCount += 1
+                }
             }
             syncedById[entry.dramaId] = entry
-            merged += 1
         }
         let mergedIds = Set(syncedOrder)
         var next = entries.filter { !mergedIds.contains($0.dramaId) }
@@ -1119,7 +1226,8 @@ final class HistoryStore: ObservableObject {
         var floorIds = Set<String>()
         var bySource: [String: [StationHistoryEntry]] = [:]
         for entry in next where mergedIds.contains(entry.dramaId) {
-            bySource[entry.source, default: []].append(entry)
+            bySource[entry.source + "/" + entry.platform,
+                     default: []].append(entry)
         }
         for group in bySource.values {
             for entry in group
@@ -1147,6 +1255,7 @@ final class HistoryStore: ObservableObject {
     func setFavorite(dramaId: String, favorite: Bool) {
         guard let index = entries.firstIndex(where: { $0.dramaId == dramaId })
         else { return }
+        entries[index].normalizePlatform()
         entries[index].favorite = favorite
         // 收藏/取消收藏是写操作（2.2.22 C1）：时间戳
         // 更新为现在，否则双向合并时新旧判错（旧时间
@@ -1167,6 +1276,8 @@ final class HistoryStore: ObservableObject {
             return
         }
         var entry = entry
+        entry.normalizeSourceId()
+        entry.normalizePlatform()
         entry.favorite = true
         entry.favoriteUpdatedAt = Date()
         // 新收藏的条目受保护（2.2.22 A2）：截断只挤
@@ -1225,11 +1336,17 @@ final class HistoryStore: ObservableObject {
             entries[index].favorite = favorite
             entries[index].favoriteUpdatedAt = date
             entries[index].ownSynced = true
+            entries[index].ownSyncedAt = max(
+                entries[index].ownSyncedAt ?? .distantPast,
+                date)
             save()
             return changed
         }
         guard favorite, var entry = template else { return false }
+        entry.normalizeSourceId()
+        entry.normalizePlatform()
         entry.ownSynced = true
+        entry.ownSyncedAt = date
         entry.favorite = true
         entry.favoriteUpdatedAt = date
         entry.updatedAt = date
@@ -1259,6 +1376,8 @@ final class HistoryStore: ObservableObject {
             return
         }
         guard var entry = template else { return }
+        entry.normalizeSourceId()
+        entry.normalizePlatform()
         entry.furthestEpisodeIndex = episodeIndex
         entry.furthestPosition = position
         entry.episodeIndex = episodeIndex
@@ -1302,6 +1421,26 @@ final class HistoryStore: ObservableObject {
         }
     }
 
+    /// 按源+平台清空（180）
+    func clear(source: String, platform: String) {
+        guard !source.isEmpty, !platform.isEmpty else {
+            clear(source: source); return
+        }
+        let removedIds = entries.filter {
+            $0.source == source
+                && ($0.platform == platform
+                    || $0.sourceId.hasPrefix(platform + ":"))
+        }.map(\.dramaId)
+        entries.removeAll { removedIds.contains($0.dramaId) }
+        save()
+        if !removedIds.isEmpty {
+            OwnSyncCoordinator.shared.noteDeleted(
+                dramaIds: removedIds,
+                dataDirectory: dataDirectory)
+            onDelete?(removedIds)
+        }
+    }
+
     /// 落盘串行队列（首页卡顿修复）：record 每 5 秒
     /// 一次，旧版主线程同步全量序列化（1000 条）+
     /// 读旧文件比对 + 拷 .bak + 原子写，播放中每
@@ -1313,6 +1452,9 @@ final class HistoryStore: ObservableObject {
     )
 
     private func save() {
+        for index in entries.indices {
+            entries[index].normalizePlatform()
+        }
         let snapshot = entries
         let file = file
         saveQueue.async {
@@ -1397,9 +1539,12 @@ enum HistorySyncRunner {
             return "已同步本机「\(displayName)」历史 "
                 + "\(localCount) 条（\(reason)）"
         }
-        // 多账号逐平台同步不认整源 history 门控
-        guard module.manifest?.hasHistoryCapability == true
-                || !accountId.isEmpty else {
+        // 门控（181 合并核验）：manifest 未知或
+        // 未声明 history/对应槽位不打源接口，
+        // 回落本机；多账号逐平台认声明槽位
+        guard module.manifest?
+                .canSyncHistory(accountId: accountId)
+                == true else {
             return localFallback("该源无账号历史")
         }
         guard let provider else {
@@ -1408,11 +1553,20 @@ enum HistorySyncRunner {
         // 未登录先试 pullSession 接回会话（登录页验完
         // 码关页时会话还没到，点同步能接回来）
         if module.manifest?.supportsAccount == true {
-            // 手动同步/登录关页都 force 刷新登录
-            // 态，不拿缓存旧态决定要不要 pullSession
+            // 不 force 探活（181 防封扇出）：三平台
+            // 同步旧版逐个 force 打 status，源
+            // status 可能向平台探活。走缓存+单飞；
+            // 登录关页 pullSession 已失效缓存，
+            // 这里自然拿到新态；缓存说未登录才
+            // pullSession 接回，不重复探
             let profile = await provider.accountProfile(
-                force: true)
-            if profile?.loggedIn != true {
+                force: false)
+            let slotLoggedIn = accountId.isEmpty
+                ? profile?.loggedIn == true
+                : profile?.accounts.first {
+                    $0.id == accountId
+                }?.loggedIn == true
+            if !slotLoggedIn {
                 _ = await provider.pullSession(
                     payload: accountId.isEmpty
                         ? nil
@@ -1425,7 +1579,9 @@ enum HistorySyncRunner {
                 .syncHistoryFlexible(accountId: accountId)
             let parsed = ModuleHistorySync.entries(
                 from: payload, moduleId: module.id,
-                accountId: accountId
+                accountId: accountId,
+                accountSlotIds: module.manifest?
+                    .accountSlots.map(\.id) ?? []
             )
             let (merged, favorites) = historyStore.mergeSynced(parsed)
             noteSuccess(runKey)
@@ -1469,7 +1625,7 @@ enum HistorySyncRunner {
             var pushFailed = false
             if !pushItems.isEmpty {
                 if let accepted = await provider
-                    .pushHistory(items: pushItems) {
+                    .pushHistory(items: pushItems, accountId: accountId) {
                     pushed = accepted
                     DiaryStore.shared.add(
                         "历史回推：向模块 \(module.id) 推送 \(pushItems.count) 条（接受 \(accepted) 条）"
@@ -1486,14 +1642,14 @@ enum HistorySyncRunner {
                 return "已同步 \(merged) 条观看历史，"
                     + "回推失败（下次同步重试）"
             }
-            if merged > 0, pushed != nil {
-                return "已同步 \(merged) 条观看历史，已回推本机历史"
+            if merged > 0, let pushed {
+                return "已同步 \(merged) 条观看历史，已回推 \(pushed)/\(pushItems.count) 条"
             }
             if merged > 0 {
                 return "已同步 \(merged) 条观看历史"
             }
             if let pushed, pushed > 0 {
-                return "没有新的观看历史，已回推本机历史"
+                return "没有新的观看历史，已回推 \(pushed)/\(pushItems.count) 条"
             }
             return "没有新的观看历史"
         } catch {
@@ -1523,11 +1679,14 @@ enum HistorySyncRunner {
 @MainActor
 final class HistoryPushDebouncer {
     static let shared = HistoryPushDebouncer()
-    private var task: Task<Void, Never>?
+    private var tasks: [String: Task<Void, Never>] = [:]
 
-    func schedule(_ work: @escaping @MainActor () async -> Void) {
-        task?.cancel()
-        task = Task { @MainActor in
+    func schedule(
+        key: String = "",
+        _ work: @escaping @MainActor () async -> Void
+    ) {
+        tasks[key]?.cancel()
+        tasks[key] = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
             await work()

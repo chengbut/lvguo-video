@@ -183,16 +183,17 @@ final class SoftwarePiPPlaybackDelegateProxy:
         }
         // 无效/零/无限：先取内核总长，再取最近总
         // 长；都没有才回无限（真直播或从未装载）
-        let fallback = player.duration > 0
+        let fallback = player.duration.isFinite
+            && player.duration > 0
             ? player.duration : lastFiniteDuration
-        if let fallback, fallback > 0 {
+        if let fallback, fallback.isFinite, fallback > 0 {
             lastFiniteDuration = fallback
             if !timeRangeLogged {
                 timeRangeLogged = true
                 DiaryStore.shared.add(
                     "小窗回放查询：内核 timeRange 时长"
                         + "\(Self.timeText(duration)) 不可用，"
-                        + "桥以总长 \(Int(fallback)) 秒替答"
+                        + "桥以总长 \(safeSecondsInt(fallback)) 秒替答"
                 )
             }
             return CMTimeRange(
@@ -270,6 +271,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// 用户暂停，只修返回页面时被系统暂停的那种
     private(set) var pipUserPaused = false
     var onStopped: (() -> Void)?
+    /// 小窗内用户播停（181）：协调器注入同步引擎
+    /// 意图，防自暂停自愈/托管看守顶掉用户暂停
+    var onUserPlayStateChanged: ((Bool) -> Void)?
     /// 小窗活动状态变化（优化轮 ⑦）：coordinator 借
     /// 它通知引擎暂停/恢复卡死判定并重置恢复基线
     var onActivityChanged: ((Bool) -> Void)?
@@ -324,6 +328,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         super.init()
         playbackProxy.onSetPlaying = { [weak self] playing in
             self?.pipUserPaused = !playing
+            self?.onUserPlayStateChanged?(playing)
         }
     }
     private var possibleObservation: NSKeyValueObservation?
@@ -612,7 +617,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                 + " 绑定层 \(ObjectIdentifier(source.layer))"
                 + " 图层状态 \(source.layer.status.rawValue)"
                 + " 格式 \(builtFormatToken ?? "无")"
-                + " 时长 \(Int(source.player.duration)) 秒）"
+                + " 时长 \(safeSecondsInt(source.player.duration)) 秒）"
         )
         // 创建时刻取证（修复轮 23）：小窗的文档级前置
         // 条件 UIBackgroundModes 含 audio——工程配置
@@ -2493,6 +2498,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             pipBridge?.onActivityChanged = { [weak self] active in
                 self?.engine?.noteSoftwarePiPActivity(active)
             }
+            // 小窗内用户播停同步引擎意图（181）
+            pipBridge?.onUserPlayStateChanged = { [weak self] playing in
+                self?.engine?.noteExternalUserPlayState(playing)
+            }
             pipBridge?.deferredTeardownHandler = { [weak self] in
                 self?.teardownNow()
             }
@@ -3160,7 +3169,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             }
             DiaryStore.shared.add(
                 "软件内核流信息：\(parts.joined(separator: " · "))"
-                    + " · 总长 \(Int(player.duration)) 秒"
+                    + " · 总长 \(safeSecondsInt(player.duration)) 秒"
             )
         }
 
@@ -3170,6 +3179,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 等 App 指令暂停在调用处已按 appCommandedPause
         /// 排除，这里再以意图兜底一道
         private func healSelfPauseIfNeeded() {
+            // 小窗内用户暂停不顶（181）：旧版只看
+            // appCommandedPause，PiP 暂停不经 App
+            // 指令、被当内核自暂停顶掉
+            guard pipBridge?.pipUserPaused != true else { return }
             guard let engine, !engine.isPaused else { return }
             if selfPauseHealCount >= 3 {
                 if !selfPauseHealGaveUp {
@@ -3697,7 +3710,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             lastDetachedLogAt = Date()
             DiaryStore.shared.add(
                 "软件容器离窗：\(fullParentChainDescription())"
-                    + " · phase=ready · 在播意图 · 位置 \(Int(engine.currentTime)) 秒"
+                    + " · phase=ready · 在播意图 · 位置 \(safeSecondsInt(engine.currentTime)) 秒"
             )
             engine.requestSoftwareSurfaceRebuild(reason: "容器离窗")
         }

@@ -385,6 +385,10 @@ final class DiaryUploader {
     /// 上次成功上报时的日记哈希：启动时比对当前日记，
     /// 有变化才自动传（没变化不传、不写成功行）
     private static let lastHashKey = "diaryUploadLastHashV1"
+    /// 上次成功上报时刻：冷启动「内容有变化」全量
+    /// 上报节流用（每次启动都多一行「应用启动」，
+    /// 旧版等于每次冷启动全量传一遍刷屏）
+    private static let lastUploadAtKey = "diaryUploadLastAtV1"
     /// 连接检测记录（结果/时间/指纹）：指纹 = 令牌与
     /// 仓库的哈希，设置页据此判断「令牌已变更、待重检」
     private static let checkStateKey = "diaryUploadCheckStateV1"
@@ -519,6 +523,15 @@ final class DiaryUploader {
             return
         }
         guard sendBlockers().isEmpty, diaryChangedSinceLastUpload else {
+            return
+        }
+        // 冷启动全量节流：距上次成功上报不足 6 小时
+        // 不因「应用启动」一行就全量重传；失败待发
+        // （hasPending 分支）与手动上报不受此限
+        let lastAt = UserDefaults.standard
+            .double(forKey: Self.lastUploadAtKey)
+        if lastAt > 0,
+           Date().timeIntervalSince1970 - lastAt < 6 * 3600 {
             return
         }
         DiaryStore.shared.add("日记自动上报：启动检测到日记有新内容，自动上报")
@@ -712,6 +725,10 @@ final class DiaryUploader {
             Self.fnvHash(DiaryStore.shared.fullText),
             forKey: Self.lastHashKey
         )
+        UserDefaults.standard.set(
+            Date().timeIntervalSince1970,
+            forKey: Self.lastUploadAtKey
+        )
     }
 
     // MARK: - 后台执行时间
@@ -862,10 +879,15 @@ final class DiaryUploader {
         }
     }
 
-    private static func issueTitle(source: UploadSource) -> String {
+    private static let titleFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter
+    }()
+
+    private static func issueTitle(source: UploadSource) -> String {
+        let formatter = titleFormatter
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
@@ -1453,6 +1475,13 @@ final class DiaryUploader {
 
     // MARK: - GitHub API
 
+    /// 日记/设备注册表网络走代理设置（旧版三处
+    /// URLSession.shared 绕过手动/直连）；每次新建
+    /// 短会话读最新快照，用完由系统回收
+    private nonisolated static func proxySession() -> URLSession {
+        ProxySettings.makeSession(ephemeral: true)
+    }
+
     private nonisolated func createIssue(
         parts: (owner: String, repo: String), token: String,
         title: String, body: String
@@ -1504,7 +1533,7 @@ final class DiaryUploader {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await Self.proxySession().data(for: request)
         } catch let error as URLError {
             // 任务被取消（新一轮触发接管）要原样上抛，
             // 不能包成网络错误误记失败行
@@ -1540,7 +1569,7 @@ final class DiaryUploader {
         )
         let response: URLResponse
         do {
-            (_, response) = try await URLSession.shared.data(for: request)
+            (_, response) = try await Self.proxySession().data(for: request)
         } catch let error as URLError {
             throw DiaryUploadError.transport(reason: Self.networkReason(for: error))
         }
@@ -1567,7 +1596,7 @@ final class DiaryUploader {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(
+            (data, response) = try await Self.proxySession().data(
                 for: request)
         } catch let error as URLError {
             if error.code == .cancelled { throw error }

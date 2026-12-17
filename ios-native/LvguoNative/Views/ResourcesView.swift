@@ -65,6 +65,74 @@ private struct CapsuleFlowLayout: Layout {
     }
 }
 
+/// 登录命令返回值共享解读（181 合并核验收敛）：
+/// 资源页/我的页共用同一口径——已登录防互踢、
+/// 登录 URL 只许 https+清单域名、qrHints 通用
+/// 兜底（forLoginPage）、cookie 域名登记。旧版
+/// 我的页放行 http、不验域名、qrHints 只走
+/// gated，两页行为不一致
+enum LoginResultInterpreter {
+    enum Outcome {
+        case alreadyLoggedIn
+        case open(ModuleLoginWebTarget, slotId: String)
+        case message(String)
+        case invoked
+    }
+
+    static func interpret(
+        _ result: Any?, module: InstalledModule,
+        accountId: String = ""
+    ) -> Outcome {
+        if let dict = result as? [String: Any] {
+            if (dict["alreadyLoggedIn"] as? Bool) == true
+                || (dict["skipLoginPage"] as? Bool) == true
+                || (dict["doNotOpen"] as? Bool) == true
+                || (dict["shouldOpen"] as? Bool) == false {
+                return .alreadyLoggedIn
+            }
+            let urlText = JSON.nativeText(dict["url"])
+            if let url = URL(string: urlText),
+               url.scheme?.lowercased() == "https",
+               let host = url.host,
+               module.manifest?.hosts.isEmpty != false
+                   || module.manifest?.allowsHost(host)
+                       == true {
+                let slotId = accountId.isEmpty
+                    ? JSON.dictString(
+                        dict["accountId"] ?? dict["platform"])
+                    : accountId
+                SessionSyncCoordinator.shared
+                    .rememberCookieDomains(
+                        moduleId: module.id, slotId: slotId,
+                        domains: JSON.dictStringArray(
+                            dict["cookieDomains"]))
+                let target = ModuleLoginWebTarget(
+                    url: url, moduleId: module.id,
+                    title: module.name,
+                    userAgent: JSON.dictString(
+                        dict["userAgent"]),
+                    accountId: slotId,
+                    cookieDomains: JSON.dictStringArray(
+                        dict["cookieDomains"]),
+                    qrHints: LoginQrHints.forLoginPage(
+                        loginPage: dict,
+                        manifest: module.manifest,
+                        loginURL: url,
+                        expectedPlatform: slotId))
+                return .open(target, slotId: slotId)
+            }
+            let text = JSON.dictString(dict["message"])
+            if !text.isEmpty {
+                return .message(text)
+            }
+        }
+        if let text = result as? String, !text.isEmpty {
+            return .message(text)
+        }
+        return .invoked
+    }
+}
+
 /// 资源页：站源模块管理（安装 / 启用停用 / 设为当前 / 卸载），
 /// 添加面板内含模块仓库。文案对齐 Flutter modules_page.dart
 /// （动作叫「卸载」不叫「删除」，空状态文案同 Flutter）。
@@ -134,6 +202,9 @@ struct ResourcesView: View {
     /// 当前安装任务（手动 URL/仓库共用）：面板
     /// 取消按钮 cancel 它，下载链响应取消
     @State private var installTask: Task<Void, Never>?
+    /// 安装下载进度 0–1（181 合并核验）：nil =
+    /// 未知总长/未在下载，行内/按钮区展示
+    @State private var installProgress: Double?
 
     /// 仓库四态键：驱动面板内部 opacity 过渡
     private var catalogState: String {
@@ -694,6 +765,28 @@ struct ResourcesView: View {
         }
         invokingLoginId = module.id
         defer { invokingLoginId = nil }
+        // 资源页登录先查已登录（181）：旧版不查
+        // 直接调 login()，已登录重复开登录页=
+        // 新会话易挤掉官方 App（防互踢）。走
+        // 缓存 status 不 force 探活；查不到/
+        // 未登录才唤起，源 alreadyLoggedIn
+        // 回包仍是第二道门
+        if provider.supportsAccount,
+           let profile = await provider.accountProfile(
+               force: false),
+           profile.loggedIn,
+           profile.accounts.allSatisfy({
+               !$0.known || $0.loggedIn
+                   || $0.needsRelogin == false
+                   && $0.sessionExpired == false
+           }),
+           !profile.accounts.contains(
+               where: { $0.known && $0.needsRelogin }) {
+            Haptics.success()
+            presentMessage(
+                "模块「\(module.name)」已登录，无需重复登录。")
+            return
+        }
         DiaryStore.shared.add(
             "模块登录入口：唤起模块 \(module.id) 的登录流程（命令 \(provider.manifest.loginEntry)）"
         )
@@ -719,73 +812,30 @@ struct ResourcesView: View {
         ))
     }
 
-    /// 登录命令返回值的通用解读：字典带 url（http/https）
-    /// → 打开模块自有登录页；带 message 或字符串 → 展示
-    /// 文案；其余 → 视为流程已由模块接管
+    /// 登录命令返回值的通用解读：共享解释器
+    /// （LoginResultInterpreter，与我的页同口径）
     private func handleLoginResult(
         _ result: Any?, module: InstalledModule,
         accountId: String = ""
     ) {
-        if let dict = result as? [String: Any] {
-            // 防互踢（抖音 1.0.11）：已登录不开登录页，
-            // 重复登录=新会话易挤掉官方 App
-            if (dict["alreadyLoggedIn"] as? Bool) == true
-                || (dict["skipLoginPage"] as? Bool) == true
-                || (dict["doNotOpen"] as? Bool) == true
-                || (dict["shouldOpen"] as? Bool) == false {
-                Haptics.success()
-                presentMessage("模块「\(module.name)」已登录，无需重复登录。")
-                return
+        switch LoginResultInterpreter.interpret(
+            result, module: module, accountId: accountId) {
+        case .alreadyLoggedIn:
+            Haptics.success()
+            presentMessage("模块「\(module.name)」已登录，无需重复登录。")
+        case .open(let target, _):
+            if loginWebTarget != nil {
+                pendingLoginTarget = (target, module.id)
+            } else {
+                lastLoginModuleId = module.id
+                lastLoginSession = target.session
+                loginWebTarget = target
             }
-            let urlText = JSON.nativeText(dict["url"])
-            if let url = URL(string: urlText),
-               let scheme = url.scheme?.lowercased(),
-               scheme == "https" || scheme == "http" {
-                // 多账号：accountId 以槽位传入为准，
-                // 登录返回自带 accountId/platform 兜底；
-                // 关页 pullSession 必须带回（爱优腾缺
-                // 了必抛错、登录存不进去）
-                let slotId = accountId.isEmpty
-                    ? JSON.dictString(
-                        dict["accountId"] ?? dict["platform"])
-                    : accountId
-                let target = ModuleLoginWebTarget(
-                    url: url, moduleId: module.id,
-                    title: module.name,
-                    userAgent: JSON.dictString(dict["userAgent"]),
-                    accountId: slotId,
-                    cookieDomains: JSON.dictStringArray(
-                        dict["cookieDomains"]),
-                    // 爱优腾 1.0.5 qrHints：能力+
-                    // 域名+平台三重门控才注入自动
-                    // 调二维码，旧源 nil 行为不变
-                    qrHints: LoginQrHints.gated(
-                        loginPage: dict,
-                        manifest: module.manifest,
-                        loginURL: url,
-                        expectedPlatform: slotId)
-                )
-                if loginWebTarget != nil {
-                    // 已有登录页在呈现：排队链式打开
-                    pendingLoginTarget = (target, module.id)
-                } else {
-                    lastLoginModuleId = module.id
-                    lastLoginSession = target.session
-                    loginWebTarget = target
-                }
-                return
-            }
-            let text = JSON.dictString(dict["message"])
-            if !text.isEmpty {
-                presentMessage(text)
-                return
-            }
-        }
-        if let text = result as? String, !text.isEmpty {
+        case .message(let text):
             presentMessage(text)
-            return
+        case .invoked:
+            presentMessage("已唤起模块「\(module.name)」的登录流程，后续步骤由模块完成。")
         }
-        presentMessage("已唤起模块「\(module.name)」的登录流程，后续步骤由模块完成。")
     }
 
     /// 登录页关闭后（修复轮 39）：让模块经会话桥取
@@ -835,11 +885,17 @@ struct ResourcesView: View {
                 // 能力，无账号同步的源不触发）；同步
                 // 结果前缀登录成功，一条文案说清
                 if let module,
-                   module.manifest?.hasHistoryCapability == true {
+                   module.manifest?.hasHistoryCapability == true
+                    || !(payload?["accountId"] as? String ?? "")
+                        .isEmpty {
                     syncingHistoryId = module.id
+                    let slotId = payload?["accountId"]
+                        as? String ?? ""
                     let text = await HistorySyncRunner.run(
                         module: module, provider: provider,
-                        historyStore: historyStore
+                        historyStore: historyStore,
+                        accountId: slotId,
+                        accountName: slotId
                     )
                     syncingHistoryId = nil
                     presentMessage(
@@ -892,7 +948,7 @@ struct ResourcesView: View {
                 } footer: {
                     Text("从「文件」里选模块包（.zip），包根目录或唯一一层文件夹里要有 manifest.json 和 main.js。")
                 }
-                Section("输入下载地址") {
+                Section {
                     TextField("模块包 URL（https://…/module.zip）", text: $installURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -910,7 +966,9 @@ struct ResourcesView: View {
                             HStack(spacing: 6) {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text("取消安装")
+                                Text(installProgress.map {
+                                    "取消安装 \(Int($0 * 100))%"
+                                } ?? "取消安装")
                             }
                         } else {
                             Text("下载并安装")
@@ -924,6 +982,11 @@ struct ResourcesView: View {
                                 .trimmingCharacters(
                                     in: .whitespaces)
                                 .isEmpty))
+                } header: {
+                    Text("输入下载地址")
+                } footer: {
+                    // https-only 提示就近摆（181 合并核验）
+                    Text("只支持 https 地址：模块包是可执行代码，http 明文可能被中间人换包。")
                 }
             }
             .animation(GlassAnim.fade, value: catalogState)
@@ -952,21 +1015,60 @@ struct ResourcesView: View {
         // 系统玻璃接管 sheet 呈现
     }
 
+    /// 安装成功文案与设当前口径（181 合并核
+    /// 验）：新装不静默 setCurrent 抢走正在用
+    /// 的源——已有当前源时只提示可手动设为当
+    /// 前；还没有任何当前源时设为当前并明说，
+    /// 不让用户装完对着空首页
+    private func installedMessage(
+        _ manifest: ModuleManifest, wasInstalled: Bool
+    ) -> String {
+        if wasInstalled {
+            return "模块「\(manifest.name)」更新成功。"
+        }
+        if store.currentModule == nil {
+            store.setCurrent(manifest.id)
+            return "模块「\(manifest.name)」安装成功，已设为当前源。"
+        }
+        return "模块「\(manifest.name)」安装成功，可在已安装列表里设为当前源。"
+    }
+
+    /// 下载进度回调：PackageDownloader 在后台
+    /// 回调，切主线程写状态；进度只进不退
+    private func progressHandler() -> @Sendable (Double) -> Void {
+        { value in
+            Task { @MainActor in
+                let clamped = min(max(value, 0), 1)
+                if clamped >= (installProgress ?? 0) {
+                    installProgress = clamped
+                }
+            }
+        }
+    }
+
     private func handleModuleFilePick(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let data = try Data(contentsOf: url)
-                let manifest = try store.installPackage(data: data)
-                store.setCurrent(manifest.id)
-                Haptics.success()
-                presentMessage("模块「\(manifest.name)」安装成功，已设为当前。")
-            } catch {
-                Haptics.error()
-                presentMessage("\(error)")
+            // 本地文件走异步 installPackage(fileURL:)
+            // （181 合并核验）：大小先查上限、读包
+            // 解压落盘全后台，旧版主线程整读+同步
+            // 解压冻屏；security-scoped 由数据层持有
+            Task { @MainActor in
+                do {
+                    let installedIds = Set(
+                        store.modules.map(\.id))
+                    let manifest = try await store
+                        .installPackage(fileURL: url)
+                    Haptics.success()
+                    presentMessage(installedMessage(
+                        manifest,
+                        wasInstalled: installedIds
+                            .contains(manifest.id)))
+                } catch {
+                    Haptics.error()
+                    presentMessage("\(error)")
+                }
             }
         case .failure(let error):
             Haptics.error()
@@ -975,21 +1077,41 @@ struct ResourcesView: View {
     }
 
     private func installFromURL() async {
+        // URL 只许 https（181 合并核验）：手动地
+        // 址无 sha256 校验，http 明文可被中间人
+        // 换包，点装前先明说不进下载链
+        let trimmed = installURL.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              url.host != nil else {
+            Haptics.error()
+            presentInstallMessage(
+                "模块包地址只支持 https，请换 https 地址重试。")
+            return
+        }
         installing = true
-        defer { installing = false }
+        installProgress = nil
+        defer {
+            installing = false
+            installProgress = nil
+        }
         do {
-            let manifest = try await store.installFromURL(installURL)
-            store.setCurrent(manifest.id)
+            let installedIds = Set(store.modules.map(\.id))
+            let manifest = try await store.installFromURL(
+                trimmed, progress: progressHandler())
             Haptics.success()
             installURL = ""
+            let text = installedMessage(
+                manifest,
+                wasInstalled: installedIds
+                    .contains(manifest.id))
             if showAddModule {
                 // 面板关完（onDismiss）再补弹结果
-                queuedMessages.append(
-                    "模块「\(manifest.name)」安装成功，已设为当前。")
+                queuedMessages.append(text)
                 showAddModule = false
             } else {
-                presentMessage(
-                    "模块「\(manifest.name)」安装成功，已设为当前。")
+                presentMessage(text)
             }
         } catch is CancellationError {
             presentInstallMessage("安装已取消。")
@@ -1167,7 +1289,11 @@ struct ResourcesView: View {
                 }
             } label: {
                 if isInstallingThis {
-                    capsuleLabel("取消安装", busy: true, prominent: true)
+                    capsuleLabel(
+                        installProgress.map {
+                            "取消安装 \(Int($0 * 100))%"
+                        } ?? "取消安装",
+                        busy: true, prominent: true)
                         .transition(.opacity)
                 } else {
                     capsuleLabel(
@@ -1244,7 +1370,11 @@ struct ResourcesView: View {
         guard installingCatalogId == nil, !installing else { return }
         let wasInstalled = store.modules.contains { $0.id == module.id }
         installingCatalogId = module.id
-        defer { installingCatalogId = nil }
+        installProgress = nil
+        defer {
+            installingCatalogId = nil
+            installProgress = nil
+        }
         var lastError: Error?
         for url in ModuleCatalog.packageURLs(for: module) {
             if Task.isCancelled {
@@ -1252,18 +1382,18 @@ struct ResourcesView: View {
                 return
             }
             do {
+                // expectedId/expectedVersion（181 合
+                // 并核验）：镜像回别的模块/旧版包在
+                // 落盘前拦下换线路，不装错源
                 let manifest = try await store.installFromURL(
-                    url, expectedSHA256: module.sha256
+                    url, expectedSHA256: module.sha256,
+                    expectedId: module.id,
+                    expectedVersion: module.version,
+                    progress: progressHandler()
                 )
                 Haptics.success()
-                if wasInstalled {
-                    presentInstallMessage(
-                        "模块「\(manifest.name)」更新成功。")
-                } else {
-                    store.setCurrent(manifest.id)
-                    presentInstallMessage(
-                        "模块「\(manifest.name)」安装成功，已设为当前。")
-                }
+                presentInstallMessage(installedMessage(
+                    manifest, wasInstalled: wasInstalled))
                 return
             } catch is CancellationError {
                 presentInstallMessage("安装已取消。")
@@ -1301,6 +1431,12 @@ final class ModuleLoginSessionBox {
     /// 三家共用一个数据存储，交付时只交本平台的，
     /// 不把三家 cookie 混成一串存进一家会话
     var cookieDomains: [String] = []
+    /// 登录页域名：单账号源没给 cookieDomains
+    /// 时交付范围收敛到登录域名及其父域
+    /// cookie（181 单账号全量交付：旧版把
+    /// 模块库里所有站 cookie 一并交回，含
+    /// 跳转过的第三方授权站会话）
+    var loginHost: String = ""
     /// 登录页实际使用的 UA：与模块取流 UA 对齐——模
     /// 块 fetchText 未声明 UA 时宿主用的就是
     /// ModuleHostBridge.defaultUserAgent（红果模块
@@ -1401,7 +1537,26 @@ final class ModuleLoginSessionBox {
         }.filter { !$0.isEmpty }
         let scoped: [[String: Any]]
         if domains.isEmpty {
-            scoped = accountId.isEmpty ? cookies : []
+            if !accountId.isEmpty {
+                scoped = []
+            } else if loginHost.isEmpty {
+                scoped = []
+            } else {
+                // 只交登录域名可见的 cookie：cookie
+                // 域等于登录 host 或是其父域
+                let host = loginHost.lowercased()
+                scoped = cookies.filter { item in
+                    let domain = (item["domain"]
+                        as? String ?? "")
+                        .lowercased().trimmingCharacters(
+                            in: CharacterSet(
+                                charactersIn: "."))
+                    return !domain.isEmpty
+                        && (host == domain
+                            || host.hasSuffix(
+                                "." + domain))
+                }
+            }
         } else {
             scoped = cookies.filter { item in
                 let domain = (item["domain"] as? String ?? "")
@@ -1449,10 +1604,39 @@ final class ModuleLoginSessionBox {
 
 /// 模块登录页的呈现目标（修复轮 20 条目 8；修复轮
 /// 35 起「我的」页登录区共用，去 private）
+/// 登录页原生控制（181）：方式选择/先选方式
+/// 开关/页内提示，弹窗与 WebView 共用。
+/// 方式是通用官方选项（扫码/短信/密码/
+/// QQ/微信），宿主只把选择转交页面点按，
+/// 不写平台专属逻辑
+final class ModuleLoginControl: ObservableObject {
+    @Published var notice: String?
+    @Published var selectedMethod: String?
+    @Published var chooseFirst: Bool {
+        didSet {
+            UserDefaults.standard.set(
+                chooseFirst, forKey: "loginChooseFirst")
+            onChooseFirstChange?(chooseFirst)
+        }
+    }
+    var onChoose: ((String) -> Void)?
+    var onChooseFirstChange: ((Bool) -> Void)?
+    init() {
+        chooseFirst = UserDefaults.standard
+            .bool(forKey: "loginChooseFirst")
+    }
+    func choose(_ method: String) {
+        selectedMethod = method
+        notice = nil
+        onChoose?(method)
+    }
+}
+
 struct ModuleLoginWebTarget: Identifiable {
     let url: URL
     let title: String
     let session: ModuleLoginSessionBox
+    let control = ModuleLoginControl()
     /// 登录二维码提示（爱优腾 1.0.5 qrHints）：
     /// 调用方已过能力+平台+域名三重门控才传，
     /// 登录页注入自动调出二维码放大居中；
@@ -1472,6 +1656,15 @@ struct ModuleLoginWebTarget: Identifiable {
         session = ModuleLoginSessionBox(moduleId: moduleId)
         session.accountId = accountId
         session.cookieDomains = cookieDomains
+        session.loginHost = url.host ?? ""
+        // 无 hints 调用方（我的页旧路径）也给
+        // 通用兜底：只显示登录界面+默认同意，
+        // 不裸开整页（181）
+        if self.qrHints == nil {
+            self.qrHints = LoginQrHints.generic(
+                loginPage: [:],
+                expectedPlatform: accountId)
+        }
         // 模块返回的 UA 优先：登录页与模块取流同一套
         // 指纹（抖音是桌面 Chrome UA，宿主强塞 iPhone
         // UA 打开桌面登录页会跳移动版/空白、无登录界面）
@@ -1489,6 +1682,87 @@ struct ModuleLoginWebTarget: Identifiable {
 struct ModuleLoginPopupView: View {
     let target: ModuleLoginWebTarget
     let onClose: () -> Void
+    @ObservedObject private var control: ModuleLoginControl
+
+    init(
+        target: ModuleLoginWebTarget,
+        onClose: @escaping () -> Void
+    ) {
+        self.target = target
+        self.onClose = onClose
+        _control = ObservedObject(
+            wrappedValue: target.control)
+    }
+
+    /// 官方登录方式（通用选项，181）：源页面
+    /// 提供哪种由页面决定，点选转交页面点按；
+    /// 页面没有该方式时页内提示，不假装切换
+    private var methodBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                ForEach(
+                    [("qr", "扫码"), ("sms", "短信"),
+                     ("password", "密码"), ("qq", "QQ"),
+                     ("wechat", "微信")],
+                    id: \.0
+                ) { method, label in
+                    Button {
+                        control.choose(method)
+                    } label: {
+                        Text(label)
+                            .font(.subheadline.weight(
+                                control.selectedMethod
+                                    == method
+                                    ? .semibold : .regular))
+                            .foregroundStyle(
+                                control.selectedMethod
+                                    == method
+                                    ? Color.white
+                                    : Color.white.opacity(0.75))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                            .background(
+                                control.selectedMethod
+                                    == method
+                                    ? Color.accentColor
+                                    : Color.white.opacity(0.12),
+                                in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                Text("先选登录方式")
+                    .font(.caption)
+                    .foregroundStyle(
+                        Color.white.opacity(0.65))
+                Text("开：不自动调二维码，自己选上面方式")
+                    .font(.caption2)
+                    .foregroundStyle(
+                        Color.white.opacity(0.45))
+                    .lineLimit(1)
+                Spacer()
+                Toggle(
+                    "先选登录方式",
+                    isOn: $control.chooseFirst)
+                    .labelsHidden()
+                    .controlSize(.small)
+            }
+            if let notice = control.notice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(
+                        Color.white.opacity(0.85))
+                    .frame(
+                        maxWidth: .infinity,
+                        alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1536,10 +1810,12 @@ struct ModuleLoginPopupView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
-            .padding(.bottom, 12)
+            .padding(.bottom, 8)
+            methodBar
             ModuleLoginWebView(
                 url: target.url, session: target.session,
                 qrHints: target.qrHints,
+                control: target.control,
                 // 扫码成功综合判定成立自动关页走
                 // 同一 pullSession 路径，用户不用
                 // 再点「完成」；手动关闭不变
@@ -1574,7 +1850,8 @@ struct ModuleLoginPopupView: View {
 enum LoginQrHintsScript {
     static func make(
         hints: LoginQrHints,
-        allowedHosts: [String]
+        allowedHosts: [String],
+        chooseFirst: Bool = false
     ) -> String? {
         let payload: [String: Any] = [
             "allowedHosts": allowedHosts,
@@ -1605,6 +1882,9 @@ enum LoginQrHintsScript {
             "agreeTexts": hints.agreeTexts,
             "loadingTexts": hints.loadingTexts,
             "pollIntervalMs": hints.pollIntervalMs,
+            "autoOpenQr": hints.autoOpenQr,
+            "isGeneric": hints.isGeneric,
+            "chooseFirst": chooseFirst,
         ]
         guard let data = try? JSONSerialization.data(
             withJSONObject: payload),
@@ -1805,9 +2085,16 @@ enum LoginQrHintsScript {
         }
         function refreshBlank(el){
           var now=Date.now();
+          // 空白二维码刷新上限（181）：旧版每
+          // 6 秒无限刷新换码，码永远扫不上；
+          // 最多 3 次，之后留给用户手动选方式
+          if((window.__lvguoQrBlankCount||0)>=3)
+            return;
           if(now-(window.__lvguoQrBlankAt||0)<6000)
             return;
           window.__lvguoQrBlankAt=now;
+          window.__lvguoQrBlankCount=
+            (window.__lvguoQrBlankCount||0)+1;
           var refresh=findFirst(
             H.refreshSelectors,false);
           if(refresh&&clickEl(refresh))return;
@@ -1873,6 +2160,17 @@ enum LoginQrHintsScript {
             .forEach(function(el){
               if(qr&&(el.contains(qr)
                       ||qr.contains(el)))return;
+              // 误藏守门（181）：含登录选项/输入
+              // 的元素绝不藏（banner 类名常挂在
+              // 登录头上，藏掉扫码/短信入口）
+              var txt=(el.innerText||'');
+              if(/扫码|短信|密码登录|微信|QQ|同意|验证码/.test(txt)
+                 &&txt.length<=600)return;
+              if(el.querySelector
+                 &&el.querySelector(
+                   'input[type="password"],'
+                   +'input[type="tel"],'
+                   +'input[type="checkbox"]'))return;
               var cs=getComputedStyle(el);
               if(cs.position==='fixed'
                  ||cs.position==='absolute'
@@ -1882,19 +2180,31 @@ enum LoginQrHintsScript {
             });
           }catch(e){}
         }
+        var bannerClicks=0;
         function closeBanners(){
+          if(bannerClicks>=3)return;
           var texts=['知道了','我知道了','跳过',
             '暂不','以后再说','关闭广告'];
           try{
             document.querySelectorAll(
               'div,span,a,button')
             .forEach(function(el){
+              if(bannerClicks>=3)return;
+              if(el.dataset
+                 &&el.dataset.lvguoBanner)return;
               var t=(el.innerText||'').trim();
               if(texts.indexOf(t)<0)return;
               var r=el.getBoundingClientRect();
               if(r.width<16||r.height<12
                  ||r.width>240||r.height>90)return;
-              if(visible(el))clickEl(el);
+              // 同一元素只点一次（181 误点）：重
+              // 渲染的同名钮总量也封顶 3 次
+              if(visible(el)){
+                if(el.dataset)
+                  el.dataset.lvguoBanner='1';
+                bannerClicks++;
+                clickEl(el);
+              }
             });
           }catch(e){}
         }
@@ -1918,7 +2228,7 @@ enum LoginQrHintsScript {
             if(!ov){
               ov=document.createElement('div');
               ov.id='lvguo-login-only';
-              ov.textContent='正在打开扫码登录…';
+              ov.textContent='正在打开登录…';
               ov.style.cssText='position:fixed;'
                 +'left:0;top:0;right:0;bottom:0;'
                 +'background:#111;color:#fff;'
@@ -1988,6 +2298,40 @@ enum LoginQrHintsScript {
             'border-box');
           setImportant(card,'visibility','visible');
           setImportant(card,'opacity','1');
+        }
+        function delegateOn(){
+          return H.delegateClicks
+            &&!window.__lvguoDelegateFallback;}
+        function raiseLoginOptions(card){
+          // 登录卡外选项不被遮罩盖（181）：portal
+          // 兄弟节点里的扫码/短信/密码/QQ/微信/
+          // 同意选项抬到遮罩之上，只抬小元素及
+          // 其祖先层级，不抬整页容器
+          try{
+            document.querySelectorAll(
+              'a,button,[role="button"],span,div,li,label')
+            .forEach(function(el){
+              if(card&&card.contains(el))return;
+              if(!visible(el))return;
+              var t=(el.innerText||'').trim();
+              if(!t||t.length>30)return;
+              if(!/扫码|短信|密码|微信|QQ|同意|验证码登录|账号登录/.test(t))
+                return;
+              var r=el.getBoundingClientRect();
+              if(r.width>innerWidth*0.9
+                 ||r.height>innerHeight*0.5)return;
+              var node=el,depth=0;
+              while(node
+                    &&node!==document.documentElement
+                    &&depth<6){
+                var cs=getComputedStyle(node);
+                if(cs.position==='static')
+                  setImportant(node,'position','relative');
+                setImportant(node,'z-index','2147483647');
+                node=node.parentElement;depth++;
+              }
+            });
+          }catch(e){}
         }
         function findLoginCard(){
           // 二维码还没调出时先定位登录框本身
@@ -2156,8 +2500,12 @@ enum LoginQrHintsScript {
           // 同意协议时扫码/登录常被拦或点不动；
           // 只勾文案含同意+协议/隐私/条款的
           // 勾选框，用户手动取消后不再抢勾
-          if(userInteracted||agreeAttempts>=6
-             ||H.delegateClicks)return;
+          // 默认同意不漏（181 三处）：用户已点
+          // 方式、源脚本在跑都不停宿主勾选——
+          // 源脚本失效/没勾时宿主补勾；同一框
+          // 只点一次（dataset），用户手动取消
+          // 后不抢勾回来
+          if(agreeAttempts>=8)return;
           // 源声明 autoAgree=false 不勾；
           // 未声明（旧源）沿用默认勾口径
           if(H.autoAgree===false
@@ -2189,6 +2537,10 @@ enum LoginQrHintsScript {
                   ||el.getAttribute('aria-checked')
                     ==='true';
                 if(done)continue;
+                if(target.dataset
+                   &&target.dataset.lvguoAgree)continue;
+                if(target.dataset)
+                  target.dataset.lvguoAgree='1';
                 agreeAttempts++;
                 if(clickEl(target)){
                   report({event:'agreeChecked',
@@ -2216,6 +2568,10 @@ enum LoginQrHintsScript {
               if(!/同意/.test(label))continue;
               if(!/协议|隐私|条款|服务/.test(label))
                 continue;
+              if(box.dataset
+                 &&box.dataset.lvguoAgree)continue;
+              if(box.dataset)
+                box.dataset.lvguoAgree='1';
               agreeAttempts++;
               if(clickEl(box)){
                 report({event:'agreeChecked',
@@ -2276,7 +2632,11 @@ enum LoginQrHintsScript {
           var successNow=bodyHas(H.successTexts);
           if(tickCount<=2&&successNow)
             baselineSuccess=true;
-          if(qrSeen&&successNow&&!baselineSuccess
+          // 成功文案不要求见过二维码（181 假阴
+          // 性：短信/密码登录没二维码，旧版永
+          // 不回报、永不关页无反馈）；基线已有
+          // 的文案仍不算
+          if(successNow&&!baselineSuccess
              &&!successReported){
             successReported=true;
             report({event:'successText',
@@ -2309,17 +2669,36 @@ enum LoginQrHintsScript {
             setDeviceViewport();
             passOverlay();
             pinCard(card);
+            raiseLoginOptions(card);
           }else{
             if(!qrSeen)applyViewport();
             if(elapsed>8000)passOverlay();
             if(!qrSeen&&elapsed>15000)
               dropOverlay();
           }
+          // 遮罩硬超时（181 永久不撤/源脚本失效
+          // 整页死遮罩）：45 秒还没二维码就撤
+          // 遮罩回落官方页手动登录，卡片钉住
+          // 不动，用户不被关在黑屏里
+          if(!qrSeen&&elapsed>45000)dropOverlay();
+          // 源 injectScript 超时无进展（181）：
+          // 超过等待窗仍无二维码/登录卡，宿主
+          // 声明式点按接管，不无限等源脚本
+          if(delegateOn()&&!qrSeen&&!card
+             &&elapsed>Math.max(waitMs,20000)){
+            window.__lvguoDelegateFallback=1;
+            report({event:'injectFallback',
+              qrVisible:false});
+          }
           if(elapsed>waitMs)reportDiag(false,card);
           // 源 injectScript 负责点按（单次/
           // 可见性/手动停），宿主不再自点防
           // 双点 toggle；手动切换后同样停
-          if(userInteracted||H.delegateClicks)return;
+          if(userInteracted||delegateOn())return;
+          // 见过二维码绝不再自动点方式/入口
+          // （181 重复 toggle 反复换码：码消失
+          // 后旧版又点扫码 tab 把码切没/换新）
+          if(qrSeen)return;
           var hasTrigger=
             (H.loginTriggerSelectors||[]).length
             +(H.loginTriggerTexts||[]).length>0;
@@ -2327,11 +2706,22 @@ enum LoginQrHintsScript {
           // 切扫码：旧版弹窗没开就点 method，
           // 宽选择器点到首页元素把次数烧完，
           // 弹窗真开时已不再切，二维码不出
-          if((card||!hasTrigger)
-             &&methodAttempts<12
-             &&now-lastMethodAt>2500){
+          // 自动切扫码只在源显式 autoOpenQr 且
+          // 用户没开先选方式时（181 二维码可选
+          // 全有全无）；最多 3 次、间隔 6 秒，
+          // 同一元素只点一次防 toggle 切回
+          if(H.autoOpenQr&&!H.chooseFirst
+             &&!window.__lvguoChooseFirst
+             &&(card||!hasTrigger)
+             &&methodAttempts<3
+             &&now-lastMethodAt>6000){
             var method=findFirst(
               H.loginMethodSelectors,false);
+            if(method&&method.dataset
+               &&method.dataset.lvguoMethod)
+              method=null;
+            if(method&&method.dataset)
+              method.dataset.lvguoMethod='1';
             if(method&&clickEl(method)){
               methodAttempts++;
               lastMethodAt=now;
@@ -2350,7 +2740,8 @@ enum LoginQrHintsScript {
           // 弹窗已开绝不再点入口（会把弹窗
           // 关掉）；入口重试到 waitForTriggerMs
           // 为止（SPA 慢渲染），不再 6 次停
-          if(!card&&elapsed<waitMs+15000
+          if(!card&&triggerAttempts<4
+             &&elapsed<waitMs+15000
              &&now-lastTriggerAt>3000){
             if(triggerAttempts>=2
                &&clickTriggerByText(
@@ -2418,6 +2809,36 @@ enum LoginQrHintsScript {
                 .test(navigator.userAgent||'')});
           }catch(e){}
         }
+        // 原生方式栏点选（181）：通用官方选项
+        // 文案点按，宿主不写平台逻辑；点了就
+        // 停自动点按，用户选择优先。页面没有
+        // 该方式回报 methodNotFound 给原生提示
+        window.__lvguoLoginChoose=function(m){
+          userInteracted=true;
+          passOverlay();
+          var texts={
+            qr:['扫码登录','二维码登录','扫码'],
+            sms:['短信登录','验证码登录',
+              '手机号登录','手机登录'],
+            password:['密码登录','账号密码登录',
+              '账号登录','帐号登录'],
+            qq:['QQ登录','QQ扫码','QQ'],
+            wechat:['微信登录','微信扫码','微信']
+          }[m]||[];
+          var ok=clickByText(texts);
+          ensureAgreement();
+          var card=findLoginCard();
+          if(card){pinCard(card);
+            raiseLoginOptions(card);}
+          report({event:ok?'methodChosen'
+            :'methodNotFound',
+            qrVisible:false,method:m});
+          return ok;
+        };
+        window.__lvguoSetChooseFirst=function(on){
+          window.__lvguoChooseFirst=on?1:0;
+          if(on)passOverlay();
+        };
         tick();pollSourceDiag();
         var timer=setInterval(function(){
           if(Date.now()-startedAt>15*60*1000){
@@ -2458,12 +2879,14 @@ struct ModuleLoginWebView: UIViewRepresentable {
     let url: URL
     let session: ModuleLoginSessionBox
     var qrHints: LoginQrHints? = nil
+    var control: ModuleLoginControl? = nil
     var onAutoSuccess: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             session: session, qrHints: qrHints,
             loginHost: url.host ?? "",
+            control: control,
             onAutoSuccess: onAutoSuccess)
     }
 
@@ -2487,7 +2910,9 @@ struct ModuleLoginWebView: UIViewRepresentable {
             }
             if let source = LoginQrHintsScript.make(
                 hints: hints,
-                allowedHosts: Array(hosts).sorted()) {
+                allowedHosts: Array(hosts).sorted(),
+                chooseFirst: control?.chooseFirst
+                    ?? false) {
                 configuration.userContentController
                     .addUserScript(WKUserScript(
                         source: source,
@@ -2552,6 +2977,7 @@ struct ModuleLoginWebView: UIViewRepresentable {
         }
         webView.customUserAgent = session.userAgent
         webView.navigationDelegate = context.coordinator
+        context.coordinator.attach(webView)
         configuration.websiteDataStore.httpCookieStore
             .add(context.coordinator)
         context.coordinator.cookieStore =
@@ -2565,6 +2991,7 @@ struct ModuleLoginWebView: UIViewRepresentable {
         _ uiView: WKWebView, context: Context
     ) {
         context.coordinator.onAutoSuccess = onAutoSuccess
+        context.coordinator.attach(uiView)
     }
 
     static func dismantleUIView(
@@ -2584,6 +3011,8 @@ struct ModuleLoginWebView: UIViewRepresentable {
         let session: ModuleLoginSessionBox
         let qrHints: LoginQrHints?
         let loginHost: String
+        let control: ModuleLoginControl?
+        weak var webView: WKWebView?
         var onAutoSuccess: (() -> Void)?
         var cookieStore: WKHTTPCookieStore?
         // 扫码成功综合判定状态：二维码见过 +
@@ -2612,12 +3041,33 @@ struct ModuleLoginWebView: UIViewRepresentable {
             session: ModuleLoginSessionBox,
             qrHints: LoginQrHints? = nil,
             loginHost: String = "",
+            control: ModuleLoginControl? = nil,
             onAutoSuccess: (() -> Void)? = nil
         ) {
             self.session = session
             self.qrHints = qrHints
             self.loginHost = loginHost
+            self.control = control
             self.onAutoSuccess = onAutoSuccess
+        }
+
+        /// 原生方式栏接线（181）：点选转交页面
+        /// 通用文案点按；先选方式开关实时生效
+        func attach(_ webView: WKWebView) {
+            self.webView = webView
+            control?.onChoose = { [weak self] method in
+                self?.webView?.evaluateJavaScript(
+                    "window.__lvguoLoginChoose"
+                        + "&&window.__lvguoLoginChoose('"
+                        + method + "')")
+            }
+            control?.onChooseFirstChange = {
+                [weak self] on in
+                self?.webView?.evaluateJavaScript(
+                    "window.__lvguoSetChooseFirst"
+                        + "&&window.__lvguoSetChooseFirst("
+                        + (on ? "true" : "false") + ")")
+            }
         }
 
         func harvest() {
@@ -2745,47 +3195,55 @@ struct ModuleLoginWebView: UIViewRepresentable {
         }
 
         private func evaluateAutoSuccess() {
-            guard !autoClosed, qrSeen,
-                  onAutoSuccess != nil
+            guard !autoClosed, onAutoSuccess != nil
             else { return }
             let qrLongEnough = qrSeenAt.map {
                 Date().timeIntervalSince($0) > 4
             } ?? false
+            // 新证据：基线未齐→现在齐，或整组内
+            // cookie 真变化。残留证据（基线已齐
+            // 且无变化）绝不单独成立（181 假阳
+            // 性：残留会话+二维码消失旧版就关页
+            // 交旧会话冒充新登录）
+            let freshEvidence = evidenceSatisfied
+                && (!baselineEvidenceSatisfied
+                    || evidenceCookieChanged)
             if qrHints?.requiredCookieGroupsDeclared
                 == true {
-                // 整组证据口径（1.0.7）：关键
-                // cookie 任一整组齐全是必要条件，
-                // 单个 cookie 变化/成功文案/二维
-                // 码消失都不能单独判成功关页；
-                // 证据齐全后还须互证——成功文案
-                // 出现，或二维码消失且见码已超
-                // 4 秒，或证据是扫码后新成立的
-                // （基线未齐）。基线已齐的残留
-                // 会话不凭存在即关页
+                // 整组证据口径：新鲜整组证据是必要
+                // 条件，还须互证——成功文案、二维
+                // 码消失（见码超 4 秒）、或没见过
+                // 二维码的短信/密码登录（新鲜证据
+                // 本身即强信号，不再要求二维码）
                 let corroborated = successTextSeen
-                    || (qrGoneAfterSeen
-                        && qrLongEnough)
-                    || (!baselineEvidenceSatisfied
-                        && qrLongEnough)
-                guard evidenceSatisfied, corroborated
-                else { return }
+                    || (qrGoneAfterSeen && qrLongEnough)
+                    || !qrSeen
+                    || qrLongEnough
+                guard freshEvidence, corroborated
+                else {
+                    noteSuccessSuspected()
+                    return
+                }
             } else {
-                let cookiePath = successCookieChanged
+                // 无整组声明：成功文案+成功 cookie
+                // 变化互证（不要求见过二维码，短信/
+                // 密码登录可自动关页）；或见码后
+                // cookie 变化+码消失。单文案/单
+                // cookie 变化/单码消失都不关页
+                let textPath = successTextSeen
+                    && successCookieChanged
+                let cookiePath = qrSeen
+                    && successCookieChanged
                     && qrGoneAfterSeen
                     && qrLongEnough
-                // 成功文案只作触发复核：须与成功
-                // cookie 变化或二维码消失互证才
-                // 关页，不凭页面一句话交付会话
-                // （防误判/页面脚本伪造成功消息）
-                let textPath = successTextSeen
-                    && (successCookieChanged
-                        || qrGoneAfterSeen)
-                guard textPath || cookiePath
-                else { return }
+                guard textPath || cookiePath else {
+                    noteSuccessSuspected()
+                    return
+                }
             }
             autoClosed = true
             DiaryStore.shared.add(
-                "登录二维码扫码成功判定成立（成功文案 \(successTextSeen)，成功 cookie 变化 \(successCookieChanged)，整组证据 \(evidenceSatisfied)，整组 cookie 变化 \(evidenceCookieChanged)，二维码已消失 \(qrGoneAfterSeen)），自动关页交 pullSession")
+                "登录成功判定成立（成功文案 \(successTextSeen)，成功 cookie 变化 \(successCookieChanged)，整组证据 \(evidenceSatisfied)，整组 cookie 变化 \(evidenceCookieChanged)，二维码已消失 \(qrGoneAfterSeen)，见过二维码 \(qrSeen)），自动关页交 pullSession")
             // 先等最后一批 cookie 进快照再关页，
             // 防 pullSession 交回半截会话
             if let cookieStore {
@@ -2801,6 +3259,21 @@ struct ModuleLoginWebView: UIViewRepresentable {
                     [weak self] in
                     self?.onAutoSuccess?()
                 }
+            }
+        }
+
+        /// 成功迹象未达自动关页门槛时给原生反馈
+        /// （181 短信/密码登录无反馈）：提示用户
+        /// 点「完成」确认，不静默等
+        private var suspectedNoted = false
+        private func noteSuccessSuspected() {
+            guard !suspectedNoted,
+                  successTextSeen || evidenceSatisfied
+            else { return }
+            suspectedNoted = true
+            DispatchQueue.main.async { [weak self] in
+                self?.control?.notice =
+                    "已检测到登录成功迹象，如已完成登录请点右上角「完成」。"
             }
         }
 
@@ -2841,8 +3314,18 @@ struct ModuleLoginWebView: UIViewRepresentable {
             } else if qrSeen, event == "qr" {
                 qrGoneAfterSeen = true
             }
-            if event == "successText", qrSeen {
+            if event == "successText" {
                 successTextSeen = true
+            }
+            if event == "methodNotFound" {
+                DispatchQueue.main.async { [weak self] in
+                    self?.control?.notice =
+                        "该源页面未提供此登录方式，请选其他方式或在页面内操作。"
+                }
+            }
+            if event == "injectFallback" {
+                DiaryStore.shared.add(
+                    "登录源注入脚本超时无进展，宿主声明式点按接管：\(host)")
             }
             if event == "triggerClick"
                 || event == "triggerTextClick"
@@ -2864,7 +3347,10 @@ struct ModuleLoginWebView: UIViewRepresentable {
             }
             if event == "injectError" {
                 DiaryStore.shared.add(
-                    "登录源注入脚本执行报错：\(host)（宿主呈现/观察继续，可手动切换登录方式）")
+                    "登录源注入脚本执行报错：\(host)（宿主声明式点按接管，可手动切换登录方式）")
+                // 源脚本失效即接管（181）：不等超时
+                webView?.evaluateJavaScript(
+                    "window.__lvguoDelegateFallback=1")
             }
             if event == "expired", !loggedExpired {
                 loggedExpired = true
@@ -2889,16 +3375,31 @@ struct ModuleLoginWebView: UIViewRepresentable {
             decisionHandler: @escaping (
                 WKNavigationActionPolicy) -> Void
         ) {
-            // qrHints 登录页只放行网页导航：官方页
-            // 拉起外部 App 的自定义 scheme 拦下留
-            // 页内，防踢出内嵌页丢会话收集；无
-            // hints 的旧源登录页不改变行为
-            if qrHints != nil,
-               let scheme = navigationAction.request
-                   .url?.scheme?.lowercased(),
+            // 自定义 scheme（181 QQ/微信 App 跳转
+            // 被拦死无兜底）：用户真点官方选项
+            // （linkActivated）才尝试拉起对应
+            // App，拉不起给原生提示回扫码/短信；
+            // 页面自动跳转的 scheme 一律拦下，
+            // 防广告/官方 App 把用户踢出登录页
+            // 丢会话收集
+            if let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
                !["http", "https", "about", "data",
                  "blob"].contains(scheme) {
                 decisionHandler(.cancel)
+                if navigationAction.navigationType
+                    == .linkActivated {
+                    UIApplication.shared.open(
+                        url, options: [:]
+                    ) { [weak self] opened in
+                        if !opened {
+                            DispatchQueue.main.async {
+                                self?.control?.notice =
+                                    "未拉起对应 App（可能未安装），请用扫码或短信登录。"
+                            }
+                        }
+                    }
+                }
                 return
             }
             decisionHandler(.allow)

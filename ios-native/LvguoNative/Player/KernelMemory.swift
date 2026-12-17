@@ -140,6 +140,14 @@ final class KernelMemoryStore: ObservableObject {
     /// 都没有（如本地文件）返回空串 = 不记
     static func key(for request: PlaybackRequest) -> String {
         if !request.sourceId.isEmpty {
+            // 三平台分键（181）：爱优腾共用一个模块
+            // id，只按模块记会让腾讯播成功的内核被
+            // 爱奇艺/优酷直接套用、互相污染。带
+            // platformId 的请求按「模块:平台」分开记；
+            // 旧键（无平台）保留兼容普通源
+            if !request.platformId.isEmpty {
+                return "src:\(request.sourceId):\(request.platformId)"
+            }
             return "src:\(request.sourceId)"
         }
         if let host = request.url?.host, !host.isEmpty {

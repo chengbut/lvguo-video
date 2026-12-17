@@ -33,6 +33,7 @@ struct OwnAccountView: View {
     @State private var confirmUnbind = false
     @State private var alignPassword = ""
     @State private var aligning = false
+    @State private var confirmResetKey = false
 
     private var busy: Bool {
         account.busyAction != nil
@@ -118,6 +119,12 @@ struct OwnAccountView: View {
                     SettingsNote(
                         text: notice,
                         color: noticeIsError ? .red : .green)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                }
+                if let syncError = account.syncError
+                    ?? sessionSync.syncNotice {
+                    SettingsNote(text: syncError, color: .red)
                         .padding(.horizontal, 16)
                         .padding(.bottom, 8)
                 }
@@ -294,8 +301,52 @@ struct OwnAccountView: View {
                 ) {
                     Task { await alignKey() }
                 }
+                // 信封解不开且本机密钥不一致时自动
+                // 流程不覆盖（181），用户确认才重置
+                secondaryButton("忘记旧密码，重置免登密钥",
+                                destructive: true) {
+                    confirmResetKey = true
+                }
             }
             .padding(16)
+            .confirmationDialog(
+                "重置免登密钥？",
+                isPresented: $confirmResetKey,
+                titleVisibility: .visible
+            ) {
+                Button("重置", role: .destructive) {
+                    Task { await resetKey() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("旧的跨端免登会话将作废，其他设备需重新登录腾讯/爱奇艺/优酷；本机已登录的不受影响。需先在上方输入绿果密码。")
+            }
+    }
+
+    private func resetKey() async {
+        guard !aligning else { return }
+        guard !alignPassword.isEmpty else {
+            showNotice("请先输入绿果账号密码", isError: true)
+            return
+        }
+        aligning = true
+        defer { aligning = false }
+        notice = nil
+        do {
+            // 先经服务端验密码再重置，防错密码覆盖
+            try await account.login(
+                usernameOrPhone: account.state.username,
+                password: alignPassword)
+            let ok = await SessionSyncCoordinator.shared
+                .resetKeyEnvelope(password: alignPassword)
+            alignPassword = ""
+            showNotice(
+                ok ? "免登密钥已重置，本机会话已重新同步"
+                   : "重置未完成，请检查网络后重试",
+                isError: !ok)
+        } catch {
+            showNotice(error.localizedDescription, isError: true)
+        }
     }
 
     private func alignKey() async {

@@ -466,6 +466,12 @@ final class PlaybackKeepAlive {
     private var bridge: PiPBridge?
     private var softwareEngine: PlaybackEngine?
     private var softwareBridge: SoftwarePiPBridge?
+    /// 托管小窗的灵动岛管理器（181）：页面离场
+    /// 时岛不随页收（陪小窗存续），但小窗被点 X
+    /// 关闭后旧版无人收岛——灵动岛/锁屏正在
+    /// 播放/远程命令残留。托管方持有并在关窗
+    /// 终局时 end()
+    private var activityManager: PlaybackActivityManager?
     /// 首页播放触发的退小窗在途标记：停窗后 didStop
     /// 回来前首页可能连续激活多次，只退一次；adopt
     /// 新托管时复位
@@ -495,8 +501,10 @@ final class PlaybackKeepAlive {
         if bridge === excludingSystem {
             DiaryStore.shared.add(
                 "回到播放界面：本页小窗从托管收回，收窗不暂停")
+            engine?.pictureInPictureActive = false
             engine = nil
             bridge = nil
+            activityManager = nil
             handoverWatch?.cancel()
             homeRetireInFlight = false
         }
@@ -504,8 +512,10 @@ final class PlaybackKeepAlive {
         if softwareBridge === excludingSoftware {
             DiaryStore.shared.add(
                 "回到播放界面：本页小窗从托管收回，收窗不暂停（软件内核）")
+            softwareEngine?.pictureInPictureActive = false
             softwareEngine = nil
             softwareBridge = nil
+            activityManager = nil
             handoverWatch?.cancel()
             homeRetireInFlight = false
         }
@@ -544,6 +554,9 @@ final class PlaybackKeepAlive {
             handoverWatch?.cancel()
             saveAdoptedProgress(engine, software: false)
             engine.pause()
+            engine.pictureInPictureActive = false
+            activityManager?.end()
+            activityManager = nil
             if let bridge, bridge.isActiveOrStarting {
                 bridge.autoStartEnabled = false
                 bridge.stop()
@@ -559,6 +572,9 @@ final class PlaybackKeepAlive {
             handoverWatch?.cancel()
             saveAdoptedProgress(softwareEngine, software: true)
             softwareEngine.pause()
+            softwareEngine.pictureInPictureActive = false
+            activityManager?.end()
+            activityManager = nil
             if let softwareBridge,
                softwareBridge.isActiveOrStarting {
                 softwareBridge.autoStartEnabled = false
@@ -584,7 +600,7 @@ final class PlaybackKeepAlive {
         DiaryStore.shared.add(
             "首页播放：自动退小窗并保存进度《"
                 + "\(engine.currentRequest?.title ?? "未知内容")》"
-                + " \(Int(engine.currentTime))/\(Int(engine.duration)) 秒"
+                + " \(safeSecondsInt(engine.currentTime))/\(safeSecondsInt(engine.duration)) 秒"
                 + (software ? "（软件内核）" : "")
         )
     }
@@ -621,7 +637,10 @@ final class PlaybackKeepAlive {
                     "应用内小窗启动未成窗，暂停释放托管（软件内核）")
                 bridge.autoStartEnabled = false
                 engine.pause()
+                engine.pictureInPictureActive = false
                 bridge.runDeferredTeardown()
+                self.activityManager?.end()
+                self.activityManager = nil
                 self.softwareEngine = nil
                 self.softwareBridge = nil
             } else {
@@ -632,6 +651,9 @@ final class PlaybackKeepAlive {
                     "应用内小窗启动未成窗，暂停释放托管")
                 bridge.autoStartEnabled = false
                 engine.pause()
+                engine.pictureInPictureActive = false
+                self.activityManager?.end()
+                self.activityManager = nil
                 self.engine = nil
                 self.bridge = nil
             }
@@ -679,7 +701,12 @@ final class PlaybackKeepAlive {
         }
     }
 
-    func adopt(_ engine: PlaybackEngine, bridge: PiPBridge) {
+    func adopt(
+        _ engine: PlaybackEngine, bridge: PiPBridge,
+        activityManager: PlaybackActivityManager? = nil
+    ) {
+        self.activityManager = activityManager
+        engine.pictureInPictureActive = true
         handoverWatch?.cancel()
         homeRetireInFlight = false
         // adopt 前收旧托管：旧桥/旧引擎不许与新托管并存
@@ -717,7 +744,11 @@ final class PlaybackKeepAlive {
                 return
             }
             engine?.pause()
+            engine?.pictureInPictureActive = false
             bridge?.autoStartEnabled = false
+            // 关窗终局收岛（181）
+            self.activityManager?.end()
+            self.activityManager = nil
             self.engine = nil
             self.bridge = nil
         }
@@ -727,7 +758,12 @@ final class PlaybackKeepAlive {
     /// 与小窗桥一起托管续命（coordinator 的 teardown
     /// 已在小窗激活时自动延迟）；小窗关闭后暂停引擎
     /// 并执行延迟拆除，再释放托管。
-    func adoptSoftware(_ engine: PlaybackEngine, bridge: SoftwarePiPBridge) {
+    func adoptSoftware(
+        _ engine: PlaybackEngine, bridge: SoftwarePiPBridge,
+        activityManager: PlaybackActivityManager? = nil
+    ) {
+        self.activityManager = activityManager
+        engine.pictureInPictureActive = true
         handoverWatch?.cancel()
         homeRetireInFlight = false
         if let oldBridge = softwareBridge, oldBridge !== bridge {
@@ -762,8 +798,12 @@ final class PlaybackKeepAlive {
                 return
             }
             engine?.pause()
+            engine?.pictureInPictureActive = false
             bridge?.autoStartEnabled = false
             bridge?.runDeferredTeardown()
+            // 关窗终局收岛（181）
+            self.activityManager?.end()
+            self.activityManager = nil
             self.softwareEngine = nil
             self.softwareBridge = nil
         }
@@ -787,6 +827,7 @@ final class PlaybackKeepAlive {
                 : self.engine === engine
             guard stillHeld, let engine else { return }
             if !engine.isPlaying || elapsed + 5 >= 60 {
+                let timedOutStillPlaying = engine.isPlaying
                 if engine.isPlaying {
                     DiaryStore.shared.add(
                         "小窗回 App 交接：60 秒无人接管，安全停播释放")
@@ -795,6 +836,7 @@ final class PlaybackKeepAlive {
                     DiaryStore.shared.add(
                         "小窗回 App 交接：已被前台接管，释放托管")
                 }
+                engine.pictureInPictureActive = false
                 if software {
                     (bridge as? SoftwarePiPBridge)?
                         .runDeferredTeardown()
@@ -805,6 +847,14 @@ final class PlaybackKeepAlive {
                     self.engine = nil
                     self.bridge = nil
                 }
+                // 交接释放收岛（181）：无人接管停播后
+                // 岛/锁屏/远程命令不残留；已被接管时
+                // 新页已 begin 自己的活动，end 同一
+                // 管理器会误收——只在停播分支收
+                if timedOutStillPlaying {
+                    self.activityManager?.end()
+                }
+                self.activityManager = nil
                 return
             }
             self.watchRestoreHandover(
@@ -1020,6 +1070,20 @@ final class PlaybackSession {
     var onPrefetchEpisode: ((PlaybackSession, Int) async -> Void)?
     /// 本地播放失败时的「改为在线播放」
     var onlineFallback: ((PlaybackSession) async -> PlaybackRequest?)?
+    /// 原生失败回网页兜底（181，截流切原生专用）：
+    /// 截流会话 onRefresh=nil、恢复链无址可取，
+    /// 终局失败页据此出「回网页播放」钮；调用方
+    /// 负责撤播放页后重新呈现官方网页（同集）。
+    /// 注入方须保留 episodeLabels/canNext/
+    /// canPrevious，不得再清空（见下）
+    var onWebFallback: ((PlaybackSession) -> Void)?
+    /// 切集/选集/自动连播回网页（181）：截流会话
+    /// 无原生取址 handler 时，上下集/选集/连播
+    /// 不再是死钮——播放页把目标集号交给调用方
+    /// 并撤页，调用方以该集重新打开官方网页截流。
+    /// 前提：调用方保留 episodeLabels 与
+    /// canNext/canPrevious 真值
+    var onEpisodeWebFallback: ((PlaybackSession, Int) -> Void)?
 
     /// 查预解析缓存：命中且在新鲜期内才返回
     func cachedEpisode(_ index: Int) -> PlaybackRequest? {
@@ -1154,6 +1218,13 @@ struct PlayerPage: View {
     /// 页内面板置于 ZStack 最上层、自带遮罩拦截，
     /// 每行 52pt 全宽命中，点选立即生效并关闭
     @State private var secondaryPanel: SecondaryPanel?
+    /// 手动切画质待确认 toast（181）：旧版 load
+    /// 一发就 toast「已切换」，新档播不动/被门控
+    /// 改选时标签与实际不一致。等引擎 ready 且
+    /// 当前请求确为所选变体才报成功
+    @State private var pendingQualityToast:
+        (title: String, quality: Int, url: URL?,
+         playlistText: String?)?
 
     private enum SecondaryPanel: Equatable {
         case speed
@@ -2043,11 +2114,14 @@ struct PlayerPage: View {
                 }
             } else {
                 if pipBridge.isActiveOrStarting {
-                    PlaybackKeepAlive.shared.adopt(engine, bridge: pipBridge)
+                    PlaybackKeepAlive.shared.adopt(
+                        engine, bridge: pipBridge,
+                        activityManager: activityManager)
                 }
                 if softwarePipBridge.isActiveOrStarting {
                     PlaybackKeepAlive.shared.adoptSoftware(
-                        engine, bridge: softwarePipBridge
+                        engine, bridge: softwarePipBridge,
+                        activityManager: activityManager
                     )
                 }
             }
@@ -2097,8 +2171,14 @@ struct PlayerPage: View {
             // 后台播放总开关（2.2.4 线 B）：关时退后
             // 台直接带意图暂停并跳过下方小窗兜底，回
             // 来保持暂停；开时走既有兜底逻辑分毫不动
+            // 自动小窗独立于后台播放开关（181）：
+            // 旧版后台播放关就先 pause，自动小窗
+            // 兜底又要求后台播放开+未暂停，自动
+            // 小窗被连带禁用。开自动小窗时不暂停、
+            // 让小窗接管；两者都关才退后台暂停
             if phase == .background,
-               !settings.backgroundPlaybackEnabled {
+               !settings.backgroundPlaybackEnabled,
+               !settings.autoPictureInPicture {
                 DiaryStore.shared.add("后台播放已关：退后台暂停")
                 engine.pause()
             }
@@ -2117,7 +2197,6 @@ struct PlayerPage: View {
             }
             if phase == .background,
                isOnScreen,
-               settings.backgroundPlaybackEnabled,
                settings.autoPictureInPicture,
                !engine.isPaused {
                 if engine.activeKernel == .software {
@@ -2168,7 +2247,7 @@ struct PlayerPage: View {
             else { return }
             DiaryStore.shared.add(
                 "点岛回播：回到播放页《\(activeRequest.title)》"
-                    + "（引擎 \(engine.phase) · 位置 \(Int(engine.currentTime)) 秒）"
+                    + "（引擎 \(engine.phase) · 位置 \(safeSecondsInt(engine.currentTime)) 秒）"
             )
             scheduleDeferredResumeCheck()
         }
@@ -2178,6 +2257,8 @@ struct PlayerPage: View {
         // 轻量续播检查（与延迟复查共用同一判据，
         // play() 幂等，两道都触发也无妨）
         .onChange(of: softwarePipBridge.isActive) { _, active in
+            engine.pictureInPictureActive =
+                active || pipBridge.isActive
             // 非手动小窗在播放页前台成窗（自动/补启迟
             // 到）即收起，不遮挡播放页；手动窗放行
             if active, isOnScreen, scenePhase == .active,
@@ -2193,6 +2274,8 @@ struct PlayerPage: View {
             }
         }
         .onChange(of: pipBridge.isActive) { _, active in
+            engine.pictureInPictureActive =
+                active || softwarePipBridge.isActive
             if active, isOnScreen, scenePhase == .active,
                !pipBridge.lastStartWasManual {
                 DiaryStore.shared.add(
@@ -2214,6 +2297,7 @@ struct PlayerPage: View {
             // 页。顺带在每次就绪后预解析相邻集（修复
             // 轮 25 切集提速：命中缓存时切集跳过取址）
             if phase == .ready {
+                confirmPendingQualityToast()
                 // 交接绑首帧证据（优化轮 ⑰）：软件内
                 // 核 ready ≠ 帧上屏，见 dismissCardOnFirstFrame
                 dismissCardOnFirstFrame()
@@ -2221,6 +2305,7 @@ struct PlayerPage: View {
                 dismissEntryCoverOnFirstFrame()
                 prefetchNeighborEpisodes()
             } else if phase == .failed {
+                pendingQualityToast = nil
                 // 失败落页撤入口封面，不盖失败页
                 entryCoverWaitGeneration += 1
                 entryCoverActive = false
@@ -2469,6 +2554,20 @@ struct PlayerPage: View {
         // 并起活动，标题用会话剧名（无会话时用请求
         // 标题，文件播放同理）
         activityManager.attach(engine: engine)
+        // 锁屏上下集（181）：有原生 handler 或
+        // 网页兜底才启用命令
+        if session?.onNext != nil
+            || session?.onEpisodeWebFallback != nil {
+            activityManager.onNextEpisode = {
+                Task { await switchEpisode(previous: false) }
+            }
+        }
+        if session?.onPrevious != nil
+            || session?.onEpisodeWebFallback != nil {
+            activityManager.onPreviousEpisode = {
+                Task { await switchEpisode(previous: true) }
+            }
+        }
         activityManager.begin(
             title: session?.displayTitle ?? request.title,
             episodeLabel: activityEpisodeLabel
@@ -2804,7 +2903,7 @@ struct PlayerPage: View {
             }
             DiaryStore.shared.add(
                 "\(source)：整段重装续播"
-                    + "（起始位置 \(Int(reload.startPosition)) 秒）"
+                    + "（起始位置 \(safeSecondsInt(reload.startPosition)) 秒）"
             )
             engine.claimAudibleFocus()
             PlaybackEngine.activateAudioSession()
@@ -2896,7 +2995,7 @@ struct PlayerPage: View {
             }
             DiaryStore.shared.add(
                 "播放页回前台：引擎已卸空，重装当前请求续播"
-                    + "（起始位置 \(Int(reload.startPosition)) 秒）"
+                    + "（起始位置 \(safeSecondsInt(reload.startPosition)) 秒）"
             )
             // 出声仲裁（2.2.16）：重装出声前同样先让
             // 其他正在出声的引擎让位；重装本身经
@@ -3075,11 +3174,22 @@ struct PlayerPage: View {
         // 播完前即已是最终态，直接按它分流，不走取址；
         // 取址失败（canNext 为真但 onNext 回空）仍走旧路
         if !previous, !session.canNext {
-            showToast("已经是最后一集")
+            // 自动连播到最后一集不弹失败式提示
+            if !auto { showToast("已经是最后一集") }
             return
         }
         if previous, !session.canPrevious {
             showToast("已经是第一集")
+            return
+        }
+        // 截流会话无原生 handler（181）：上下集/
+        // 自动连播回网页以目标集重新截流，不摆
+        // 点了没反应的钮
+        if (previous ? session.onPrevious : session.onNext) == nil,
+           let webFallback = session.onEpisodeWebFallback {
+            saveProgressNow()
+            webFallback(session, session.index + (previous ? -1 : 1))
+            dismiss()
             return
         }
         switching = true
@@ -3087,6 +3197,12 @@ struct PlayerPage: View {
         saveProgressNow()
         session.lastError = nil
         session.lastLockedEpisode = nil
+        // 切集前快照（181）：handler 先推进 index
+        // 再取址，取址失败旧版集号不回滚——历史/
+        // 选集高亮/上下集可用性全错位到没播成的集
+        let snapshot = (index: session.index,
+                        canNext: session.canNext,
+                        canPrevious: session.canPrevious)
         if coverStyle != .none {
             // 切集瞬间先抓末帧（优化轮 ⑰）：必须赶在
             // onNext/onPrevious 触发新集加载之前——加载
@@ -3099,6 +3215,11 @@ struct PlayerPage: View {
         let next = previous
             ? await session.onPrevious?(session)
             : await session.onNext?(session)
+        if next == nil {
+            session.index = snapshot.index
+            session.canNext = snapshot.canNext
+            session.canPrevious = snapshot.canPrevious
+        }
         await applySwitched(
             next,
             fallbackMessage: previous ? "上一集加载失败" : "下一集加载失败",
@@ -3313,6 +3434,14 @@ struct PlayerPage: View {
             showToast("已经是这一集")
             return
         }
+        // 截流会话选集回网页（181）：同 switchEpisode
+        if session.onSelectEpisode == nil,
+           let webFallback = session.onEpisodeWebFallback {
+            saveProgressNow()
+            webFallback(session, index)
+            dismiss()
+            return
+        }
         switching = true
         defer { switching = false }
         saveProgressNow()
@@ -3340,7 +3469,17 @@ struct PlayerPage: View {
             episodeCardOpacity = 1
             episodeCardSettled = true
         }
+        // 选集前快照（181）：取址失败回滚集号，
+        // 理由同 switchEpisode
+        let snapshot = (index: session.index,
+                        canNext: session.canNext,
+                        canPrevious: session.canPrevious)
         let target = await session.onSelectEpisode?(session, index)
+        if target == nil {
+            session.index = snapshot.index
+            session.canNext = snapshot.canNext
+            session.canPrevious = snapshot.canPrevious
+        }
         await applySwitched(target, fallbackMessage: "这一集加载失败")
     }
 
@@ -3390,7 +3529,7 @@ struct PlayerPage: View {
     }
 
     private func switchQuality(_ variant: PlaybackVariant) {
-        let current = activeRequest
+        let current = qualityRequest
         // 判重改按变体本体（优化轮 ⑳）：同画质多线
         // 路只比 quality 会把换线路误判成「已是当
         // 前」直接跳过；url / 列表文本任一不同即真
@@ -3413,7 +3552,31 @@ struct PlayerPage: View {
                     && $0.variant.playlistText
                         == variant.playlistText
             }?.title ?? variant.label
-        showToast("已切换到 \(title)")
+        // 成功才 toast（181）：先挂待确认，引擎
+        // ready 且实际请求为所选变体时由
+        // confirmPendingQualityToast 报；失败落
+        // 失败页不报假成功
+        pendingQualityToast = (
+            title: title, quality: variant.quality,
+            url: variant.url,
+            playlistText: variant.playlistText)
+        showToast("正在切换到 \(title)…")
+    }
+
+    /// 切画质成功确认（181）：引擎 ready 且实际
+    /// 请求与所选变体一致才报「已切换」；被门控
+    /// 改选到别的变体时如实报实际画质
+    private func confirmPendingQualityToast() {
+        guard let pending = pendingQualityToast else { return }
+        pendingQualityToast = nil
+        let actual = engine.currentRequest
+        if actual?.quality == pending.quality,
+           actual?.url == pending.url,
+           actual?.playlistText == pending.playlistText {
+            showToast("已切换到 \(pending.title)")
+        } else if let actual, actual.quality > 0 {
+            showToast("已切换到 \(actual.quality)P")
+        }
     }
 
     // MARK: 控件显隐 / 提示
@@ -4295,6 +4458,18 @@ struct PlayerPage: View {
                         .buttonStyle(.glass)
                     }
                 }
+                // 原生失败回网页兜底（181）：截流会话
+                // 恢复链无址，失败页给回官方网页的路，
+                // 不把用户困在失败页只能返回详情重找
+                if let session, let webFallback = session.onWebFallback {
+                    Button("回网页播放") {
+                        saveProgressNow()
+                        engine.pause()
+                        webFallback(session)
+                        dismiss()
+                    }
+                    .buttonStyle(.glass)
+                }
                 Button("返回") {
                     saveProgressNow()
                     engine.pause()
@@ -4318,7 +4493,7 @@ struct PlayerPage: View {
             if portrait {
                 ZStack {
                     Button {
-                        engine.play()
+                        engine.playFromUserCommand()
                         showControls()
                     } label: {
                         Image(systemName: "play.fill")
@@ -4336,7 +4511,7 @@ struct PlayerPage: View {
                     HStack {
                         Spacer()
                         Button {
-                            engine.play()
+                            engine.playFromUserCommand()
                             showControls()
                         } label: {
                             Image(systemName: "play.fill")
@@ -4737,7 +4912,8 @@ struct PlayerPage: View {
             sliderRow
             HStack(spacing: 8) {
                 if let caption = currentEpisodeCaption {
-                    if session?.onSelectEpisode != nil {
+                    if session?.onSelectEpisode != nil
+                        || session?.onEpisodeWebFallback != nil {
                         Button {
                             showEpisodes = true
                         } label: {
@@ -4821,6 +4997,19 @@ struct PlayerPage: View {
                     .font(.subheadline.weight(.bold))
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
+            }
+            // 清晰度入口（181）：竖屏旧版只有倍速+
+            // 全屏，清晰度藏在设置面板里——与横屏
+            // 同口径常显当前画质点开二级面板
+            if !activeRequest.variants.isEmpty {
+                Button {
+                    openSecondaryPanel(.quality)
+                } label: {
+                    Text(qualityLabel)
+                        .font(.subheadline.weight(.medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
             }
             // 全屏按钮（优化轮 ⑲）：原在此处的是选集
             // 列表按钮，与胶囊左下角的集数入口重复（用
@@ -5059,6 +5248,18 @@ struct PlayerPage: View {
                     .frame(width: 44, height: 48)
                     .contentShape(Rectangle())
             }
+            // 选集入口（181）：横屏旧版无选集钮，
+            // 只能上下集一集集挪——与竖屏集数入口
+            // 同口径出选集面板（含截流回网页会话）
+            if session?.onSelectEpisode != nil
+                || session?.onEpisodeWebFallback != nil {
+                Button {
+                    showEpisodes = true
+                } label: {
+                    Image(systemName: "list.number")
+                        .frame(width: 44, height: 48)
+                }
+            }
             // 全屏按钮（优化轮 ⑲）：原选集列表按钮与
             // 竖屏胶囊的集数入口重复，换成全屏切换；
             // 横屏下选集走上下集按钮与滑动切集
@@ -5084,11 +5285,29 @@ struct PlayerPage: View {
         .buttonStyle(PlayerPressButtonStyle())
     }
 
+    /// 当前实际画质请求（181）：门控改选/恢复换
+    /// 变体后引擎 currentRequest 才是真值，页面
+    /// activeRequest 可能还停在旧档
+    private var qualityRequest: PlaybackRequest {
+        engine.currentRequest ?? activeRequest
+    }
+
     private var qualityLabel: String {
-        if activeRequest.quality > 0 {
-            return "\(activeRequest.quality)P"
+        let current = qualityRequest
+        if current.quality > 0 {
+            return "\(current.quality)P"
         }
-        return activeRequest.variants.map(\.quality).max().map { "\($0)P" } ?? "自动"
+        // quality=0 时按当前地址匹配变体（181）：
+        // 旧版拿 variants 最高档冒充当前画质，
+        // 实际播的可能是默认低档，标签说谎；
+        // 匹配不到如实显「自动」
+        if let matched = current.variants.first(where: {
+            $0.url == current.url
+                && $0.playlistText == current.playlistText
+        }), matched.quality > 0 {
+            return "\(matched.quality)P"
+        }
+        return "自动"
     }
 
     /// 全屏按钮图标（优化轮 ⑲）：当前横屏出「退出
@@ -5227,7 +5446,7 @@ struct PlayerPage: View {
             }
         case .quality:
             ForEach(
-                qualityDisplayOptions(for: activeRequest)
+                qualityDisplayOptions(for: qualityRequest)
             ) { option in
                 secondaryRow(
                     title: option.title,
@@ -5236,7 +5455,7 @@ struct PlayerPage: View {
                     switchQuality(option.variant)
                 }
             }
-            if qualityDisplayOptions(for: activeRequest).count == 1 {
+            if qualityDisplayOptions(for: qualityRequest).count == 1 {
                 Text("仅此一档")
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.7))
@@ -5870,6 +6089,7 @@ struct EpisodeGridSheet: View {
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 76), spacing: 10)],
@@ -5898,9 +6118,18 @@ struct EpisodeGridSheet: View {
                                 : .regular,
                             in: RoundedRectangle(cornerRadius: 12)
                         )
+                        .id(index)
                     }
                 }
                 .padding()
+            }
+            // 打开即定位当前集（181）：旧版恒停在
+            // 第 1 集，长剧选集要自己滚半天
+            .onAppear {
+                if labels.indices.contains(current) {
+                    proxy.scrollTo(current, anchor: .center)
+                }
+            }
             }
             .navigationTitle("选集")
             .navigationBarTitleDisplayMode(.inline)

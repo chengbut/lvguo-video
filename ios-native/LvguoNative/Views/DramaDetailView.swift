@@ -41,6 +41,22 @@ private enum DetailLaunch: Identifiable {
     }
 }
 
+/// 详情新鲜度/在途守门（181）：同剧 120 秒内
+/// 重进详情只用缓存不全量重拉（旧版每次进页
+/// 都 provider.detail 全量拉，慢且抢模块池）；
+/// 在途同键不并发第二路（旧版第二路递增代次
+/// 把第一路结果作废，两路都白拉）。重试/空集
+/// 数走 force 绕过新鲜度
+@MainActor
+private enum DetailLoadGate {
+    static var loadedAt: [String: Date] = [:]
+    static var inFlight: Set<String> = []
+    static func isFresh(_ key: String) -> Bool {
+        guard let at = loadedAt[key] else { return false }
+        return Date().timeIntervalSince(at) < 120
+    }
+}
+
 struct DramaDetailView: View {
     let provider: ModuleProvider
     let item: DramaItem
@@ -59,6 +75,7 @@ struct DramaDetailView: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var settings: SettingsStore
@@ -240,7 +257,9 @@ struct DramaDetailView: View {
             entry.title = drama.title
             entry.coverURL = drama.coverURL
             entry.totalEpisodes = drama.totalEpisodes
+            entry.platform = drama.platform
             entry.normalizeSourceId()
+            entry.normalizePlatform()
             historyStore.favoriteEntry(entry)
         }
     }
@@ -273,8 +292,11 @@ struct DramaDetailView: View {
         // 把旧季追剧态写到新季按钮上
         let itemId = activeItem.id
         let sourceId = displayDrama.sourceId
+        // 带 platform（181 合并核验）：多账号源
+        // 不带平台查的是默认槽，追剧态串平台
         guard let result = await provider.isFollowing(
-            sourceId: sourceId
+            sourceId: sourceId,
+            accountId: displayDrama.platform
         ) else {
             // 失败落明确状态：按钮变重试入口，
             // 不再静默停在「未追剧」假象上
@@ -292,11 +314,64 @@ struct DramaDetailView: View {
         followLoadFailed = false
         followState = result != nil
         if let item = result, item.hasUpdate {
-            await provider.followSeen(sourceId: item.sourceId)
+            await provider.followSeen(
+                sourceId: item.sourceId,
+                accountId: item.platform.isEmpty
+                    ? displayDrama.platform : item.platform)
             FollowBadgeStore.shared.updateCount = max(
                 0, FollowBadgeStore.shared.updateCount - 1
             )
         }
+    }
+
+    /// 本机合并记录里同剧的全部已知源条目
+    /// （主源 + alternates，alternates 存
+    /// "source:sourceId" 逗号分隔，sourceId
+    /// 本身可带平台冒号，只切第一个冒号）
+    private func knownFollowEntries(
+        title: String
+    ) -> [(source: String, sourceId: String)] {
+        let key = OwnAccountStore.followTitleKey(title)
+        guard !key.isEmpty,
+              let record = OwnAccountStore.shared
+                .syncedFollowRecords().first(where: {
+                    OwnAccountStore.followTitleKey(
+                        $0.title) == key
+                })
+        else { return [] }
+        var entries: [(String, String)] = []
+        if !record.source.isEmpty, !record.dramaId.isEmpty {
+            entries.append((record.source, record.dramaId))
+        }
+        for part in record.chapterId.split(separator: ",") {
+            let text = String(part)
+            guard let colon = text.firstIndex(of: ":")
+            else { continue }
+            let source = String(text[..<colon])
+            let sourceId = String(
+                text[text.index(after: colon)...])
+            if !source.isEmpty, !sourceId.isEmpty,
+               !entries.contains(where: {
+                   $0.0 == source && $0.1 == sourceId
+               }) {
+                entries.append((source, sourceId))
+            }
+        }
+        return entries.map {
+            (source: $0.0, sourceId: $0.1)
+        }
+    }
+
+    private func knownFollowAlternates(
+        title: String, excludingSource: String,
+        excludingSourceId: String
+    ) -> [String] {
+        knownFollowEntries(title: title)
+            .filter {
+                !($0.source == excludingSource
+                    && $0.sourceId == excludingSourceId)
+            }
+            .map { "\($0.source):\($0.sourceId)" }
     }
 
     private func toggleFollow() {
@@ -345,20 +420,81 @@ struct DramaDetailView: View {
                 }
                 return
             }
-            followState = followed
-            followLoadFailed = false
             if followed {
+                followState = true
+                followLoadFailed = false
                 applyFavorite(drama: favoriteDrama, target: true)
+                // 保留已知备选源（181 合并核验）：旧版
+                // alternates 传空把合并记录里其它源
+                // 条目抹掉，取消时再也找不到全源
                 OwnAccountStore.shared.pushFollow(
                     source: provider.manifest.id,
                     sourceId: drama.sourceId,
                     title: drama.title, cover: drama.coverURL,
                     knownEpisodes: episode,
                     latestEpisodes: drama.totalEpisodes,
-                    alternates: [])
+                    alternates: knownFollowAlternates(
+                        title: drama.title,
+                        excludingSource: provider.manifest.id,
+                        excludingSourceId: drama.sourceId))
             } else {
-                OwnAccountStore.shared
-                    .pushFollowTombstone(title: drama.title)
+                // 取消追剧全源（181 合并核验）：追剧
+                // 不隔离，只取消当前源就发全局墓碑
+                // 会把其它源仍在追的剧藏掉且下次拉
+                // 取复活。已知合并记录的全部源逐个
+                // 取消，全成功才发墓碑；任一失败不
+                // 发墓碑、状态保持已追剧可重试
+                var allSucceeded = true
+                for entry in knownFollowEntries(
+                    title: drama.title)
+                where !(entry.source
+                            == provider.manifest.id
+                        && entry.sourceId == drama.sourceId) {
+                    guard let other = moduleStore
+                        .provider(for: entry.source),
+                          other.supportsFollow
+                    else {
+                        allSucceeded = false
+                        continue
+                    }
+                    var otherDrama = DramaItem()
+                    otherDrama.id =
+                        "\(entry.source):\(entry.sourceId)"
+                    otherDrama.source = entry.source
+                    otherDrama.sourceId = entry.sourceId
+                    otherDrama.title = drama.title
+                    // 平台从槽位声明认前缀，不硬编码
+                    for slot in other.manifest.accountSlots
+                    where entry.sourceId
+                        .hasPrefix(slot.id + ":") {
+                        otherDrama.platform = slot.id
+                        break
+                    }
+                    if await other.setFollow(
+                        drama: otherDrama, followed: false
+                    ) == nil {
+                        allSucceeded = false
+                    }
+                }
+                guard activeItem.id == itemId else {
+                    if allSucceeded {
+                        OwnAccountStore.shared
+                            .pushFollowTombstone(
+                                title: drama.title)
+                    }
+                    return
+                }
+                if allSucceeded {
+                    followState = false
+                    followLoadFailed = false
+                    OwnAccountStore.shared
+                        .pushFollowTombstone(
+                            title: drama.title)
+                } else {
+                    followState = true
+                    showMessage(
+                        "部分源取消追剧失败，请重试")
+                }
             }
         }
     }
@@ -416,12 +552,43 @@ struct DramaDetailView: View {
             }
             .padding(.bottom, 16)
         }
-        // 整页封面模糊染色背景（161 参考布局）
+        // 整页封面模糊染色背景（161 参考布局；
+        // 181 轻量化）：旧组件 720px 图整页
+        // blur60 + ultraThinMaterial 滚动逐帧
+        // 重算掉帧；改 128px 降采样小图 blur28
+        // 并 drawingGroup 光栅化一次，视觉同为
+        // 封面染色，滚动不再付全屏模糊
         .background {
-            BlurredCoverBackground(
-                coverURL: resolvedCoverURL ?? drama.coverURL,
-                source: provider.manifest.id
-            )
+            ZStack {
+                Color(.systemBackground)
+                let cover = resolvedCoverURL
+                    ?? drama.coverURL
+                if !cover.isEmpty {
+                    CoverImageView(
+                        url: CoverURL.make(cover),
+                        maxPixelSize: 128
+                    )
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity)
+                    .clipped()
+                    .blur(radius: 28)
+                    .coverBlur(
+                        source: provider.manifest.id,
+                        explore: false)
+                }
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.18),
+                        Color(.systemBackground)
+                            .opacity(0.72),
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+            }
+            .ignoresSafeArea()
+            .drawingGroup()
         }
         .zoomDestination(
             namespace: zoomNamespace, sourceID: zoomSourceID
@@ -627,7 +794,9 @@ struct DramaDetailView: View {
             }
             let result = await provider.pullSession(
                 payload: payload)
-            if result != nil {
+            // 仅真登录才记指纹（180）：pending
+            // 不记，下次关页继续交回
+            if (result?["loggedIn"] as? Bool) == true {
                 UserDefaults.standard.set(
                     fingerprint, forKey: key)
             }
@@ -681,7 +850,7 @@ struct DramaDetailView: View {
             // 用户只能退出重进
             Button {
                 Haptics.tap()
-                Task { await loadDetail() }
+                Task { await loadDetail(force: true) }
             } label: {
                 Text("重试")
                     .font(.subheadline.weight(.semibold))
@@ -1510,7 +1679,11 @@ struct DramaDetailView: View {
         guard let entry = historyEntry else { return 0 }
         let episodeNumber = entry.episodeNumber
         return HistoryResume.chapterIndex(
-            chapters: chapters, episodeNumber: episodeNumber, finished: entry.finished
+            chapters: chapters, episodeNumber: episodeNumber,
+            finished: entry.finished,
+            preferredIndex: entry.episodeIndex,
+            season: chapters.indices.contains(entry.episodeIndex)
+                ? chapters[entry.episodeIndex].season : 0
         )
     }
 
@@ -1800,7 +1973,7 @@ struct DramaDetailView: View {
                     // 只能退出重进
                     Button {
                         Haptics.tap()
-                        Task { await loadDetail() }
+                        Task { await loadDetail(force: true) }
                     } label: {
                         Text("重试")
                             .font(.subheadline.weight(.semibold))
@@ -1840,7 +2013,7 @@ struct DramaDetailView: View {
     }
 
     @MainActor
-    private func loadDetail() async {
+    private func loadDetail(force: Bool = false) async {
         detailGeneration += 1
         let generation = detailGeneration
         let target = activeItem
@@ -1863,6 +2036,20 @@ struct DramaDetailView: View {
             // 抢池；去重键保证刷新后同集不重复发）
             warmStartEpisode()
         }
+        // 新鲜度守门（181）：缓存命中且 120 秒
+        // 内拉过，不再全量重拉；同键在途不并发
+        // 第二路。force（重试/空集数）绕过
+        if !force,
+           DetailLoadGate.inFlight.contains(cacheKey)
+            || (restoredFromCache
+                && DetailLoadGate.isFresh(cacheKey)) {
+            loading = false
+            warmStartEpisode()
+            scheduleSeasonLookupIfNeeded()
+            return
+        }
+        DetailLoadGate.inFlight.insert(cacheKey)
+        defer { DetailLoadGate.inFlight.remove(cacheKey) }
         loading = true
         defer {
             if generation == detailGeneration { loading = false }
@@ -1879,6 +2066,7 @@ struct DramaDetailView: View {
                 drama: result.drama,
                 chapters: result.chapters
             )
+            DetailLoadGate.loadedAt[cacheKey] = Date()
             // 默认停在续播集所在的那一组（Flutter 同）
             alignSeasonSelectionToResume()
         } catch {
@@ -1891,14 +2079,16 @@ struct DramaDetailView: View {
         // 入口预热（2.2.3）：首集一确定就后台取址
         // 预热，赶在用户点开之前把冷起成本花掉
         warmStartEpisode()
-        // 多季查找只做一次（修复轮 30）：切季复用结果。
-        // 延后 600ms：选季行不挡首屏/点播，先让
-        // detail 与入口预热取址跑完，不抢模块池
+        scheduleSeasonLookupIfNeeded()
+    }
+
+    /// 多季查找只做一次（修复轮 30）：切季复用
+    /// 结果。延后 2 秒再查，给 detail 与入口
+    /// 预热取址让路，不抢模块池
+    private func scheduleSeasonLookupIfNeeded() {
         if !shortVideoDetail, !seasonLookupDone {
             seasonLookupDone = true
             Task {
-                // 延后 2 秒再查选季，给入口预热取址
-                // 让路（旧 600ms 时取址慢仍加入抢池）
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 await lookupSeasons()
             }
@@ -1956,20 +2146,35 @@ struct DramaDetailView: View {
     }
 
     private func makeEntry(index: Int, position: Double, duration: Double) -> StationHistoryEntry {
+        makeEntry(
+            drama: displayDrama, chapters: chapters,
+            index: index, position: position,
+            duration: duration)
+    }
+
+    /// 快照版（181）：网页进度回写/截流会话用
+    /// 进页时捕获的剧目集表，不读当前页状态，
+    /// 切季/页面重算不串集
+    private func makeEntry(
+        drama: DramaItem, chapters: [ChapterItem],
+        index: Int, position: Double, duration: Double
+    ) -> StationHistoryEntry {
         var entry = StationHistoryEntry()
-        entry.dramaId = displayDrama.id
-        entry.source = displayDrama.source.isEmpty ? provider.manifest.id : displayDrama.source
-        entry.sourceId = displayDrama.sourceId
-        entry.title = displayDrama.title
-        entry.coverURL = displayDrama.coverURL
-        entry.totalEpisodes = displayDrama.totalEpisodes
+        entry.dramaId = drama.id
+        entry.source = drama.source.isEmpty ? provider.manifest.id : drama.source
+        entry.sourceId = drama.sourceId
+        entry.title = drama.title
+        entry.coverURL = drama.coverURL
+        entry.totalEpisodes = drama.totalEpisodes
         entry.episodeIndex = index
         entry.episodeLabel = chapters.indices.contains(index)
             ? chapters[index].episodeLabel : "\(index + 1)"
         entry.position = position
         entry.duration = duration
         entry.updatedAt = Date()
+        entry.platform = drama.platform
         entry.normalizeSourceId()
+        entry.normalizePlatform()
         return entry
     }
 
@@ -2005,48 +2210,78 @@ struct DramaDetailView: View {
             let entry = makeEntry(index: session.index, position: position, duration: duration)
             historyStore.record(entry, immediate: true)
         }
-        session.onNext = { [self] session in
+        // 切集取址失败回滚集号（181）：旧版先推
+        // index 再取址，失败后会话停在没播成的
+        // 集，进度/选集高亮/连播全串集；失败恢
+        // 复原 index/canNext/canPrevious
+        let resolveEpisode: (
+            PlaybackSession, Int
+        ) async -> PlaybackRequest? = { [self] session, target in
+            await resolveRequest(
+                index: target, startPosition: 0,
+                session: session,
+                chapters: sessionChapters,
+                drama: sessionDrama)
+        }
+        func switchTo(
+            _ session: PlaybackSession, _ target: Int
+        ) async -> PlaybackRequest? {
+            let oldIndex = session.index
+            let oldCanNext = session.canNext
+            let oldCanPrevious = session.canPrevious
+            session.index = target
+            session.canPrevious = target > 0
+            session.canNext =
+                target < sessionChapters.count - 1
+            // 预解析命中（修复轮 25）：切集跳过取址
+            if let cached = session.cachedEpisode(target) {
+                return cached
+            }
+            let request = await resolveEpisode(
+                session, target)
+            if request == nil {
+                session.index = oldIndex
+                session.canNext = oldCanNext
+                session.canPrevious = oldCanPrevious
+            }
+            return request
+        }
+        session.onNext = { session in
             let next = session.index + 1
-            guard sessionChapters.indices.contains(next) else { return nil }
-            session.index = next
-            session.canPrevious = true
-            session.canNext = next < sessionChapters.count - 1
-            // 预解析命中（修复轮 25）：切集跳过取址
-            if let cached = session.cachedEpisode(next) { return cached }
-            return await resolveRequest(index: next, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama)
+            guard sessionChapters.indices.contains(next)
+            else { return nil }
+            return await switchTo(session, next)
         }
-        session.onPrevious = { [self] session in
+        session.onPrevious = { session in
             let previous = session.index - 1
-            guard sessionChapters.indices.contains(previous) else { return nil }
-            session.index = previous
-            session.canPrevious = previous > 0
-            session.canNext = true
-            // 预解析命中（修复轮 25）：切集跳过取址
-            if let cached = session.cachedEpisode(previous) { return cached }
-            return await resolveRequest(index: previous, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama)
+            guard sessionChapters.indices.contains(previous)
+            else { return nil }
+            return await switchTo(session, previous)
         }
-        session.onSelectEpisode = { [self] session, index in
-            guard sessionChapters.indices.contains(index) else { return nil }
-            session.index = index
-            session.canPrevious = index > 0
-            session.canNext = index < sessionChapters.count - 1
-            // 预解析命中（修复轮 25）：选集跳过取址
-            if let cached = session.cachedEpisode(index) { return cached }
-            return await resolveRequest(index: index, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama)
+        session.onSelectEpisode = { session, index in
+            guard sessionChapters.indices.contains(index)
+            else { return nil }
+            return await switchTo(session, index)
         }
         session.onRefresh = { [self] session in
             await resolveRequest(index: session.index, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama)
         }
         // 相邻集预解析（修复轮 25）：只取址存缓存，
-        // 不推进 index；失败静默（切集时会正常再取）
+        // 不推进 index；失败静默（切集时会正常再取），
+        // 失败写的 lastError 还原，不污染当前集提示
         session.onPrefetchEpisode = { [self] session, index in
             guard sessionChapters.indices.contains(index),
                   session.cachedEpisode(index) == nil else { return }
+            let savedError = session.lastError
+            let savedLocked = session.lastLockedEpisode
             if let request = await resolveRequest(
                 index: index, startPosition: 0, session: session,
                 chapters: sessionChapters, drama: sessionDrama
             ) {
                 session.episodeCache[index] = (request, Date())
+            } else {
+                session.lastError = savedError
+                session.lastLockedEpisode = savedLocked
             }
         }
         // 弹幕数据源：模块声明弹幕能力才注入（与原版一致——
@@ -2062,6 +2297,282 @@ struct DramaDetailView: View {
                     index: index, total: allChapters.count
                 )
             }
+        }
+        return session
+    }
+
+    /// 截流会话共享状态（181）：最新原生进度
+    /// （回网页续播点）、刷新恢复计数、回网页
+    /// 兜底是否已呈现（防恢复链重复触发）
+    private final class CapturedBox {
+        var latestPosition = 0.0
+        var refreshAttempts = 0
+        var webFallbackPresented = false
+    }
+
+    /// 组装网页播放目标（181）：预期时长、网页
+    /// 进度回写、截流切原生三件套统一装配，
+    /// 详情点播/截流选集/原生失败回网页共用
+    private func makeWebTarget(
+        plan: MediaPlan, ext: ExternalPlayback,
+        drama: DramaItem, chapters: [ChapterItem],
+        index: Int, start: Double
+    ) -> WebPlaybackTarget? {
+        guard chapters.indices.contains(index),
+              var target = WebPlaybackTarget.make(
+                provider: provider, ext: ext,
+                title: "\(drama.title) · "
+                    + chapters[index].episodeLabel)
+        else { return nil }
+        target.historyStart = start
+        // 预期时长（181）：计划 durationMs 优先，
+        // 同集历史时长次之，剧目时长文案兜底
+        let old = historyStore.entry(forDramaId: drama.id)
+        target.expectedDuration =
+            Double(plan.durationMs) / 1000 > 100
+            ? Double(plan.durationMs) / 1000
+            : ((old?.episodeIndex == index
+                && (old?.duration ?? 0) > 100)
+               ? (old?.duration ?? 0)
+               : WebPlaybackTarget.parseDurationText(
+                   drama.durationText))
+        // 网页进度回写历史（181）：截不到留网页
+        // 播时进度也进历史，关页续播不丢
+        target.onWebProgress = { [self] position, duration in
+            guard settings.recordHistory else { return }
+            historyStore.record(makeEntry(
+                drama: drama, chapters: chapters,
+                index: index, position: position,
+                duration: duration))
+        }
+        target.onCaptured = { [self] request in
+            let session = makeCapturedSession(
+                drama: drama, chapters: chapters,
+                startIndex: index)
+            // 单 cover 先撤网页页再呈现原生页，
+            // 避免 item 身份直换呈现位卡死
+            detailLaunch = nil
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.4
+            ) {
+                guard detailLaunch == nil else { return }
+                detailLaunch = .player(PlayerLaunch(
+                    request: request, session: session,
+                    initialResolve: nil))
+            }
+        }
+        return target
+    }
+
+    /// 原生页切回网页页（181）：先撤播放页，
+    /// 延迟呈现网页页；lastWebTarget 在呈现前
+    /// 才写，播放页 onDismiss 不会把新网页目标
+    /// 的会话回传提前消费掉
+    private func presentWebAfterPlayer(
+        _ target: WebPlaybackTarget
+    ) {
+        detailLaunch = nil
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.45
+        ) {
+            guard detailLaunch == nil else { return }
+            lastWebTarget = target
+            detailLaunch = .web(target)
+        }
+    }
+
+    /// 截流后选集/连播/刷新取址（181）：重走
+    /// resolveMedia——源回流地址直接原生播，
+    /// 回 external 则切回网页页重新截流（旧版
+    /// 直接清空 handler，选集/连播/刷新全没）。
+    /// 返回 (请求, 是否已切网页)；都无 = 失败，
+    /// 调用方回滚集号
+    private func resolveCapturedEpisode(
+        drama: DramaItem, chapters: [ChapterItem],
+        index: Int, start: Double,
+        session: PlaybackSession
+    ) async -> (PlaybackRequest?, Bool) {
+        guard chapters.indices.contains(index)
+        else { return (nil, false) }
+        do {
+            let plan = try await provider.resolveMedia(
+                drama: drama, chapter: chapters[index],
+                index: index, total: chapters.count)
+            if let locked = plan.lockedInfo {
+                session.lastLockedEpisode = locked
+                session.lastError = "该集已锁定"
+                return (nil, false)
+            }
+            if let ext = plan.external {
+                guard let target = makeWebTarget(
+                    plan: plan, ext: ext, drama: drama,
+                    chapters: chapters, index: index,
+                    start: start)
+                else {
+                    session.lastError =
+                        "源没有返回可打开的播放地址"
+                    return (nil, false)
+                }
+                session.lastError = "正在打开网页播放…"
+                DiaryStore.shared.add(
+                    "截流会话切回网页重新截流：第 "
+                        + "\(chapters[index].episodeLabel) 集")
+                presentWebAfterPlayer(target)
+                return (nil, true)
+            }
+            guard let request = requestFromPlan(
+                plan,
+                title: "\(drama.title) · "
+                    + chapters[index].episodeLabel,
+                start: start,
+                sourceId: provider.manifest.id,
+                platformId: drama.platform)
+            else {
+                session.lastError = "模块没有返回可播放地址"
+                return (nil, false)
+            }
+            return (request, false)
+        } catch {
+            session.lastError = error.localizedDescription
+            session.lastLockedEpisode =
+                error.lockedEpisodeInfo
+            return (nil, false)
+        }
+    }
+
+    /// 截流切原生后的会话（181）：选集/上下集/
+    /// 连播/刷新全部保留（走 resolveCaptured
+    /// Episode 回网页重新截流），不再清空；
+    /// 原生播放反复失败时 onRefresh 第 3 次切
+    /// 回网页兜底（前两次留给引擎备用线路/
+    /// 换档恢复），不卡在原生失败页
+    private func makeCapturedSession(
+        drama: DramaItem, chapters: [ChapterItem],
+        startIndex: Int
+    ) -> PlaybackSession {
+        let session = makeSession(startIndex: startIndex)
+        session.index = startIndex
+        session.canPrevious = startIndex > 0
+        session.canNext = startIndex < chapters.count - 1
+        session.displayTitle = drama.title
+        session.episodeLabels = chapters.map(\.episodeLabel)
+        let box = CapturedBox()
+        let baseProgress = session.onProgress
+        let baseImmediate = session.onImmediateProgress
+        session.onProgress = { session, position, duration in
+            if position > 0 { box.latestPosition = position }
+            baseProgress?(session, position, duration)
+        }
+        session.onImmediateProgress = {
+            session, position, duration in
+            if position > 0 { box.latestPosition = position }
+            baseImmediate?(session, position, duration)
+        }
+        let switchCaptured: (
+            PlaybackSession, Int
+        ) async -> PlaybackRequest? = { [self] session, target in
+            guard chapters.indices.contains(target)
+            else { return nil }
+            let oldIndex = session.index
+            let oldCanNext = session.canNext
+            let oldCanPrevious = session.canPrevious
+            session.index = target
+            session.canPrevious = target > 0
+            session.canNext = target < chapters.count - 1
+            let (request, presentedWeb) =
+                await resolveCapturedEpisode(
+                    drama: drama, chapters: chapters,
+                    index: target, start: 0,
+                    session: session)
+            if request == nil, !presentedWeb {
+                // 取址失败回滚集号（181）
+                session.index = oldIndex
+                session.canNext = oldCanNext
+                session.canPrevious = oldCanPrevious
+            }
+            return request
+        }
+        session.onNext = { session in
+            await switchCaptured(session, session.index + 1)
+        }
+        session.onPrevious = { session in
+            await switchCaptured(session, session.index - 1)
+        }
+        session.onSelectEpisode = { session, index in
+            await switchCaptured(session, index)
+        }
+        session.onRefresh = { [self] session in
+            box.refreshAttempts += 1
+            // 前两次刷新留给引擎恢复链（备用线路/
+            // 换档），第 3 次仍失败切回网页兜底
+            guard box.refreshAttempts >= 3,
+                  !box.webFallbackPresented
+            else { return nil }
+            let (request, presentedWeb) =
+                await resolveCapturedEpisode(
+                    drama: drama, chapters: chapters,
+                    index: session.index,
+                    start: box.latestPosition,
+                    session: session)
+            if presentedWeb {
+                box.webFallbackPresented = true
+                DiaryStore.shared.add(
+                    "原生播放反复失败，切回网页播放兜底")
+            }
+            return request
+        }
+        // 预解析不注入：external 源预取等于提前
+        // 发取流请求，防风控不做
+        session.onPrefetchEpisode = nil
+        // 播放器线回网页接口接线（181 合并核验）：
+        // 本会话已有原生选集/连播/刷新 handler，
+        // 播放页只在 handler 为 nil 时走
+        // onEpisodeWebFallback，不与 switchCaptured
+        // 重复触发；onWebFallback 给失败页「回网
+        // 页播放」钮用。两路都重走 resolveCaptured
+        // Episode：回 external 呈现网页重新截流，
+        // 回流地址则重新呈现原生页（播放页已被
+        // 按钮 dismiss，不能只回请求无人装载）
+        let presentFallback: (
+            PlaybackSession, Int, Double
+        ) -> Void = { [self] session, target, start in
+            Task { @MainActor in
+                let (request, presentedWeb) =
+                    await resolveCapturedEpisode(
+                        drama: drama, chapters: chapters,
+                        index: target, start: start,
+                        session: session)
+                if presentedWeb { return }
+                if let request {
+                    session.index = target
+                    session.canPrevious = target > 0
+                    session.canNext =
+                        target < chapters.count - 1
+                    detailLaunch = nil
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.45
+                    ) {
+                        guard detailLaunch == nil
+                        else { return }
+                        detailLaunch = .player(
+                            PlayerLaunch(
+                                request: request,
+                                session: session,
+                                initialResolve: nil))
+                    }
+                } else {
+                    showMessage(session.lastError
+                        ?? "回网页播放失败，请重试")
+                }
+            }
+        }
+        session.onWebFallback = { session in
+            presentFallback(
+                session, session.index,
+                box.latestPosition)
+        }
+        session.onEpisodeWebFallback = { session, target in
+            presentFallback(session, target, 0)
         }
         return session
     }
@@ -2090,7 +2601,8 @@ struct DramaDetailView: View {
                 plan,
                 title: "\(drama.title) · \(chapters[index].episodeLabel)",
                 start: startPosition,
-                sourceId: provider.manifest.id
+                sourceId: provider.manifest.id,
+                platformId: drama.platform
             ) else {
                 session.lastError = "模块没有返回可播放地址"
                 return nil
@@ -2108,7 +2620,7 @@ struct DramaDetailView: View {
     /// 变体随请求带走，供清晰度切换与备用线路恢复使用。
     private func requestFromPlan(
         _ plan: MediaPlan, title: String, start: Double,
-        sourceId: String? = nil
+        sourceId: String? = nil, platformId: String = ""
     ) -> PlaybackRequest? {
         // 锁集计划带 url 也不组装请求（预热/取址
         // 共用此口，锁集信息由调用方写会话）
@@ -2138,6 +2650,7 @@ struct DramaDetailView: View {
             variants: variants,
             quality: plan.quality,
             sourceId: sourceId ?? provider.manifest.id,
+            platformId: platformId,
             expectedDuration: Double(plan.durationMs) / 1000,
             decryptionKeyHex: plan.decryptionKeyHex
         )
@@ -2295,54 +2808,21 @@ struct DramaDetailView: View {
                                ? "" : " \(ext.qualityLabel)")
                             + (ext.route.isEmpty
                                ? "" : " 路线\(ext.route)"))
-                    if var target = WebPlaybackTarget.make(
-                        provider: provider, ext: ext,
-                        title: "\(displayDrama.title)"
-                            + " · \(chapter.episodeLabel)") {
-                        // 截流续播点：显式 startPosition
-                        // 优先，否则同集未看完历史进度
-                        let oldEntry = historyStore.entry(
-                            forDramaId: displayDrama.id)
-                        target.historyStart = startPosition
-                            ?? ((oldEntry?.episodeIndex
-                                 == index
-                                 && oldEntry?.finished
-                                     == false)
-                                ? (oldEntry?.position ?? 0)
-                                : 0)
-                        // 截流验过主流换原生播放页
-                        // （179）：真会话写历史进度；
-                        // 上下集/选集/刷新重取址只会
-                        // 回 external 计划、组不出原生
-                        // 请求，关掉入口不摆点了没反应
-                        // 的钮，换集回详情点播重新截流
-                        target.onCaptured = { [self] request in
-                            let session = makeSession(
-                                startIndex: index)
-                            session.canNext = false
-                            session.canPrevious = false
-                            session.episodeLabels = []
-                            session.onNext = nil
-                            session.onPrevious = nil
-                            session.onSelectEpisode = nil
-                            session.onRefresh = nil
-                            session.onPrefetchEpisode = nil
-                            // 单 cover 先撤网页页再呈现
-                            // 原生页，避免 item 身份直换
-                            // 呈现位卡死
-                            detailLaunch = nil
-                            DispatchQueue.main.asyncAfter(
-                                deadline: .now() + 0.4
-                            ) {
-                                guard detailLaunch == nil
-                                else { return }
-                                detailLaunch = .player(
-                                    PlayerLaunch(
-                                        request: request,
-                                        session: session,
-                                        initialResolve: nil))
-                            }
-                        }
+                    // 截流续播点：显式 startPosition
+                    // 优先，否则同集未看完历史进度
+                    let oldEntry = historyStore.entry(
+                        forDramaId: drama.id)
+                    let webStart = startPosition
+                        ?? ((oldEntry?.episodeIndex == index
+                             && oldEntry?.finished == false)
+                            ? (oldEntry?.position ?? 0) : 0)
+                    // 统一装配（181）：预期时长/网页
+                    // 进度回写/截流会话选集连播刷新
+                    // 全保留，不再清空 handler
+                    if let target = makeWebTarget(
+                        plan: plan, ext: ext, drama: drama,
+                        chapters: chapters, index: index,
+                        start: webStart) {
                         lastWebTarget = target
                         detailLaunch = .web(target)
                     } else if let app = ext.appURL {
@@ -2390,7 +2870,7 @@ struct DramaDetailView: View {
         // 一条，三条一对就知道冻在哪一段
         DiaryStore.shared.add(
             "点播放：《\(displayDrama.title)》第 \(chapter.episodeLabel) 集"
-                + "，续播点 \(Int(start)) 秒"
+                + "，续播点 \(safeSecondsInt(start)) 秒"
         )
         let session = makeSession(startIndex: index)
         // 延迟首播（修复轮 26）：先进播放页再取址——
@@ -2438,7 +2918,8 @@ struct DramaDetailView: View {
                     plan,
                     title: "\(displayDrama.title) · \(chapter.episodeLabel)",
                     start: start,
-                    sourceId: provider.manifest.id
+                    sourceId: provider.manifest.id,
+                    platformId: playDrama.platform
                 ) else {
                     session.lastError = "模块没有返回可播放地址"
                     return nil
@@ -2513,7 +2994,8 @@ struct DramaDetailView: View {
 
 /// 秒数 → m:ss / h:mm:ss（与 Flutter 版 _clock 同格式）
 func clockText(_ seconds: Double) -> String {
-    let total = Int(seconds.rounded())
+    // 非有限/超大秒数不崩（181 合并核验）
+    let total = safeSecondsInt(seconds.rounded())
     let hours = total / 3600
     let minutes = (total % 3600) / 60
     let rest = total % 60

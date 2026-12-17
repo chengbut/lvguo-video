@@ -242,7 +242,10 @@ enum ModuleCatalog {
         request.setValue("LvguoVideo iOS", forHTTPHeaderField: "User-Agent")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
-        let configuration = URLSessionConfiguration.ephemeral
+        // 走代理设置（旧版自建 ephemeral 不读
+        // ProxySettings，手动/直连对商店不生效）
+        let configuration = ProxySettings.sessionConfiguration(
+            ephemeral: true)
         configuration.requestCachePolicy =
             .reloadIgnoringLocalAndRemoteCacheData
         configuration.urlCache = nil
@@ -250,22 +253,20 @@ enum ModuleCatalog {
         configuration.timeoutIntervalForResource = 15
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: request)
+        // 整读替代逐字节 AsyncBytes：9 条线路并发
+        // 逐字节 append 是纯 CPU 浪费；上限靠
+        // Content-Length 预检 + 到货后长度校验
+        let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse,
            http.statusCode != 200 {
             throw ModuleValidationError(
                 message: "HTTP \(http.statusCode)"
             )
         }
-        var data = Data()
-        data.reserveCapacity(64 * 1024)
-        for try await byte in bytes {
-            data.append(byte)
-            if data.count > maxIndexBytes {
-                throw ModuleValidationError(
-                    message: "商店索引响应过大"
-                )
-            }
+        if data.count > maxIndexBytes {
+            throw ModuleValidationError(
+                message: "商店索引响应过大"
+            )
         }
         let modules = parse(data)
         if modules.isEmpty {

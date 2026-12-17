@@ -8,6 +8,29 @@ struct HomeView: View {
     @EnvironmentObject private var blurState: CoverBlurState
     @EnvironmentObject private var tabSelection: TabSelectionStore
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.horizontalSizeClass)
+    private var horizontalSizeClass
+
+    /// 网格列宽：界面模式 pad/电视或 iPad 横屏
+    /// 用宽列，大字体再放宽一档，手机紧凑 104
+    private var gridMinimumWidth: CGFloat {
+        if appearance.prefersLargeLayout
+            || horizontalSizeClass == .regular {
+            return dynamicTypeSize >= .accessibility1 ? 168 : 140
+        }
+        return dynamicTypeSize >= .accessibility1 ? 128 : 104
+    }
+
+    private var heroHeight: CGFloat {
+        if appearance.prefersLargeLayout
+            || horizontalSizeClass == .regular {
+            return 280
+        }
+        return dynamicTypeSize >= .accessibility1 ? 260 : 232
+    }
     /// 首页页头呈现的当前模块名字
     private var currentSourceName: String {
         store.currentModule?.name ?? "站源"
@@ -108,6 +131,14 @@ struct HomeView: View {
     /// （官方 matchedTransitionSource/
     /// navigationTransition）
     @Namespace private var heroNamespace
+    /// 切页签隐性重拉守门：TabView 切走再切回会
+    /// 重跑 .task，旧版每次都全量刷新分类+第一页
+    /// 打源。同源同代次 120 秒内已刷过且有内容
+    /// 直接跳过（手动下拉/切源/源更新不受限）
+    @MainActor private static var lastReloadAt: [String: Date] = [:]
+    /// 封面预取跟滚触发点：每 12 条一个 id→下标，
+    /// items 变化时重建，格子 onAppear 只查字典
+    @State private var prefetchTriggers: [String: Int] = [:]
 
     /// 冷启动种子（推荐流首开不转圈）：init 同步读落
     /// 盘缓存作首帧状态——旧版首帧 items 空、loading
@@ -220,6 +251,7 @@ struct HomeView: View {
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 32)
                             Button("重试") {
+                                Haptics.tap()
                                 Task { await refreshHomeManually() }
                             }
                             .font(.subheadline.weight(.semibold))
@@ -300,10 +332,24 @@ struct HomeView: View {
                 shortVideoOn ? .hidden : .automatic,
                 for: .tabBar)
             .task(id: "\(store.currentSourceId)|\(store.revision(for: store.currentSourceId))") {
-                // 切到哪个模块就按哪个模块的「首页展示」
-                // 设置呈现（修复轮 29 追加/补修）
                 applyStationMode()
+                let key = "\(store.currentSourceId)|\(store.revision(for: store.currentSourceId))"
+                if !items.isEmpty,
+                   itemsModuleId == store.currentSourceId,
+                   let last = Self.lastReloadAt[key],
+                   Date().timeIntervalSince(last) < 120 {
+                    return
+                }
+                Self.lastReloadAt[key] = Date()
                 await reloadFromModule()
+            }
+            .onChange(of: items) { _, newItems in
+                var triggers: [String: Int] = [:]
+                for (index, item) in newItems.enumerated()
+                where index % 12 == 0 {
+                    triggers[item.id] = index
+                }
+                prefetchTriggers = triggers
             }
             // 资源页改了当前模块的展示设置，首页立即跟随
             .onChange(of: settings.moduleHomeModes) { _, _ in
@@ -480,6 +526,7 @@ struct HomeView: View {
             // 按钮」才出现）：切换会话模糊模式 全部 ↔ 关闭
             if appearance.blurCoversButton {
                 Button {
+                    Haptics.selection()
                     blurState.toggle()
                 } label: {
                     // 视觉圆 36/38 不变，命中框统一扩到
@@ -745,12 +792,13 @@ struct HomeView: View {
                                 }
                                 .frame(
                                     width: min(
-                                        220,
+                                        appearance.prefersLargeLayout
+                                            ? 260 : 220,
                                         max(
                                             148,
                                             (geo.size.width - 12)
                                                 / 2.18)),
-                                    height: 232)
+                                    height: heroHeight)
                                 .clipShape(
                                     RoundedRectangle(
                                         cornerRadius: 18))
@@ -763,13 +811,17 @@ struct HomeView: View {
                                         cornerRadius: 18))
                             }
                             .buttonStyle(.plain)
+                            .simultaneousGesture(
+                                TapGesture().onEnded {
+                                    Haptics.tap()
+                                })
                         }
                     }
                     .scrollTargetLayout()
                 }
                 .scrollTargetBehavior(.viewAligned)
             }
-            .frame(height: 232)
+            .frame(height: heroHeight)
         }
     }
 
@@ -808,10 +860,13 @@ struct HomeView: View {
                                     ))
                                     .padding(.horizontal, 14)
                                     .frame(minHeight: 34)
-                                    .glassEffect(
+                                    // 胶囊条实体底：分类多时
+                                    // 每枚玻璃采样是横滚热
+                                    // 路径，选中靠加深+粗体
+                                    .background(
                                         selectedCategory == category.id
-                                            ? .regular.tint(.white.opacity(0.35))
-                                            : .regular,
+                                            ? Color.primary.opacity(0.16)
+                                            : Color.primary.opacity(0.06),
                                         in: Capsule()
                                     )
                                     .frame(minHeight: 44)
@@ -838,6 +893,7 @@ struct HomeView: View {
                         .font(.footnote)
                         .foregroundStyle(.red)
                     Button("重试") {
+                        Haptics.tap()
                         Task { await refreshHomeManually() }
                     }
                     .font(.footnote)
@@ -852,7 +908,7 @@ struct HomeView: View {
             if loading && items.isEmpty {
                 // 骨架占位（修复轮 17）：无缓存冷启动时
                 // 显示格子骨架，不再整屏只有一个转圈
-                HomeSkeletonGrid()
+                HomeSkeletonGrid(minimumWidth: gridMinimumWidth)
                     .transition(.opacity)
             } else if items.isEmpty && errorText == nil && !loading {
                 ContentUnavailableView(
@@ -865,15 +921,20 @@ struct HomeView: View {
                 .transition(.opacity)
             } else if let provider {
                 heroCarousel(provider: provider)
+                // 网格不再重复海报横滚的前 10 条：
+                // 旧版同 10 条出现两遍挤首屏、封面
+                // 双份加载。海报不足 2 条时网格全量
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
+                    columns: [GridItem(
+                        .adaptive(minimum: gridMinimumWidth),
+                        spacing: 12)],
                     spacing: 14
                 ) {
                     // 不带下标枚举：旧版每帧 Array(enumerated())
                     // 全表拷贝 + 每格 onAppear 写 lastVisibleIndex
                     // 状态触发整页重算，滚动越深越卡。分页判定
                     // 改认尾部 12 条 id 集合，非尾格出现零状态写
-                    ForEach(items) { item in
+                    ForEach(items.count >= 2 ? Array(items.dropFirst(10)) : items) { item in
                         NavigationLink {
                             DramaDetailView(
                                 provider: provider, item: item,
@@ -882,19 +943,36 @@ struct HomeView: View {
                             )
                         } label: {
                             DramaCell(
-                                item: item, moduleId: provider.manifest.id
+                                item: item,
+                                moduleId: provider.manifest.id,
+                                blurMode: blurState.mode,
+                                blurButton: appearance.blurCoversButton,
+                                blurAll: appearance.blurAllCovers,
+                                coverPixelSize:
+                                    gridMinimumWidth > 120
+                                        ? 540 : 384
                             )
+                            .equatable()
                             .matchedTransitionSource(
                                 id: "grid-" + item.id,
                                 in: heroNamespace
                             )
                         }
                         .buttonStyle(.plain)
-                        .referenceScrollTransition()
+                        .simultaneousGesture(
+                            TapGesture().onEnded { Haptics.tap() })
                         // 分页提前量（修复轮 15，F4）：滚到
                         // 距尾部约两行时就预拉下一页，不等
                         // 滚到底再点「加载更多」
                         .onAppear {
+                            // 预取跟滚：滚到每 12 条触发
+                            // 点即预取其后窗口封面，不再
+                            // 只靠翻页时预取、快滑白格
+                            if let index = prefetchTriggers[item.id],
+                               index > lastVisibleIndex {
+                                lastVisibleIndex = index
+                                prefetchCovers(from: index)
+                            }
                             if gridTailIds.contains(item.id) {
                                 let tailStart = max(
                                     0, items.count - 12
@@ -932,7 +1010,9 @@ struct HomeView: View {
                         // 老是转圈）
                         LazyVGrid(
                             columns: [GridItem(
-                                .adaptive(minimum: 104), spacing: 12
+                                .adaptive(
+                                    minimum: gridMinimumWidth),
+                                spacing: 12
                             )],
                             spacing: 14
                         ) {
@@ -947,6 +1027,7 @@ struct HomeView: View {
                                 .font(.footnote)
                                 .foregroundStyle(.red)
                             Button("重试") {
+                                Haptics.tap()
                                 Task { await loadMoreGrid() }
                             }
                             .font(.footnote.weight(.medium))
@@ -957,6 +1038,7 @@ struct HomeView: View {
                                alignment: .leading)
                     } else {
                         Button {
+                            Haptics.tap()
                             Task { await loadMoreGrid() }
                         } label: {
                             // 整颗胶囊可点（对齐搜索页写法）：
@@ -1742,12 +1824,14 @@ struct HomeView: View {
         }
     }
 
-    private func prefetchCovers() {
+    private func prefetchCovers(from index: Int? = nil) {
         guard !items.isEmpty else { return }
-        if page <= 1 { lastVisibleIndex = 0 }
-        let start = page <= 1
+        if page <= 1, index == nil { lastVisibleIndex = 0 }
+        let start = index.map {
+            min(max(0, $0), items.count - 1)
+        } ?? (page <= 1
             ? 0
-            : min(lastVisibleIndex, items.count - 1)
+            : min(lastVisibleIndex, items.count - 1))
         // 冷启动首帧闸：推荐流撤盖前封面只预取前
         // 6 条（首条封面 + 紧邻几条够看），不与首
         // 条视频抢带宽；撤盖回调再补全量窗口
@@ -1770,6 +1854,12 @@ struct HomeView: View {
 private struct DramaCell: View, Equatable {
     let item: DramaItem
     var moduleId: String = ""
+    // 模糊状态进 Equatable 比较：.equatable() 启用
+    // 后眼睛开关切换靠这三项触发重算，不被跳过
+    var blurMode: String = "off"
+    var blurButton: Bool = false
+    var blurAll: Bool = false
+    var coverPixelSize: CGFloat = 384
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1777,7 +1867,9 @@ private struct DramaCell: View, Equatable {
             // 死 + 图层强制裁切；轮 29 补修的 overlay 写
             // 法仍被图片撑出格外、串格误点，本框颜色层
             // 定框、图层定界，详见 CoverFrame 注释
-            CoverFrame(coverURL: item.coverURL, cornerRadius: 14)
+            CoverFrame(
+                coverURL: item.coverURL, cornerRadius: 14,
+                maxPixelSize: coverPixelSize)
                 .coverBlur(source: moduleId, explore: true)
 
             Text(item.title)
@@ -1787,11 +1879,13 @@ private struct DramaCell: View, Equatable {
                 // 标题与两行标题的格子等高，网格行对齐
                 .lineLimit(2, reservesSpace: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if item.totalEpisodes > 0 {
-                Text("共 \(item.totalEpisodes) 集")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            // 集数行恒占位（无集数透明）：与骨架格
+            // 等高，真实内容落地不跳版、行高齐
+            Text(item.totalEpisodes > 0
+                ? "共 \(item.totalEpisodes) 集" : "共 0 集")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .opacity(item.totalEpisodes > 0 ? 1 : 0)
         }
     }
 }
@@ -1802,39 +1896,52 @@ private struct DramaCell: View, Equatable {
 /// 单个骨架格（首屏骨架与网格页脚加载行共用）
 struct HomeSkeletonCell: View {
     var body: some View {
+        // 与 DramaCell 等高：封面 2:3 + 两行标题
+        // 预留 + 集数行，骨架→真实不跳版
         VStack(alignment: .leading, spacing: 6) {
             RoundedRectangle(cornerRadius: 14)
                 .fill(.quaternary)
                 .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            VStack(alignment: .leading, spacing: 4) {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(.quaternary)
+                    .frame(height: 12)
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(.quaternary)
+                    .frame(width: 72, height: 12)
+            }
+            .frame(height: 34, alignment: .topLeading)
             RoundedRectangle(cornerRadius: 4)
                 .fill(.quaternary)
-                .frame(height: 10)
-            RoundedRectangle(cornerRadius: 4)
-                .fill(.quaternary)
-                .frame(width: 56, height: 10)
+                .frame(width: 56, height: 12)
         }
     }
 }
 
 struct HomeSkeletonGrid: View {
+    var minimumWidth: CGFloat = 104
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
     @State private var pulsing = false
 
     var body: some View {
         LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
+            columns: [GridItem(
+                .adaptive(minimum: minimumWidth), spacing: 12)],
             spacing: 14
         ) {
             ForEach(0..<9, id: \.self) { _ in
                 HomeSkeletonCell()
             }
         }
-        .opacity(pulsing ? 0.55 : 1)
+        .opacity(pulsing && !reduceMotion ? 0.55 : 1)
         .animation(
-            .easeInOut(duration: 0.9)
-                .repeatForever(autoreverses: true),
+            reduceMotion ? nil
+                : .easeInOut(duration: 0.9)
+                    .repeatForever(autoreverses: true),
             value: pulsing
         )
-        .onAppear { pulsing = true }
+        .onAppear { if !reduceMotion { pulsing = true } }
     }
 }
 
@@ -1842,6 +1949,8 @@ struct HomeSkeletonGrid: View {
 /// 占位条，呼吸透明度；与真实流同布局，条目到货
 /// 切流不跳变。绝不纯黑、绝不转圈
 private struct FeedColdSkeleton: View {
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
     @State private var pulsing = false
 
     var body: some View {
@@ -1866,13 +1975,14 @@ private struct FeedColdSkeleton: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
-        .opacity(pulsing ? 0.7 : 1)
+        .opacity(pulsing && !reduceMotion ? 0.7 : 1)
         .animation(
-            .easeInOut(duration: 0.9)
-                .repeatForever(autoreverses: true),
+            reduceMotion ? nil
+                : .easeInOut(duration: 0.9)
+                    .repeatForever(autoreverses: true),
             value: pulsing
         )
-        .onAppear { pulsing = true }
+        .onAppear { if !reduceMotion { pulsing = true } }
     }
 }
 
@@ -1912,6 +2022,15 @@ enum PageDataCache {
         suggestions = suggestions.filter {
             !$0.key.hasPrefix(prefix)
         }
+    }
+
+    /// 清缓存全清（181 合并核验）：设置页清理
+    /// 缓存时页面内存缓存一并清，旧版只清磁盘
+    /// 与封面，分类/详情/搜索结果仍顶旧缓存
+    static func clearAll() {
+        lists = [:]
+        details = [:]
+        suggestions = [:]
     }
 
     static func catalogKey(moduleId: String, category: String) -> String {

@@ -109,6 +109,8 @@ struct DramaItem: Identifiable, Equatable {
     var id: String = ""        // "source:sourceId"
     var source: String = ""
     var sourceId: String = ""
+    /// 多账号平台（180 爱优腾 tencent/iqiyi/youku）
+    var platform: String = ""
     var title: String = ""
     var desc: String = ""
     var coverURL: String = ""
@@ -176,6 +178,24 @@ struct DramaItem: Identifiable, Equatable {
             ? fallbackSource
             : JSON.dictString(dict["source"])
         item.sourceId = JSON.dictString(dict["sourceId"])
+        item.platform = JSON.dictString(dict["platform"])
+        if item.platform.isEmpty {
+            item.platform = JSON.dictString(dict["accountId"])
+        }
+        if item.platform.isEmpty {
+            // 平台认该源槽位声明（181），不硬编码
+            for slot in ModuleManifest.accountSlotIds(
+                moduleId: item.source)
+            where item.sourceId.hasPrefix(slot + ":") {
+                item.platform = slot
+                break
+            }
+        }
+        if !item.platform.isEmpty,
+           !item.sourceId.isEmpty,
+           !item.sourceId.hasPrefix(item.platform + ":") {
+            item.sourceId = item.platform + ":" + item.sourceId
+        }
         item.id = JSON.dictString(dict["id"]).isEmpty
             ? "\(item.source):\(item.sourceId)"
             : JSON.dictString(dict["id"])
@@ -337,6 +357,10 @@ struct ChapterItem: Identifiable {
     var id: String = ""
     var title: String = ""
     var episodeLabel: String = ""
+    /// 季号（raw season/seasonNumber/seasonIndex，
+    /// 0=源没给）：多季选集集号每季从 1 重排，
+    /// 续播只按集号会错季，须带季号匹配
+    var season: Int = 0
     var referer: String = ""
     /// VIP/付费标识（只标识不绕过）：模块 raw 里带
     /// vip/lock/paid 等标记时为 "VIP" 或 "付费"，
@@ -379,6 +403,8 @@ struct ChapterItem: Identifiable {
         // 清理）：只写不读；模块原样回传走 raw 字典，不受影响
         item.referer = JSON.dictString(dict["referer"])
         item.episodeLabel = episodeString(dict["currentEpisode"], fallback: index + 1)
+        item.season = ["season", "seasonNumber", "seasonIndex", "season_number"]
+            .lazy.map { JSON.dictInt(dict[$0]) }.first { $0 > 0 } ?? 0
         if item.title.isEmpty {
             item.title = "第 \(item.episodeLabel) 集"
         }
@@ -824,9 +850,17 @@ struct LoginQrHints: Equatable {
     var loadingTexts: [String] = []
     /// 观察间隔（pollHint.intervalMs，钳 1000–5000）
     var pollIntervalMs: Int = 1500
+    /// 是否自动调二维码（源显式 autoOpenQr/qrFirst
+    /// 才 true；通用兜底 hints 为 false，只做
+    /// 只显示登录界面+默认同意+方式选择，
+    /// 不替用户选扫码）
+    var autoOpenQr: Bool = false
+    /// 宿主通用兜底（非 qrHints 源）：无源选择器，
+    /// 只认通用登录文案，不写平台专属逻辑
+    var isGeneric: Bool = false
 
     var isEmpty: Bool {
-        qrSelectors.isEmpty
+        !isGeneric && qrSelectors.isEmpty
             && loginTriggerSelectors.isEmpty
             && loginTriggerTexts.isEmpty
             && loginMethodSelectors.isEmpty
@@ -949,6 +983,23 @@ struct LoginQrHints: Equatable {
                 parsed.loginCss = WebNativeHints.cssText(
                     dict["loginCss"])
             }
+            parsed.autoOpenQr = true
+            // 顶层 autoAgree/agree* 兜底（默认同意
+            // 三处漏之一：源只在顶层声明时旧版
+            // 读不到，hints 内缺失才取顶层）
+            if dict["autoAgree"] != nil,
+               hintsDict["autoAgree"] == nil {
+                parsed.autoAgree =
+                    (dict["autoAgree"] as? Bool) ?? true
+            }
+            if parsed.agreeSelectors.isEmpty {
+                parsed.agreeSelectors = selectors(
+                    dict["agreeSelectors"])
+            }
+            if parsed.agreeTexts.isEmpty {
+                parsed.agreeTexts = texts(
+                    dict["agreeTexts"])
+            }
             if parsed.viewportWidth == 0,
                let viewport = dict["viewport"]
                 as? [String: Any] {
@@ -976,12 +1027,72 @@ struct LoginQrHints: Equatable {
         expectedPlatform: String = ""
     ) -> LoginQrHints? {
         guard let manifest, manifest.hasQrLoginHints,
+              loginURL.scheme?.lowercased() == "https",
               let host = loginURL.host,
               manifest.allowsHost(host)
         else { return nil }
         return parse(
             loginPage: dict,
             expectedPlatform: expectedPlatform)
+    }
+
+    /// 通用登录兜底（181）：所有登录页都只显示
+    /// 登录界面——非 qrHints 源旧版裸开整页
+    /// （首页/广告全露、无默认同意、无方式
+    /// 选择）。源没给选择器时宿主只用通用文案
+    /// 定位登录卡/入口/同意框，不自动选扫码
+    /// （autoOpenQr=false），方式由原生栏选。
+    /// 源显式 autoAgree=false 仍尊重；顶层/
+    /// hints 内 agree 选择器照常透传
+    static func generic(
+        loginPage dict: [String: Any],
+        expectedPlatform: String = ""
+    ) -> LoginQrHints {
+        var hints = LoginQrHints()
+        hints.isGeneric = true
+        hints.enlargeQr = true
+        hints.platform = expectedPlatform
+        hints.loginTriggerTexts = ["立即登录", "登录"]
+        let inner = (dict["qrHints"] as? [String: Any])
+            ?? (dict["loginQrHints"] as? [String: Any])
+            ?? [:]
+        func boolValue(_ key: String) -> Bool? {
+            (inner[key] as? Bool) ?? (dict[key] as? Bool)
+        }
+        hints.autoAgree = boolValue("autoAgree") ?? true
+        hints.agreeSelectors = selectors(
+            inner["agreeSelectors"] ?? dict["agreeSelectors"])
+        hints.agreeTexts = texts(
+            inner["agreeTexts"] ?? dict["agreeTexts"])
+        if let success = (inner["successHints"]
+            as? [String: Any])
+            ?? (dict["successHints"] as? [String: Any]) {
+            hints.successTexts = texts(success["texts"])
+        }
+        if hints.successTexts.isEmpty {
+            hints.successTexts = [
+                "登录成功", "扫码成功", "已登录",
+            ]
+        }
+        return hints
+    }
+
+    /// 登录页 hints 统一入口：qrHints 门控通过
+    /// 用源的，否则通用兜底——调用方不再出现
+    /// nil 裸开网页
+    static func forLoginPage(
+        loginPage dict: [String: Any],
+        manifest: ModuleManifest?,
+        loginURL: URL,
+        expectedPlatform: String = ""
+    ) -> LoginQrHints {
+        gated(
+            loginPage: dict, manifest: manifest,
+            loginURL: loginURL,
+            expectedPlatform: expectedPlatform)
+            ?? generic(
+                loginPage: dict,
+                expectedPlatform: expectedPlatform)
     }
 
     private static func parseOne(
@@ -1304,7 +1415,12 @@ struct ExternalPlayback: Equatable {
         ext.qualityLabel = firstText(
             ["qualityLabel", "qualityText"])
         ext.message = firstText(["message", "hint"])
-        ext.accountId = firstText(["accountId"])
+        ext.accountId = firstText(["accountId", "platform"])
+        if ext.accountId.isEmpty,
+           let hints = dict["hints"] as? [String: Any] {
+            ext.accountId = JSON.dictString(
+                hints["platform"] ?? hints["accountId"])
+        }
         ext.userAgent = firstText(["userAgent"])
         // cookieDomains 在 webPlayback 对象与顶层各
         // 给一份，取第一份非空；域名归一小写去点

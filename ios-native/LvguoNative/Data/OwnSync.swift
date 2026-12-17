@@ -365,22 +365,40 @@ enum OwnSyncKeychain {
 
     @discardableResult
     static func writeToken(_ token: String) -> Bool {
-        let deleteStatus = SecItemDelete(baseQuery as CFDictionary)
         let trimmed = token.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
         // 清空必须确认真删掉（删失败还报成功，退出
         // 登录后 reload 会把登录状态“复活”）
         guard !trimmed.isEmpty else {
+            let deleteStatus = SecItemDelete(
+                baseQuery as CFDictionary)
             return deleteStatus == errSecSuccess
                 || deleteStatus == errSecItemNotFound
         }
         guard let data = trimmed.data(using: .utf8) else { return false }
-        var attributes = baseQuery
-        attributes[kSecValueData as String] = data
-        attributes[kSecAttrAccessible as String] =
-            kSecAttrAccessibleAfterFirstUnlock
-        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+        // 原子更新（181）：先删后加时加失败令牌就
+        // 没了；ThisDeviceOnly 不进 iCloud 同步
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String:
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(
+            baseQuery as CFDictionary,
+            attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return readToken() == trimmed
+        }
+        guard updateStatus == errSecItemNotFound else {
+            return false
+        }
+        var insert = baseQuery
+        for (key, value) in attributes { insert[key] = value }
+        guard SecItemAdd(
+            insert as CFDictionary, nil) == errSecSuccess
+        else { return false }
+        return readToken() == trimmed
     }
 }
 
@@ -438,7 +456,11 @@ enum OwnSyncError: Error, LocalizedError {
 }
 
 struct OwnSyncHTTPTransport: OwnSyncTransport {
-    var session: URLSession = .shared
+    // 代理（181 合并核验）：每次请求按当前全局
+    // 代理新建会话，旧版 .shared 绕过手动/直连
+    private func makeSession() -> URLSession {
+        ProxySettings.makeSession(ephemeral: true)
+    }
 
     func pull(
         endpoint: URL, token: String,
@@ -460,6 +482,10 @@ struct OwnSyncHTTPTransport: OwnSyncTransport {
         if !etag.isEmpty {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
+        let session = makeSession()
+        defer { session.finishTasksAndInvalidate() }
+        let session = makeSession()
+        defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw OwnSyncError.badPayload

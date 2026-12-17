@@ -123,6 +123,28 @@ struct ModuleManifest: Equatable {
         capabilities.contains("multiAccount")
             || accountSlots.count > 1
     }
+    /// 账号槽位登记（181 平台区分）：历史/追剧
+    /// 条目只有 source+sourceId 时，平台只能从
+    /// 该源 manifest 声明的槽位 id 认，宿主不再
+    /// 硬编码平台名前缀（写死三家=平台专属
+    /// 逻辑，且新源槽位认不出）。parse 时登记，
+    /// 条目归一化按模块 id 查
+    private static let slotRegistryLock = NSLock()
+    private static var slotIdsByModule:
+        [String: [String]] = [:]
+    static func accountSlotIds(
+        moduleId: String
+    ) -> [String] {
+        slotRegistryLock.lock()
+        defer { slotRegistryLock.unlock() }
+        return slotIdsByModule[moduleId] ?? []
+    }
+    private func registerAccountSlots() {
+        guard !id.isEmpty else { return }
+        Self.slotRegistryLock.lock()
+        Self.slotIdsByModule[id] = accountSlots.map(\.id)
+        Self.slotRegistryLock.unlock()
+    }
     /// 会话同步契约（源 sessionSync 声明，triple
     /// 1.1.0 起）：export/import 动作名由源声明，
     /// 宿主只提供通用加密/同步/注入接口，不写源
@@ -153,6 +175,18 @@ struct ModuleManifest: Equatable {
         hasHistorySyncEntry
             || capabilities.contains("history")
             || capabilities.contains("historySync")
+    }
+
+    /// 本次历史同步是否放行（181 合并核验门控）：
+    /// 整源 history 能力放行；多账号逐平台只认
+    /// manifest 声明的槽位 id——旧版任意非空
+    /// accountId 都绕过门控，未知/未声明 history
+    /// 的源也会被打 accountEntry("history")
+    func canSyncHistory(accountId: String) -> Bool {
+        if hasHistoryCapability { return true }
+        guard hasMultiAccount, !accountId.isEmpty
+        else { return false }
+        return accountSlots.contains { $0.id == accountId }
     }
 
     /// 是否声明 host.pageFetch 页面内 fetch 桥：
@@ -209,6 +243,10 @@ struct ModuleManifest: Equatable {
         // shortCommentPost），宿主已消费，登记后不再
         // 记未知能力日记
         "comments",
+        // longLogin：长久登录源刷新资料后推会话
+        // 续命（我的页已消费），登记后不再记
+        // 未知能力日记
+        "longLogin",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -308,7 +346,13 @@ struct ModuleManifest: Equatable {
         }
         let multi = dict["multiAccount"] as? [String: Any]
         manifest.accountSlots = ModuleAccountSlot.parseList(
-            multi?["accounts"] ?? dict["accounts"])
+            multi?["accounts"] ?? dict["accounts"]).map {
+            var slot = $0
+            slot.known = false
+            slot.loggedIn = false
+            return slot
+        }
+        manifest.registerAccountSlots()
         try manifest.validate()
         let unknown = manifest.capabilities.filter {
             !Self.knownCapabilities.contains($0)
@@ -480,6 +524,9 @@ struct ModuleAccountSlot: Identifiable, Equatable {
     /// 退出时只删本平台 WK cookie，拿不到绝不借
     /// login() 探路、也不报完全成功
     var cookieDomains: [String] = []
+    /// status 是否明确给过该槽（180）：manifest
+    /// 占位/快照回填为 false，未确认不出登录按钮
+    var known: Bool = false
 
     static func parseList(_ value: Any?) -> [ModuleAccountSlot] {
         var seen = Set<String>()
@@ -518,10 +565,12 @@ struct ModuleAccountSlot: Identifiable, Equatable {
             slot.loggedIn = JSON.dictBool(dict["loggedIn"])
                 || JSON.dictBool(dict["isLoggedIn"])
             slot.accountName = firstText(
-                ["accountName", "nickname", "userName"])
+                ["accountName", "nickname", "userName",
+                 "displayName", "nickName", "user_name"])
             let avatarText = firstText(
                 ["avatar", "avatarUrl", "avatar_url",
-                 "headImg", "headimgurl"])
+                 "headImg", "headimgurl", "headUrl",
+                 "avatar_uri"])
             if let url = URL(string: avatarText),
                url.scheme == "https" || url.scheme == "http" {
                 slot.avatarURL = url
@@ -547,7 +596,10 @@ struct ModuleAccountSlot: Identifiable, Equatable {
                 .filter { !$0.isEmpty }
             // 失效会话绝不算已登录（源已如此回，宿主
             // 再守一道，防旧源/别名形状误报）
-            if slot.sessionExpired { slot.loggedIn = false }
+            if slot.sessionExpired || slot.sessionStale {
+                slot.loggedIn = false
+            }
+            slot.known = true
             guard !slot.id.isEmpty,
                   seen.insert(slot.id).inserted else { return nil }
             return slot

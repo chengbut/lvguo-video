@@ -46,7 +46,15 @@ struct LvguoNativeApp: App {
         // 放）：后台 evaluate 整份模块代码，与首屏
         // 渲染并行，首页首调直接用热实例
         modules.prewarmCurrentRuntime()
-        LocalFileServer.shared.prewarm()
+        // 本地文件服务预热推迟到首帧后：启动串行
+        // 初始化里它与 JS 预热/首页首载抢 CPU，
+        // 下载本地播放才需要，不必堵冷启动
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await MainActor.run {
+                LocalFileServer.shared.prewarm()
+            }
+        }
         let downloads = DownloadManager(dataDirectory: dataDirectory)
         downloads.installResolvers(moduleStore: modules)
         downloads.installSettings(
@@ -75,28 +83,31 @@ struct LvguoNativeApp: App {
                   let module = modules.modules
                       .first(where: { $0.id == source }),
                   module.manifest?.hasHistoryCapability == true
+                    || module.manifest?.hasMultiAccount == true
             else { return }
-            HistoryPushDebouncer.shared.schedule {
+            HistoryPushDebouncer.shared.schedule(
+                key: source + "/" + entry.platform) {
                 guard let provider = modules.provider(for: source)
                 else { return }
                 // 播放上报用缓存登录态（provider 层
                 // TTL+单飞），不每轮 force 打 status；
                 // 防抖被新一轮取消后不补推旧条目
-                if let profile = await provider.accountProfile(),
-                   !profile.loggedIn {
-                    return
+                if let profile = await provider.accountProfile() {
+                    let slotLoggedIn = entry.platform.isEmpty
+                        ? profile.loggedIn
+                        : profile.accounts.first {
+                            $0.id == entry.platform
+                        }?.loggedIn == true
+                    if !slotLoggedIn { return }
                 }
                 if Task.isCancelled { return }
                 // 只推刚记录的最新一条（日记 294：播放
                 // 上报全量回推 300 条，模块限速写回超
                 // 60 秒超时报废实例）；全量增量同步走
                 // 同步按钮的 HistorySyncRunner
-                let items = history.entries
-                    .filter { $0.source == source }
-                    .prefix(1)
-                    .map { $0.toSyncJSON() }
+                let items = [entry.toSyncJSON()]
                 guard !items.isEmpty else { return }
-                _ = await provider.pushHistory(items: items)
+                _ = await provider.pushHistory(items: items, accountId: entry.platform)
             }
         }
         history.onDelete = { dramaIds in
@@ -162,8 +173,16 @@ struct LvguoNativeApp: App {
                         // 自带节流，未登录绿果账号静默）
                         SessionSyncCoordinator.shared
                             .pullAll()
-                        // 回前台增量拉（159，自带节流）
+                        // 回前台增量拉错峰 3 秒（自带节
+                        // 流）：与会话同步/日记补发同刻
+                        // 发起是启动网络风暴，错开不抢
+                        // 首页首载带宽
                         Task { @MainActor in
+                            try? await Task.sleep(
+                                nanoseconds: 3_000_000_000)
+                            guard !Task.isCancelled else {
+                                return
+                            }
                             await OwnAccountStore.shared
                                 .pullIncremental(
                                     historyStore: historyStore)

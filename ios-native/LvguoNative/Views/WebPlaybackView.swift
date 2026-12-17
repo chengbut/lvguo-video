@@ -25,7 +25,15 @@ enum ModuleWebDataStore {
             bytes[4], bytes[5], bytes[6], bytes[7],
             bytes[8], bytes[9], bytes[10], bytes[11],
             bytes[12], bytes[13], bytes[14], bytes[15]))
-        return WKWebsiteDataStore(forIdentifier: uuid)
+        let store = WKWebsiteDataStore(
+            forIdentifier: uuid)
+        // WebView 代理（181 合并核验）：登录/网页
+        // 播放共用本库，挂该模块生效的代理配置；
+        // 无条件赋值清旧配置，manual 挂代理、
+        // auto/direct 空数组跟系统（WKWebView 不吃 URLSession 代理）
+        store.proxyConfigurations = ProxySettings
+            .webProxyConfigurations(moduleId: moduleId)
+        return store
     }
 
     /// 退出登录整库清空（cookie/缓存/本地存储全清）
@@ -72,6 +80,17 @@ struct WebPlaybackTarget: Identifiable {
     /// 进度优先，无则用它（调用方按同集未看完
     /// 历史填，规则与原生点播续播一致）
     var historyStart: Double = 0
+    /// 本集预期时长（秒，181）：计划 durationMs/
+    /// 同集历史时长/剧目时长文案，调用方填。截流
+    /// 验流除 >100 秒外还要与它吻合，防把别的
+    /// 长视频（预告合集/下一集预加载）认成正片；
+    /// 0 = 未知，只走 >100 秒 + 网页时长双判
+    var expectedDuration: Double = 0
+    /// 网页播放进度回写（181）：截不到/不截流时
+    /// 网页里看的进度也要进历史，否则关页续播
+    /// 还停在进页那一刻。参数 (位置秒, 总时长秒)，
+    /// 宿主节流后回调，调用方落历史
+    var onWebProgress: ((Double, Double) -> Void)? = nil
     /// 截流验过主流的回调（179）：调用方据此把
     /// 网页播放换成原生 PlayerPage（带真会话写
     /// 历史进度）；未注入则不装截流 hook，维持
@@ -160,7 +179,58 @@ struct WebPlaybackTarget: Identifiable {
             hints.borderless = true
             if hints.route.isEmpty { hints.route = route }
         }
+        // 需重登（181）：登录入口/付费墙不能被
+        // 铺满播放器盖住、边框不能藏、滚动不能
+        // 锁——整段降级为只自动播放，页内能点能
+        // 滚能登录；画质等重登后下次进页再原生化
+        if needsRelogin {
+            hints.hideSelectors = []
+            hints.closeSelectors = []
+            hints.fillCss = ""
+            hints.hideChrome = false
+            hints.lockScroll = false
+            hints.fullscreen = false
+        }
         return hints
+    }
+
+    /// 时长文案 → 秒（181）：「45分钟」「1小时
+    /// 20分」「2700秒」「1:23:45」「83:20」都认；
+    /// 解析不出回 0（预期时长未知，不硬猜）
+    static func parseDurationText(_ text: String) -> Double {
+        let value = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return 0 }
+        if value.contains(":") {
+            let parts = value.split(separator: ":")
+                .map { Double($0) }
+            guard parts.count == 2 || parts.count == 3,
+                  parts.allSatisfy({ $0 != nil })
+            else { return 0 }
+            let numbers = parts.compactMap { $0 }
+            return numbers.count == 3
+                ? numbers[0] * 3600 + numbers[1] * 60
+                    + numbers[2]
+                : numbers[0] * 60 + numbers[1]
+        }
+        func number(before unit: String) -> Double {
+            guard let range = value.range(of: unit)
+            else { return 0 }
+            let head = value[..<range.lowerBound]
+            let digits = head.reversed().prefix {
+                $0.isNumber || $0 == "."
+            }.reversed()
+            return Double(String(digits)) ?? 0
+        }
+        let total = number(before: "小时") * 3600
+            + number(before: "分钟") * 60
+            + number(before: "分") * 60
+            + number(before: "秒")
+        // 「45分钟」会被分钟+分双计，命中分钟时
+        // 分那项与分钟同值，扣掉一份
+        let minuteDoubleCount = value.contains("分钟")
+            ? number(before: "分") * 60 : 0
+        return total - minuteDoubleCount
     }
 }
 
@@ -205,20 +275,18 @@ enum WebNativeHintsScript {
             "videoSelectors": hints.videoSelectors,
             "closeSelectors": hints.closeSelectors,
             // fillCss 铺满样式表（1.0.6）：需重登
-            // 时不注入，播放器 fixed 铺满会盖住
-            // 登录入口/付费墙；embed 无边框照常
-            // 注入（正是防缩角落的主场景）
+            // 时 effectiveHints 已清空，播放器
+            // fixed 铺满会盖住登录入口/付费墙；
+            // embed 无边框照常注入（防缩角落）
             "fillCss": hints.fillCss,
-            // 登录失效时不藏边框/不全屏/不锁滚动，
-            // 登录入口与付费墙不能被压在播放器下；
-            // 只保留自动播放尝试
             "autoPlay": hints.autoPlay,
-            // 登录失效也铺满/藏边框/全屏：失效只
-            // 影响画质档位，不能让画面缩成小条；
-            // 失效提示改宿主小胶囊，不占屏
-            "fullscreen": true,
-            "hideChrome": true,
-            "lockScroll": true,
+            // 尊重源显式 false（181）：解析层缺失
+            // 按开、显式 false 才关，宿主再硬编码
+            // true 等于把源的关掉指令吞了；需重登
+            // 时 effectiveHints 已整段降级为关
+            "fullscreen": hints.fullscreen,
+            "hideChrome": hints.hideChrome,
+            "lockScroll": hints.lockScroll,
             "needsRelogin": target.needsRelogin,
             "route": hints.route.isEmpty
                 ? target.route : hints.route,
@@ -394,10 +462,14 @@ enum WebNativeHintsScript {
           }catch(e){}
         }
         function applyCSS(){
+          // 需重登/源关掉原生化时不铺满不藏边框
+          // （181）：登录入口与付费墙要能点能滚；
+          // 无边框 embed 照常铺满防缩角落
+          if(H.needsRelogin)return;
+          if(!H.hideChrome&&!H.lockScroll
+             &&!H.fullscreen&&!B)return;
           applyFillCss();
           fillGeneric();
-          if(!H.hideChrome&&!H.lockScroll
-             &&!H.fullscreen)return;
           // inline style 逐元素设，不拼样式表文本
           // （防选择器 CSS 注入）；藏之前跳过视频
           // 本体/含视频的容器，防误藏成黑屏
@@ -541,6 +613,43 @@ enum WebNativeHintsScript {
           }
         }
         var qualityDone=false,qualityRounds=0;
+        var qualityClicks={},qualityStartAt=Date.now();
+        function verifyQuality(label){
+          var want=String(label||'')
+            .replace(/\s+/g,'').toLowerCase();
+          // 选中态文案命中即验过
+          var items=q(H.qualityItemSelectors);
+          for(var i=0;i<items.length;i++){
+            var el=items[i];
+            var cls=String(el.className||'')
+              .toLowerCase();
+            var text=(el.textContent||'')
+              .replace(/\s+/g,'').toLowerCase();
+            if(text.indexOf(want)===0
+               &&(cls.indexOf('selected')>=0
+                  ||cls.indexOf('active')>=0
+                  ||cls.indexOf('current')>=0
+                  ||(el.getAttribute
+                     &&el.getAttribute(
+                       'aria-selected')==='true')))
+              return true;
+          }
+          // 无选中态可读时看视频实际高度：
+          // 标签含数字档按高度门槛，蓝光/臻彩/
+          // 超清等文字档无法从高度反推，不误判
+          // 失败（点击已发、菜单已关视为生效）
+          var v=videoEl();
+          var h=v?(v.videoHeight||0):0;
+          if(!h)return true;
+          if(want.indexOf('2160')>=0
+             ||want.indexOf('4k')>=0)
+            return h>=1600;
+          if(want.indexOf('1440')>=0)return h>=1200;
+          if(want.indexOf('1080')>=0)return h>=900;
+          if(want.indexOf('720')>=0)return h>=600;
+          if(want.indexOf('480')>=0)return h>=420;
+          return true;
+        }
         function pickQuality(items){
           var labels=H.qualityLabels||[];
           for(var i=0;i<labels.length;i++){
@@ -579,19 +688,42 @@ enum WebNativeHintsScript {
                  ||cls.indexOf('disabled')>=0
                  ||cls.indexOf('disable')>=0)continue;
               if(clickEl(el)){
+                // 点击不算成功（181）：1.6 秒后验
+                // 选中态/视频实际高度，验不过清
+                // done 重试（每档最多点 3 次防死循
+                // 环），旧版点了就收工常停在低档
                 qualityDone=true;
                 qualityClickAt=Date.now();
-                report('quality',labels[i]);
+                var wantLabel=labels[i];
+                qualityClicks[wantLabel]=
+                  (qualityClicks[wantLabel]||0)+1;
+                setTimeout(function(){
+                  if(verifyQuality(wantLabel)){
+                    report('quality',wantLabel);
+                  }else if(
+                    (qualityClicks[wantLabel]||0)<3){
+                    qualityDone=false;
+                    qualityRounds=0;
+                  }else{
+                    report('quality',
+                      wantLabel+'未验过');
+                  }
+                },1600);
                 return true;}
             }
           }
           return false;
         }
         function tryQuality(){
-          if(qualityDone||qualityRounds>=12)return;
+          // 轮次只数真点了菜单的尝试（181）：旧
+          // 版每 400ms 空转也计数，12 轮 5 秒就
+          // 收工，菜单晚挂载永远选不上；改 90
+          // 秒时限 + 30 次真尝试双上限
+          if(qualityDone||qualityRounds>=30
+             ||Date.now()-qualityStartAt>90000)
+            return;
           if(!(H.qualityLabels||[]).length){
             qualityDone=true;return;}
-          qualityRounds++;
           var items=q(H.qualityItemSelectors)
             .filter(visible);
           if(!items.length){
@@ -632,6 +764,7 @@ enum WebNativeHintsScript {
             }catch(e){}
           }
           if(!btn)return;
+          qualityRounds++;
           if(!clickEl(btn))return;
           setTimeout(function(){
             var opened=q(H.qualityItemSelectors)
@@ -640,14 +773,41 @@ enum WebNativeHintsScript {
               clickEl(btn);}
           },400);
         }
-        var fsDone=false;
+        var fsDone=false,fsAttempts=0,fsWasIn=false;
+        // 用户主动退出全屏后不抢回（181）：进过
+        // 全屏又退出 = 用户意图，闩死不再重试；
+        // 从没进去的失败才允许有限重试
+        document.addEventListener(
+          'fullscreenchange',function(){
+            if(document.fullscreenElement)fsWasIn=true;
+            else if(fsWasIn)fsDone=true;
+          });
+        document.addEventListener(
+          'webkitfullscreenchange',function(){
+            if(document.webkitFullscreenElement)
+              fsWasIn=true;
+            else if(fsWasIn)fsDone=true;
+          });
         function tryFullscreen(){
           if(!H.fullscreen||fsDone||userPaused)return;
           if(tick<(H.fsDelayTicks||0))return;
           if(!qualityDone&&qualityRounds<2)return;
           var v=videoEl();
           if(!v||v.paused||v.ended)return;
-          fsDone=true;
+          if(v.webkitDisplayingFullscreen
+             ||document.fullscreenElement){
+            fsDone=true;fsWasIn=true;return;}
+          fsDone=true;fsAttempts++;
+          // 3 秒后仍没进全屏且没进过：放行重试
+          // （最多 3 次），旧版一次失败永久页内
+          setTimeout(function(){
+            try{
+              if(!fsWasIn&&fsAttempts<3
+                 &&!v.webkitDisplayingFullscreen
+                 &&!document.fullscreenElement)
+                fsDone=false;
+            }catch(e){}
+          },3000);
           try{
             // 优先系统原生播放器全屏；1.2 秒没真
             // 进全屏退网页全屏钮，再不行页内播，
@@ -713,14 +873,23 @@ enum WebNativeHintsScript {
         }catch(e){}
         var tick=0;
         var timer=setInterval(function(){
-          tick++;applyCSS();closePopups();tryPlay();
+          tick++;
+          // 寿命 30 秒 → 约 3 分钟（181）：慢网/
+          // 广告后正片菜单晚挂载也要选得上最高
+          // 清；75 tick 后降到 2 秒一轮只做选清/
+          // 全屏/补播，不再每 400ms 全页 applyCSS
+          var slow=tick>75;
+          if(slow&&tick%5!==0)return;
+          if(!slow){applyCSS();closePopups();}
+          tryPlay();
           // 同安卓 390 节奏：400ms 轮询，一播就
           // 选最高清（不等固定秒数），选完/试满
           // 2 轮即全屏，加载快不干等
           if(wasPlaying)tryQuality();
           else if(tick===6||tick===15)tryQuality();
           if(wasPlaying)tryFullscreen();
-          if(tick>=75){clearInterval(timer);
+          if((qualityDone&&fsDone&&tick>75)
+             ||tick>=450){clearInterval(timer);
             if(observer)observer.disconnect();}
         },400);
         }catch(e){}})();
@@ -799,8 +968,8 @@ enum WebStreamCapture {
     }
 
     static func isManifest(_ url: URL) -> Bool {
-        let kind = kind(for: url)
-        return kind == .hls || kind == .dash
+        // DASH 不算可播清单（181，系统内核不播）
+        kind(for: url) == .hls
     }
 
     /// 画质档位（同安卓 420/421）：高度优先，
@@ -863,6 +1032,11 @@ struct CapturedStreamCandidate {
     var variant: PlaybackVariant
     var duration: Double
     var isManifest: Bool
+    /// 实测码率/高度（181）：同画质粗桶内按
+    /// 码率比高低，旧版只比 1080/720 桶，
+    /// 同桶低码率先到就抢切
+    var bandwidth: Int64 = 0
+    var height: Int = 0
 }
 
 /// 截流验流（同安卓 421 fail-closed）：清单
@@ -878,6 +1052,37 @@ enum WebStreamVerifier {
         // 爱奇艺内嵌清单文本：EXTINF 总时长验正片，
         // 变体 url 作相对分片解析基准（官方页地址）
         if playlistText.contains("#EXTM3U") {
+            // 内嵌 master 清单（181）：无 EXTINF
+            // 只有变体行，旧版 extinfSum=0 直接拒；
+            // 下钻最高档变体清单验时长，候选直接
+            // 用最高档 media 清单起播（master 作
+            // 备用），不让 ABR 从低档爬
+            if playlistText.contains("#EXT-X-STREAM-INF"),
+               extinfSum(playlistText) <= 0 {
+                guard let best = bestVariant(
+                        in: playlistText,
+                        base: url ?? referer),
+                      let sub = await parseHLS(
+                        url: best.url, headers: headers,
+                        depth: 1),
+                      sub.duration > 100
+                else { return nil }
+                let height = max(best.height, sub.height)
+                let bandwidth = max(
+                    best.bandwidth, sub.bandwidth)
+                let variant = PlaybackVariant(
+                    quality: WebStreamCapture.quality(
+                        height: height,
+                        bandwidth: bandwidth),
+                    url: best.url,
+                    backupUrls: url.map { [$0] } ?? [],
+                    headers: headers)
+                return CapturedStreamCandidate(
+                    variant: variant,
+                    duration: sub.duration,
+                    isManifest: true,
+                    bandwidth: bandwidth, height: height)
+            }
             let duration = extinfSum(playlistText)
             guard duration > 100 else { return nil }
             let height = maxResolutionHeight(playlistText)
@@ -890,7 +1095,8 @@ enum WebStreamVerifier {
                 headers: headers)
             return CapturedStreamCandidate(
                 variant: variant, duration: duration,
-                isManifest: true)
+                isManifest: true,
+                bandwidth: bandwidth, height: height)
         }
         guard let url,
               let kind = WebStreamCapture.kind(for: url)
@@ -898,6 +1104,8 @@ enum WebStreamVerifier {
         var duration = -1.0
         var height = 0
         var bandwidth: Int64 = 0
+        var playURL = url
+        var backupURLs: [URL] = []
         switch kind {
         case .hls:
             guard let parsed = await parseHLS(
@@ -906,14 +1114,21 @@ enum WebStreamVerifier {
             duration = parsed.duration
             height = parsed.height
             bandwidth = parsed.bandwidth
+            // master 强制最高档起播（181）：候选
+            // 地址换成最高码率变体 media 清单，
+            // master 留作同档备用（弱网/签名过期
+            // 恢复链可切回 ABR），旧版直接播
+            // master，系统核 ABR 常从低档爬起
+            if let bestURL = parsed.bestVariantURL,
+               bestURL != url {
+                playURL = bestURL
+                backupURLs = [url]
+            }
         case .dash:
-            guard let text = await fetchText(
-                url, headers: headers),
-                let parsed = parseDASH(text)
-            else { return nil }
-            duration = parsed.duration
-            height = parsed.height
-            bandwidth = parsed.bandwidth
+            // DASH 不当候选（181）：系统内核不能
+            // 播 mpd，切原生必失败再横跳回网页；
+            // 留网页播放，等 HLS/MP4 候选
+            return nil
         case .mp4:
             guard let probed = await probeMP4(
                 url: url, headers: headers)
@@ -925,16 +1140,19 @@ enum WebStreamVerifier {
         let variant = PlaybackVariant(
             quality: WebStreamCapture.quality(
                 height: height, bandwidth: bandwidth),
-            url: url, headers: headers)
+            url: playURL, backupUrls: backupURLs,
+            headers: headers)
         return CapturedStreamCandidate(
             variant: variant, duration: duration,
-            isManifest: kind != .mp4)
+            isManifest: kind != .mp4,
+            bandwidth: bandwidth, height: height)
     }
 
     private struct Parsed {
         var duration: Double
         var height: Int
         var bandwidth: Int64
+        var bestVariantURL: URL? = nil
     }
 
     private static func parseHLS(
@@ -946,27 +1164,37 @@ enum WebStreamVerifier {
             duration: extinfSum(text),
             height: maxResolutionHeight(text),
             bandwidth: maxBandwidth(text))
-        if parsed.duration <= 0, depth == 0,
-           let variantURL = bestVariantURL(
-               in: text, base: url),
-           let sub = await parseHLS(
-               url: variantURL, headers: headers,
-               depth: depth + 1) {
-            parsed.duration = sub.duration
-            parsed.height = max(parsed.height, sub.height)
+        if depth == 0,
+           text.contains("#EXT-X-STREAM-INF"),
+           let best = bestVariant(in: text, base: url) {
+            parsed.bestVariantURL = best.url
+            parsed.height = max(parsed.height, best.height)
             parsed.bandwidth = max(
-                parsed.bandwidth, sub.bandwidth)
+                parsed.bandwidth, best.bandwidth)
+            if parsed.duration <= 0,
+               let sub = await parseHLS(
+                   url: best.url, headers: headers,
+                   depth: depth + 1) {
+                parsed.duration = sub.duration
+                parsed.height = max(
+                    parsed.height, sub.height)
+                parsed.bandwidth = max(
+                    parsed.bandwidth, sub.bandwidth)
+            }
         }
         return parsed
     }
 
-    /// master 清单最高码率变体地址（相对地址按
-    /// 清单地址解析）；无变体行返回 nil
-    private static func bestVariantURL(
+    /// master 清单最高档变体（181）：码率优先、
+    /// 同码率比分辨率高度；相对地址按清单地址
+    /// 解析。无变体行返回 nil
+    private static func bestVariant(
         in text: String, base: URL
-    ) -> URL? {
-        var best: (bandwidth: Int64, url: URL)?
+    ) -> (url: URL, bandwidth: Int64, height: Int)? {
+        var best: (bandwidth: Int64, height: Int,
+                   url: URL)?
         var pendingBandwidth: Int64 = 0
+        var pendingHeight = 0
         var pending = false
         for rawLine in text.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(
@@ -976,6 +1204,9 @@ enum WebStreamVerifier {
                 pendingBandwidth = firstInt(
                     pattern: "(?i)BANDWIDTH=(\\d+)",
                     in: line) ?? 0
+                pendingHeight = Int(firstInt(
+                    pattern: "RESOLUTION=\\d+x(\\d+)",
+                    in: line) ?? 0)
                 continue
             }
             if line.isEmpty || line.hasPrefix("#") {
@@ -985,39 +1216,24 @@ enum WebStreamVerifier {
                let resolved = URL(
                    string: line, relativeTo: base)?
                    .absoluteURL {
-                if best == nil
-                    || pendingBandwidth > best!.bandwidth {
-                    best = (pendingBandwidth, resolved)
+                let better = best == nil
+                    || pendingBandwidth > best!.bandwidth
+                    || (pendingBandwidth
+                            == best!.bandwidth
+                        && pendingHeight > best!.height)
+                if better {
+                    best = (pendingBandwidth,
+                            pendingHeight, resolved)
                 }
             }
             pending = false
             pendingBandwidth = 0
+            pendingHeight = 0
         }
-        return best?.url
-    }
-
-    private static func parseDASH(_ text: String) -> Parsed? {
-        guard text.contains("<MPD") else { return nil }
-        var duration = -1.0
-        if let match = firstMatch(
-            pattern: "mediaPresentationDuration="
-                + "\"PT(?:(\\d+)H)?(?:(\\d+)M)?"
-                + "([0-9.]+)S\"",
-            in: text) {
-            let hours = Double(match[1]) ?? 0
-            let minutes = Double(match[2]) ?? 0
-            let seconds = Double(match[3]) ?? 0
-            duration = hours * 3600 + minutes * 60 + seconds
-        }
-        let height = allInts(
-            pattern: "(?i)height=\"(\\d+)\"", in: text)
-            .max() ?? 0
-        let bandwidth = allInts(
-            pattern: "(?i)bandwidth=\"(\\d+)\"", in: text)
-            .max() ?? 0
-        return Parsed(
-            duration: duration, height: Int(height),
-            bandwidth: bandwidth)
+        guard let best else { return nil }
+        return (url: best.url,
+                bandwidth: best.bandwidth,
+                height: best.height)
     }
 
     /// MP4 元数据探针：AVURLAsset 带请求头读
@@ -1214,9 +1430,19 @@ function posDur(){
   }catch(e){}
   return {pos:pos,dur:dur};
 }
+function hashText(t){
+  var h=5381;
+  for(var i=0;i<t.length;i++){
+    h=((h<<5)+h+t.charCodeAt(i))|0;
+  }
+  return h;
+}
 function report(url,playlist){
   try{
-    var key=(url||'')+'|'+(playlist?playlist.length:0);
+    // 去重键带内容哈希（181）：旧键只看清单
+    // 长度，同长不同档/不同集清单被误吞
+    var key=(url||'')+'|'+(playlist
+      ?playlist.length+':'+hashText(playlist):0);
     if(seen[key])return;seen[key]=1;
     var pd=posDur();
     window.webkit.messageHandlers.lvguoStream.postMessage(
@@ -1243,31 +1469,66 @@ function scan(raw){
     while((m=re.exec(t))&&count<80){
       var u=m[0].replace(/[),.;]+$/,'');
       var low=u.toLowerCase(),path=low.split('?')[0];
-      if(path.indexOf('.m3u8')>=0||path.indexOf('.mpd')>=0||
+      // DASH 不报（181）：系统内核不能播 mpd，
+      // 当候选切原生只会失败再回网页横跳；
+      // 留网页等 HLS/MP4 候选
+      if(path.indexOf('.m3u8')>=0||
         path.indexOf('.mp4')>=0||
-        /\/(m3u8|mpd)(\/|$)/.test(path)){
+        /\/m3u8(\/|$)/.test(path)){
         if(low.indexOf('/ad/')<0&&low.indexOf('/ads/')<0&&
            low.indexOf('advert')<0){
           report(u,'');count++;
         }
       }
     }
-    // 腾讯 getvinfo：ul/fn/vkey 逐档同序配对拼主流，
-    // 多档时不拿第一档 ul 配别档 fn/vkey 拼错流
-    var uls=[],fns=[],vks=[],mm;
-    var reUl=/"ul"\s*:\s*"([^"]+)"/g;
-    while((mm=reUl.exec(t))&&uls.length<16)uls.push(mm[1]);
-    var reFn=/"fn"\s*:\s*"([^"]+\.(?:mp4|m3u8))"/g;
-    while((mm=reFn.exec(t))&&fns.length<16)fns.push(mm[1]);
-    var reVk=/"(?:vkey|fvkey)"\s*:\s*"([^"]+)"/g;
-    while((mm=reVk.exec(t))&&vks.length<16)vks.push(mm[1]);
-    for(var ti=0;ti<uls.length&&ti<fns.length;ti++){
-      var base=clean(uls[ti]),file=clean(fns[ti]);
-      var joined=base.replace(/\/?$/,'/')+
-        file.replace(/^\//,'');
-      if(vks[ti])joined+=(joined.indexOf('?')>=0?'&':'?')+
-        'vkey='+clean(vks[ti]);
-      if(/^https?:\/\//i.test(joined))report(joined,'');
+    // 腾讯 getvinfo 配对（181）：优先同对象内
+    // ul+fn+vkey 配对（按 },{ 切对象段逐段找），
+    // 三组独立正则同序配对在别处也出现 ul/fn
+    // 时会错位拼出假流；对象内配不到且三组数
+    // 量严格相等时才退同序配对，数量不等宁可
+    // 不拼（留网页，不拿错流切原生）
+    var paired=0;
+    var chunks=t.split(/\}\s*,\s*\{/);
+    for(var ci=0;ci<chunks.length&&paired<16;ci++){
+      var seg=chunks[ci];
+      if(seg.length>4000)continue;
+      var mu=/"ul"\s*:\s*"([^"]+)"/.exec(seg);
+      var mf=/"fn"\s*:\s*"([^"]+\.(?:mp4|m3u8))"/
+        .exec(seg);
+      if(!mu||!mf)continue;
+      var mv=/"(?:vkey|fvkey)"\s*:\s*"([^"]+)"/
+        .exec(seg);
+      var joined0=clean(mu[1]).replace(/\/?$/,'/')+
+        clean(mf[1]).replace(/^\//,'');
+      if(mv)joined0+=(joined0.indexOf('?')>=0
+        ?'&':'?')+'vkey='+clean(mv[1]);
+      if(/^https?:\/\//i.test(joined0)){
+        report(joined0,'');paired++;}
+    }
+    if(!paired){
+      var uls=[],fns=[],vks=[],mm;
+      var reUl=/"ul"\s*:\s*"([^"]+)"/g;
+      while((mm=reUl.exec(t))&&uls.length<16)
+        uls.push(mm[1]);
+      var reFn=/"fn"\s*:\s*"([^"]+\.(?:mp4|m3u8))"/g;
+      while((mm=reFn.exec(t))&&fns.length<16)
+        fns.push(mm[1]);
+      var reVk=/"(?:vkey|fvkey)"\s*:\s*"([^"]+)"/g;
+      while((mm=reVk.exec(t))&&vks.length<16)
+        vks.push(mm[1]);
+      if(uls.length&&uls.length===fns.length
+         &&(!vks.length||vks.length===fns.length)){
+        for(var ti=0;ti<uls.length;ti++){
+          var base=clean(uls[ti]),file=clean(fns[ti]);
+          var joined=base.replace(/\/?$/,'/')+
+            file.replace(/^\//,'');
+          if(vks[ti])joined+=
+            (joined.indexOf('?')>=0?'&':'?')+
+            'vkey='+clean(vks[ti]);
+          if(/^https?:\/\//i.test(joined))
+            report(joined,'');
+        }
+      }
     }
   }catch(e){}
 }
@@ -1406,49 +1667,108 @@ function adHere(){
       var r=els[i].getBoundingClientRect();
       if(r.width>40&&r.height>20){adVis=true;break;}
     }
-    var tx=(document.body&&document.body.innerText)||'';
-    if(/(跳过广告|剩余\s*\d+\s*秒|秒后跳过)/.test(tx))return 2;
+    // 倒计时文案只看播放器/ad 容器内文本
+    // （181）：旧版扫全页 innerText，评论/简介
+    // 里出现「剩余x秒」就误判广告静音正片，
+    // 且每 300ms 全页取文本拖帧
+    var scopes=document.querySelectorAll(
+      '[class*="player"],[class*="txp"],'+
+      '[class*="ad"],[id*="player"]');
+    for(var j=0;j<scopes.length&&j<24;j++){
+      var tx=(scopes[j].innerText||'').slice(0,600);
+      if(/(跳过广告|广告剩余|剩余\s*\d+\s*秒后|秒后跳过|广告\s*\d+\s*秒)/
+          .test(tx))return 2;
+    }
     if(adVis)return 1;
   }catch(e){}
   return 0;
 }
+function inAdContainer(el){
+  var n=el;
+  for(var i=0;i<6&&n;i++){
+    var cls=String(n.className||'');
+    if(/txp_ad|ad-container|preroll|iqp-ad|player-ad|video-ad/
+        .test(cls))return true;
+    n=n.parentElement;
+  }
+  return false;
+}
+function muteOne(el,m,level){
+  // 只静音疑似广告元素（181）：长正片
+  // （>300 秒）任何等级都不静音；未知时长只
+  // 静音 ad 容器内或小面积元素，全页扫静音
+  // 会把正片/背景音一起掐掉
+  var dur=el.duration;
+  if(m){
+    if(dur&&isFinite(dur)&&dur>300)return;
+    var knownShort=dur&&isFinite(dur)&&dur<=300;
+    if(!knownShort&&!inAdContainer(el)){
+      var r=el.getBoundingClientRect
+        ?el.getBoundingClientRect():null;
+      if(!r||r.width*r.height>200000)return;
+    }
+    if(el.__lvguoPrevMuted===undefined){
+      el.__lvguoPrevMuted=el.muted;
+      el.__lvguoPrevVol=el.volume;
+    }
+    el.muted=true;el.volume=0;
+    if(!el.__lvguoMuteBound){
+      el.__lvguoMuteBound=true;
+      var remute=function(){
+        if(adMuted&&!(this.duration>300)){
+          this.muted=true;this.volume=0;}
+      };
+      el.addEventListener('play',remute);
+      el.addEventListener('volumechange',remute);
+      el.addEventListener('playing',remute);
+    }
+  }else{
+    // 恢复静音前原状态（181）：旧版一律
+    // volume=1，用户原本小音量/静音被冲掉
+    if(el.__lvguoPrevMuted!==undefined){
+      el.muted=el.__lvguoPrevMuted;
+      el.volume=el.__lvguoPrevVol;
+      el.__lvguoPrevMuted=undefined;
+      el.__lvguoPrevVol=undefined;
+    }
+  }
+}
 function muteFrame(m,level){
   try{
     var vs=document.querySelectorAll('video,audio');
-    for(var i=0;i<vs.length;i++){
-      // 长正片豁免：无广告倒计时文案时不静音 >300 秒
-      // 正片，防 ad 容器误判把正片永久静音
-      if(m&&level<2&&vs[i].duration>300)continue;
-      vs[i].muted=m;
-      if(m)vs[i].volume=0;
-      else if(vs[i].volume===0)vs[i].volume=1;
-      if(m&&!vs[i].__lvguoMuteBound){
-        vs[i].__lvguoMuteBound=true;
-        var remute=function(){
-          if(adMuted){this.muted=true;this.volume=0;}
-        };
-        vs[i].addEventListener('play',remute);
-        vs[i].addEventListener('volumechange',remute);
-        vs[i].addEventListener('playing',remute);
-      }
-    }
+    for(var i=0;i<vs.length;i++)muteOne(vs[i],m,level);
     var fr=document.querySelectorAll('iframe');
     for(var j=0;j<fr.length;j++){
       try{
         var fd=fr[j].contentDocument;
         if(fd){
           var fvs=fd.querySelectorAll('video,audio');
-          for(var k=0;k<fvs.length;k++){
-            if(m&&level<2&&fvs[k].duration>300)continue;
-            fvs[k].muted=m;
-            if(m)fvs[k].volume=0;
-            else if(fvs[k].volume===0)fvs[k].volume=1;
-          }
+          for(var k=0;k<fvs.length;k++)
+            muteOne(fvs[k],m,level);
         }
       }catch(e){}
     }
   }catch(e){}
 }
+// 跨 frame 停声（181）：宿主关页/切原生时向
+// 各 frame postMessage，本 frame 收到即停全部
+// 媒体并转发子 frame，防 iframe 双声残留
+try{
+  window.addEventListener('message',function(e){
+    if(e.data!=='lvguoStopMedia')return;
+    try{
+      document.querySelectorAll('video,audio')
+        .forEach(function(v){
+          try{v.pause();v.muted=true;}catch(err){}
+        });
+      document.querySelectorAll('iframe')
+        .forEach(function(fr){
+          try{fr.contentWindow.postMessage(
+            'lvguoStopMedia','*');}catch(err){}
+        });
+    }catch(err){}
+  });
+}catch(e){}
 var lastTimePos=-1;
 setInterval(function(){
   try{
@@ -1482,6 +1802,85 @@ setInterval(function(){
     }
   }catch(e){}
 },300);
+}catch(e){}
+})();
+"""#
+}
+
+/// 网页进度/开播回报脚本（181）：每 frame 装，
+/// 与截流 hook 独立——无 hints/需重登/非三平台
+/// 网页播放也要有 playing 信号给卡死看守、进
+/// 度给历史回写。只报位置/时长/事件名，不读
+/// 页面内容；5 秒节流，暂停/结束/离页补报
+enum WebProgressScript {
+    static let source = #"""
+(function(){
+try{
+if(window.__lvguoProgressHook)return;
+window.__lvguoProgressHook=true;
+var lastSent=0,lastPos=-1,playingSent=false;
+function bestVideo(){
+  var vs=document.querySelectorAll('video');
+  var best=null,bestDur=0;
+  for(var i=0;i<vs.length;i++){
+    var d=vs[i].duration;
+    if(d&&isFinite(d)&&d>bestDur){
+      bestDur=d;best=vs[i];}
+  }
+  return best;
+}
+function send(event,force){
+  try{
+    var v=bestVideo();
+    if(!v)return;
+    var now=Date.now();
+    if(!force&&now-lastSent<5000
+       &&Math.abs((v.currentTime||0)-lastPos)<4)
+      return;
+    lastSent=now;lastPos=v.currentTime||0;
+    window.webkit.messageHandlers.lvguoProgress
+      .postMessage({event:event,
+        pos:v.currentTime||0,dur:v.duration||0});
+  }catch(e){}
+}
+document.addEventListener('playing',function(){
+  if(!playingSent){
+    playingSent=true;send('playing',true);
+  }else{send('time',false);}
+},true);
+document.addEventListener('timeupdate',function(){
+  send('time',false);
+},true);
+document.addEventListener('pause',function(){
+  send('pause',true);
+},true);
+document.addEventListener('ended',function(){
+  send('ended',true);
+},true);
+document.addEventListener('visibilitychange',
+  function(){
+    if(document.visibilityState==='hidden')
+      send('pause',true);
+  });
+window.addEventListener('pagehide',function(){
+  send('pause',true);
+});
+try{
+  window.addEventListener('message',function(e){
+    if(e.data!=='lvguoStopMedia')return;
+    try{
+      document.querySelectorAll('video,audio')
+        .forEach(function(v){
+          try{v.pause();v.muted=true;}catch(err){}
+        });
+      document.querySelectorAll('iframe')
+        .forEach(function(fr){
+          try{fr.contentWindow.postMessage(
+            'lvguoStopMedia','*');}catch(err){}
+        });
+    }catch(err){}
+  });
+}catch(e){}
 }catch(e){}
 })();
 """#
@@ -1564,11 +1963,17 @@ struct WebPlaybackView: View {
         // 顶栏初始就藏（顶部小把手可唤出关闭/刷新），
         // 不摆加载提示、不等开播才撤栏（178）
         _showChrome = State(initialValue:
-            target.effectiveHints == nil && !target.borderless)
+            target.needsRelogin
+                || (target.effectiveHints == nil
+                    && !target.borderless))
     }
 
     private var autoHideChrome: Bool {
-        target.effectiveHints != nil || target.borderless
+        // 需重登顶栏常显（181）：关闭/刷新/官方
+        // App 出口不能藏，登录页也不是纯画面
+        !target.needsRelogin
+            && (target.effectiveHints != nil
+                || target.borderless)
     }
     // 网页播放一律横屏：竖屏 16:9 只能是中间
     // 一条+上下大黑边，横屏才铺满；失效也一样
@@ -1643,13 +2048,27 @@ struct WebPlaybackView: View {
                         // 真开始播才撤转圈+藏顶栏
                         // （同安卓 390），只剩画面
                         loading = false
+                        errorText = nil
                         if autoHideChrome {
                             withAnimation(
                                 .easeInOut(duration: 0.25)
                             ) { showChrome = false }
                         }
                     },
-                    onStalled: {})
+                    // 卡住给出口（181）：旧版 onStalled
+                    // 是空闭包，16 秒未播只记日记，
+                    // 用户对着黑屏无路可走；现唤出顶
+                    // 栏（关闭/刷新/官方 App）+ 轻提示
+                    onStalled: {
+                        loading = false
+                        withAnimation(
+                            .easeInOut(duration: 0.25)
+                        ) { showChrome = true }
+                        showToast(
+                            "加载较慢，可刷新或打开官方 App")
+                        // 顶栏不自动藏：播起来 onPlaying
+                        // 会藏，卡住时出口一直留着
+                    })
                 // 不摆加载转圈（178）：黑底等画面，
                 // 官方页出画即播；真失败才摆重试
                 if let errorText {
@@ -1661,19 +2080,44 @@ struct WebPlaybackView: View {
                             .font(.footnote)
                             .foregroundStyle(.white.opacity(0.6))
                             .multilineTextAlignment(.center)
-                        Button("重试") {
-                            self.errorText = nil
-                            loading = true
-                            reloadToken += 1
+                        HStack(spacing: 12) {
+                            Button("重试") {
+                                self.errorText = nil
+                                loading = true
+                                reloadToken += 1
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 9)
+                            .background(
+                                Color.accentColor,
+                                in: Capsule())
+                            .buttonStyle(.plain)
+                            // 继续等待（181）：慢网误判
+                            // 时不强迫刷新，撤掉提示让
+                            // 页面自己播出来
+                            Button("继续等待") {
+                                self.errorText = nil
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 9)
+                            .background(
+                                Color.white.opacity(0.15),
+                                in: Capsule())
+                            .buttonStyle(.plain)
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 9)
-                        .background(Color.accentColor, in: Capsule())
-                        .buttonStyle(.plain)
                     }
                     .padding(24)
+                    // 官方错误页常是白底，白字提示
+                    // 必须自带深色底才看得见（181）
+                    .background(
+                        Color.black.opacity(0.82),
+                        in: RoundedRectangle(
+                            cornerRadius: 20))
+                    .padding(.horizontal, 24)
                 }
             }
           if showChrome {
@@ -1848,11 +2292,16 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             ModuleWebDataStore.store(for: target.moduleId)
         // 系统原生播放器体验：有 hints 的爱优腾
         // 网页播放不走页内小窗，一播即进 iOS
-        // 原生全屏播放器（原生控件/手势/进度/
-        // 画中画），不再是网页控件散在黑边里；
-        // 无 hints 旧源维持页内播放
+        // 原生全屏播放器；无 hints 旧源页内播放。
+        // 截流开启/需重登必须允许 inline（181）：
+        // 截流靠延迟全屏留约 10 秒窗口切原生，
+        // 禁 inline 时一播就被系统全屏播放器接
+        // 管，窗口与网页控件全没了；需重登页内
+        // 登录也不能被全屏播放器盖住
         configuration.allowsInlineMediaPlayback =
             effectiveHints == nil
+            || target.captureEnabled
+            || target.needsRelogin
         configuration.allowsPictureInPictureMediaPlayback = true
         // 无感自动播放：不要求用户手势才出声出画
         configuration.mediaTypesRequiringUserActionForPlayback = []
@@ -1920,6 +2369,16 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     + "，验过主流切原生播放器，"
                     + "验不过留网页播放")
         }
+        // 进度/开播回报（181）：无条件装每 frame，
+        // 卡死看守与历史回写不依赖 hints/截流
+        configuration.userContentController
+            .add(context.coordinator,
+                 name: "lvguoProgress")
+        configuration.userContentController
+            .addUserScript(WKUserScript(
+                source: WebProgressScript.source,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false))
         let webView = WKWebView(
             frame: .zero, configuration: configuration)
         // UA 与登录/模块取流一致，会话指纹不分叉
@@ -1928,7 +2387,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             : target.userAgent
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        if hints != nil {
+        // 锁滚动只认 hints.lockScroll 且非需重登
+        // （181）：旧版有 hints 就锁，源显式关/
+        // 需重登登录页都滚不动
+        if let hints, hints.lockScroll,
+           !target.needsRelogin {
             webView.scrollView.isScrollEnabled = false
             webView.scrollView.bounces = false
         }
@@ -1955,6 +2418,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 刷新后自动播放兜底要能重新注入，
             // 旧空白看守作废（防刷新中误判回退）
             context.coordinator.noteManualReload()
+            // 刷新前停声防双声残留（181）
+            context.coordinator.stopAllMedia(in: uiView)
             // 刷新当前页（页内已选集/跳转不回原始
             // URL）；还没加载出 URL 才载目标地址
             if uiView.url != nil {
@@ -1974,12 +2439,18 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         uiView.configuration.userContentController
             .removeScriptMessageHandler(
                 forName: "lvguoStream")
+        uiView.configuration.userContentController
+            .removeScriptMessageHandler(
+                forName: "lvguoProgress")
+        // 关页补报最后进度（181）：JS pause 回报
+        // 可能赶不上拆除，宿主存的最后位置兜底
+        coordinator.flushProgress()
         uiView.stopLoading()
-        // 关页即停声：页面视频不许在后台继续播
-        uiView.evaluateJavaScript(
-            "document.querySelectorAll('video')"
-                + ".forEach(function(v){v.pause();});",
-            completionHandler: nil)
+        // 关页即停声（含跨域 iframe，181）：主
+        // frame 停自己的并 postMessage 转发各
+        // frame，旧版只停主 frame，iframe 播放
+        // 器双声残留
+        coordinator.stopAllMedia(in: uiView)
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate,
@@ -2023,11 +2494,117 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         private var captureWebPosition = 0.0
         private var captureWebDuration = 0.0
         private var captureRejectLogged = false
+        private var captureFirstAt: Date?
+        /// 网页进度回写节流（181）：位置变化
+        /// >=4 秒或距上次 >=10 秒才回调落历史
+        private var lastProgressPos = -1.0
+        private var lastProgressAt = Date.distantPast
+        private var stallNotified = false
         /// 同址刚切过原生又回来=原生播不好，3 分钟
         /// 内留网页兜底不循环横跳（同安卓 421）；
         /// 只存地址哈希+时刻，不存完整 URL
         private static var capturePublishedAt:
             [String: Date] = [:]
+
+        /// 真开始播统一入口（hints/进度脚本共用，
+        /// 181）：无 hints 时看守靠这里解除
+        func notePlaying() {
+            guard !playingSeen else { return }
+            playingSeen = true
+            stallNotified = false
+            DiaryStore.shared.add(
+                "内嵌网页播放已开始："
+                    + "\(route.isEmpty ? "主" : route)路线"
+                    + " 耗时\(Int(Date().timeIntervalSince(loadStartedAt) * 1000))ms")
+            onPlaying()
+        }
+
+        /// 时长吻合判定（181）：容差取 25% 与
+        /// 120 秒较大者，片头片尾/版本差异不误
+        /// 杀，错集/合集/预告时长差远超此界
+        static func durationMatches(
+            _ candidate: Double, reference: Double
+        ) -> Bool {
+            guard reference > 100 else { return true }
+            return abs(candidate - reference)
+                <= max(reference * 0.25, 120)
+        }
+
+        /// 网页正片进度（181）：位置允许减小
+        /// （用户在网页里回拖/重播，旧版只增不
+        /// 减，续播点永远钉在最远处）；时长与
+        /// 预期/已知正片差太远的是广告/预告，
+        /// 不进续播点也不写历史。节流后回调
+        /// onWebProgress 落历史
+        func noteWebProgress(
+            pos: Double, dur: Double, force: Bool
+        ) {
+            // 页内回报净化（181 合并核验）：inf/NaN
+            // 时长旧守门放行（inf>100 且 pos<=inf），
+            // 后续 Int 转换/续播点直接崩或钉死
+            let pos = sanitizedSeconds(pos)
+            let dur = sanitizedSeconds(dur)
+            guard dur > 100, pos <= dur + 5
+            else { return }
+            if let target, target.expectedDuration > 100,
+               !Self.durationMatches(
+                   dur, reference: target.expectedDuration) {
+                return
+            }
+            // 页内换集嫌疑（181）：时长大变且位置
+            // 回到开头，清截流池按新集重新截，
+            // 旧集候选不许切到新集画面上
+            if captureWebDuration > 100,
+               !Self.durationMatches(
+                   dur, reference: captureWebDuration),
+               pos < 15, !capturePublished {
+                capturedCandidates = []
+                captureSeen = []
+                captureFirstAt = nil
+                capturePublishToken += 1
+            }
+            captureWebPosition = pos
+            captureWebDuration = dur
+            guard let target,
+                  let onWebProgress = target.onWebProgress
+            else { return }
+            let now = Date()
+            guard force
+                    || abs(pos - lastProgressPos) >= 4
+                    || now.timeIntervalSince(
+                        lastProgressAt) >= 10
+            else { return }
+            lastProgressPos = pos
+            lastProgressAt = now
+            onWebProgress(pos, dur)
+        }
+
+        /// 关页补报最后已知进度（181）
+        func flushProgress() {
+            guard captureWebDuration > 100,
+                  captureWebPosition > 0,
+                  let onWebProgress = target?.onWebProgress
+            else { return }
+            onWebProgress(
+                captureWebPosition, captureWebDuration)
+        }
+
+        /// 停全部媒体含跨域 iframe（181）：主
+        /// frame 自停 + postMessage 转发，hook/
+        /// 进度脚本在各 frame 收到即停并再转发
+        func stopAllMedia(in webView: WKWebView) {
+            webView.evaluateJavaScript(
+                "document.querySelectorAll('video,audio')"
+                    + ".forEach(function(v){"
+                    + "try{v.pause();v.muted=true;}"
+                    + "catch(e){}});"
+                    + "document.querySelectorAll('iframe')"
+                    + ".forEach(function(fr){"
+                    + "try{fr.contentWindow.postMessage("
+                    + "'lvguoStopMedia','*');}"
+                    + "catch(e){}});",
+                completionHandler: nil)
+        }
 
         /// nativeHints 脚本回报：只记事件名+短详情，
         /// 同事件去重不刷屏；页面可伪造，故详情截断
@@ -2040,6 +2617,23 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 handleStreamMessage(message)
                 return
             }
+            if message.name == "lvguoProgress" {
+                guard let body = message.body
+                        as? [String: Any] else { return }
+                let event = body["event"] as? String ?? ""
+                let pos = (body["pos"] as? NSNumber)?
+                    .doubleValue ?? 0
+                let dur = (body["dur"] as? NSNumber)?
+                    .doubleValue ?? 0
+                if event == "playing" {
+                    notePlaying()
+                }
+                noteWebProgress(
+                    pos: pos, dur: dur,
+                    force: event == "pause"
+                        || event == "ended")
+                return
+            }
             guard message.name == "lvguoNativeHints",
                   let body = message.body as? [String: Any]
             else { return }
@@ -2050,14 +2644,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 (body["detail"] as? String ?? "")
                     .prefix(40))
             if event == "playing" {
-                if !playingSeen {
-                    playingSeen = true
-                    DiaryStore.shared.add(
-                        "内嵌网页播放已开始："
-                            + "\(route.isEmpty ? "主" : route)路线"
-                            + " 耗时\(Int(Date().timeIntervalSince(loadStartedAt) * 1000))ms")
-                    onPlaying()
-                }
+                notePlaying()
                 return
             }
             guard event == "quality"
@@ -2079,8 +2666,12 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             capturePublishToken += 1
             capturedCandidates = []
             captureSeen = []
-            captureWebPosition = 0
-            captureWebDuration = 0
+            captureFirstAt = nil
+            captureRejectLogged = false
+            // 网页进度不清（181）：刷新/回退原页
+            // 还是同一集，清掉后截流续播点退回
+            // 历史旧点；换集由 noteWebProgress
+            // 时长大变判定清池
         }
 
         /// 截流桥入口：origin 双收窄（frame 安全源
@@ -2107,10 +2698,10 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 .doubleValue ?? 0
             let dur = (body["dur"] as? NSNumber)?
                 .doubleValue ?? 0
-            if dur > 100, pos > captureWebPosition {
-                captureWebPosition = pos
-                captureWebDuration = dur
-            }
+            // 进度统一走 noteWebProgress（181）：
+            // 允许回拖减小、预期时长过滤、回写
+            // 历史；旧版只增不减钉死最远点
+            noteWebProgress(pos: pos, dur: dur, force: false)
             if (body["event"] as? String) == "time" {
                 return
             }
@@ -2124,7 +2715,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                       url.scheme?.lowercased() == "https",
                       let host = url.host,
                       !WebStreamCapture.isAdHost(host),
-                      WebStreamCapture.kind(for: url) != nil
+                      // DASH 不入候选（181，系统核不播）
+                      WebStreamCapture.kind(for: url) != nil,
+                      WebStreamCapture.kind(for: url) != .dash
                 else { return }
                 let lower = rawURL.lowercased()
                 guard !lower.contains("/ad/"),
@@ -2136,7 +2729,14 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             guard streamURL != nil
                     || playlist.contains("#EXTM3U")
             else { return }
-            let key = rawURL + "|" + String(playlist.count)
+            // 去重键带清单内容哈希（181）：同长
+            // 不同档/不同集清单不互吞
+            let playlistHash = playlist.isEmpty ? ""
+                : SHA256.hash(data: Data(playlist.utf8))
+                    .prefix(8)
+                    .map { String(format: "%02x", $0) }
+                    .joined()
+            let key = rawURL + "|" + playlistHash
             guard captureSeen.count < 64,
                   captureSeen.insert(key).inserted
             else { return }
@@ -2201,17 +2801,36 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 }
                 return
             }
+            // 预期时长判定（181）：计划/历史/文案
+            // 给的本集时长与流差太远 = 认错正片
+            // （合集/下一集预加载/长预告），拒；
+            // 旧版只看 >100 秒，长视频全放行
+            if target.expectedDuration > 100,
+               !Self.durationMatches(
+                   candidate.duration,
+                   reference: target.expectedDuration) {
+                if !captureRejectLogged {
+                    captureRejectLogged = true
+                    DiaryStore.shared.add(
+                        "截流时长与预期不吻合 流="
+                            + "\(safeSecondsInt(candidate.duration))秒"
+                            + " 预期="
+                            + "\(safeSecondsInt(target.expectedDuration))秒"
+                            + "，留网页播放")
+                }
+                return
+            }
             if captureWebDuration > 100,
-               abs(candidate.duration
-                   - captureWebDuration)
-                   > captureWebDuration * 0.2 {
+               !Self.durationMatches(
+                   candidate.duration,
+                   reference: captureWebDuration) {
                 if !captureRejectLogged {
                     captureRejectLogged = true
                     DiaryStore.shared.add(
                         "截流时长不吻合 流="
-                            + "\(Int(candidate.duration))秒"
+                            + "\(safeSecondsInt(candidate.duration))秒"
                             + " 网页="
-                            + "\(Int(captureWebDuration))秒"
+                            + "\(safeSecondsInt(captureWebDuration))秒"
                             + "，留网页播放")
                 }
                 return
@@ -2222,28 +2841,43 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                         == candidate.variant.playlistText
             }
             guard !duplicate else { return }
+            if captureFirstAt == nil {
+                captureFirstAt = Date()
+            }
             capturedCandidates.append(candidate)
             DiaryStore.shared.add(
                 "截流候选验过 平台=" + target.accountId
                     + " 类型="
                     + (candidate.isManifest
                        ? "清单" : "MP4")
-                    + " 时长=\(Int(candidate.duration))秒"
+                    + " 时长=\(safeSecondsInt(candidate.duration))秒"
                     + " 画质=\(candidate.variant.quality)P"
                     + " 池=\(capturedCandidates.count)")
             scheduleCapturePublish(target: target)
         }
 
-        /// 发布窗口 2.5 秒（同安卓 421）：等同集
-        /// 多档候选到齐再按最高画质切，不拿先到的
-        /// 低档/广告档抢切；新候选到重置窗口
+        /// 发布窗口（181）：首候选起等最高档到
+        /// 齐——旧版固定 2.5 秒且新候选重置，低
+        /// 档先到高档晚到常抢切低档、候选 trickle
+        /// 又无限拖。现首等 4 秒、新候选重置但
+        /// 总等待封顶 8 秒；已拿到 >=1080 清单
+        /// 只等 1.5 秒不干等
         private func scheduleCapturePublish(
             target: WebPlaybackTarget
         ) {
             capturePublishToken += 1
             let token = capturePublishToken
+            let elapsed = captureFirstAt.map {
+                Date().timeIntervalSince($0)
+            } ?? 0
+            let hasHigh = capturedCandidates.contains {
+                $0.isManifest && $0.variant.quality >= 1080
+            }
+            let delay = hasHigh
+                ? min(1.5, max(0.3, 8 - elapsed))
+                : min(4.0, max(0.3, 8 - elapsed))
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 2.5
+                deadline: .now() + delay
             ) { [weak self] in
                 guard let self,
                       token == self.capturePublishToken
@@ -2263,26 +2897,68 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                   let onCaptured = target.onCaptured
             else { return }
             var pool = capturedCandidates.filter {
-                !(captureWebDuration > 100
-                  && abs($0.duration - captureWebDuration)
-                      > captureWebDuration * 0.2)
+                Self.durationMatches(
+                    $0.duration,
+                    reference: target.expectedDuration)
+                    && Self.durationMatches(
+                        $0.duration,
+                        reference: captureWebDuration)
             }
             if pool.contains(where: { $0.isManifest }) {
                 pool = pool.filter { $0.isManifest }
             }
+            // 同桶比码率再比高度（181）
             pool.sort {
-                $0.variant.quality > $1.variant.quality
+                if $0.variant.quality
+                    != $1.variant.quality {
+                    return $0.variant.quality
+                        > $1.variant.quality
+                }
+                if $0.bandwidth != $1.bandwidth {
+                    return $0.bandwidth > $1.bandwidth
+                }
+                return $0.height > $1.height
             }
+            // 同画质只留最高码率一条进清晰度菜单，
+            // 其余地址并入备用线路（181）：旧版
+            // 同档多条并列，菜单重复且恢复链乱切
+            var deduped: [CapturedStreamCandidate] = []
+            for candidate in pool {
+                if let index = deduped.firstIndex(
+                    where: {
+                        $0.variant.quality
+                            == candidate.variant.quality
+                    }) {
+                    if let url = candidate.variant.url,
+                       url != deduped[index].variant.url,
+                       !deduped[index].variant.backupUrls
+                           .contains(url) {
+                        deduped[index].variant.backupUrls
+                            .append(url)
+                    }
+                } else {
+                    deduped.append(candidate)
+                }
+            }
+            pool = deduped
             guard let best = pool.first else { return }
             capturePublished = true
+            // 续播点净化（181 合并核验）：>1 秒才
+            // 续播（片头零点不跳），非有限/超时长
+            // 一律归 0 从头，不把 inf/NaN 交引擎
+            let webPos = sanitizedSeconds(captureWebPosition)
+            let webDur = sanitizedSeconds(captureWebDuration)
+            let histStart = sanitizedSeconds(target.historyStart)
+            let bestDur = sanitizedSeconds(best.duration)
             let start: Double
-            if captureWebDuration > 100,
-               captureWebPosition > 1,
-               captureWebPosition
-                   < captureWebDuration - 5 {
-                start = captureWebPosition
+            if webDur > 100, webPos > 1,
+               webPos < min(webDur, bestDur) - 5 {
+                start = webPos
+            } else if histStart > 1,
+                      histStart < bestDur - 5 {
+                start = histStart
             } else {
-                start = target.historyStart
+                start = 0
             }
             let request = PlaybackRequest(
                 url: best.variant.url,
@@ -2293,7 +2969,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 variants: pool.map(\.variant),
                 quality: best.variant.quality,
                 sourceId: target.moduleId,
-                expectedDuration: best.duration
+                // 内核记忆分平台（181 合并核验）：
+                // 三平台共用模块 id，不填 platformId
+                // 腾讯播成功的内核会被爱奇艺/优酷套用
+                platformId: target.accountId,
+                expectedDuration: bestDur
             ).applyingHost403Preference(
                 logContext: "截流起播")
             for candidate in pool {
@@ -2306,14 +2986,13 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 "截流切原生播放器 平台=" + target.accountId
                     + " 画质=\(best.variant.quality)P"
                     + " 变体=\(pool.count)"
-                    + " 续播=\(Int(start))秒"
+                    + " 续播=\(safeSecondsInt(start))秒"
                     + " 系统核优先内置其次")
-            // 网页视频停声让位，原生页接管画面
-            webView?.evaluateJavaScript(
-                "document.querySelectorAll('video,audio')"
-                    + ".forEach(function(v){v.pause();"
-                    + "v.muted=true;});",
-                completionHandler: nil)
+            // 网页视频停声让位（含 iframe，181），
+            // 原生页接管画面不双声
+            if let webView {
+                stopAllMedia(in: webView)
+            }
             onCaptured(request)
         }
 
@@ -2332,19 +3011,19 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             noteLoadStarted()
         }
 
-        /// 卡死快速兜底（同安卓 390，真机腾讯卡
-        /// 黑屏长等）：主路线 9 秒未真开始播直接
-        /// 切原页，不等无-video 看守的 15 秒；
-        /// 无回退/已回退 16 秒未播轻提示可刷新。
-        /// 需重登不切页（用户可能正在页内登录）
+        /// 卡死看守（181 重写）：进度脚本无条件
+        /// 装，playing 信号不再依赖 hints，无
+        /// hints/需重登也启动看守。9 秒未播且有
+        /// 回退路线切原页（需重登不切，用户可能
+        /// 正在页内登录）；16 秒未播唤顶栏+提示
+        /// 给出口；25 秒仍未播摆重试/继续等待，
+        /// 不让用户对着黑屏干等。旧版无 hints
+        /// 看守不启动、16 秒只记日记
         func noteLoadStarted() {
             playingSeen = false
+            stallNotified = false
             loadStartedAt = Date()
             stallToken += 1
-            // 无 hints 没注入 playing 回报脚本，
-            // playingSeen 永假，看守会误切/误报；
-            // 旧源维持 didFinish 撤转圈旧行为
-            guard hasNativeHints else { return }
             let token = stallToken
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 9
@@ -2355,24 +3034,40 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                       !self.needsRelogin,
                       let webView = self.webView
                 else { return }
-                if self.tryFallback(
+                _ = self.tryFallback(
                     webView, reason: "9秒未开始播放",
-                    fromWatchdog: true) {
-                    return
-                }
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 7
-                ) { [weak self] in
-                    guard let self,
-                          token == self.stallToken,
-                          !self.playingSeen
-                    else { return }
-                    DiaryStore.shared.add(
-                        "内嵌网页播放16秒未开始播放，"
-                            + "提示可刷新")
-                    self.onLoading(false)
-                    self.onStalled()
-                }
+                    fromWatchdog: true)
+            }
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 16
+            ) { [weak self] in
+                guard let self,
+                      token == self.stallToken,
+                      !self.playingSeen,
+                      !self.stallNotified
+                else { return }
+                self.stallNotified = true
+                DiaryStore.shared.add(
+                    "内嵌网页播放16秒未开始播放，"
+                        + "唤出顶栏给刷新/官方App出口")
+                self.onLoading(false)
+                self.onStalled()
+            }
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 25
+            ) { [weak self] in
+                guard let self,
+                      token == self.stallToken,
+                      !self.playingSeen,
+                      !self.needsRelogin
+                else { return }
+                DiaryStore.shared.add(
+                    "内嵌网页播放25秒未开始播放，"
+                        + "摆重试/继续等待")
+                self.onLoading(false)
+                self.onError(
+                    "页面长时间没有开始播放，"
+                        + "可重试或继续等待。")
             }
         }
 
@@ -2382,20 +3077,84 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             self.onError = onError
         }
 
-        /// 页面内导航只放行 http/https：官方页常自
-        /// 动尝试拉起官方 App（自定义 scheme），一
-        /// 律拦下留在内嵌页，无感播放不被踢出去；
-        /// 用户想去官方 App 点顶部按钮
+        /// 主框架导航域名收束（181）：只放行目标/
+        /// 回退主机、三平台域、源声明 cookie 域
+        /// 与常见登录域；广告/劫持跳转到陌生域
+        /// 拦下留页内。子 frame 不收束（播放器/
+        /// CDN iframe 域杂，拦了播不了），只拦
+        /// 非 http(s) scheme 拉起外部 App
+        private func mainFrameHostAllowed(
+            _ host: String?
+        ) -> Bool {
+            guard let host = host?.lowercased(),
+                  !host.isEmpty else { return false }
+            var suffixes = WebStreamCapture.platformDomains
+            suffixes += ["alipay.com", "apple.com"]
+            if let target {
+                if let targetHost = target.url.host {
+                    suffixes.append(targetHost.lowercased())
+                }
+                if let fallbackHost = target.fallbackURL?.host {
+                    suffixes.append(fallbackHost.lowercased())
+                }
+                suffixes += target.cookieDomains.map {
+                    $0.lowercased().trimmingCharacters(
+                        in: CharacterSet(charactersIn: "."))
+                }
+                // 通用源（非三平台）：目标主机同注册
+                // 域子站放行（登录/播放常跨子域），
+                // 陌生域仍拦
+                if !["tencent", "iqiyi", "youku"]
+                    .contains(target.accountId),
+                   let targetHost = target.url.host {
+                    let labels = targetHost.lowercased()
+                        .split(separator: ".")
+                    if labels.count >= 2 {
+                        suffixes.append(
+                            labels.suffix(2)
+                                .joined(separator: "."))
+                    }
+                }
+            }
+            return suffixes.contains {
+                !$0.isEmpty
+                    && (host == $0
+                        || host.hasSuffix("." + $0))
+            }
+        }
+
+        /// 页面内导航：scheme 只放行 http/https，
+        /// 主框架再过域名收束；官方页拉起官方
+        /// App 的自定义 scheme 一律拦下留在内嵌
+        /// 页，用户想去官方 App 点顶部按钮
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            let scheme = navigationAction.request.url?
-                .scheme?.lowercased() ?? ""
-            if scheme == "http" || scheme == "https"
-                || scheme == "about" || scheme == "data"
+            let url = navigationAction.request.url
+            let scheme = url?.scheme?.lowercased() ?? ""
+            if scheme == "about" || scheme == "data"
                 || scheme == "blob" {
+                decisionHandler(.allow)
+                return
+            }
+            if scheme == "http" || scheme == "https" {
+                let isMainFrame = navigationAction
+                    .targetFrame?.isMainFrame ?? true
+                if isMainFrame,
+                   !mainFrameHostAllowed(url?.host) {
+                    if !blockedSchemeLogged {
+                        blockedSchemeLogged = true
+                        DiaryStore.shared.add(
+                            "内嵌网页播放：拦下主框架跳陌生域"
+                                + "（\(url?.host ?? "?")），"
+                                + "留在页内播放")
+                        onBlockedScheme()
+                    }
+                    decisionHandler(.cancel)
+                    return
+                }
                 decisionHandler(.allow)
                 return
             }
@@ -2428,6 +3187,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             watchdogToken += 1
             resetCapture()
             autoplayInjected = false
+            // 切页前停声防双声（181）
+            stopAllMedia(in: webView)
             noteLoadStarted()
             DiaryStore.shared.add(
                 "内嵌网页播放：\(route.isEmpty ? "主" : route)"
@@ -2474,7 +3235,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         ) -> WKWebView? {
             if let url = navigationAction.request.url,
                let scheme = url.scheme?.lowercased(),
-               scheme == "http" || scheme == "https" {
+               scheme == "http" || scheme == "https",
+               mainFrameHostAllowed(url.host) {
                 webView.load(URLRequest(url: url))
             }
             return nil
@@ -2502,6 +3264,57 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 抢播起来
             // 有 nativeHints 时播放由 hints 脚本管
             // （含用户暂停守卫），旧兜底不再叠加抢播
+            // 官方错误页探针（181）：HTTP 200 的
+            // 错误页 didFinish 算「加载完成」，旧版
+            // 就此收工黑屏/白页无出口。2.5 秒后仍
+            // 未播、无 video/iframe/密码框且正文
+            // 命中错误文案才判错误页：有回退切原
+            // 页，无回退唤顶栏+摆重试。登录/付费
+            // 墙有密码框或无错误文案，不误判
+            if !playingSeen, !needsRelogin {
+                let probeToken = stallToken
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 2.5
+                ) { [weak self, weak webView] in
+                    guard let self, let webView,
+                          probeToken == self.stallToken,
+                          !self.playingSeen
+                    else { return }
+                    webView.evaluateJavaScript(
+                        "(function(){"
+                            + "if(document.querySelector("
+                            + "'video,iframe,"
+                            + "input[type=\"password\"]'))"
+                            + "return 'ok';"
+                            + "var t=((document.title||'')+' '"
+                            + "+((document.body&&"
+                            + "document.body.innerText)||''))"
+                            + ".slice(0,2000);"
+                            + "return /(404|403|页面不存在|"
+                            + "访问受限|系统繁忙|播放失败|"
+                            + "视频不存在|内容已下线|"
+                            + "error|not found)/i.test(t)"
+                            + "?'error':'ok';})()"
+                    ) { result, _ in
+                        guard probeToken == self.stallToken,
+                              !self.playingSeen,
+                              (result as? String) == "error"
+                        else { return }
+                        DiaryStore.shared.add(
+                            "内嵌网页播放命中官方错误页，"
+                                + "走回退/重试出口")
+                        if self.tryFallback(
+                            webView, reason: "官方错误页",
+                            fromWatchdog: true) {
+                            return
+                        }
+                        self.onStalled()
+                        self.onError(
+                            "官方页面返回错误，"
+                                + "可重试或打开官方 App。")
+                    }
+                }
+            }
             // embed/lite 空白被拦看守：加载完 15 秒
             // 仍无 video 元素判主路线被拦，回退原页。
             // 需重登时不看守（用户可能正在页内登录，

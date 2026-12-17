@@ -59,11 +59,17 @@ enum AppUpdate {
         return mirrorPrefixes.map { $0 + url } + [url]
     }
 
-    /// 拉 altstore 源最新条目（镜像竞速，首个有效胜出）
+    /// 拉 altstore 源最新条目：镜像竞速但不首胜——
+    /// 镜像旧缓存回得最快，首胜会把新版挡在外面；
+    /// 首个成功后宽限 2.5 秒收其余线路取 build
+    /// 最大者（与模块商店同口径）。每轮带时间戳
+    /// 防缓存 + no-cache 头
     static func check() async throws -> AppUpdateInfo {
-        let urls = [sourceURL] + mirrorPrefixes.map { $0 + sourceURL }
+        let bust = "?t=\(Int(Date().timeIntervalSince1970))"
+        let urls = [sourceURL + bust]
+            + mirrorPrefixes.map { $0 + sourceURL + bust }
         return try await withThrowingTaskGroup(
-            of: Result<AppUpdateInfo, Error>.self
+            of: Result<AppUpdateInfo, Error>?.self
         ) { group in
             for url in urls {
                 group.addTask {
@@ -71,16 +77,53 @@ enum AppUpdate {
                     catch { return .failure(error) }
                 }
             }
+            var pending = urls.count
+            var best: AppUpdateInfo?
             var lastError: Error?
-            while let result = try await group.next() {
+            while pending > 0, let result = try await group.next() {
+                guard let result else {
+                    if let best {
+                        group.cancelAll()
+                        return best
+                    }
+                    continue
+                }
+                pending -= 1
                 switch result {
                 case .success(let info):
-                    group.cancelAll()
-                    return info
+                    if best == nil {
+                        group.addTask {
+                            try? await Task.sleep(
+                                nanoseconds: 2_500_000_000)
+                            return nil
+                        }
+                    }
+                    if let current = best {
+                        let newBuild = Int(info.build) ?? 0
+                        let oldBuild = Int(current.build) ?? 0
+                        if newBuild > oldBuild
+                            || (newBuild == oldBuild
+                                && info.version.compare(
+                                    current.version,
+                                    options: .numeric)
+                                    == .orderedDescending) {
+                            best = info
+                        }
+                    } else {
+                        best = info
+                    }
+                    if pending == 0, let best {
+                        group.cancelAll()
+                        return best
+                    }
                 case .failure(let error):
-                    lastError = error
+                    if !(error is CancellationError) {
+                        lastError = error
+                    }
                 }
             }
+            if let best { return best }
+            if Task.isCancelled { throw CancellationError() }
             throw lastError ?? UpdateError.message("检查更新失败")
         }
     }
@@ -92,8 +135,13 @@ enum AppUpdate {
         }
         var request = URLRequest(url: target)
         request.timeoutInterval = 15
-        let (data, response) = try await URLSession.shared
-            .data(for: request)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
+        // 走代理设置（旧版 shared 会话绕过手动/直连）
+        let session = ProxySettings.makeSession(ephemeral: true)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               data.count < 512 * 1024,
               let root = try JSONSerialization.jsonObject(
@@ -131,8 +179,10 @@ enum AppUpdate {
         candidates(info.downloadURL).first.flatMap(URL.init)
     }
 
-    /// 增量：下载差分包→校验→合并重组 IPA，返回本地文件。
-    /// 任一步失败抛错，调用方回落全量。
+    /// 增量：流式下载差分包到文件（带进度/上限/
+    /// 可取消）→ 流式校验 → 后台解压合并。旧版
+    /// 整包 Data 进内存、主线程同步合并冻屏且
+    /// 无进度无取消。任一步失败抛错回落全量
     static func downloadDeltaIPA(
         _ info: AppUpdateInfo,
         progress: @escaping @Sendable (String) -> Void
@@ -141,70 +191,106 @@ enum AppUpdate {
               info.deltaFromBuild == currentBuild else {
             throw UpdateError.message("无匹配当前版本的增量包")
         }
-        progress("下载增量包…")
-        var zipData: Data?
+        // 上限：清单给了大小按 2 倍封顶（防镜像回
+        // 超大响应吃满磁盘），没给按 128MB
+        let cap = info.deltaSize > 0
+            ? max(info.deltaSize * 2, 1 << 20) : 128 << 20
+        var zipFile: URL?
         var lastError: Error?
         for candidate in candidates(deltaURL) {
+            try Task.checkCancellation()
             guard let url = URL(string: candidate) else { continue }
             do {
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 60
-                let (data, response) = try await URLSession.shared
-                    .data(for: request)
-                guard (response as? HTTPURLResponse)?
-                    .statusCode == 200 else { continue }
-                zipData = data
+                progress("下载增量包… 0%")
+                zipFile = try await DeltaDownloader.download(
+                    url: url, cap: cap,
+                    progress: { fraction in
+                        progress(
+                            "下载增量包… \(Int(fraction * 100))%")
+                    })
                 break
+            } catch is CancellationError {
+                throw CancellationError()
             } catch { lastError = error }
         }
-        guard let zipData else {
+        guard let zipFile else {
             throw lastError ?? UpdateError.message("增量包下载失败")
         }
+        defer { try? FileManager.default.removeItem(at: zipFile) }
         progress("校验增量包…")
-        guard sha256Hex(zipData) == info.deltaSHA256 else {
-            throw UpdateError.message("增量包校验失败")
-        }
-        let archive = try ZipArchive(data: zipData)
-        guard let manifestEntry = archive.entries.first(
-            where: { $0.name == "delta.json" }),
-              let manifest = try JSONSerialization.jsonObject(
-                with: archive.extract(manifestEntry))
-                as? [String: Any],
-              manifest["fromBuild"] as? String == currentBuild,
-              manifest["toBuild"] as? String == info.build
-        else { throw UpdateError.message("增量包清单无效") }
-
-        var replacements: [String: Data] = [:]
-        for file in manifest["files"] as? [[String: Any]] ?? [] {
-            guard let path = file["path"] as? String,
-                  path.hasPrefix("Payload/"),
-                  !path.contains(".."),
-                  let entry = archive.entries.first(
-                    where: { $0.name == path })
-            else { throw UpdateError.message("增量包文件缺失") }
-            let data = try archive.extract(entry)
-            if let expected = (file["sha256"] as? String)?
-                .lowercased(), sha256Hex(data) != expected {
-                throw UpdateError.message("增量文件校验失败")
+        // 校验+解压+合并全在后台任务，主线程只收
+        // 进度文案；取消在文件间隙响应
+        return try await Task.detached(priority: .userInitiated) {
+            guard try sha256Hex(fileAt: zipFile)
+                    == info.deltaSHA256 else {
+                throw UpdateError.message("增量包校验失败")
             }
-            replacements[path] = data
-        }
-        let deleted = Set(
-            (manifest["deleted"] as? [String] ?? [])
-                .filter { $0.hasPrefix("Payload/") })
+            let zipData = try Data(contentsOf: zipFile)
+            let archive = try ZipArchive(data: zipData)
+            guard let manifestEntry = archive.entries.first(
+                where: { $0.name == "delta.json" }),
+                  let manifest = try JSONSerialization.jsonObject(
+                    with: archive.extract(
+                        manifestEntry, limit: 1 << 20))
+                    as? [String: Any],
+                  manifest["fromBuild"] as? String == currentBuild,
+                  manifest["toBuild"] as? String == info.build
+            else { throw UpdateError.message("增量包清单无效") }
 
-        progress("合并安装包…")
-        return try mergeIPA(
-            info: info, replacements: replacements,
-            deleted: deleted)
+            var replacements: [String: Replacement] = [:]
+            let files = manifest["files"] as? [[String: Any]] ?? []
+            for (index, file) in files.enumerated() {
+                try Task.checkCancellation()
+                guard let path = file["path"] as? String,
+                      path.hasPrefix("Payload/"),
+                      !path.contains(".."),
+                      let entry = archive.entries.first(
+                        where: { $0.name == path })
+                else { throw UpdateError.message("增量包文件缺失") }
+                // 单文件解压上限 256MB，防 zip 炸弹
+                let data = try archive.extract(
+                    entry, limit: 256 << 20)
+                if let expected = (file["sha256"] as? String)?
+                    .lowercased(), sha256Hex(data) != expected {
+                    throw UpdateError.message("增量文件校验失败")
+                }
+                // 可执行位：清单 mode/executable 优先，
+                // 否则合并时按本机同路径文件权限继承
+                let mode = (file["mode"] as? NSNumber)?.intValue
+                let executable = (file["executable"] as? Bool)
+                    ?? mode.map { $0 & 0o111 != 0 }
+                replacements[path] = Replacement(
+                    data: data, executable: executable)
+                if index % 16 == 0 {
+                    progress(
+                        "解压增量包… \(index + 1)/\(files.count)")
+                }
+            }
+            let deleted = Set(
+                (manifest["deleted"] as? [String] ?? [])
+                    .filter {
+                        $0.hasPrefix("Payload/")
+                            && !$0.contains("..")
+                    })
+            progress("合并安装包…")
+            return try mergeIPA(
+                info: info, replacements: replacements,
+                deleted: deleted, progress: progress)
+        }.value
+    }
+
+    private struct Replacement {
+        var data: Data
+        var executable: Bool?
     }
 
     /// 本机 .app + 差分变更 → 未签名 IPA（store 写出，
     /// 去旧签名，SideStore 重签）。流式写文件不整包进内存。
     private static func mergeIPA(
         info: AppUpdateInfo,
-        replacements: [String: Data],
-        deleted: Set<String>
+        replacements: [String: Replacement],
+        deleted: Set<String>,
+        progress: @escaping @Sendable (String) -> Void
     ) throws -> URL {
         let bundleURL = Bundle.main.bundleURL
         let appName = bundleURL.lastPathComponent
@@ -219,6 +305,7 @@ enum AppUpdate {
         var writer = StreamingZipWriter(handle: handle)
 
         var written = Set<String>()
+        var mergedCount = 0
         let enumerator = fm.enumerator(
             at: bundleURL,
             includingPropertiesForKeys: [.isRegularFileKey])
@@ -236,18 +323,60 @@ enum AppUpdate {
             let isFile = (try? fileURL.resourceValues(
                 forKeys: [.isRegularFileKey]))?.isRegularFile
             guard isFile == true else { continue }
-            if let data = replacements[path] {
-                try writer.add(name: path, data: data)
+            if let replacement = replacements[path] {
+                // 替换文件继承本机同路径可执行位：
+                // 旧版一律 0644，主程序/框架二进制被
+                // 增量替换后丢 +x，SideStore 签完也
+                // 起不来。清单给了 executable 以清单
+                // 为准，没给读本机权限
+                let attrs = try? fm.attributesOfItem(
+                    atPath: fileURL.path)
+                let permissions = (attrs?[.posixPermissions]
+                    as? NSNumber)?.intValue ?? 0o644
+                try writer.add(
+                    name: path, data: replacement.data,
+                    executable: replacement.executable
+                        ?? (permissions & 0o111 != 0))
             } else {
                 try writer.add(name: path, fileURL: fileURL)
             }
             written.insert(path)
+            mergedCount += 1
+            if mergedCount % 32 == 0 {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                progress("合并安装包… 已处理 \(mergedCount) 个文件")
+            }
         }
-        for (path, data) in replacements where !written.contains(path) {
-            try writer.add(name: path, data: data)
+        for (path, replacement) in replacements
+        where !written.contains(path) {
+            try Task.checkCancellation()
+            // 新增文件：清单没给可执行位时，无扩展名
+            // 的 .app/.framework 主二进制按可执行写
+            let isMainBinary = path.contains(".app/")
+                && !path.split(separator: "/").last!
+                    .contains(".")
+            try writer.add(
+                name: path, data: replacement.data,
+                executable: replacement.executable
+                    ?? isMainBinary)
         }
         try writer.finish()
         return output
+    }
+
+    private static func sha256Hex(fileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20),
+              !chunk.isEmpty {
+            try Task.checkCancellation()
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize()
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     private static func sha256Hex(_ data: Data) -> String {
@@ -273,11 +402,13 @@ private struct StreamingZipWriter {
 
     init(handle: FileHandle) { self.handle = handle }
 
-    mutating func add(name: String, data: Data) throws {
+    mutating func add(
+        name: String, data: Data, executable: Bool = false
+    ) throws {
         let handle = self.handle
         try writeEntry(name: name, size: data.count,
                        crc: Self.crc32(data) ^ 0xFFFF_FFFF,
-                       executable: false) {
+                       executable: executable) {
             try handle.write(contentsOf: data)
         }
     }
@@ -395,5 +526,132 @@ private extension Data {
     mutating func appendLE32(_ value: UInt32) {
         appendLE16(UInt16(value & 0xFFFF))
         appendLE16(UInt16(value >> 16))
+    }
+}
+
+/// 增量包流式下载：落临时文件不整包进内存，
+/// 进度按已写/预期字节回调，超上限即中止，
+/// 调用方取消即终止会话。走代理设置会话
+private final class DeltaDownloader: NSObject,
+    URLSessionDownloadDelegate {
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var session: URLSession?
+    private var cap = 0
+    private var finished = false
+    private var progress: (@Sendable (Double) -> Void)?
+    private var lastReported = -1
+    private let lock = NSLock()
+
+    static func download(
+        url: URL, cap: Int,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        let downloader = DeltaDownloader()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                downloader.start(
+                    url: url, cap: cap, progress: progress,
+                    continuation: cont)
+            }
+        } onCancel: {
+            downloader.finish(with: .failure(CancellationError()))
+        }
+    }
+
+    private func start(
+        url: URL, cap: Int,
+        progress: @escaping @Sendable (Double) -> Void,
+        continuation: CheckedContinuation<URL, Error>
+    ) {
+        self.cap = cap
+        self.progress = progress
+        self.continuation = continuation
+        let configuration = ProxySettings.sessionConfiguration()
+        configuration.timeoutIntervalForRequest = 60
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let session = URLSession(
+            configuration: configuration, delegate: self,
+            delegateQueue: queue)
+        self.session = session
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        session.downloadTask(with: request).resume()
+    }
+
+    private func finish(with result: Result<URL, Error>) {
+        lock.lock()
+        guard !finished, let continuation else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        self.continuation = nil
+        let session = self.session
+        self.session = nil
+        lock.unlock()
+        session?.invalidateAndCancel()
+        switch result {
+        case .success(let url):
+            continuation.resume(returning: url)
+        case .failure(let error):
+            continuation.resume(throwing: error)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        if totalBytesWritten > Int64(cap) {
+            finish(with: .failure(AppUpdate.UpdateError.message(
+                "增量包超过大小上限")))
+            return
+        }
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let percent = Int(
+            Double(totalBytesWritten)
+                / Double(totalBytesExpectedToWrite) * 100)
+        // 每 2% 回报一次，不刷主线程
+        if percent >= lastReported + 2 || percent == 100 {
+            lastReported = percent
+            progress?(Double(percent) / 100)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        if let http = downloadTask.response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            finish(with: .failure(AppUpdate.UpdateError.message(
+                "增量包下载失败（HTTP \(http.statusCode)）")))
+            return
+        }
+        // 回调内同步搬走临时文件，回调结束系统即删
+        let target = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "lvguo-delta-\(UUID().uuidString).zip")
+        do {
+            try FileManager.default.moveItem(
+                at: location, to: target)
+            finish(with: .success(target))
+        } catch {
+            finish(with: .failure(error))
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if let error {
+            finish(with: .failure(error))
+        }
     }
 }

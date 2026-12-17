@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import UIKit
 import WebKit
 
@@ -117,6 +118,11 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
         }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        // WebView 代理（181 合并核验）：无条件赋值清旧配置；
+        // manual 已在 perform 门控回落直连不进这里
+        configuration.websiteDataStore
+            .proxyConfigurations = ProxySettings
+                .webProxyConfigurations(moduleId: moduleId)
         let webView = WKWebView(
             frame: CGRect(x: 0, y: 0, width: 1, height: 1),
             configuration: configuration

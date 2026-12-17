@@ -1010,6 +1010,9 @@ struct AuthorProfileSheet: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .toolbarBackground(.hidden, for: .navigationBar)
+        // 作者页全屏左滑返回（181 合并核验）：
+        // 短视频/关注粉丝列表两处 cover 共用本页
+        .coverSwipeBack()
         .fullScreenCover(item: $selectedWork) { work in
             NavigationStack {
                 DramaDetailView(
@@ -1017,6 +1020,7 @@ struct AuthorProfileSheet: View {
                     shortVideoDetail: true,
                     onClose: { selectedWork = nil })
             }
+            .coverSwipeBack()
         }
         .task { await load() }
     }

@@ -98,8 +98,16 @@ final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
             + " · 异常类型 \(exceptionType) · 异常码 \(exceptionCode)"
             + " · 终止原因 \(termination)"
             + " · 帧 \(frames)"
-        guard !keys.contains(summary) else { return false }
-        keys.append(summary)
+        // 去重键带 App build：同签名崩溃在新版再
+        // 发生要重新记（旧版键永久留存，修没修好
+        // 都再也看不到）；同版同签名仍只记一次
+        let build = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleVersion"
+        ) as? String ?? "?"
+        let dedupKey = "\(build)|\(signal)|\(exceptionType)"
+            + "|\(exceptionCode)|\(frames)"
+        guard !keys.contains(dedupKey) else { return false }
+        keys.append(dedupKey)
         while keys.count > Self.loggedKeysLimit {
             keys.removeFirst()
         }
@@ -203,10 +211,14 @@ final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
         }
     }
 
-    private static func dateText(_ date: Date) -> String {
+    private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private static func dateText(_ date: Date) -> String {
+        dateFormatter.string(from: date)
     }
 
     // MARK: - 去重

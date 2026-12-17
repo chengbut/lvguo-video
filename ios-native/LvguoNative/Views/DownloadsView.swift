@@ -26,6 +26,8 @@ struct DownloadsView: View {
     /// 仅 Wi-Fi 闸门挡住排队任务时给解释
     @State private var pathIsWiFi: Bool?
     @State private var pathMonitor = NWPathMonitor()
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
 
     /// 页签对齐 Flutter downloads_page.dart：「下载中 N」「已下载 N」
     /// （Flutter 另有「合并 N」页签是手动合并已下载 HLS 的入口；
@@ -54,6 +56,9 @@ struct DownloadsView: View {
                     Text("已下载 \(completed.count)").tag(1)
                 }
                 .pickerStyle(.segmented)
+                .onChange(of: tab) { _, _ in
+                    Haptics.selection()
+                }
                 .padding(.horizontal)
                 .padding(.vertical, 8)
                 if visible.isEmpty {
@@ -72,7 +77,10 @@ struct DownloadsView: View {
                     .listStyle(.plain)
                     // 任务增删补过渡动画（修复轮 15，F3）：
                     // 只以成员 id 为动画值，进度刷新不触发
-                    .animation(.easeInOut(duration: 0.2), value: visible.map(\.id))
+                    .animation(
+                        reduceMotion ? nil
+                            : .easeInOut(duration: 0.2),
+                        value: visible.map(\.id))
                 }
             }
             .navigationTitle("下载")
@@ -80,6 +88,7 @@ struct DownloadsView: View {
             .toolbar {
                 if active.contains(where: { $0.state == "queued" || $0.state == "downloading" }) {
                     Button("全部暂停") {
+                        Haptics.tap()
                         for job in active where job.state == "downloading" {
                             markPausing(job)
                         }
@@ -87,7 +96,10 @@ struct DownloadsView: View {
                     }
                 }
                 if active.contains(where: { $0.state == "paused" || $0.state == "failed" }) {
-                    Button("全部继续") { downloads.resumeAll() }
+                    Button("全部继续") {
+                        Haptics.tap()
+                        downloads.resumeAll()
+                    }
                 }
             }
             .fullScreenCover(isPresented: $showPlayer) {
@@ -104,6 +116,7 @@ struct DownloadsView: View {
                 titleVisibility: .visible
             ) {
                 Button("删除", role: .destructive) {
+                    Haptics.tap()
                     if let target = pendingDelete {
                         downloads.delete(target)
                     }
@@ -126,7 +139,9 @@ struct DownloadsView: View {
                         .transition(.opacity)
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: noticeSeq)
+            .animation(
+                reduceMotion ? nil : .easeInOut(duration: 0.2),
+                value: noticeSeq)
             .task(id: noticeSeq) {
                 guard notice != nil else { return }
                 let seq = noticeSeq
@@ -279,9 +294,15 @@ struct DownloadsView: View {
         // 整行可点走主操作且独占点按：行尾图标
         // 只作视觉（各状态动作与 primaryAction
         // 一致），不再与整行双触发
-        .onTapGesture { primaryAction(job) }
+        .onTapGesture {
+            Haptics.tap()
+            primaryAction(job)
+        }
         .swipeActions(edge: .trailing) {
-            Button("删除", role: .destructive) { pendingDelete = job }
+            Button("删除", role: .destructive) {
+                Haptics.tap()
+                pendingDelete = job
+            }
         }
     }
 
@@ -316,88 +337,212 @@ struct DownloadsView: View {
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+    /// 同剧已下载集（181 合并核验选集连播）：
+    /// dramaJSON 的 source/sourceId 认同剧，旧任务
+    /// 无 dramaJSON 按标题+模块兜底；同集重复下载
+    /// 只留一份（点开的那份优先）
+    private func siblingJobs(_ job: DownloadJob) -> [DownloadJob] {
+        func identity(_ item: DownloadJob) -> String {
+            if let data = item.dramaJSON.data(using: .utf8),
+               let dict = (try? JSONSerialization.jsonObject(
+                   with: data)) as? [String: Any] {
+                let source = JSON.dictString(dict["source"])
+                    .isEmpty ? item.moduleId
+                    : JSON.dictString(dict["source"])
+                let sourceId = JSON.dictString(dict["sourceId"])
+                if !source.isEmpty, !sourceId.isEmpty {
+                    return source + ":" + sourceId
+                }
+            }
+            return item.moduleId + "|" + item.title
+        }
+        let key = identity(job)
+        var byEpisode: [Int: DownloadJob] = [:]
+        for item in downloads.jobs
+        where item.state == "completed"
+            && identity(item) == key {
+            if byEpisode[item.episodeIndex] == nil
+                || item.id == job.id {
+                byEpisode[item.episodeIndex] = item
+            }
+        }
+        let sorted = byEpisode.values.sorted {
+            $0.episodeIndex < $1.episodeIndex
+        }
+        return sorted.isEmpty ? [job] : sorted
+    }
+
     private func play(_ job: DownloadJob) {
-        // 本地播放会话：失败时可「改为在线播放」，恢复取址也
-        // 走在线地址（对齐 Flutter 本地失败的在线回退）
+        // 本地播放会话（181 合并核验）：同剧已下
+        // 载集组选集表，上下集/选集/自动连播在
+        // 本地集间切，续播点取同集历史进度；失败
+        // 时可「改为在线播放」，恢复取址也走在线
+        // 地址（对齐 Flutter 本地失败的在线回退）
+        let siblings = siblingJobs(job)
+        let startSibling = siblings.firstIndex {
+            $0.id == job.id
+        } ?? 0
         let session = PlaybackSession()
         session.displayTitle = job.title
-        session.index = job.episodeIndex
+        session.index = startSibling
+        session.canPrevious = startSibling > 0
+        session.canNext = startSibling < siblings.count - 1
+        session.episodeLabels = siblings.map {
+            $0.subtitle.isEmpty
+                ? "\($0.episodeIndex + 1)" : $0.subtitle
+        }
         // 下载播放写历史（159）：dramaJSON 有源/id
         // 才记，开始/暂停/退出/切集经 PlayerPage
-        // 立即推、播放中 10 秒推
+        // 立即推、播放中 10 秒推；集号跟当前本地
+        // 集走（旧版写死点开那集，切集后历史串集）
+        var dramaSource = ""
+        var dramaSourceId = ""
+        var dramaCover = ""
         if let data = job.dramaJSON.data(using: .utf8),
            let dict = (try? JSONSerialization.jsonObject(
                with: data)) as? [String: Any] {
-            let source = JSON.dictString(dict["source"])
+            dramaSource = JSON.dictString(dict["source"])
                 .isEmpty ? job.moduleId
                 : JSON.dictString(dict["source"])
-            let sourceId = JSON.dictString(dict["sourceId"])
-            if !source.isEmpty, !sourceId.isEmpty {
-                let makeEntry: (Double, Double)
-                    -> StationHistoryEntry = { position, duration in
-                    var entry = StationHistoryEntry()
-                    entry.dramaId = "\(source):\(sourceId)"
-                    entry.source = source
-                    entry.sourceId = sourceId
-                    entry.title = job.title
-                    entry.coverURL = JSON.dictString(dict["cover"])
-                    entry.totalEpisodes = job.episodeTotal
-                    entry.episodeIndex = job.episodeIndex
-                    entry.episodeLabel = "\(job.episodeIndex + 1)"
-                    entry.position = position
-                    entry.duration = duration
-                    entry.updatedAt = Date()
-                    return entry
+            dramaSourceId = JSON.dictString(dict["sourceId"])
+            dramaCover = JSON.dictString(dict["cover"])
+        }
+        session.coverURL = dramaCover
+        if !dramaSource.isEmpty, !dramaSourceId.isEmpty {
+            let source = dramaSource
+            let sourceId = dramaSourceId
+            let cover = dramaCover
+            let makeEntry: (PlaybackSession, Double, Double)
+                -> StationHistoryEntry = {
+                    session, position, duration in
+                let current = siblings.indices
+                    .contains(session.index)
+                    ? siblings[session.index] : job
+                var entry = StationHistoryEntry()
+                entry.dramaId = "\(source):\(sourceId)"
+                entry.source = source
+                entry.sourceId = sourceId
+                entry.title = current.title
+                entry.coverURL = cover
+                entry.totalEpisodes = current.episodeTotal
+                entry.episodeIndex = current.episodeIndex
+                entry.episodeLabel =
+                    "\(current.episodeIndex + 1)"
+                entry.position = sanitizedSeconds(position)
+                entry.duration = sanitizedSeconds(duration)
+                entry.updatedAt = Date()
+                return entry
+            }
+            session.onProgress = { [historyStore, settings]
+                session, position, duration in
+                Task { @MainActor in
+                    guard settings.recordHistory else { return }
+                    historyStore.record(
+                        makeEntry(session, position, duration))
                 }
-                session.onProgress = { [historyStore, settings]
-                    _, position, duration in
-                    Task { @MainActor in
-                        guard settings.recordHistory else { return }
-                        historyStore.record(
-                            makeEntry(position, duration))
-                    }
-                }
-                session.onImmediateProgress = { [historyStore, settings]
-                    _, position, duration in
-                    Task { @MainActor in
-                        guard settings.recordHistory else { return }
-                        historyStore.record(
-                            makeEntry(position, duration),
-                            immediate: true)
-                    }
+            }
+            session.onImmediateProgress = {
+                [historyStore, settings]
+                session, position, duration in
+                Task { @MainActor in
+                    guard settings.recordHistory else { return }
+                    historyStore.record(
+                        makeEntry(session, position, duration),
+                        immediate: true)
                 }
             }
         }
-        session.onlineFallback = { [downloads] _ in
-            await downloads.fallbackRequest(for: job)
-        }
-        session.onRefresh = { [downloads] _ in
-            await downloads.fallbackRequest(for: job)
-        }
-        if job.fileName == "playlist.m3u8" {
-            guard let url = LocalFileServer.shared.url(
-                jobId: job.id, fileName: "playlist.m3u8",
-                root: downloads.downloadsDirectory
-            ) else {
-                showNotice("本地播放服务启动失败")
-                return
+        // 本地集请求组装：playlist 走本地服务、
+        // 其余直读文件；文件没了回 nil 给播放页
+        // toast，不推进集号
+        let localRequest: @MainActor (DownloadJob, Double)
+            -> PlaybackRequest? = { [downloads] item, start in
+            if item.fileName == "playlist.m3u8" {
+                guard let url = LocalFileServer.shared.url(
+                    jobId: item.id,
+                    fileName: "playlist.m3u8",
+                    root: downloads.downloadsDirectory
+                ) else { return nil }
+                return PlaybackRequest(
+                    url: url,
+                    title: "\(item.title) \(item.subtitle)",
+                    startPosition: start, isLocal: true,
+                    sourceId: item.moduleId)
             }
-            playSession = session
-            playRequest = PlaybackRequest(
-                url: url, title: "\(job.title) \(job.subtitle)", isLocal: true
-            )
-            notice = nil
-            showPlayer = true
-            return
+            guard let fileURL = downloads.localFileURL(item)
+            else { return nil }
+            return PlaybackRequest(
+                url: fileURL,
+                title: "\(item.title) \(item.subtitle)",
+                startPosition: start, isLocal: true,
+                sourceId: item.moduleId)
         }
-        guard let fileURL = downloads.localFileURL(job) else {
-            showNotice("本地文件不存在，可能已被删除")
+        let switchLocal: @MainActor (PlaybackSession, Int)
+            -> PlaybackRequest? = { session, target in
+            guard siblings.indices.contains(target) else {
+                return nil
+            }
+            guard let request = localRequest(
+                siblings[target], 0)
+            else {
+                session.lastError =
+                    "本地文件不存在，可能已被删除"
+                return nil
+            }
+            session.index = target
+            session.canPrevious = target > 0
+            session.canNext = target < siblings.count - 1
+            return request
+        }
+        session.onNext = { session in
+            await MainActor.run {
+                switchLocal(session, session.index + 1)
+            }
+        }
+        session.onPrevious = { session in
+            await MainActor.run {
+                switchLocal(session, session.index - 1)
+            }
+        }
+        session.onSelectEpisode = { session, index in
+            await MainActor.run {
+                switchLocal(session, index)
+            }
+        }
+        session.onlineFallback = { [downloads] session in
+            let current = siblings.indices
+                .contains(session.index)
+                ? siblings[session.index] : job
+            return await downloads.fallbackRequest(
+                for: current)
+        }
+        session.onRefresh = { [downloads] session in
+            let current = siblings.indices
+                .contains(session.index)
+                ? siblings[session.index] : job
+            return await downloads.fallbackRequest(
+                for: current)
+        }
+        // 续播点：同集未看完历史进度（>1 秒才续，
+        // 净化非有限值），其余从头
+        var startPosition = 0.0
+        if !dramaSource.isEmpty, !dramaSourceId.isEmpty,
+           let entry = historyStore.entry(
+               forDramaId: "\(dramaSource):\(dramaSourceId)"),
+           entry.episodeIndex == job.episodeIndex,
+           !entry.finished {
+            let pos = sanitizedSeconds(entry.position)
+            if pos > 1 { startPosition = pos }
+        }
+        guard let request = localRequest(job, startPosition)
+        else {
+            showNotice(job.fileName == "playlist.m3u8"
+                ? "本地播放服务启动失败"
+                : "本地文件不存在，可能已被删除")
             return
         }
         playSession = session
-        playRequest = PlaybackRequest(
-            url: fileURL, title: "\(job.title) \(job.subtitle)", isLocal: true
-        )
+        playRequest = request
         notice = nil
         showPlayer = true
     }

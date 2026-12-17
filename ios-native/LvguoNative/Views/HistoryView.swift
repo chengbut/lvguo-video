@@ -1,10 +1,34 @@
 import SwiftUI
+import CryptoKit
 
 /// 历史页：当前模块的观看记录——搜索 + 今天/昨天/更早
 /// 分段的海报网格（封面 2:3、集数进度条、「看到第 X 集 /
 /// 共 Y 集」文案、来源标签），点条目进详情页，封面按钮
 /// 直接续播。锁定模式（lockedFavoritesOnly）为收藏页签，
 /// 只显示收藏；历史页签显示全部。
+/// 历史页全屏呈现单值（181）：播放页与网页
+/// 播放共用一个 fullScreenCover。旧版同视图
+/// 挂两个 cover 只有一个呈现位，后挂的网页
+/// 播放顶掉播放页，截流切原生/原生回网页都
+/// 靠时序赌呈现；合并单值枚举后必弹
+private enum HistoryLaunch: Identifiable {
+    case player(
+        request: PlaybackRequest,
+        session: PlaybackSession?,
+        resolve: (() async -> PlaybackRequest?)?)
+    case web(WebPlaybackTarget)
+
+    var id: String {
+        switch self {
+        case .player(let request, _, _):
+            return "player-" + request.title
+                + "-\(request.startPosition)"
+        case .web(let target):
+            return "web-\(target.id.uuidString)"
+        }
+    }
+}
+
 struct HistoryView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var historyStore: HistoryStore
@@ -12,14 +36,10 @@ struct HistoryView: View {
     @State private var notice: String?
     /// toast 序号：同文案连点重新呈现/计时
     @State private var noticeSeq = 0
-    @State private var playRequest: PlaybackRequest?
-    @State private var playSession: PlaybackSession?
-    /// 续播的延迟取址（修复轮 26）：resumeStation
-    /// 存、播放页页内执行
-    @State private var pendingResumeResolve: (() async -> PlaybackRequest?)?
     @State private var resumingStationId: String?
-    @State private var showPlayer = false
-    @State private var webTarget: WebPlaybackTarget?
+    /// 单 cover 呈现位（181，见 HistoryLaunch）
+    @State private var launch: HistoryLaunch?
+    @State private var lastWebTarget: WebPlaybackTarget?
     @State private var query = ""
     /// 收藏锁定模式（2.2.21）：true = 收藏页签，只显
     /// 示收藏；false = 历史页签，显示全部。默认 false，
@@ -93,6 +113,18 @@ struct HistoryView: View {
                                 clearCurrentFavorites()
                             }
                         } else {
+                            ForEach(
+                                ["tencent", "iqiyi", "youku"],
+                                id: \.self) { platform in
+                                Button(
+                                    "清空\(platformName(platform))历史",
+                                    role: .destructive) {
+                                    historyStore.clear(
+                                        source: moduleStore
+                                            .currentSourceId,
+                                        platform: platform)
+                                }
+                            }
                             Button("清空当前源历史", role: .destructive) {
                                 // 自有同步墓碑：删除须留痕，
                                 // 否则启用同步后被其他设备复活
@@ -115,26 +147,21 @@ struct HistoryView: View {
                     .accessibilityLabel("更多操作")
                 }
             }
-            .fullScreenCover(isPresented: $showPlayer) {
-                if let playRequest {
+            .fullScreenCover(
+                item: $launch,
+                onDismiss: reportWebSession
+            ) { launch in
+                switch launch {
+                case .player(let request, let session,
+                             let resolve):
                     PlayerPage(
-                        request: playRequest, session: playSession,
-                        initialResolve: pendingResumeResolve
-                    )
-                } else {
-                    // 兜底（修复轮 16）：
-                    // 地址没准备好时不留空白盖
-                    ContentUnavailableView {
-                        Label("没能打开播放", systemImage: "play.slash")
-                    } description: {
-                        Text("播放地址没有准备好，请关闭后重试。")
-                    } actions: {
-                        Button("关闭") { showPlayer = false }
-                    }
+                        request: request, session: session,
+                        initialResolve: resolve)
+                        .coverSwipeBack()
+                case .web(let target):
+                    WebPlaybackView(target: target)
+                        .coverSwipeBack()
                 }
-            }
-            .fullScreenCover(item: $webTarget) { target in
-                WebPlaybackView(target: target)
             }
         }
     }
@@ -168,6 +195,65 @@ struct HistoryView: View {
         }
     }
 
+    private func platformName(_ platform: String) -> String {
+        switch platform {
+        case "tencent": return "腾讯视频"
+        case "iqiyi": return "爱奇艺"
+        case "youku": return "优酷"
+        default: return platform
+        }
+    }
+
+    /// 网页播放关页回传会话（180）：与详情页同
+    /// 口径，页内刷新/重登的 cookie 交回源存档
+    private func reportWebSession() {
+        guard let target = lastWebTarget,
+              !target.accountId.isEmpty,
+              let provider = moduleStore.provider(
+                  for: target.moduleId) else { return }
+        lastWebTarget = nil
+        Task { @MainActor in
+            let store = ModuleWebDataStore.store(
+                for: target.moduleId)
+            let all = await store.httpCookieStore.allCookies()
+            let box = ModuleLoginSessionBox(
+                moduleId: target.moduleId)
+            box.accountId = target.accountId
+            box.cookieDomains = target.cookieDomains.isEmpty
+                ? SessionSyncCoordinator.shared
+                    .cachedCookieDomains(
+                        moduleId: target.moduleId,
+                        slotId: target.accountId)
+                : target.cookieDomains
+            box.update(all)
+            let payload = box.payload
+            let header = payload["cookie"] as? String ?? ""
+            box.discard()
+            guard !header.isEmpty else { return }
+            // 指纹去重与详情页同口径（181 核实
+            // 180 回传存在，补齐）：cookie 没变且
+            // 非需重登不重复 pullSession；仅真登
+            // 录才记指纹，pending 下次继续交回
+            let fingerprint = SHA256.hash(
+                data: Data(header.utf8))
+                .map { String(format: "%02x", $0) }
+                .joined()
+            let key = "webSessionReported:"
+                + target.moduleId + ":" + target.accountId
+            if !target.needsRelogin,
+               UserDefaults.standard.string(forKey: key)
+                   == fingerprint {
+                return
+            }
+            let result = await provider.pullSession(
+                payload: payload)
+            if (result?["loggedIn"] as? Bool) == true {
+                UserDefaults.standard.set(
+                    fingerprint, forKey: key)
+            }
+        }
+    }
+
     private func sourceName(_ sourceId: String) -> String {
         moduleStore.modules.first { $0.id == sourceId }?.name ?? sourceId
     }
@@ -196,6 +282,9 @@ struct HistoryView: View {
         if keyword.isEmpty { return true }
         return entry.title.lowercased().contains(keyword)
             || sourceName(entry.source).lowercased().contains(keyword)
+            || entry.platform.lowercased().contains(keyword)
+            || platformName(entry.platform)
+                .lowercased().contains(keyword)
     }
 
     /// 清空当前源收藏：只取消收藏标记，不删记录
@@ -321,7 +410,11 @@ struct HistoryView: View {
                                         } label: {
                                             HistoryPosterCell(
                                                 entry: entry,
-                                                sourceName: sourceName(entry.source),
+                                                sourceName: entry.platform.isEmpty
+                                                    ? sourceName(entry.source)
+                                                    : sourceName(entry.source)
+                                                        + " · "
+                                                        + platformName(entry.platform),
                                                 resuming: resumingStationId == entry.dramaId,
                                                 onResume: { resumeStation(entry) }
                                             )
@@ -368,6 +461,303 @@ struct HistoryView: View {
     private func showNotice(_ text: String) {
         noticeSeq += 1
         notice = text
+    }
+
+    /// 截流会话共享状态（181，同详情页口径）
+    private final class CapturedBox {
+        var latestPosition = 0.0
+        var refreshAttempts = 0
+        var webFallbackPresented = false
+    }
+
+    private func requestFromPlan(
+        _ plan: MediaPlan, provider: ModuleProvider,
+        title: String, start: Double,
+        platformId: String = ""
+    ) -> PlaybackRequest? {
+        guard plan.lockedInfo == nil, plan.external == nil,
+              plan.isPlayable else { return nil }
+        let variants = plan.variants.filter(\.isPlayable)
+            .map { variant in
+                PlaybackVariant(
+                    quality: variant.quality,
+                    url: URL(string: variant.url),
+                    backupUrls: variant.backupUrls
+                        .compactMap { URL(string: $0) },
+                    playlistText: variant.playlistText.isEmpty
+                        ? nil : variant.playlistText,
+                    headers: variant.headers,
+                    decryptionKeyHex:
+                        variant.decryptionKeyHex)
+            }
+        return PlaybackRequest(
+            url: URL(string: plan.url),
+            backupUrls: plan.backupUrls
+                .compactMap { URL(string: $0) },
+            playlistText: plan.playlistText.isEmpty
+                ? nil : plan.playlistText,
+            headers: plan.headers,
+            title: title,
+            startPosition: start,
+            variants: variants,
+            quality: plan.quality,
+            sourceId: provider.manifest.id,
+            platformId: platformId,
+            expectedDuration: Double(plan.durationMs) / 1000,
+            decryptionKeyHex: plan.decryptionKeyHex
+        ).applyingHost403Preference(
+            logContext: "历史截流起播")
+    }
+
+    /// 组装网页播放目标（181）：预期时长/网页
+    /// 进度回写/截流切原生统一装配
+    private func makeWebTarget(
+        provider: ModuleProvider, plan: MediaPlan,
+        ext: ExternalPlayback, drama: DramaItem,
+        chapters: [ChapterItem], index: Int,
+        start: Double, entry: StationHistoryEntry
+    ) -> WebPlaybackTarget? {
+        guard chapters.indices.contains(index),
+              var target = WebPlaybackTarget.make(
+                provider: provider, ext: ext,
+                title: "\(drama.title) · "
+                    + chapters[index].episodeLabel)
+        else { return nil }
+        target.historyStart = start
+        target.expectedDuration =
+            Double(plan.durationMs) / 1000 > 100
+            ? Double(plan.durationMs) / 1000
+            : (entry.episodeIndex == index
+                   && entry.duration > 100
+               ? entry.duration
+               : WebPlaybackTarget.parseDurationText(
+                   drama.durationText))
+        target.onWebProgress = { [self] position, duration in
+            guard settings.recordHistory else { return }
+            var updated = entry
+            updated.episodeIndex = index
+            updated.episodeLabel =
+                chapters[index].episodeLabel
+            updated.position = position
+            updated.duration = duration
+            updated.updatedAt = Date()
+            historyStore.record(updated)
+        }
+        target.onCaptured = { [self] request in
+            let session = makeCapturedSession(
+                provider: provider, drama: drama,
+                chapters: chapters, startIndex: index,
+                entry: entry)
+            launch = nil
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.4
+            ) {
+                guard launch == nil else { return }
+                launch = .player(
+                    request: request, session: session,
+                    resolve: nil)
+            }
+        }
+        return target
+    }
+
+    /// 原生页切回网页页（181）：lastWebTarget
+    /// 呈现前才写，播放页 onDismiss 不提前
+    /// 消费新网页目标的会话回传
+    private func presentWebAfterPlayer(
+        _ target: WebPlaybackTarget
+    ) {
+        launch = nil
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.45
+        ) {
+            guard launch == nil else { return }
+            lastWebTarget = target
+            launch = .web(target)
+        }
+    }
+
+    /// 截流后选集/连播/刷新取址（181）：回流
+    /// 地址原生播，回 external 切网页重新截流
+    private func resolveCapturedEpisode(
+        provider: ModuleProvider, drama: DramaItem,
+        chapters: [ChapterItem], index: Int,
+        start: Double, entry: StationHistoryEntry,
+        session: PlaybackSession
+    ) async -> (PlaybackRequest?, Bool) {
+        guard chapters.indices.contains(index)
+        else { return (nil, false) }
+        do {
+            let plan = try await provider.resolveMedia(
+                drama: drama, chapter: chapters[index],
+                index: index, total: chapters.count)
+            if let locked = plan.lockedInfo {
+                session.lastLockedEpisode = locked
+                session.lastError = "该集已锁定"
+                return (nil, false)
+            }
+            if let ext = plan.external {
+                guard let target = makeWebTarget(
+                    provider: provider, plan: plan,
+                    ext: ext, drama: drama,
+                    chapters: chapters, index: index,
+                    start: start, entry: entry)
+                else {
+                    session.lastError =
+                        "源没有返回可打开的播放地址"
+                    return (nil, false)
+                }
+                session.lastError = "正在打开网页播放…"
+                DiaryStore.shared.add(
+                    "历史截流会话切回网页重新截流：第 "
+                        + "\(chapters[index].episodeLabel) 集")
+                presentWebAfterPlayer(target)
+                return (nil, true)
+            }
+            guard let request = requestFromPlan(
+                plan, provider: provider,
+                title: "\(drama.title) · "
+                    + chapters[index].episodeLabel,
+                start: start, platformId: drama.platform)
+            else {
+                session.lastError = "模块没有返回可播放地址"
+                return (nil, false)
+            }
+            return (request, false)
+        } catch {
+            session.lastError = error.localizedDescription
+            session.lastLockedEpisode =
+                error.lockedEpisodeInfo
+            return (nil, false)
+        }
+    }
+
+    /// 截流切原生后的会话（181）：选集/上下集/
+    /// 连播/刷新全保留；原生反复失败 onRefresh
+    /// 第 3 次切回网页兜底
+    private func makeCapturedSession(
+        provider: ModuleProvider, drama: DramaItem,
+        chapters: [ChapterItem], startIndex: Int,
+        entry: StationHistoryEntry
+    ) -> PlaybackSession {
+        let session = StationPlaybackFactory.makeSession(
+            provider: provider, drama: drama,
+            chapters: chapters, startIndex: startIndex,
+            historyStore: historyStore, settings: settings)
+        session.index = startIndex
+        session.canPrevious = startIndex > 0
+        session.canNext = startIndex < chapters.count - 1
+        session.episodeLabels = chapters.map(\.episodeLabel)
+        let box = CapturedBox()
+        let baseProgress = session.onProgress
+        let baseImmediate = session.onImmediateProgress
+        session.onProgress = { session, position, duration in
+            if position > 0 { box.latestPosition = position }
+            baseProgress?(session, position, duration)
+        }
+        session.onImmediateProgress = {
+            session, position, duration in
+            if position > 0 { box.latestPosition = position }
+            baseImmediate?(session, position, duration)
+        }
+        let switchCaptured: (
+            PlaybackSession, Int
+        ) async -> PlaybackRequest? = { [self] session, target in
+            guard chapters.indices.contains(target)
+            else { return nil }
+            let oldIndex = session.index
+            let oldCanNext = session.canNext
+            let oldCanPrevious = session.canPrevious
+            session.index = target
+            session.canPrevious = target > 0
+            session.canNext = target < chapters.count - 1
+            let (request, presentedWeb) =
+                await resolveCapturedEpisode(
+                    provider: provider, drama: drama,
+                    chapters: chapters, index: target,
+                    start: 0, entry: entry,
+                    session: session)
+            if request == nil, !presentedWeb {
+                session.index = oldIndex
+                session.canNext = oldCanNext
+                session.canPrevious = oldCanPrevious
+            }
+            return request
+        }
+        session.onNext = { session in
+            await switchCaptured(session, session.index + 1)
+        }
+        session.onPrevious = { session in
+            await switchCaptured(session, session.index - 1)
+        }
+        session.onSelectEpisode = { session, index in
+            await switchCaptured(session, index)
+        }
+        session.onRefresh = { [self] session in
+            box.refreshAttempts += 1
+            guard box.refreshAttempts >= 3,
+                  !box.webFallbackPresented
+            else { return nil }
+            let (request, presentedWeb) =
+                await resolveCapturedEpisode(
+                    provider: provider, drama: drama,
+                    chapters: chapters,
+                    index: session.index,
+                    start: box.latestPosition,
+                    entry: entry, session: session)
+            if presentedWeb {
+                box.webFallbackPresented = true
+                DiaryStore.shared.add(
+                    "历史原生播放反复失败，切回网页兜底")
+            }
+            return request
+        }
+        session.onPrefetchEpisode = nil
+        // 播放器线回网页接口接线（181 合并核验，
+        // 同详情页）：原生 handler 在时播放页不走
+        // onEpisodeWebFallback；失败页回网页钮走
+        // onWebFallback。回流地址时重新呈现原生页
+        let presentFallback: (
+            PlaybackSession, Int, Double
+        ) -> Void = { [self] session, target, start in
+            Task { @MainActor in
+                let (request, presentedWeb) =
+                    await resolveCapturedEpisode(
+                        provider: provider, drama: drama,
+                        chapters: chapters, index: target,
+                        start: start, entry: entry,
+                        session: session)
+                if presentedWeb { return }
+                if let request {
+                    session.index = target
+                    session.canPrevious = target > 0
+                    session.canNext =
+                        target < chapters.count - 1
+                    launch = nil
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.45
+                    ) {
+                        guard launch == nil else { return }
+                        launch = .player(
+                            request: request,
+                            session: session,
+                            resolve: nil)
+                    }
+                } else {
+                    showNotice(session.lastError
+                        ?? "回网页播放失败，请重试")
+                }
+            }
+        }
+        session.onWebFallback = { session in
+            presentFallback(
+                session, session.index,
+                box.latestPosition)
+        }
+        session.onEpisodeWebFallback = { session, target in
+            presentFallback(session, target, 0)
+        }
+        return session
     }
 
     private func resumeStation(_ entry: StationHistoryEntry) {
@@ -443,10 +833,11 @@ struct HistoryView: View {
                         return
                     }
                     guard let ext = plan.external,
-                          var target = WebPlaybackTarget.make(
-                            provider: provider, ext: ext,
-                            title: "\(drama.title) · "
-                                + chapters[index].episodeLabel)
+                          let target = makeWebTarget(
+                            provider: provider, plan: plan,
+                            ext: ext, drama: drama,
+                            chapters: chapters, index: index,
+                            start: start, entry: entry)
                     else {
                         showNotice(
                             "源没有返回可打开的播放地址")
@@ -455,44 +846,9 @@ struct HistoryView: View {
                     DiaryStore.shared.add(
                         "历史续播内嵌网页播放：《\(drama.title)》"
                         + "第 \(chapters[index].episodeLabel) 集")
-                    // 截流换原生播放页（179）：续播点
-                    // 用历史 resumeStart，真会话写
-                    // 进度；上下集/选集/刷新同详情页
-                    // 口径关掉（重取址只回 external）
-                    target.historyStart = start
-                    target.onCaptured = { [self] request in
-                        let session = StationPlaybackFactory
-                            .makeSession(
-                                provider: provider,
-                                drama: drama,
-                                chapters: chapters,
-                                startIndex: index,
-                                historyStore: historyStore,
-                                settings: settings)
-                        session.canNext = false
-                        session.canPrevious = false
-                        session.episodeLabels = []
-                        session.onNext = nil
-                        session.onPrevious = nil
-                        session.onSelectEpisode = nil
-                        session.onRefresh = nil
-                        session.onPrefetchEpisode = nil
-                        playRequest = request
-                        playSession = session
-                        pendingResumeResolve = nil
-                        // 双 cover 先撤网页页再呈现
-                        // 原生页，避免呈现位冲突
-                        webTarget = nil
-                        DispatchQueue.main.asyncAfter(
-                            deadline: .now() + 0.4
-                        ) {
-                            guard webTarget == nil
-                            else { return }
-                            showPlayer = true
-                        }
-                    }
                     notice = nil
-                    webTarget = target
+                    lastWebTarget = target
+                    launch = .web(target)
                 } catch {
                     showNotice(error.localizedDescription)
                 }
@@ -503,22 +859,25 @@ struct HistoryView: View {
                 startIndex: index, historyStore: historyStore,
                 settings: settings
             )
-            playSession = session
-            playRequest = PlaybackRequest(
-                url: nil,
-                title: "\(drama.title) · \(chapters[index].episodeLabel)",
-                startPosition: start,
-                sourceId: provider.manifest.id
-            )
-            pendingResumeResolve = {
-                await StationPlaybackFactory.resolveRequest(
-                    provider: provider, drama: drama, chapters: chapters,
-                    index: index, startPosition: start, session: session
-                )
-            }
             // 成功打开播放页清旧提示
             notice = nil
-            showPlayer = true
+            launch = .player(
+                request: PlaybackRequest(
+                    url: nil,
+                    title: "\(drama.title) · "
+                        + chapters[index].episodeLabel,
+                    startPosition: start,
+                    sourceId: provider.manifest.id),
+                session: session,
+                resolve: {
+                    await StationPlaybackFactory
+                        .resolveRequest(
+                            provider: provider, drama: drama,
+                            chapters: chapters,
+                            index: index,
+                            startPosition: start,
+                            session: session)
+                })
         }
     }
 

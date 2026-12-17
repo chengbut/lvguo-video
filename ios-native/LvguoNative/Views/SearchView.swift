@@ -23,6 +23,11 @@ struct SearchView: View {
     @State private var suggestionsGeneration = 0
     /// 搜索请求代次：连搜两词旧响应不许覆盖新词结果
     @State private var searchGeneration = 0
+    /// 结果所属源（181 切源串源）：结果网格只
+    /// 用产出它的源打开详情；切源即作废旧结果
+    /// 并按新源重搜已提交词，不拿旧源条目进
+    /// 新源详情、旧响应回来也不许顶回
+    @State private var resultSourceId = ""
 
     private var recentsFile: URL {
         store.dataDirectory.appendingPathComponent("recent-searches.json")
@@ -78,7 +83,8 @@ struct SearchView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
-                } else if let provider = store.currentProvider() {
+                } else if let provider = store.provider(
+                    for: resultSourceId) ?? store.currentProvider() {
                     if let errorText {
                         // 状态一致（批次 B）：已有结果时
                         // 加载更多失败也要看得见、能重试，
@@ -218,6 +224,22 @@ struct SearchView: View {
             recents = (AppData.readJSON(recentsFile) as? [Any])?
                 .compactMap { $0 as? String } ?? []
         }
+        // 切源（181）：旧源结果/联想/在途请求全
+        // 作废；已提交词按新源重搜，未提交只清
+        // 联想。旧版结果留着、详情却用新源打开
+        .onChange(of: store.currentSourceId) { _, _ in
+            suggestionsGeneration += 1
+            suggestions = []
+            guard !submittedQuery.isEmpty else { return }
+            searchGeneration += 1
+            items = []
+            page = 1
+            hasMore = false
+            errorText = nil
+            loadMoreErrorText = nil
+            resultSourceId = ""
+            Task { await loadFirst() }
+        }
     }
 
     /// 联想是否上屏：有结果、输入非空、且不是刚提交
@@ -303,6 +325,8 @@ struct SearchView: View {
             // 旧请求不覆盖新输入：代次变了或输入已改
             // 都丢弃这一批结果
             guard generation == suggestionsGeneration,
+                  store.currentSourceId
+                      == provider.manifest.id,
                   query.trimmingCharacters(in: .whitespacesAndNewlines) == text
             else { return }
             var seen = Set<String>()
@@ -368,6 +392,7 @@ struct SearchView: View {
         errorText = nil
         loadMoreErrorText = nil
         suggestions = []
+        resultSourceId = ""
     }
 
     @MainActor
@@ -386,6 +411,7 @@ struct SearchView: View {
         // 提交即收联想并作废在途请求，结果区接管
         suggestionsGeneration += 1
         suggestions = []
+        resultSourceId = store.currentSourceId
         submittedQuery = text
         if !recents.contains(text) {
             recents.insert(text, at: 0)
@@ -407,6 +433,8 @@ struct SearchView: View {
         // 新一轮第一页作废在途分页：先清 loadingMore，
         // 旧 loadMore 的 defer 带代次守门不会误清新轮
         loadingMore = false
+        let sourceId = provider.manifest.id
+        resultSourceId = sourceId
         let queryText = submittedQuery
         let cacheKey = PageDataCache.searchKey(
             moduleId: provider.manifest.id, query: queryText
@@ -430,7 +458,9 @@ struct SearchView: View {
             let result = try await provider.search(
                 page: 1, query: queryText, timeout: 20)
             guard generation == searchGeneration,
-                  submittedQuery == queryText else { return }
+                  submittedQuery == queryText,
+                  store.currentSourceId == sourceId,
+                  resultSourceId == sourceId else { return }
             items = HomeView.deduped(result.items)
             page = 1
             hasMore = result.hasMore
@@ -453,7 +483,8 @@ struct SearchView: View {
             while hasMore, items.count < 18,
                   extraPages < 6,
                   generation == searchGeneration,
-                  submittedQuery == queryText {
+                  submittedQuery == queryText,
+                  store.currentSourceId == sourceId {
                 extraPages += 1
                 let grew = await loadMore()
                 if !grew { break }
@@ -470,7 +501,13 @@ struct SearchView: View {
     @MainActor
     @discardableResult
     private func loadMore() async -> Bool {
-        guard let provider = store.currentProvider(), hasMore, !loadingMore else { return false }
+        // 分页只续结果所属源（181）：切源后旧
+        // 分页不许拿新源续旧结果
+        guard resultSourceId == store.currentSourceId,
+              let provider = store.provider(
+                  for: resultSourceId),
+              hasMore, !loadingMore else { return false }
+        let sourceId = resultSourceId
         let queryText = submittedQuery
         let generation = searchGeneration
         loadMoreErrorText = nil
@@ -487,7 +524,9 @@ struct SearchView: View {
             let result = try await provider.search(
                 page: next, query: queryText, timeout: 20)
             guard submittedQuery == queryText,
-                  generation == searchGeneration else { return false }
+                  generation == searchGeneration,
+                  store.currentSourceId == sourceId,
+                  resultSourceId == sourceId else { return false }
             // 分页追加按 drama id 去重（与榜单 deduped
             // 同口径）：模块分页重叠时重复 id 进网格
             // 会让 ForEach 身份错乱、点错条目
@@ -504,7 +543,8 @@ struct SearchView: View {
         } catch {
             // 已清搜索/已换词时旧失败不许顶回错误条
             guard generation == searchGeneration,
-                  submittedQuery == queryText else { return false }
+                  submittedQuery == queryText,
+                  store.currentSourceId == sourceId else { return false }
             // 页脚就地显错误+重试，不只顶部 errorText
             loadMoreErrorText = error.localizedDescription
             return false

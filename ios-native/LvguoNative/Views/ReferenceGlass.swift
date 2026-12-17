@@ -12,7 +12,9 @@ struct MetaChip: View {
     var onDark: Bool = false
 
     var body: some View {
-        let glass: Glass = onDark ? .clear : .regular
+        // 胶囊走实体底不走玻璃：海报/详情一屏多枚
+        // 胶囊各采一遍玻璃是嵌套采样热路径；玻璃
+        // 只留浮层控件（圆钮/底栏/页头）
         return HStack(spacing: 4) {
             if let systemImage {
                 Image(systemName: systemImage)
@@ -24,7 +26,11 @@ struct MetaChip: View {
         .foregroundStyle(onDark ? Color.white : Color.primary)
         .padding(.horizontal, 10)
         .frame(minHeight: 28)
-        .glassEffect(glass, in: Capsule())
+        .background(
+            onDark
+                ? Color.black.opacity(0.38)
+                : Color.primary.opacity(0.07),
+            in: Capsule())
     }
 }
 
@@ -61,53 +67,20 @@ struct DramaMetaChips: View {
     var body: some View {
         if !chips.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 6) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(chips.enumerated()), id: \.offset) { _, chip in
-                            MetaChip(
-                                text: chip.0,
-                                systemImage: chip.1,
-                                onDark: onDark
-                            )
-                        }
+                HStack(spacing: 6) {
+                    ForEach(
+                        Array(chips.enumerated()), id: \.offset
+                    ) { _, chip in
+                        MetaChip(
+                            text: chip.0,
+                            systemImage: chip.1,
+                            onDark: onDark
+                        )
                     }
-                    .padding(.vertical, 2)
                 }
+                .padding(.vertical, 2)
             }
         }
-    }
-}
-
-/// 整页封面模糊染色背景：封面图放大模糊 +
-/// 系统 Material 压暗，详情页整页共用
-struct BlurredCoverBackground: View {
-    let coverURL: String
-    let source: String
-
-    var body: some View {
-        ZStack {
-            Color(.systemBackground)
-            if !coverURL.isEmpty {
-                CoverImageView(
-                    url: CoverURL.make(coverURL),
-                    maxPixelSize: 720
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .blur(radius: 60)
-                .coverBlur(source: source, explore: false)
-            }
-            Rectangle()
-                .fill(.ultraThinMaterial)
-            LinearGradient(
-                colors: [
-                    Color.black.opacity(0.18),
-                    Color(.systemBackground).opacity(0.72),
-                ],
-                startPoint: .top, endPoint: .bottom
-            )
-        }
-        .ignoresSafeArea()
     }
 }
 
@@ -139,11 +112,7 @@ extension View {
     /// 离开视口轻微缩放+淡出，进来恢复；只动
     /// 变换不改布局，不碰滚动热路径数据
     func referenceScrollTransition() -> some View {
-        scrollTransition(axis: .vertical) { content, phase in
-            content
-                .opacity(phase.isIdentity ? 1 : 0.55)
-                .scaleEffect(phase.isIdentity ? 1 : 0.96)
-        }
+        modifier(ReferenceScrollTransitionModifier())
     }
 }
 
@@ -160,6 +129,25 @@ extension View {
                 .zoom(sourceID: sourceID, in: namespace))
         } else {
             self
+        }
+    }
+}
+
+/// scrollTransition 只留透明度（去缩放变换，
+/// 滚动热路径少一层合成）；reduceMotion 时
+/// 完全不挂。网格/选集每格共用此口径
+private struct ReferenceScrollTransitionModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
+
+    func body(content: Content) -> some View {
+        if reduceMotion {
+            content
+        } else {
+            content.scrollTransition(axis: .vertical) {
+                view, phase in
+                view.opacity(phase.isIdentity ? 1 : 0.6)
+            }
         }
     }
 }

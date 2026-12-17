@@ -119,12 +119,26 @@ private extension Data {
     }
 }
 
-/// 备份与恢复，对齐 Flutter 诊断组的导出/恢复备份：
-/// 包含设置、外观、资源与下载偏好、弹幕偏好、历史、
-/// 已安装模块与模块状态、下载任务记录；不含已下载的视频
-/// 文件（与 Flutter 一致）。恢复后需重启应用生效。
+/// 备份与恢复（181 安全收口）：只备份白名单
+/// 根目录文件（设置/外观/历史/下载记录等）。
+/// 绝不含模块状态（源会话明文在 module-state）、
+/// 模块代码（恢复任意 main.js 等于代码注入）、
+/// 绿果账号文件（端点可被劫持）、日记与令牌。
+/// 模块从模块商店重装、源账号重新登录/免登
+/// 同步恢复。恢复后需重启应用生效。
 enum BackupService {
     static let manifestName = "lvguo-backup.json"
+    /// 可备份/可恢复的根目录文件白名单（181）
+    static let allowedFiles: Set<String> = [
+        "settings.json", "appearance.json",
+        "resource-settings.json", "history.json",
+        "downloads.json", "library.json",
+        "danmaku.json", "download-preferences.json",
+        "recent-searches.json", "feed-seen.json",
+    ]
+    /// 恢复完成待重启标记（调用方据此强制提示）
+    static let restartPendingKey =
+        "backupRestorePendingRestart"
 
     enum BackupError: Error, LocalizedError {
         case message(String)
@@ -142,7 +156,8 @@ enum BackupService {
         var writer = ZipWriter()
         let manifest: [String: Any] = [
             "app": "lvguo-native",
-            "version": 1,
+            "version": 2,
+            "excludes": "module-state/modules/account/diary",
             "createdAt": AppData.isoString(Date()),
         ]
         if let data = try? JSONSerialization.data(
@@ -163,8 +178,11 @@ enum BackupService {
             let relative = String(
                 fileURL.path.dropFirst(rootPath.count + 1)
             )
-            // 下载的媒体文件不进备份（任务记录 downloads.json 在根目录，会被包含）
-            if relative.hasPrefix("downloads/") { continue }
+            // 白名单外一律不进备份（181）：模块状态
+            // 含源会话明文、模块代码、账号端点、
+            // 日记、下载媒体全排除
+            guard Self.allowedFiles.contains(relative)
+            else { continue }
             guard let values = try? fileURL.resourceValues(
                 forKeys: [.isRegularFileKey]
             ), values.isRegularFile == true else { continue }
@@ -210,10 +228,26 @@ enum BackupService {
         // 校验路径并解出，任一条目损坏在动任何文件之前
         // 就抛错，不再恢复一半留半新半旧的数据
         var staged: [(destination: URL, contents: Data)] = []
+        var skippedSensitive = 0
+        var backupUsername = ""
         for entry in archive.entries {
             let name = entry.name
             if name == manifestName { continue }
-            if name.hasPrefix("downloads/") { continue }
+            // 白名单外跳过（181）：旧备份里的模块
+            // 状态/代码/账号文件绝不恢复，防会话
+            // 明文回灌、代码注入与端点劫持
+            guard Self.allowedFiles.contains(name) else {
+                skippedSensitive += 1
+                if name == "own-account.json",
+                   let data = try? archive.extract(entry),
+                   let dict = (try? JSONSerialization
+                       .jsonObject(with: data))
+                       as? [String: Any] {
+                    backupUsername =
+                        JSON.dictString(dict["username"])
+                }
+                continue
+            }
             // 防目录穿越：名字必须留在数据目录内
             let destination = dataDirectory.appendingPathComponent(name)
             guard destination.standardizedFileURL.path
@@ -234,6 +268,41 @@ enum BackupService {
         guard restored > 0 else {
             throw BackupError.message("备份里没有可恢复的数据")
         }
+        // 账号错配清令牌（181）：旧备份带了别的
+        // 绿果账号时，本机令牌与恢复数据不配对，
+        // 清令牌+标过期强制重新登录，不串号同步
+        if !backupUsername.isEmpty {
+            let currentFile = dataDirectory
+                .appendingPathComponent("own-account.json")
+            let current = AppData.readJSONDictionary(
+                currentFile) ?? [:]
+            let currentUsername =
+                JSON.dictString(current["username"])
+            if currentUsername != backupUsername {
+                OwnSyncKeychain.writeToken("")
+                var updated = current
+                updated["sessionExpired"] = true
+                updated["username"] = backupUsername
+                AppData.writeJSON(updated, to: currentFile)
+                AppData.flushPendingWrites()
+                // 会话同步账本按旧账号记的也清掉，
+                // 防 seen/指纹挡住新账号免登
+                for key in ["sessionSyncSeen",
+                            "sessionSyncPushed",
+                            "sessionSyncDirty"] {
+                    UserDefaults.standard.removeObject(
+                        forKey: key)
+                }
+            }
+        }
+        if skippedSensitive > 0 {
+            DiaryStore.shared.add(
+                "备份恢复：跳过敏感/非白名单文件 \(skippedSensitive) 个（模块状态/代码/账号不恢复）")
+        }
+        // 恢复不强制重启会半新半旧运行（181）：
+        // 落标记，界面据此提示划掉重开
+        UserDefaults.standard.set(
+            true, forKey: Self.restartPendingKey)
         return restored
     }
 }

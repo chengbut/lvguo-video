@@ -526,7 +526,48 @@ struct ModuleProvider {
     /// 返回原样通过。日记只记字段名与是否含 url，
     /// 不记任何值
     private func unwrapLoginResult(_ raw: Any?) -> Any? {
-        let result = Self.unwrapAccountEnvelope(raw)
+        var result = Self.unwrapAccountEnvelope(raw)
+        // 登录 URL 验域名+只许 https（181）：
+        // 旧版 http/任意域名照开，cookie 全量
+        // 交回等于把会话交给任意站。manifest
+        // hosts 非空时域名必须命中；cookieDomains
+        // 同样过滤到声明域名内。两处调用方
+        // （资源页/我的页）共用此门，不各写一份
+        if var dict = result as? [String: Any],
+           let urlText = dict["url"] as? String,
+           !urlText.isEmpty {
+            let url = URL(string: urlText)
+            let host = url?.host?.lowercased() ?? ""
+            let valid = url?.scheme?.lowercased()
+                == "https" && !host.isEmpty
+                && (manifest.hosts.isEmpty
+                    || manifest.allowsHost(host))
+            if valid {
+                if let domains = dict["cookieDomains"]
+                    as? [Any] {
+                    dict["cookieDomains"] = domains
+                        .compactMap { $0 as? String }
+                        .filter {
+                            let domain = $0.lowercased()
+                                .trimmingCharacters(
+                                    in: CharacterSet(
+                                        charactersIn: "."))
+                            return !domain.isEmpty
+                                && (manifest.hosts.isEmpty
+                                    || manifest.allowsHost(
+                                        domain)
+                                    || manifest.allowsHost(
+                                        "x." + domain))
+                        }
+                }
+                result = dict
+            } else {
+                DiaryStore.shared.add(
+                    "模块登录页地址被拦：模块 \(manifest.id) 给的地址非 https 或域名不在清单声明内")
+                result = ["message":
+                    "模块给的登录页地址不安全（非 https 或域名未声明），已拦下，请更新该源后重试。"]
+            }
+        }
         if let dict = result as? [String: Any] {
             let keys = dict.keys.sorted().joined(separator: ", ")
             let hasURL = ((dict["url"] as? String) ?? "").isEmpty == false
@@ -706,13 +747,14 @@ struct ModuleProvider {
         if manifest.hasHistorySyncEntry {
             raw = try await syncHistory(accountId: accountId)
         } else {
-            // 多账号按平台同步不认整源 history 能力
-            // 门控：源逐平台实现 history 即可
-            guard manifest.hasHistoryCapability
-                    || !accountId.isEmpty else {
+            // 门控与 HistorySyncRunner 同口径（181
+            // 合并核验）：未声明 history 且 accountId
+            // 不是声明槽位时不打 history 动作
+            guard manifest.canSyncHistory(
+                accountId: accountId) else {
                 return nil
             }
-            raw = await accountEntry(
+            raw = try await accountEntryChecked(
                 action: "history",
                 payload: accountId.isEmpty
                     ? nil
@@ -755,7 +797,7 @@ struct ModuleProvider {
     /// 日记）。返回模块接受的条数（data.accepted），缺
     /// 该字段也按未实现处理。解包沿用 accountProfile
     /// 的方式（{ok,data} 信封或直接字典）
-    func pushHistory(items: [[String: Any]]) async -> Int? {
+    func pushHistory(items: [[String: Any]], accountId: String = "") async -> Int? {
         // 分批回推（日记 294/311：模块限速逐条写回，
         // 50 条一批仍超 45 秒守门、accountEntry 超时
         // 报废实例且整批进度全丢）：批大小降到 10
@@ -799,7 +841,14 @@ struct ModuleProvider {
             do {
                 raw = try await pool.call(
                     "accountEntry",
-                    arguments: ["pushHistory", ["items": batch]],
+                    arguments: ["pushHistory", {
+                        var payload: [String: Any] = ["items": batch]
+                        if !accountId.isEmpty {
+                            payload["accountId"] = accountId
+                            payload["platform"] = accountId
+                        }
+                        return payload
+                    }()],
                     timeout: min(30, remaining)
                 )
             } catch {
@@ -850,14 +899,15 @@ struct ModuleProvider {
                 return anyAccepted ? acceptedTotal : nil
             }
             let data = (dict["data"] as? [String: Any]) ?? dict
-            guard data["accepted"] != nil,
-                  !(data["accepted"] is NSNull)
+            let acceptedRaw = data["accepted"] ?? data["pushed"]
+                ?? data["acceptedCount"]
+            guard acceptedRaw != nil, !(acceptedRaw is NSNull)
             else {
                 DiaryStore.shared.add(
                     "历史回推停推：模块 \(manifest.id) 未回 accepted（未实现），已接受 \(acceptedTotal) 条")
                 return anyAccepted ? acceptedTotal : nil
             }
-            let accepted = JSON.dictInt(data["accepted"])
+            let accepted = JSON.dictInt(acceptedRaw)
             acceptedTotal += min(max(accepted, 0), batch.count)
             anyAccepted = true
             // accepted 小于批大小：源已在限速/部分
@@ -878,19 +928,44 @@ struct ModuleProvider {
 
     /// 追剧列表（抖音 1.0.12）：accountEntry followList，
     /// force/manual 才拉云端，自动调用模块内节流。
-    func followList(force: Bool) async
+    func followList(force: Bool, accountId: String = "") async
         -> (items: [FollowDramaItem], updateCount: Int)? {
         guard supportsFollow else { return nil }
         let action = manifest.followSyncEntry.isEmpty
             ? "followList" : manifest.followSyncEntry
         guard let raw = await accountEntry(
             action: action,
-            payload: ["limit": 100, "force": force, "manual": force]
+            payload: {
+                var payload: [String: Any] = [
+                    "limit": accountId.isEmpty ? 300 : 100,
+                    "force": force, "manual": force]
+                if !accountId.isEmpty {
+                    payload["accountId"] = accountId
+                    payload["platform"] = accountId
+                }
+                return payload
+            }()
         ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
            data["message"] == nil else { return nil }
         let rows = (data["items"] as? [Any]) ?? (data["follows"] as? [Any]) ?? []
+        let slotIds = manifest.accountSlots.map(\.id)
         let items = rows.prefix(200).compactMap {
             ($0 as? [String: Any]).flatMap(FollowDramaItem.parse)
+        }.map { item in
+            // 平台区分认 manifest 槽位声明（181），
+            // 不靠宿主硬编码平台名前缀：sourceId
+            // 带槽位前缀且条目没给 platform 时
+            // 才派生；sourceId 前缀保留（详情/
+            // 历史口径都是 platform:rawId）
+            var item = item
+            if item.platform.isEmpty {
+                for slot in slotIds
+                where item.sourceId.hasPrefix(slot + ":") {
+                    item.platform = slot
+                    break
+                }
+            }
+            return item
         }
         let count = data["updateCount"] != nil
             ? JSON.dictInt(data["updateCount"])
@@ -898,10 +973,17 @@ struct ModuleProvider {
         return (items, count)
     }
 
-    func isFollowing(sourceId: String) async -> FollowDramaItem?? {
+    func isFollowing(sourceId: String, accountId: String = "") async -> FollowDramaItem?? {
         guard supportsFollow else { return nil }
         guard let raw = await accountEntry(
-            action: "isFollowing", payload: ["sourceId": sourceId]
+            action: "isFollowing", payload: {
+                var payload: [String: Any] = ["sourceId": sourceId]
+                if !accountId.isEmpty {
+                    payload["accountId"] = accountId
+                    payload["platform"] = accountId
+                }
+                return payload
+            }()
         ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
            data["message"] == nil else { return nil }
         guard JSON.dictBool(data["followed"]),
@@ -926,6 +1008,10 @@ struct ModuleProvider {
             "follow": followed, "followed": followed,
         ]
         if episode > 0 { payload["episode"] = episode }
+        if !drama.platform.isEmpty {
+            payload["accountId"] = drama.platform
+            payload["platform"] = drama.platform
+        }
         guard let raw = await accountEntry(
             action: followed ? "follow" : "unfollow", payload: payload
         ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
@@ -933,10 +1019,17 @@ struct ModuleProvider {
         return JSON.dictBool(data["followed"])
     }
 
-    func followSeen(sourceId: String) async {
+    func followSeen(sourceId: String, accountId: String = "") async {
         guard supportsFollow else { return }
         _ = await accountEntry(
-            action: "followSeen", payload: ["sourceId": sourceId]
+            action: "followSeen", payload: {
+                var payload: [String: Any] = ["sourceId": sourceId]
+                if !accountId.isEmpty {
+                    payload["accountId"] = accountId
+                    payload["platform"] = accountId
+                }
+                return payload
+            }()
         )
     }
 
@@ -1564,10 +1657,11 @@ struct ModuleProvider {
     /// 只回「已登录（账号名）/ 未登录」一句给界面展示；
     /// 查不到返回 nil。账号名只进界面提示，不进日记
     func accountStatusSummary() async -> String? {
-        // 手动查询走 force 刷新并回填缓存，与
-        // accountProfile 同一单飞通道，不再另发
-        // 一轮 status
-        guard let profile = await accountProfile(force: true)
+        // 不 force 探活（181 防封）：走缓存+单飞，
+        // 已登录 6 小时内不重打 status；登录/
+        // 退出/pullSession 已显式失效缓存，
+        // 状态变化后这里自然拿到新值
+        guard let profile = await accountProfile(force: false)
         else { return nil }
         guard profile.loggedIn else { return "未登录" }
         return profile.name.isEmpty
@@ -1622,8 +1716,15 @@ struct ModuleProvider {
                 // 探多了触发风控/挤掉登录）；未登录
                 // 仍 5 分钟，登录后尽快刷出。登录/
                 // 退出/pullSession 显式失效不受影响
+                // 分平台 TTL（180）：任一槽未确认/
+                // 未登录/失效，整份只缓存 5 分钟，
+                // 不被已登录平台锁 6 小时
+                let allSlotsFresh = entry.profile.accounts
+                    .allSatisfy { $0.known && $0.loggedIn }
                 let ttl: TimeInterval =
-                    entry.profile.loggedIn ? 21_600 : 300
+                    entry.profile.loggedIn
+                    && (entry.profile.accounts.isEmpty
+                        || allSlotsFresh) ? 21_600 : 300
                 if Date().timeIntervalSince(entry.at) < ttl {
                     return .hit(entry.profile)
                 }
@@ -1688,6 +1789,66 @@ struct ModuleProvider {
             moduleId: moduleId)
     }
 
+    /// 槽位快照持久化（180 头像昵称落盘）：
+    /// 只存展示字段，不存 cookie/sessionHint；
+    /// 确认未登录/失效即清，冷启动先回填
+    static func slotSnapshot(
+        moduleId: String, slotId: String
+    ) -> ModuleAccountSlot? {
+        let key = "accountSlots." + moduleId + "." + slotId
+        guard let dict = UserDefaults.standard
+            .dictionary(forKey: key) else { return nil }
+        // TTL（181 合并核验）：快照只作冷启动展示
+        // 回填，超过 14 天不再冒充已登录展示，
+        // 清掉等 status 实查；无时间戳的旧快照
+        // 同样过期处理
+        let updatedAt = (dict["updatedAt"] as? NSNumber)?
+            .doubleValue ?? 0
+        guard updatedAt > 0,
+              Date().timeIntervalSince1970 - updatedAt
+                  < 14 * 86400 else {
+            UserDefaults.standard.removeObject(forKey: key)
+            return nil
+        }
+        var slot = ModuleAccountSlot()
+        slot.id = slotId
+        slot.name = JSON.dictString(dict["name"])
+        slot.accountName = JSON.dictString(dict["accountName"])
+        slot.loggedIn = JSON.dictBool(dict["loggedIn"])
+        let avatar = JSON.dictString(dict["avatar"])
+        if let url = URL(string: avatar),
+           url.scheme == "https" || url.scheme == "http" {
+            slot.avatarURL = url
+        }
+        return slot
+    }
+
+    static func saveSlotSnapshot(
+        moduleId: String, slot: ModuleAccountSlot
+    ) {
+        let key = "accountSlots." + moduleId + "." + slot.id
+        guard slot.known, slot.loggedIn else {
+            if slot.known {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            return
+        }
+        UserDefaults.standard.set([
+            "name": slot.name,
+            "accountName": slot.accountName,
+            "avatar": slot.avatarURL?.absoluteString ?? "",
+            "loggedIn": true,
+            "updatedAt": Date().timeIntervalSince1970,
+        ], forKey: key)
+    }
+
+    static func clearSlotSnapshot(
+        moduleId: String, slotId: String
+    ) {
+        UserDefaults.standard.removeObject(
+            forKey: "accountSlots." + moduleId + "." + slotId)
+    }
+
     func accountProfile(
         force: Bool = false
     ) async -> ModuleAccountProfile? {
@@ -1749,20 +1910,50 @@ struct ModuleProvider {
         let statusSlots = ModuleAccountSlot.parseList(
             data["accounts"] ?? data["platforms"])
         if !statusSlots.isEmpty || !manifest.accountSlots.isEmpty {
-            var merged = statusSlots
-            for slot in manifest.accountSlots {
-                if let index = merged.firstIndex(
-                    where: { $0.id == slot.id }) {
-                    // status 没给 cookieDomains 时用
-                    // manifest 声明补齐（槽位退出删
-                    // cookie 靠它，不借 login 探路）
-                    if merged[index].cookieDomains.isEmpty {
-                        merged[index].cookieDomains =
-                            slot.cookieDomains
+            // manifest 顺序输出（180）：行序稳定；
+            // status 缺槽=未确认，保留持久化快照
+            // 的已登录/头像/昵称但 known=false，
+            // 不误显未登录+登录按钮；status 给了
+            // 槽但头像昵称空，保留快照旧值
+            var merged: [ModuleAccountSlot] = []
+            let order = manifest.accountSlots.isEmpty
+                ? statusSlots : manifest.accountSlots
+            for base in order {
+                var slot = statusSlots.first {
+                    $0.id == base.id
+                } ?? base
+                let snap = Self.slotSnapshot(
+                    moduleId: manifest.id, slotId: slot.id)
+                if slot.known {
+                    if slot.accountName.isEmpty {
+                        slot.accountName = snap?.accountName ?? ""
                     }
-                } else {
-                    merged.append(slot)
+                    if slot.avatarURL == nil {
+                        slot.avatarURL = snap?.avatarURL
+                    }
+                    if slot.cookieDomains.isEmpty {
+                        slot.cookieDomains = base.cookieDomains
+                    }
+                    Self.saveSlotSnapshot(
+                        moduleId: manifest.id, slot: slot)
+                } else if let snap {
+                    slot.loggedIn = snap.loggedIn
+                    if slot.name.isEmpty {
+                        slot.name = snap.name
+                    }
+                    slot.accountName = snap.accountName
+                    slot.avatarURL = snap.avatarURL
+                    if slot.cookieDomains.isEmpty {
+                        slot.cookieDomains = base.cookieDomains
+                    }
                 }
+                merged.append(slot)
+            }
+            for slot in statusSlots
+            where !merged.contains(where: { $0.id == slot.id }) {
+                Self.saveSlotSnapshot(
+                    moduleId: manifest.id, slot: slot)
+                merged.append(slot)
             }
             profile.accounts = merged
             if merged.contains(where: \.loggedIn) {
