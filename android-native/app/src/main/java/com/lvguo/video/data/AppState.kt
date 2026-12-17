@@ -71,10 +71,10 @@ data class LoginRequest(
     // cookieExport 能力或 loginPage 回 cookieExport:true）
     val userAgent: String = "",
     val cookieHosts: List<String> = emptyList(),
-    /** 369 多账号槽位 id（三平台平台名），空=单账号源。 */
+    /** 369 多账号槽位 id（爱优腾平台名），空=单账号源。 */
     val accountId: String = "",
     val accountName: String = "",
-    /** 三平台扫码提示（loginPage.qrHints），TV 按此点选提取。 */
+    /** 爱优腾扫码提示（loginPage.qrHints），TV 按此点选提取。 */
     val qrHints: com.lvguo.video.module.QrLoginHints? = null,
 )
 
@@ -522,12 +522,12 @@ class AppState(context: Context) {
     var playVariants by mutableStateOf<List<UiVariant>>(emptyList())
         private set
     var playVariantsChapter by mutableStateOf(-1)
-    /** 369 外部播放请求（三平台官方 App）：MainActivity
+    /** 369 外部播放请求（爱优腾官方 App）：MainActivity
      *  消费后拉起官方 App/网页并关播放页。 */
     var externalPlayRequest by mutableStateOf<UiVariant?>(null)
     var externalPlayTitle by mutableStateOf("")
         private set
-    /** 376 网页播放请求（三平台绿果内官方网页）：
+    /** 376 网页播放请求（爱优腾绿果内官方网页）：
      *  MainActivity 消费后全屏 WebView 打开，不进播放器。 */
     var webPlayRequest by mutableStateOf<UiVariant?>(null)
     var webPlayTitle by mutableStateOf("")
@@ -702,12 +702,7 @@ class AppState(context: Context) {
     )
 
     val currentSourceName: String
-        get() = modules.firstOrNull { it.isCurrent }
-            ?.let { displayModuleName(it.id, it.name) } ?: ""
-
-    /** 三平台改名爱优腾：id 不变，只改显示名。 */
-    private fun displayModuleName(id: String, name: String): String =
-        if (id == "triple") "爱优腾" else name
+        get() = modules.firstOrNull { it.isCurrent }?.name ?: ""
 
     val currentSourceId: String
         get() = modules.firstOrNull { it.isCurrent }?.id ?: ""
@@ -1436,7 +1431,7 @@ class AppState(context: Context) {
         modules = moduleStore.modules.map { m ->
             UiModuleItem(
                 id = m.id,
-                name = displayModuleName(m.id, m.name),
+                name = m.name,
                 version = m.manifest?.version ?: "",
                 desc = m.manifest?.description?.ifEmpty { m.loadError } ?: m.loadError,
                 enabled = m.enabled,
@@ -4795,7 +4790,7 @@ class AppState(context: Context) {
                 ),
             )
         }
-        // 369 外部播放：三平台源不给流、给官方 App
+        // 369 外部播放：爱优腾源不给流、给官方 App
         // 深链+网页兜底，宿主跳转（画质权益官方决定）
         plan.external?.let { ext ->
             DiaryStore.add(

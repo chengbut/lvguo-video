@@ -430,7 +430,7 @@ data class ExternalPlayback(
                         } ?: ""
                     }
                 },
-                // 三平台源字段：pageUrl/fallbackWebUrl 网页
+                // 爱优腾源字段：pageUrl/fallbackWebUrl 网页
                 // 兜底，app.androidPackages 官方包名表
                 webUrl = first(
                     listOf(
@@ -981,7 +981,7 @@ private fun successGroupsArr(
         ?: obj.optJSONArray("requiredCookieGroups")
 
 /**
- * 三平台扫码登录提示（triple 1.0.5 loginPage.qrHints，
+ * 爱优腾扫码登录提示（triple 1.0.5 loginPage.qrHints，
  * loginQrHints 别名）：宿主按选择器点登录入口→切扫码→
  * 提取二维码，失效点刷新，成功只观察文案/cookie 不探活。
  * 全部清洗（上限同 WebNativeHints），源给什么都不原样
@@ -1024,11 +1024,6 @@ data class QrLoginHints(
     /** 已登录守卫：源回 false 时宿主不注入、不点登录
      *  入口（不重复登录、不探活），只观察。 */
     val autoOpenQr: Boolean = true,
-    /** 爱优腾：登录勾选同意默认勾（源 autoAgree，
-     *  默认 true；源给 false 才不自动勾）。 */
-    val autoAgree: Boolean = true,
-    val agreeSelectors: List<String> = emptyList(),
-    val agreeTexts: List<String> = emptyList(),
 ) {
     companion object {
         fun parse(dict: JSONObject?): QrLoginHints? {
@@ -1157,26 +1152,6 @@ data class QrLoginHints(
                 ).coerceIn(0L, 60000L),
                 autoOpenQr = obj.optBoolean("autoOpenQr", true) &&
                     dict?.optBoolean("autoOpenQr", true) != false,
-                autoAgree = run {
-                    val aa = obj.opt("autoAgree")
-                    when (aa) {
-                        is Boolean -> aa
-                        is JSONObject -> aa.optBoolean(
-                            "enabled", true,
-                        )
-                        else -> true
-                    }
-                },
-                agreeSelectors = list(obj, "agreeSelectors") +
-                    list(
-                        obj.optJSONObject("autoAgree"),
-                        "selectors",
-                    ),
-                agreeTexts = list(obj, "agreeTexts") +
-                    list(
-                        obj.optJSONObject("autoAgree"),
-                        "texts",
-                    ),
             )
             val any = listOf(
                 hints.loginTriggerSelectors,
@@ -1195,7 +1170,7 @@ data class QrLoginHints(
     }
 }
 
-/** 376 网页播放（三平台改口径：绿果内官方网页无感播放，
+/** 376 网页播放（爱优腾改口径：绿果内官方网页无感播放，
  *  不再拉起官方 App；external 只作兜底）。宿主内置
  *  WebView 打开官方播放页，共享登录 cookie、自动播放+
  *  全屏+最高画质。 */
@@ -1308,7 +1283,7 @@ data class MediaPlan(
     val label: String = "",
     val tlsInsecure: Boolean = false,
     val variants: List<MediaVariant> = emptyList(),
-    /** 369 外部播放（三平台官方 App 路线）：非空时宿主
+    /** 369 外部播放（爱优腾官方 App 路线）：非空时宿主
      *  跳转打开，不装载流变体。 */
     val external: ExternalPlayback? = null,
     /** 376 网页播放：非空时宿主内嵌官方网页，不装载流。 */

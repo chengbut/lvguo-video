@@ -3,6 +3,7 @@ package com.lvguo.video
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -668,7 +669,7 @@ fun LvguoApp(
     }
 
     val context = LocalContext.current
-    // 369 外部播放（三平台官方 App）：app 深链优先、
+    // 369 外部播放（爱优腾官方 App）：app 深链优先、
     // 包名定点次之、网页兜底；拉起后关播放页回详情，
     // 画质/会员权益由官方 App 决定，宿主不抽流
     LaunchedEffect(appState.externalPlayRequest) {
@@ -698,7 +699,7 @@ fun LvguoApp(
                 true
             }.getOrDefault(false)
         }
-        // 三平台：官方页链接定点官方包打开（App 内播
+        // 爱优腾：官方页链接定点官方包打开（App 内播
         // 最高画质），不行再无包名打开（浏览器兜底）
         // 376 逐包试（爱奇艺 phone/pad），再无包名兜底
         val pkgs = ext.externalPackages.ifEmpty {
@@ -927,7 +928,7 @@ fun LvguoApp(
             appState.noteNowPlaying(
                 d.id, index, positionMs = pos,
             )
-            // 376 三平台拦截：网页/外部源不开内置播放器
+            // 376 爱优腾拦截：网页/外部源不开内置播放器
             // （旧版先进播放页转圈、resolve 失败报取播放
             // 地址失败）；留在详情 resolve，好了直接开
             // 官方网页/App
@@ -1554,6 +1555,7 @@ fun LvguoApp(
                         if (immersive || isTv) Modifier
                         else Modifier.hazeSource(hazeState),
                     )
+                    .nestedScroll(navScrollConn)
             ) {
                 val req = playRequest
                 val detail = detailDrama
@@ -1571,7 +1573,7 @@ fun LvguoApp(
                                 login.accountName,
                         ) {
                         LoginWebViewScreen(
-                        // 多账号槽位（三平台）标题/扫码卡显示
+                        // 多账号槽位（爱优腾）标题/扫码卡显示
                         // 平台名，同核验文案口径
                         moduleName = login.accountName
                             .ifEmpty { login.moduleName },
@@ -2668,7 +2670,7 @@ fun LvguoApp(
               label = "shortNavAlpha",
           )
           if (!isTv) AnimatedVisibility(
-              visible = playRequest == null && login == null && noSubPage && !shortSheetOpen, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
+              visible = playRequest == null && login == null && noSubPage && !shortSheetOpen && !navHidden, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
               modifier = Modifier.align(Alignment.BottomCenter)
                   .graphicsLayer { alpha = navAlpha },
               // 262: 底栏显隐 350/300->250/150ms，玻璃+阴影

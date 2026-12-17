@@ -233,7 +233,7 @@ data class UiVariant(
     val playlistText: String = "",
     /** 366 IP 直连 HTTPS 证书容忍（网飞猫超清2）：走 libmpv 关 tls-verify。 */
     val tlsInsecure: Boolean = false,
-    /** 369 外部播放变体（三平台官方 App）：externalAppUrl/
+    /** 369 外部播放变体（爱优腾官方 App）：externalAppUrl/
      *  externalWebUrl 非空即外部跳转，不进宿主播放器。 */
     val externalAppUrl: String = "",
     val externalWebUrl: String = "",
@@ -810,7 +810,7 @@ private fun HeroCarousel(
     Column {
         HorizontalPager(
             state = pager,
-            modifier = Modifier.fillMaxWidth().height(300.dp),
+            modifier = Modifier.fillMaxWidth().height(460.dp),
         ) { page ->
             val drama = heroes[page]
             Box(
@@ -930,7 +930,7 @@ private fun HeroCarousel(
                 modifier = Modifier.weight(1f),
             )
             Text(
-                "查看全部", fontSize = 13.sp,
+                "查看全部 ›", fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.primary,
             )
         }
@@ -2908,6 +2908,13 @@ fun HomeScreen(
                     if (isTv) 12.dp else 14.dp,
                 ),
             ) {
+                if (!isTv && items.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        HeroCarousel(items, sourceName) { d, _ ->
+                            onOpenDrama(d)
+                        }
+                    }
+                }
                 itemsIndexed(
                     items, key = { _, it -> it.id },
                     contentType = { _, _ -> "drama" },

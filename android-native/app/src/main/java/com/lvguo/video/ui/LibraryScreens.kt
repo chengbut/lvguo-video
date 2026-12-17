@@ -153,7 +153,7 @@ data class UiModuleItem(
     /** 357 我的页顶部关注/粉丝数，-1 = 源没给。 */
     val followingCount: Long = -1,
     val followerCount: Long = -1,
-    /** 369 多账号槽位（三平台各平台登录行）。 */
+    /** 369 多账号槽位（爱优腾各平台登录行）。 */
     val accounts: List<com.lvguo.video.module.ModuleAccountSlot> =
         emptyList(),
     val hasMultiAccount: Boolean = false,
@@ -1113,7 +1113,6 @@ fun LibraryScreen(
 @Composable
 private fun FollowPosterCell(
     entry: com.lvguo.video.data.FollowEntry,
-    sourceName: String = "",
     onUnfollow: () -> Unit,
     onOpen: () -> Unit,
 ) {
@@ -1188,7 +1187,6 @@ private fun FollowPosterCell(
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         Text(
-            (if (sourceName.isNotBlank()) "$sourceName · " else "") +
             when {
                 hasUpdate ->
                     "更新到 ${entry.latestEpisodes} 集"
@@ -1213,7 +1211,6 @@ private fun FollowListContent(
     follows: List<com.lvguo.video.data.FollowEntry>,
     onCheckFollows: () -> Unit,
     onUnfollow: (String) -> Unit,
-    sourceNames: Map<String, String> = emptyMap(),
     onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit,
 ) {
     val isTv = LocalIsTv.current
@@ -1259,8 +1256,6 @@ private fun FollowListContent(
                 items(follows, key = { it.dramaId }) { entry ->
                     FollowPosterCell(
                         entry = entry,
-                        sourceName = sourceNames[entry.source]
-                            ?: entry.source,
                         onUnfollow = { onUnfollow(entry.dramaId) },
                         onOpen = { onOpenFollow(entry) },
                     )
@@ -1284,7 +1279,6 @@ private fun FollowListContent(
             ValueRow(
                 (if (hasUpdate) "● 新集 · " else "") +
                     entry.title.ifBlank { "未命名" },
-                (sourceNames[entry.source]?.let { "$it · " } ?: "") +
                 when {
                     hasUpdate ->
                         "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
@@ -1352,8 +1346,7 @@ fun FollowsScreen(
                 .padding(top = 4.dp, bottom = 96.dp),
         ) {
             FollowListContent(
-                follows, onCheckFollows, onUnfollow,
-                sourceNames, onOpenFollow,
+                follows, onCheckFollows, onUnfollow, onOpenFollow,
             )
         }
     }
@@ -3401,7 +3394,7 @@ fun MineScreen(
                         }
                         Spacer(Modifier.width(8.dp))
                         // 369 多账号源顶部不放整体登录/退出
-                        // （会误清三平台），只留同步；各平台
+                        // （会误清爱优腾），只留同步；各平台
                         // 登录/退出在下方账号行单独操作
                         // 账号块单钮：已登录只显示浅红
                         // 「退出登录」，未登录只显示黑色

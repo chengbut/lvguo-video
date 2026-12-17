@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 402 // 402 我的页定版追剧源胶囊参数
-        versionName = "2.9.5"
+        versionCode = 403 // 403 布局接线爱优腾登录视口遮罩协议
+        versionName = "2.9.6"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10028
-            versionName = "1.0.27"
+            versionCode = 10027
+            versionName = "1.0.26"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

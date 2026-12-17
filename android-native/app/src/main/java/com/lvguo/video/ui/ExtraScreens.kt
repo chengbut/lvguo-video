@@ -85,7 +85,7 @@ import androidx.compose.ui.text.input.KeyboardType
 /**
  * TV 扫码轮询 JS：后台登录页里提取二维码（canvas/img/svg/
  * 背景图，同源 iframe 一并扫）转 dataURL 交宿主原生大图
- * 显示，并检测已扫码/已过期/已登录文本标记。三平台登录
+ * 显示，并检测已扫码/已过期/已登录文本标记。爱优腾登录
  * 页是桌面站首页：找不到二维码时先自动点右上「登录」开
  * 弹窗，再点「扫码登录」tab/扫码图标（均节流）；过期时
  * 自动点页面「点击刷新」。跨域 iframe 里的二维码提取不
@@ -376,48 +376,6 @@ window.__lvguoQrRefreshAt=now;
 clickEl(btns[k]);out.hint='clicked-refresh';break;}}}
 return JSON.stringify(out);}
 if(out.qr){out.state='qr';return JSON.stringify(out);}
-// 爱优腾勾选同意默认勾：未勾的同意框先勾上，二维码/
-// 扫码 tab 才出。源 autoAgree=false 才不勾。只点未勾
-// 状态，勾上后不再点（防 toggle 取消）
-try{
-out.agreeFound=false;out.agreeChecked=false;
-if(canClick&&(!H||H.autoAgree!==false)){
-var agreeEls=[];
-if(H&&H.agreeSelectors)for(var ai=0;ai<H.agreeSelectors.length;ai++){
-try{var aels=document.querySelectorAll(H.agreeSelectors[ai]);
-for(var aj=0;aj<aels.length;aj++)agreeEls.push(aels[aj]);}catch(ae){}}
-var boxes=document.querySelectorAll(
-'input[type="checkbox"],[role="checkbox"],'+
-'[class*=checkbox],[class*=Checkbox],[class*=agree],'+
-'[class*=Agree],[class*=protocol],[class*=Protocol]');
-for(var bi=0;bi<boxes.length;bi++){
-var bx=boxes[bi];var br2=bx.getBoundingClientRect();
-if(br2.width<8||br2.height<8||br2.width>60||br2.height>60)continue;
-if(!shown(window,bx))continue;
-var ctx='';var anc=bx;
-for(var up=0;up<4&&anc;up++){anc=anc.parentElement;
-if(anc)ctx+=' '+(anc.innerText||'').substring(0,120);}
-var nearAgree=/同意|协议|隐私|服务条款|用户协议/.test(ctx)||
-(H&&H.agreeTexts&&H.agreeTexts.some(function(t){
-return t&&ctx.indexOf(t)>=0;}));
-if(nearAgree)agreeEls.push(bx);}
-for(var ci=0;ci<agreeEls.length;ci++){
-var ce=agreeEls[ci];var cr=ce.getBoundingClientRect();
-if(cr.width<8||cr.height<8||!shown(window,ce))continue;
-out.agreeFound=true;
-var checked=ce.checked===true||
-ce.getAttribute('aria-checked')==='true'||
-/checked|selected|active|on\b/i.test(
-(typeof ce.className==='string'?ce.className:''));
-if(checked){out.agreeChecked=true;continue;}
-var nowA=Date.now();
-if(nowA-(window.__lvguoAgreeAt||0)>3000){
-window.__lvguoAgreeAt=nowA;clickEl(ce);
-out.hint='clicked-agree';out.agreeChecked=true;}
-break;}
-}
-}catch(agreeErr){}
-
 // hints 点选顺序：先登录入口开弹窗，再切扫码（二维码
 // 已可见时上面已返回，不会 toggle 切回去）；全 miss
 // 落回下面通用文案点选。弹窗已开（tab 文案在页）时
@@ -535,7 +493,7 @@ return 'qr'+n;
 
 
 /**
- * 手机三平台扫码呈现 JS（390）：桌面站首页在手机上整页
+ * 手机爱优腾扫码呈现 JS（390）：桌面站首页在手机上整页
  * 缩小、登录框缩角落、二维码空白、VIP/广告浮层盖屏
  * （腾讯/爱奇艺/优酷真机截图）。按 qrHints 点登录/切扫码
  * 由轮询 JS 负责，本脚本只做呈现：藏广告浮层、关横幅、
@@ -666,9 +624,25 @@ if(!meta){meta=document.createElement('meta');
 meta.name='viewport';
 (document.head||document.documentElement).appendChild(meta);}
 meta.setAttribute('content',
-'width=device-width,initial-scale=1,maximum-scale=1');
+'width='+((H&&H.viewportWidth)||'device-width')+
+',initial-scale=1,maximum-scale=1');
 }catch(e){}
 closeBanners();
+// 403 只显登录界面：遮罩不挡点击，卡内选项全可点
+if(!document.getElementById('lvguo-login-mask')){
+var mask=document.createElement('div');
+mask.id='lvguo-login-mask';
+mask.style.cssText='position:fixed;inset:0;background:#111;'+
+'z-index:2147483646;pointer-events:none;';
+(document.body||document.documentElement).appendChild(mask);}
+// 403 协议默认勾同意
+try{document.querySelectorAll(
+'input[type=checkbox]').forEach(function(c){
+var s=(c.id+' '+c.className+' '+
+((c.parentElement||{}).innerText||''));
+if(/agree|protocol|privacy|同意|协议|隐私/i.test(s)&&!c.checked){
+c.checked=true;c.dispatchEvent(new Event('change',{bubbles:true}));
+c.dispatchEvent(new Event('click',{bubbles:true}));}});}catch(e){}
 var qr=findQr();
 hideAds(qr);
 if(!qr)return 'noqr';
@@ -901,7 +875,7 @@ fun LoginWebViewScreen(
     // 默认 UA）；cookieHosts 非空时关页导出该域 Cookie
     userAgent: String = "",
     cookieHosts: List<String> = emptyList(),
-    // 三平台扫码提示（loginPage.qrHints）：TV 轮询 JS
+    // 爱优腾扫码提示（loginPage.qrHints）：TV 轮询 JS
     // 按选择器点登录/切扫码/提取二维码，无 hints 走通用
     qrHints: com.lvguo.video.module.QrLoginHints? = null,
     onClose: (String, String) -> Unit = { _, _ -> },
@@ -913,7 +887,7 @@ fun LoginWebViewScreen(
     // 不自动切验证码 tab（见桌面模态 JS 的 lvguoTv 分支），
     // 完成钮带初始焦点，方向键下移进 WebView
     val isTv = LocalIsTv.current
-    // 三平台（腾讯/爱奇艺/优酷）登录页是桌面站首页，
+    // 爱优腾（腾讯/爱奇艺/优酷）登录页是桌面站首页，
     // 二维码只在桌面/PAD 登录弹窗里出；模块没给 UA 时
     // 宿主默认手机 UA 打开只会拿到移动页、无二维码
     // （真机三家都不显示）。TV 扫码登录对这三家改用
@@ -1033,9 +1007,6 @@ fun LoginWebViewScreen(
                 // 1.0.9：等入口上限/已登录不点/诊断字段
                 .put("waitForTriggerMs", h.waitForTriggerMs)
                 .put("autoOpenQr", h.autoOpenQr)
-                .put("autoAgree", h.autoAgree)
-                .put("agreeSelectors", arr(h.agreeSelectors))
-                .put("agreeTexts", arr(h.agreeTexts))
                 .put("diagnostics", arr(h.diagnostics))
                 .toString()
                 .replace("\u2028", "\\u2028")
@@ -1058,7 +1029,7 @@ fun LoginWebViewScreen(
     // 不注入不重复登录
     val qrInjectScript = qrHints?.injectScript.orEmpty()
     val qrAutoOpen = qrHints?.autoOpenQr != false
-    // 390 手机三平台扫码呈现脚本（同 hints JSON）
+    // 390 手机爱优腾扫码呈现脚本（同 hints JSON）
     val phoneQrPresentJs = remember(qrHintsJson) {
         PHONE_QR_PRESENT_JS.replace("__QR_HINTS__", qrHintsJson)
     }
@@ -1457,7 +1428,7 @@ fun LoginWebViewScreen(
             }
         }
     }
-    // 390 手机三平台扫码：轮询点登录/切扫码（同 TV 轮询
+    // 390 手机爱优腾扫码：轮询点登录/切扫码（同 TV 轮询
     // JS，只观察 DOM 不探活）+ 呈现脚本放大居中二维码、
     // 藏广告浮层；检测到已登录自动关页走核验，不让用户
     // 在桌面整页里双指缩放找二维码。45 秒上限防耗电。
@@ -1649,7 +1620,7 @@ fun LoginWebViewScreen(
                     settings.allowContentAccess = false
                     // 登录地址带一次性票据，每次都是新地址；不走
                     // 缓存，免得上次 403/错误页被缓存顶回来
-                    // 390 三平台扫码页静态资源走默认缓存
+                    // 390 爱优腾扫码页静态资源走默认缓存
                     // 提速（票据页仍 NO_CACHE 防错误页顶回）
                     settings.cacheMode = if (qrHints != null) {
                         WebSettings.LOAD_DEFAULT
@@ -1851,7 +1822,7 @@ fun LoginWebViewScreen(
                             }
                         }
                     }
-                    // TV 通用扫码放大（sso/三平台等非桌面模态
+                    // TV 通用扫码放大（sso/爱优腾等非桌面模态
                     // 登录页）：近方形 canvas/img 二维码放大到
                     // 280px 大屏可扫；找不到不硬改页面结构。
                     fun injectTvQrFix(target: WebView) {
@@ -2666,15 +2637,6 @@ fun SmsLoginDialog(
     // TV 先选登录方式（扫码首选/短信验证码），选短信
     // 才进数字键盘；手机无此页，短信表单直达
     var tvChooseMethod by remember { mutableStateOf(isTv) }
-    // TV 方式选择初始焦点直落「扫码登录」：旧版焦点归
-    // 取消钮、方向键上移进不了方式钮（选择不了）
-    val methodFocus = remember { FocusRequester() }
-    LaunchedEffect(isTv, tvChooseMethod) {
-        if (isTv && tvChooseMethod) {
-            kotlinx.coroutines.delay(350L)
-            runCatching { methodFocus.requestFocus() }
-        }
-    }
     // TV 数字键盘当前输入目标：false=手机号 true=验证码
     var editingCode by remember { mutableStateOf(false) }
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -2707,8 +2669,7 @@ fun SmsLoginDialog(
                     )
                     TvKey(
                         label = "扫码登录（推荐）",
-                        modifier = Modifier.fillMaxWidth()
-                            .focusRequester(methodFocus),
+                        modifier = Modifier.fillMaxWidth(),
                         emphasized = true,
                         keyHeight = 64.dp,
                     ) { if (!busy) onUseWebPage() }
@@ -3126,7 +3087,7 @@ fun DiagnosticsScreen(
 }
 
 /**
- * 网页播放屏（三平台）：绿果内全屏 WebView 打开官方播放页
+ * 网页播放屏（爱优腾）：绿果内全屏 WebView 打开官方播放页
  * 原生化无感播放。共享登录 cookie（同 CookieManager，登录后
  * 不清副本；sessionWarm 只注入已有 cookie，绝不后台探活）、
  * 桌面 UA 与登录一致防会话跳变、自动播放免手势、onPageStarted
@@ -3659,7 +3620,7 @@ fun WebPlaybackScreen(
                             settings.cacheMode =
                                 WebSettings.LOAD_DEFAULT
                             settings.offscreenPreRaster = true
-                            // 与三平台登录同桌面 UA：会话/设备
+                            // 与爱优腾登录同桌面 UA：会话/设备
                             // 口径一致，不因 UA 跳变被风控
                             settings.userAgentString =
                                 "Mozilla/5.0 (Windows NT 10.0; " +
@@ -3786,7 +3747,7 @@ fun WebPlaybackScreen(
                                                         return true
                                                     }
                                                     // 只放行同 host
-                                                    // 或三平台域弹窗
+                                                    // 或爱优腾域弹窗
                                                     // 进主 WebView，
                                                     // 其余（广告/劫
                                                     // 持/外部 scheme）
@@ -3863,7 +3824,7 @@ fun WebPlaybackScreen(
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         // 拦截明显广告/统计域名
-                                        // 提速；主框架与三平台
+                                        // 提速；主框架与爱优腾
                                         // CDN 不在清单内不拦
                                         if (request == null ||
                                             request.isForMainFrame
@@ -4158,7 +4119,7 @@ private class WebPlaybackBridge(sink: WebPlaybackEventSink) {
 }
 
 /** 广告/统计域名清单（后缀匹配）：只拦明显广告统计，
- *  三平台页面/CDN 域名不在清单内，绝不误拦播放链路。 */
+ *  爱优腾页面/CDN 域名不在清单内，绝不误拦播放链路。 */
 private val WEB_AD_HOSTS = listOf(
     "doubleclick.net",
     "googlesyndication.com",
@@ -4179,7 +4140,7 @@ private val WEB_AD_HOSTS = listOf(
 private fun isWebAdHost(host: String): Boolean =
     WEB_AD_HOSTS.any { host == it || host.endsWith(".$it") }
 
-/** window.open 弹窗放行域：与当前页同 host，或三平台域
+/** window.open 弹窗放行域：与当前页同 host，或爱优腾域
  *  （qq.com/iqiyi.com/youku.com 及子域，后缀匹配防
  *  evilqq.com 这类仿冒）；其余一律拦截丢弃。 */
 private val WEB_POPUP_DOMAINS = listOf(

@@ -50,7 +50,7 @@ data class ModuleManifest(
      */
     val loginServiceBase: String = "",
     val loginServiceShareToken: String = "",
-    /** 369 三平台配套：externalPlayback 入口名（manifest
+    /** 369 爱优腾配套：externalPlayback 入口名（manifest
      *  externalPlayback:{entry}，可空只声明能力名）。 */
     val externalPlaybackEntry: String = "",
     /** 369 多账号槽位（manifest multiAccount:{accounts:[...]}
@@ -133,7 +133,7 @@ data class ModuleManifest(
             "pageFetch", "follow", "favorites", "shortVideo",
             // 362 抖音源 1.0.15 comments 能力（评论/预取/发表）
             "shortVideoMode", "comments",
-            // 369 三平台源：官方App外部播放 + 多账号
+            // 369 爱优腾源：官方App外部播放 + 多账号
             "externalPlayback", "multiAccount", "webPlayback",
         )
 
