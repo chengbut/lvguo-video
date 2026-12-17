@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 432 // 432 embed平台归一真正走上影院自绘控件
-        versionName = "2.9.35"
+        versionCode = 433 // 433 广告循环不回退影院触发能力白名单
+        versionName = "2.9.36"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

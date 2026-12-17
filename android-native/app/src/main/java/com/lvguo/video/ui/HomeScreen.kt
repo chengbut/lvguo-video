@@ -254,6 +254,11 @@ data class UiVariant(
     val webFallbackUrl: String = "",
     val webRoute: String = "",
     val webBorderless: Boolean = false,
+    /** 433 源trialInfo透传：试看风险门控截流/如实提示。 */
+    val webTrialRisk: String = "",
+    val webMayShowTrial: Boolean = false,
+    val webRequiresVip: Boolean = false,
+    val webAdMayPlay: Boolean = false,
 ) {
     val isExternal: Boolean
         get() = externalAppUrl.isNotEmpty() ||

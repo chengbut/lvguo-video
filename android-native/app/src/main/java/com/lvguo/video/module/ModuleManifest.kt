@@ -81,6 +81,13 @@ data class ModuleManifest(
         get() = "memberPlayback" in capabilities ||
             "originalPagePlayback" in capabilities ||
             "officialPlaybackInfo" in capabilities
+    /** 433 爱优腾1.1.9 embed/无边框/试看标记能力认下并消费。 */
+    val hasEmbedPlayback: Boolean
+        get() = "embedPlayback" in capabilities
+    val hasBorderlessPlayback: Boolean
+        get() = "borderlessPlayback" in capabilities
+    val hasTrialMarking: Boolean
+        get() = "trialMarking" in capabilities
     val hasLoginEntry: Boolean get() = loginEntry.isNotEmpty()
     val hasHistorySyncEntry: Boolean get() = historySyncEntry.isNotEmpty()
 
@@ -149,6 +156,10 @@ data class ModuleManifest(
             "loginVerify", "vipStatus", "memberStatus",
             "fixedDeviceFingerprint", "officialPlaybackInfo",
             "antiRisk", "originalPagePlayback", "memberPlayback",
+            // 433 爱优腾1.1.9：embed/无边框/试看标记，
+            // 宿主已消费（embed路线/藏边框/trialInfo门控），
+            // 不再报未知能力忽略
+            "embedPlayback", "borderlessPlayback", "trialMarking",
         )
 
         private val ID_PATTERN = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")

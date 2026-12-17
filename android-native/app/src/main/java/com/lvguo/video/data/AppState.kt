@@ -275,6 +275,39 @@ class AppState(context: Context) {
             },
         )
 
+    /** 433 平台归一：accountId/platform/中文名/域名四路
+     *  统一成规范 id（tencent/iqiyi/youku），认不出回空。
+     *  域名判定带点边界（evilqq.com 不冒充 qq.com）。 */
+    private fun normalizeWebPlatform(
+        vararg raw: String,
+    ): String {
+        for (value in raw) {
+            val v = value.trim().lowercase()
+            if (v.isEmpty()) continue
+            when {
+                v in setOf("tencent", "iqiyi", "youku") ->
+                    return v
+                "腾讯" in value || v == "qq.com" ||
+                    v.endsWith(".qq.com") -> return "tencent"
+                "爱奇艺" in value || v == "iqiyi.com" ||
+                    v.endsWith(".iqiyi.com") -> return "iqiyi"
+                "优酷" in value || v == "youku.com" ||
+                    v.endsWith(".youku.com") -> return "youku"
+            }
+        }
+        return ""
+    }
+
+    /** 433 规范平台显示名（webPlatform 写回口径）。 */
+    private fun webPlatformDisplayName(
+        platformId: String,
+    ): String = when (platformId) {
+        "tencent" -> "腾讯视频"
+        "iqiyi" -> "爱奇艺"
+        "youku" -> "优酷"
+        else -> platformId
+    }
+
     /** import 采纳后把源会话 cookie 注入 WebView 免登。
      *  overwrite=false（播放前补注入）：WebView 已有同名
      *  cookie 不覆盖——官方在播放/登录时轮换过的新令牌
@@ -303,10 +336,20 @@ class AppState(context: Context) {
                     r.optString("state") == "deleted" ||
                     r.optString("state") == "expired"
                 ) continue
-                val platform = r.optString("platform")
+                // 433 记录platform/onlyPlatform都归一：
+                // 中文名/域名口径与规范id对齐，cookie链
+                // 不再因口径不一致整家漏注入
+                val platform = normalizeWebPlatform(
+                    r.optString("platform"),
+                    r.optString("accountId"),
+                    r.optString("platformName"),
+                ).ifEmpty { r.optString("platform") }
+                val onlyId = normalizeWebPlatform(
+                    onlyPlatform,
+                ).ifEmpty { onlyPlatform }
                 // 防风控：播放前只注入目标平台，不三家全灌
-                if (onlyPlatform.isNotEmpty() &&
-                    platform != onlyPlatform
+                if (onlyId.isNotEmpty() &&
+                    platform != onlyId
                 ) continue
                 val slotHosts = manifestFor(moduleId)?.accountSlots
                     ?.firstOrNull { it.id == platform }?.hosts
@@ -319,7 +362,13 @@ class AppState(context: Context) {
                     else -> platform
                 }
                 val hosts = slotHosts.ifEmpty {
-                    allHosts.filter { it.contains(token) }
+                    // 433 域名点边界：evilqq.com不算qq.com
+                    allHosts.filter { rawHost ->
+                        val h = rawHost.trim().lowercase()
+                            .removePrefix("*.")
+                            .removePrefix(".")
+                        h == token || h.endsWith(".$token")
+                    }
                 }.map { it.removePrefix("*.").removePrefix(".") }
                     .filter { it.contains(".") }.distinct()
                 if (hosts.isEmpty()) continue
@@ -939,6 +988,8 @@ class AppState(context: Context) {
         java.util.Collections.synchronizedMap(
             mutableMapOf<String, Double>(),
         )
+    // 433 试看提示去重（同集只提示一次，不刷屏）
+    private var capturedTrialNoticeKey = ""
 
     /** 当前网页播放平台槽位是否已认已登录（VIP 认领）。
      *  槽位无缓存/未登录都算未认：试看流时长与试看页
@@ -946,12 +997,14 @@ class AppState(context: Context) {
     private fun webVipRecognized(): Boolean {
         // 429 登录不等于VIP：只认源vipStatus真信号，
         // 未知/非会员都不放行试看冒充正片
+        val accountId = normalizeWebPlatform(
+            webPlayRequest?.webAccountId.orEmpty(),
+            webPlayAccountId,
+            webPlayRequest?.webPlatform.orEmpty(),
+        )
         val slot = accountProfiles[webPlayModuleId]?.accounts
-            ?.firstOrNull {
-                it.id == (webPlayRequest?.webAccountId
-                    ?.ifEmpty { webPlayAccountId }
-                    ?: webPlayAccountId)
-            } ?: return false
+            ?.firstOrNull { it.id == accountId }
+            ?: return false
         return slot.loggedIn && slot.vipKnown && slot.isVip
     }
 
@@ -962,9 +1015,11 @@ class AppState(context: Context) {
     private fun recoverWebVipOnce(key: String) {
         if (!webRecoveredKeys.add(key)) return
         val moduleId = webPlayModuleId
-        val accountId = webPlayRequest?.webAccountId
-            ?.ifEmpty { webPlayAccountId }
-            ?: webPlayAccountId
+        val accountId = normalizeWebPlatform(
+            webPlayRequest?.webAccountId.orEmpty(),
+            webPlayAccountId,
+            webPlayRequest?.webPlatform.orEmpty(),
+        )
         if (moduleId.isEmpty() || accountId.isEmpty()) return
         DiaryStore.add(
             "网页未认VIP恢复一次：平台=$accountId 集=" +
@@ -1006,8 +1061,37 @@ class AppState(context: Context) {
         // 槽位无缓存（未查过）不拦，防误杀免登同步态
         val vipSlot = accountProfiles[webPlayModuleId]
             ?.accounts?.firstOrNull {
-                it.id == webPlayRequest?.webAccountId
+                it.id == normalizeWebPlatform(
+                    webPlayRequest?.webAccountId.orEmpty(),
+                    webPlayAccountId,
+                    webPlayRequest?.webPlatform.orEmpty(),
+                )
             }
+        // 433 trialInfo门控：会员集VIP未认（mayShowTrial/
+        // trialRisk=high）截到的多半试看/贴片，不进本地
+        // 播放器、如实提示留官方页；VIP已认后同集重报放行
+        if ((webPlayRequest?.webMayShowTrial == true ||
+                webPlayRequest?.webTrialRisk == "high") &&
+            !webVipRecognized()
+        ) {
+            val noticeKey = drama.id + "#" + webPlayChapter
+            if (capturedTrialNoticeKey != noticeKey) {
+                capturedTrialNoticeKey = noticeKey
+                DiaryStore.add(
+                    "截流试看标记不取源 平台=" +
+                        normalizeWebPlatform(
+                            webPlayRequest
+                                ?.webAccountId.orEmpty(),
+                            webPlayAccountId,
+                        ) + " 集=" + (webPlayChapter + 1) +
+                        " trialRisk=" +
+                        webPlayRequest?.webTrialRisk,
+                )
+                message = "会员集 VIP 未认到，官方页可能" +
+                    "试看/广告，已留在官方页播放"
+            }
+            return
+        }
         if (vipSlot != null && !vipSlot.loggedIn &&
             isVipChapter(drama.id, webPlayChapter)
         ) {
@@ -1717,8 +1801,11 @@ class AppState(context: Context) {
         // 本机 cookie，不探活、不重复登录、不打官方接口，
         // cookie 值绝不进日记。回传后刷新该源三平台各自
         // 头像/昵称显示，shouldExport 时推会话同步最新。
-        val accountId = webPlayRequest?.webAccountId
-            ?.ifEmpty { webPlayAccountId } ?: webPlayAccountId
+        val accountId = normalizeWebPlatform(
+            webPlayRequest?.webAccountId.orEmpty(),
+            webPlayAccountId,
+            webPlayRequest?.webPlatform.orEmpty(),
+        ).ifEmpty { webPlayAccountId }
         val domains = webPlayRequest?.webCookieDomains
             ?.ifEmpty { webPlayCookieDomains }
             ?: webPlayCookieDomains
@@ -1818,29 +1905,36 @@ class AppState(context: Context) {
      *  腾讯 txp iframe、优酷 player embed、爱奇艺 m 站
      *  lite；已是 embed/lite 或反推不出保持原样。 */
     private fun embedVariantOf(variant: UiVariant): UiVariant {
-        if (variant.webRoute in setOf("embed", "lite")) {
-            return variant
-        }
         // 432 根因：webPlatform 是中文名（腾讯视频），
         // 431 只认 tencent 致 embed 反推永不触发；
-        // accountId 优先+中文名+域名三重归一
+        // accountId 优先+中文名+域名三重归一。
+        // 433 归一结果写回 webAccountId/webPlatform
+        // 规范值：源已给 embed/lite 也写回，cookie
+        // onlyPlatform/VIP链/会话回传全拿到规范平台，
+        // 不再各链自己猜口径；域名判定带点边界。
         val pageHost = runCatching {
             android.net.Uri.parse(
                 variant.webFallbackUrl
                     .ifEmpty { variant.webPlayUrl },
             ).host.orEmpty().lowercase()
         }.getOrNull().orEmpty()
-        val platform = when {
-            variant.webAccountId in setOf(
-                "tencent", "iqiyi", "youku",
-            ) -> variant.webAccountId
-            "腾讯" in variant.webPlatform ||
-                pageHost.endsWith("qq.com") -> "tencent"
-            "爱奇艺" in variant.webPlatform ||
-                pageHost.endsWith("iqiyi.com") -> "iqiyi"
-            "优酷" in variant.webPlatform ||
-                pageHost.endsWith("youku.com") -> "youku"
-            else -> variant.webPlatform
+        val platform = normalizeWebPlatform(
+            variant.webAccountId,
+            variant.webPlatform,
+            pageHost,
+        )
+        val normalized = if (platform.isNotEmpty()) {
+            variant.copy(
+                webAccountId = platform,
+                webPlatform = webPlatformDisplayName(
+                    platform,
+                ),
+            )
+        } else {
+            variant
+        }
+        if (normalized.webRoute in setOf("embed", "lite")) {
+            return normalized
         }
         val pageUrl = variant.webFallbackUrl
             .ifEmpty { variant.webPlayUrl }
@@ -1868,7 +1962,7 @@ class AppState(context: Context) {
                 "https://m.iqiyi.com/" + it + ".html"
             }
             else -> null
-        } ?: return variant
+        } ?: return normalized
         val route = if (platform == "iqiyi") {
             "lite"
         } else {
@@ -1878,7 +1972,7 @@ class AppState(context: Context) {
             "431 embed嵌入页先保证能播 平台=" + platform +
                 " route=" + route,
         )
-        return variant.copy(
+        return normalized.copy(
             webPlayUrl = embed,
             webFallbackUrl = pageUrl,
             webRoute = route,
@@ -1908,6 +2002,23 @@ class AppState(context: Context) {
             // embed/lite（纯字符串零请求），原页留作
             // fallback；截流只作增强，不挡 embed 画面。
             val effective = embedVariantOf(variant)
+            // 433 试看标记如实提示：会员集VIP未认可能
+            // 试看/广告，不假称免广告；VIP已认广告仍
+            // 可能播（源adMayPlay）只进日记不打扰
+            if (effective.webMayShowTrial ||
+                effective.webTrialRisk == "high"
+            ) {
+                message = "会员集 VIP 未认到，官方页可能" +
+                    "试看/广告；先确认该平台登录与会员档位"
+            }
+            DiaryStore.add(
+                "网页试看标记 平台=" + effective.webAccountId +
+                    " trialRisk=" +
+                    effective.webTrialRisk.ifEmpty { "未标记" } +
+                    " mayShowTrial=" +
+                    effective.webMayShowTrial +
+                    " adMayPlay=" + effective.webAdMayPlay,
+            )
             // 先认 VIP：播放前刷新账号状态，槽位缓存
             // 过期/为空时截流门控误判未认或漏放试看
             refreshAccountStatus(moduleId)
@@ -6170,9 +6281,19 @@ class AppState(context: Context) {
         // 376 网页播放优先（用户改口径）：绿果内官方
         // 网页无感播放，不拉起官方 App；external 只兜底
         plan.web?.let { web ->
+            // 433 先归一平台再先认VIP：accountId中文名/
+            // 域名口径时VIP链也拿到规范平台
+            val webAccountId = normalizeWebPlatform(
+                web.accountId, web.platform,
+                web.platformName,
+                runCatching {
+                    android.net.Uri.parse(web.url).host
+                        .orEmpty()
+                }.getOrNull().orEmpty(),
+            ).ifEmpty { web.accountId }
             // 429 播放前先认VIP（只读源缓存串行单平台）
             val vipSlot = fetchVipStatusBlocking(
-                engine.manifest.id, web.accountId,
+                engine.manifest.id, webAccountId,
             )
             DiaryStore.add(
                 "网页播放：《${drama.title}》第${chapterIndex + 1}集" +
@@ -6193,14 +6314,25 @@ class AppState(context: Context) {
                     label = web.qualityLabel.ifEmpty { "官方网页" },
                     isDefault = true,
                     webPlayUrl = web.url,
-                    webPlatform = web.platformName
-                        .ifEmpty { web.platform },
-                    webAccountId = web.accountId,
+                    webPlatform = if (webAccountId in
+                        setOf("tencent", "iqiyi", "youku")
+                    ) {
+                        webPlatformDisplayName(webAccountId)
+                    } else {
+                        web.platformName.ifEmpty {
+                            web.platform
+                        }
+                    },
+                    webAccountId = webAccountId,
                     webCookieDomains = web.cookieDomains,
                     webNativeHints = web.nativeHints,
                     webFallbackUrl = web.fallbackUrl,
                     webRoute = web.route,
                     webBorderless = web.borderless,
+                    webTrialRisk = web.trialRisk,
+                    webMayShowTrial = web.mayShowTrial,
+                    webRequiresVip = web.requiresVip,
+                    webAdMayPlay = web.adMayPlay,
                     // 兜底拉起信息一并带上（网页失败改官方App）
                     externalAppUrl = plan.external?.appUrl ?: "",
                     externalWebUrl = plan.external?.webUrl ?: "",
@@ -10908,8 +11040,11 @@ class AppState(context: Context) {
      *  记日记；失败/未知不猜、不拦播放。后台线程调用。 */
     private fun fetchVipStatusBlocking(
         moduleId: String,
-        accountId: String,
+        rawAccountId: String,
     ): ModuleAccountSlot? {
+        // 433 VIP链入口归一：中文名/域名口径也认平台
+        val accountId = normalizeWebPlatform(rawAccountId)
+            .ifEmpty { rawAccountId }
         val manifest = manifestFor(moduleId) ?: return null
         if (!manifest.hasVipStatus || accountId.isEmpty()) {
             return null

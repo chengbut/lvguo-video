@@ -3141,24 +3141,6 @@ fun WebPlaybackScreen(
         mutableStateOf(System.currentTimeMillis())
     }
     var playingLogged by remember { mutableStateOf(false) }
-    // 419 embed 路线放贴片广告信号：分享播放器不认
-    // VIP 免广告时切原播放页（主站会话/VIP 生效处）
-    var adSeen by remember(url) { mutableStateOf(false) }
-    val capturedStreams = remember(url) { java.util.Collections.synchronizedMap(mutableMapOf<String, Long>()) }
-    // TV 原生底栏：进度/播停/快进退/画质/选集/全屏，
-    // 官方控件遥控够不着，宿主补齐正常播放控件
-    var posSec by remember { mutableIntStateOf(0) }
-    var durSec by remember { mutableIntStateOf(0) }
-    // 432 影院模式自绘控件状态
-    var paused by remember { mutableStateOf(false) }
-    var rateIdx by remember { mutableIntStateOf(1) }
-    var showEpisodes by remember { mutableStateOf(false) }
-    var seekDrag by remember {
-        mutableStateOf<Float?>(null)
-    }
-    var resumeApplied by remember(url) {
-        mutableStateOf(false)
-    }
     // 431 嵌入播放页先保证能播：embed/lite 是主路线
     // 直接开（TV 1.0.38 实证出画面），不再对调原页；
     // 原页只作失败/超时兜底切一次。embed 铺满藏边框
@@ -3168,6 +3150,44 @@ fun WebPlaybackScreen(
     var fellBack by remember(url) {
         mutableStateOf(false)
     }
+    // 433 正片曾真正playing（按集记，不随回退清）：
+    // 已播过正片后绝不因广告计时/超时回退原页重开，
+    // 回退只限正片从未开始（#481广告循环根因）
+    var everPlayed by remember(url) {
+        mutableStateOf(false)
+    }
+    // 419 embed 路线放贴片广告信号：分享播放器不认
+    // VIP 免广告时切原播放页（主站会话/VIP 生效处）
+    // 433 状态随currentUrl重置：回退原页/切集后旧
+    // 广告/进度/选集/续播状态不串到新页面
+    var adSeen by remember(currentUrl) {
+        mutableStateOf(false)
+    }
+    val capturedStreams = remember(url) { java.util.Collections.synchronizedMap(mutableMapOf<String, Long>()) }
+    // TV 原生底栏：进度/播停/快进退/画质/选集/全屏，
+    // 官方控件遥控够不着，宿主补齐正常播放控件
+    var posSec by remember(currentUrl) {
+        mutableIntStateOf(0)
+    }
+    var durSec by remember(currentUrl) {
+        mutableIntStateOf(0)
+    }
+    // 432 影院模式自绘控件状态
+    var paused by remember(currentUrl) {
+        mutableStateOf(false)
+    }
+    var rateIdx by remember { mutableIntStateOf(1) }
+    var showEpisodes by remember(currentUrl) {
+        mutableStateOf(false)
+    }
+    var seekDrag by remember(currentUrl) {
+        mutableStateOf<Float?>(null)
+    }
+    var resumeApplied by remember(currentUrl) {
+        mutableStateOf(false)
+    }
+    // 433 影院栏交互序号：点控件重置4秒自动隐藏计时
+    var topBarNonce by remember { mutableIntStateOf(0) }
     val effectiveBorderless =
         borderless || hints?.borderless == true ||
             route == "embed" || hints?.route == "embed"
@@ -3184,16 +3204,17 @@ fun WebPlaybackScreen(
     ) {
         WEB_STREAM_HOOK_JS + "\n;" + buildWebNativeInjectJs(
             when {
+                // 433 回退原页优先藏边框：此前
+                // effectiveBorderless分支先命中，
+                // fellBack藏边框分支永远走不到，
+                // 原页导航/推荐残留（#481）
+                fellBack && hints != null ->
+                    hints.copy(hideChrome = true)
                 effectiveBorderless && hints != null ->
                     hints.copy(
                         hideSelectors = emptyList(),
                         hideChrome = false,
                     )
-                // 428 原页路线启用通用藏边框：embed
-                // hints hideChrome=false 套原页不藏
-                // 导航/推荐，网页残留
-                fellBack && hints != null ->
-                    hints.copy(hideChrome = true)
                 else -> hints
             },
         ) + "\n;" + (hints?.injectScript ?: "")
@@ -3232,6 +3253,53 @@ fun WebPlaybackScreen(
             onSessionRefreshed()
         }
     }
+    // 433 影院续播：playing与进度回报两路都触发
+    // （首播时durSec常还没回报，只靠playing会漏跳）
+    fun tryResume() {
+        if (!resumeApplied && resumeSec > 10 &&
+            durSec > resumeSec + 10
+        ) {
+            resumeApplied = true
+            webViewRef?.evaluateJavascript(
+                webSeekToJs(resumeSec), null,
+            )
+            DiaryStore.add(
+                "影院续播 平台=" + platform +
+                    " 跳到=" + resumeSec + "秒",
+            )
+        }
+    }
+    // 433 正片成立统一落态：遮罩撤（playing）、
+    // 影院栏显示（首播/广告转正片亮4秒）、续播触发。
+    // JS playing/正片诊断/长时长进度三路都走这里，
+    // 任一路到都不再影院0行（#481）
+    fun markPlaying() {
+        val first = !everPlayed
+        val wasAd = adSeen
+        everPlayed = true
+        playing = true
+        paused = false
+        stalled = false
+        adSeen = false
+        if (first || wasAd) {
+            // 播放成立即官方已认会话：flush+同步最新
+            onSessionRefreshed()
+            topBarVisible = true
+            topBarNonce++
+        }
+        tryResume()
+        if (!playingLogged) {
+            playingLogged = true
+            DiaryStore.add(
+                "网页播放已开始：平台=" + platform +
+                    " route=" +
+                    route.ifEmpty { hints?.route ?: "" } +
+                    " 耗时=" +
+                    (System.currentTimeMillis() -
+                        loadStartMs) + "ms",
+            )
+        }
+    }
     val eventSink = remember { WebPlaybackEventSink() }
     eventSink.handler = handler@{ kind ->
         // 进度回报（底栏进度条/时间/播停态）
@@ -3240,6 +3308,18 @@ fun WebPlaybackScreen(
             posSec = parts.getOrNull(1)?.toIntOrNull() ?: posSec
             durSec = parts.getOrNull(2)?.toIntOrNull() ?: durSec
             paused = parts.getOrNull(3) == "1"
+            // 433 长时长（>5分钟）进度=正片强证据：
+            // JS playing漏报时宿主据此落正片态，
+            // 广告短时长不冒充；暂停的正片也算已播
+            if (durSec > 300) {
+                if (!paused && !playing) {
+                    markPlaying()
+                } else {
+                    everPlayed = true
+                    adSeen = false
+                    if (playing) tryResume()
+                }
+            }
         }
         if (kind.startsWith("stream:")) {
             // 421 JS hook 从 API JSON 抽出的主流/内嵌清单
@@ -3290,49 +3370,54 @@ fun WebPlaybackScreen(
         }
         when (kind) {
             // playing 只认真实 playing 事件：卡死兜底据此判定
-            "playing" -> {
-                // 播放成立即官方已认会话：flush+同步最新
-                onSessionRefreshed()
-                playing = true
-                paused = false
-                stalled = false
-                // 432 影院续播：正片首播跳历史位置一次
-                if (!resumeApplied && resumeSec > 10 &&
-                    durSec > resumeSec + 10
-                ) {
-                    resumeApplied = true
-                    webViewRef?.evaluateJavascript(
-                        webSeekToJs(resumeSec), null,
-                    )
-                    DiaryStore.add(
-                        "影院续播 平台=" + platform +
-                            " 跳到=" + resumeSec + "秒",
-                    )
-                }
-                // 390 播放开始即藏顶栏，只剩视频画面
-                topBarVisible = false
-                if (!playingLogged) {
-                    playingLogged = true
-                    DiaryStore.add(
-                        "网页播放已开始：平台=" + platform +
-                            " route=" +
-                            route.ifEmpty { hints?.route ?: "" } +
-                            " 耗时=" +
-                            (System.currentTimeMillis() -
-                                loadStartMs) + "ms",
-                    )
-                }
-            }
+            "playing" -> markPlaying()
             // 390 点画面唤回顶栏（关闭/刷新/官方App）
-            "tap" -> topBarVisible = true
+            "tap" -> {
+                topBarVisible = true
+                topBarNonce++
+            }
             // 409 广告/画面诊断进日记（定位黑屏广告声）
             else -> if (kind.startsWith("diag:")) {
                 DiaryStore.add(
                     "网页播放诊断 平台=" + platform + " " +
                         kind.removePrefix("diag:"),
                 )
-                if (kind.contains("贴片广告中")) {
-                    adSeen = true
+                // 433 广告判定强弱证据：dur>300是正片
+                // 误判广告，绝不遮罩/静音/回退；正片
+                // 已稳定后只有强证据（可跳过+短时长
+                // 1..180秒）才认广告遮罩，弱证据
+                // （残留广告容器/无跳过）不打断正片
+                val diagDur = Regex("dur=(\\d+)")
+                    .find(kind)?.groupValues?.get(1)
+                    ?.toIntOrNull() ?: 0
+                val strongAd = kind.contains("skip=有") &&
+                    diagDur in 1..180
+                when {
+                    kind.contains("正片playing") ->
+                        markPlaying()
+                    kind.contains("广告结束") -> {
+                        adSeen = false
+                        if (durSec > 300 && !paused) {
+                            markPlaying()
+                        }
+                    }
+                    kind.contains("贴片广告中") ||
+                        kind.contains("广告playing") -> {
+                        when {
+                            diagDur > 300 -> markPlaying()
+                            everPlayed && !strongAd -> {
+                                // 弱证据不打断已播正片
+                            }
+                            else -> {
+                                adSeen = true
+                                if (everPlayed) {
+                                    // 强证据中插广告：
+                                    // 遮罩盖住等正片回来
+                                    playing = false
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3371,9 +3456,12 @@ fun WebPlaybackScreen(
             webViewRef?.loadUrl(currentUrl)
         }
     }
-    /** 主路线切原页：只切一次，成功返回 true。 */
+    /** 主路线切原页：只切一次，成功返回 true。
+     *  433 正片已playing后绝不回退重开（广告计时/
+     *  超时/加载错误都不切），回退只限从未开始。 */
     fun switchToFallback(reason: String): Boolean {
-        if (fellBack || fallbackUrl.isEmpty() ||
+        if (everPlayed || fellBack ||
+            fallbackUrl.isEmpty() ||
             fallbackUrl == currentUrl
         ) {
             return false
@@ -3405,14 +3493,23 @@ fun WebPlaybackScreen(
     // +JS 静音等正片（playing 只认正片，遮罩广告期
     // 不撤），切原页只会再看一轮广告。广告超 45 秒
     // 仍无正片才回退原页一次，不循环切换
-    LaunchedEffect(adSeen) {
+    LaunchedEffect(adSeen, currentUrl) {
         if (adSeen && !fellBack &&
             route in setOf("embed", "lite") &&
             fallbackUrl.isNotEmpty() &&
             fallbackUrl != currentUrl
         ) {
             kotlinx.coroutines.delay(45_000L)
-            if (!playing && !fellBack) {
+            // 433 正片已播过绝不因广告计时回退重开
+            // （#481正片闪现后被打回原页再看广告循环）；
+            // 回退只限正片从未开始
+            if (everPlayed) {
+                DiaryStore.add(
+                    "网页播放正片已播广告超45秒不回退 平台=" +
+                        platform + " route=" +
+                        route.ifEmpty { hints?.route ?: "" },
+                )
+            } else if (!playing && !fellBack) {
                 DiaryStore.add(
                     "网页播放广告超45秒回退原页 平台=" +
                         platform + " route=" +
@@ -3436,10 +3533,17 @@ fun WebPlaybackScreen(
     // 点画面或点顶部条唤回；TV 隐藏后焦点归根节点吃播放键
     LaunchedEffect(
         isTv, topBarVisible, customView, stalled,
+        showEpisodes, seekDrag, topBarNonce,
     ) {
-        if (topBarVisible && customView == null) {
+        // 433 选集面板打开/拖进度中不自动隐藏打断；
+        // 点控件经topBarNonce重置计时
+        if (topBarVisible && customView == null &&
+            !showEpisodes && seekDrag == null
+        ) {
             kotlinx.coroutines.delay(4000L)
-            topBarVisible = false
+            if (!showEpisodes && seekDrag == null) {
+                topBarVisible = false
+            }
         }
         if (isTv && !topBarVisible && !stalled &&
             customView == null
@@ -3503,7 +3607,7 @@ fun WebPlaybackScreen(
                 } else {
                     9_000L
                 }
-            if (!adSeen && !fellBack &&
+            if (!adSeen && !fellBack && !everPlayed &&
                 fallbackUrl.isNotEmpty() &&
                 (elapsed >= stallLimit || progressStuck)
             ) {
@@ -4349,8 +4453,8 @@ fun WebPlaybackScreen(
             // 界面与官方加载页，只显原生标题/集数/单圈，
             // 和其他源一样；出画面（playing）才撤，卡住/
             // 出错撤下露出网页可操作
-            if (!playing && !stalled && loadError.isEmpty() &&
-                !renderGone
+            if (!playing && !paused && !stalled &&
+                loadError.isEmpty() && !renderGone
             ) {
                 Box(
                     Modifier.fillMaxSize()
@@ -4439,7 +4543,10 @@ fun WebPlaybackScreen(
             // 432 影院模式底栏：藏官方控件后自绘
             // 进度拖拽/播停/快进退/倍速/选集/上下集，
             // JS 驱动 video，不等截正片地址
-            if (showTopBar && (playing || paused)) {
+            if (showTopBar &&
+                (playing || paused ||
+                    (everPlayed && durSec > 0))
+            ) {
                 Column(
                     Modifier.fillMaxWidth()
                         .align(Alignment.BottomCenter)
@@ -4551,6 +4658,7 @@ fun WebPlaybackScreen(
                             Alignment.CenterVertically,
                     ) {
                         TextButton(onClick = {
+                            topBarNonce++
                             if (currentEpisode > 0) {
                                 onSelectEpisode(
                                     currentEpisode - 1,
@@ -4560,11 +4668,13 @@ fun WebPlaybackScreen(
                             Text("上集", color = Color.White)
                         }
                         TextButton(onClick = {
+                            topBarNonce++
                             webVideoJs(webSeekJs(-10))
                         }) {
                             Text("-10", color = Color.White)
                         }
                         TextButton(onClick = {
+                            topBarNonce++
                             webVideoJs(WEB_TOGGLE_JS)
                         }) {
                             Text(
@@ -4573,11 +4683,13 @@ fun WebPlaybackScreen(
                             )
                         }
                         TextButton(onClick = {
+                            topBarNonce++
                             webVideoJs(webSeekJs(10))
                         }) {
                             Text("+10", color = Color.White)
                         }
                         TextButton(onClick = {
+                            topBarNonce++
                             if (currentEpisode >= 0 &&
                                 currentEpisode + 1 <
                                 episodes.size
@@ -4590,6 +4702,7 @@ fun WebPlaybackScreen(
                             Text("下集", color = Color.White)
                         }
                         TextButton(onClick = {
+                            topBarNonce++
                             val rates = listOf(
                                 0.75f, 1f, 1.25f,
                                 1.5f, 2f,
@@ -4609,6 +4722,7 @@ fun WebPlaybackScreen(
                             )
                         }
                         TextButton(onClick = {
+                            topBarNonce++
                             showEpisodes = !showEpisodes
                         }) {
                             Text("选集", color = Color.White)
@@ -4763,13 +4877,32 @@ private fun isAllowedWebPopupHost(
 
 /** TV 键桥 JS：找当前 video 播停/快进退/音量/百分比/字幕
  *  （多 video 取未暂停或面积最大者）。 */
+// 433 影院JS选video与进度回报同一pick逻辑：收集
+// 本页+同源iframe全部video，按正片强证据打分
+// （时长>300秒最优先、其次有画面ready、未暂停、
+// 面积），广告短video不抢影院控件/进度
 private const val WEB_VIDEO_PICK_JS =
-    "var vs=document.querySelectorAll('video');" +
+    "var vs=[];var __lvCollect=function(d){" +
+        "try{var q=d.querySelectorAll('video');" +
+        "for(var i=0;i<q.length;i++)vs.push(q[i]);" +
+        "var fr=d.querySelectorAll('iframe');" +
+        "for(var j=0;j<fr.length;j++){try{" +
+        "if(fr[j].contentDocument)" +
+        "__lvCollect(fr[j].contentDocument);" +
+        "}catch(e){}}}catch(e){}};" +
+        "__lvCollect(document);" +
         "var v=null,best=-1;for(var i=0;i<vs.length;i++)" +
         "{var r=vs[i].getBoundingClientRect();" +
         "var a=r.width*r.height;" +
-        "if(!vs[i].paused){v=vs[i];break;}" +
-        "if(a>best){best=a;v=vs[i];}}"
+        "var dur=isFinite(vs[i].duration)?" +
+        "vs[i].duration:0;var s=a;" +
+        "if(vs[i].readyState>=2&&vs[i].videoWidth>0)" +
+        "s+=100000000;" +
+        "if(dur>300)s+=1000000000+" +
+        "Math.min(dur,14400)*1000;" +
+        "else if(dur>0)s+=Math.min(dur,300)*100;" +
+        "if(!vs[i].paused)s+=1000000;" +
+        "if(s>best){best=s;v=vs[i];}}"
 private const val WEB_TOGGLE_JS =
     "(function(){try{" + WEB_VIDEO_PICK_JS +
         "if(v){if(v.paused){var p=v.play();" +
@@ -5068,9 +5201,11 @@ function muteFrame(m,level){
   try{
     var vs=document.querySelectorAll('video,audio');
     for(var i=0;i<vs.length;i++){
-      // 长正片豁免：无广告倒计时文案时不静音 >300 秒
-      // 正片，防 ad 容器误判把正片永久静音
-      if(m&&level<2&&vs[i].duration>300)continue;
+      // 433 长正片豁免：>300秒任何证据都不静音
+      // （该元素播的是正片不是贴片），>180秒弱
+      // 证据（仅广告容器）不静音，防误判正片无声
+      if(m&&vs[i].duration>300)continue;
+      if(m&&level<2&&vs[i].duration>180)continue;
       vs[i].muted=m;
       if(m)vs[i].volume=0;
       else if(vs[i].volume===0)vs[i].volume=1;
@@ -5091,6 +5226,8 @@ function muteFrame(m,level){
         if(fd){
           var fvs=fd.querySelectorAll('video,audio');
           for(var k=0;k<fvs.length;k++){
+            if(m&&fvs[k].duration>300)continue;
+            if(m&&level<2&&fvs[k].duration>180)continue;
             fvs[k].muted=m;
             if(m)fvs[k].volume=0;
           }
@@ -5190,7 +5327,7 @@ var state={played:false,playClicks:0,
   qualityTimer:null,fsTried:false,ticks:0,stable:0,
   deadline:Date.now()+30000,poll:null,observer:null,
   lastObs:0,obsTimer:null,container:null,video:null,
-  adSince:0,adMuted:false,adActive:false,adGone:0,diagDone:false,adDiagDone:false,iframeDiagDone:false,srcDiagDone:false};
+  adSince:0,adMuted:false,adActive:false,adGone:0,diagDone:false,adDiagDone:false,iframeDiagDone:false,srcDiagDone:false,needPlayingNotify:true};
 function injectCss(){
   try{
     var css='';
@@ -5283,8 +5420,39 @@ function tryClick(sels){
   }
   return false;
 }
+function collectVideos(doc,out,depth){
+  try{
+    var q=doc.querySelectorAll('video');
+    for(var i=0;i<q.length;i++){
+      if(out.indexOf(q[i])<0)out.push(q[i]);
+    }
+    if(depth<3){
+      var fr=doc.querySelectorAll('iframe');
+      for(var j=0;j<fr.length;j++){
+        try{
+          if(fr[j].contentDocument){
+            collectVideos(fr[j].contentDocument,out,depth+1);
+          }
+        }catch(e){}
+      }
+    }
+  }catch(e){}
+}
+function videoScore(v){
+  // 433 与影院控件WEB_VIDEO_PICK_JS同一打分：
+  // 时长>300秒正片最优先、其次有画面ready、
+  // 未暂停、面积；广告短video不抢进度回报
+  var r=v.getBoundingClientRect();
+  var s=r.width*r.height;
+  var dur=isFinite(v.duration)?v.duration:0;
+  if(v.readyState>=2&&v.videoWidth>0)s+=100000000;
+  if(dur>300)s+=1000000000+Math.min(dur,14400)*1000;
+  else if(dur>0)s+=Math.min(dur,300)*100;
+  if(!v.paused)s+=1000000;
+  return s;
+}
 function pickVideo(){
-  var i,j,els,v,best=null,bestArea=-1;
+  var i,j,els,v,cands=[];
   for(i=0;i<videoSels.length;i++){
     try{
       els=document.querySelectorAll(videoSels[i]);
@@ -5293,29 +5461,17 @@ function pickVideo(){
         if(v.tagName!=='VIDEO'){
           v=v.querySelector?v.querySelector('video'):null;
         }
-        if(v)return v;
+        if(v&&cands.indexOf(v)<0)cands.push(v);
       }
     }catch(e){}
   }
-  els=document.querySelectorAll('video');
-  for(i=0;i<els.length;i++){
-    var r=els[i].getBoundingClientRect();
-    var a=r.width*r.height+(els[i].readyState>=2?1:0);
-    if(a>bestArea){bestArea=a;best=els[i];}
+  collectVideos(document,cands,0);
+  var best=null,bestScore=-1;
+  for(i=0;i<cands.length;i++){
+    var sc=videoScore(cands[i]);
+    if(sc>bestScore){bestScore=sc;best=cands[i];}
   }
-  if(best)return best;
-  // 390 video 藏同源 iframe 里（腾讯 txp）：进去找，
-  // 跨域取不到就放大 iframe 本身（fillPlayer 处理）
-  var frames=document.querySelectorAll('iframe');
-  for(i=0;i<frames.length;i++){
-    try{
-      var fd=frames[i].contentDocument;
-      if(!fd)continue;
-      var fv=fd.querySelector('video');
-      if(fv)return fv;
-    }catch(e){}
-  }
-  return null;
+  return best;
 }
 function clickEl(el){
   try{
@@ -5484,22 +5640,43 @@ function bindVideo(v){
   try{
     v.setAttribute('playsinline','');
     v.addEventListener('playing',function(){
-      // 419 广告 playing 不算正片：此前广告一播宿主就
-      // 判定播放成功、卡死兜底停摆，embed 放广告也
-      // 永不回退原页。广告期只报诊断，正片才 playing
-      if(state.adActive){
+      if(state.video&&v!==state.video)return;
+      var dur=isFinite(v.duration)?v.duration:0;
+      // 419 广告 playing 不算正片：广告期只报诊断。
+      // 433 dur>300是正片强证据：广告判定残留也
+      // 立刻认正片补发playing（遮罩撤/影院栏显示）
+      if(state.adActive&&dur<=300){
+        state.needPlayingNotify=true;
         notify('diag:广告playing dur='+
-          Math.floor(isFinite(v.duration)?v.duration:0));
+          Math.floor(dur));
         return;
+      }
+      if(state.adActive&&dur>300){
+        state.adActive=false;state.adSince=0;
+      }
+      // 433 正片已稳定后短时长playing可能是中插
+      // 广告：只报弱诊断不冒充正片playing，宿主
+      // 弱证据不打断；正片回来dur>300再补发
+      if(state.played&&dur>0&&dur<=180){
+        var ai2=adInfo();
+        if(ai2.ad&&ai2.strong){
+          state.needPlayingNotify=true;
+          notify('diag:广告playing dur='+
+            Math.floor(dur));
+          return;
+        }
       }
       // 先认画面再报 playing：videoWidth=0/readyState<2
       // 是黑屏缓冲，报了会骗过卡死兜底永不回退
       if(v.videoWidth>0&&v.readyState>=2){
-        state.played=true;notify('playing');
+        state.played=true;
+        state.needPlayingNotify=false;
+        notify('playing');
       }
     });
     var lastTime=0;
     function reportTime(){
+      if(state.video&&v!==state.video)return;
       var now=Date.now();
       if(now-lastTime<500)return;
       lastTime=now;
@@ -5641,7 +5818,7 @@ function adInfo(){
   // 409 贴片广告检测：广告层/跳过钮/倒计时文案。
   // 广告期间绝不藏广告层、不拿黑盒盖它（黑屏广告声
   // 根因）、不点画质全屏，只静音等待+可跳时点跳过。
-  var skip=null,adEl=null,i,els;
+  var skip=null,adEl=null,adText=null,i,els;
   try{
     els=document.querySelectorAll(
       '[class*="skip"],[class*="Skip"],[id*="skip"]');
@@ -5669,17 +5846,20 @@ function adInfo(){
     for(i=0;i<els.length;i++){
       if(visible(els[i])){adEl=els[i];break;}
     }
-    if(!adEl){
+    // 433 倒计时文案是强证据：正片已播后也要查
+    // （区分残留广告容器弱证据与真中插广告）
+    if(!adEl||state.played){
       els=document.querySelectorAll('div,span');
       for(i=0;i<els.length&&i<400;i++){
         var t3=(els[i].textContent||'').trim();
         if(t3.length<=24&&visible(els[i])&&
           /(剩余\s*\d+\s*秒|秒后跳过|广告.*\d+\s*秒)/.test(t3)&&
-          els[i].children.length===0){adEl=els[i];break;}
+          els[i].children.length===0){adText=els[i];break;}
       }
     }
   }catch(e){}
-  return {ad:!!(adEl||skip),skip:skip};
+  return {ad:!!(adEl||skip||adText),skip:skip,
+    strong:!!(skip||adText)};
 }
 function muteAll(m){
   // 421 递归静音 video/audio+同源 iframe；跨域靠
@@ -5688,6 +5868,8 @@ function muteAll(m){
   try{
     var vs=document.querySelectorAll('video,audio');
     for(var i=0;i<vs.length;i++){
+      // 433 >300秒元素播的是正片，广告误判不静音它
+      if(m&&vs[i].duration>300)continue;
       vs[i].muted=m;
       if(m)vs[i].volume=0;
       else if(vs[i].volume===0)vs[i].volume=1;
@@ -5699,6 +5881,7 @@ function muteAll(m){
         if(fd){
           var fvs=fd.querySelectorAll('video,audio');
           for(var k=0;k<fvs.length;k++){
+            if(m&&fvs[k].duration>300)continue;
             fvs[k].muted=m;
             if(m)fvs[k].volume=0;
             else if(fvs[k].volume===0)fvs[k].volume=1;
@@ -5761,13 +5944,21 @@ function tick(){
     bindVideo(v);
     rescueAncestors(v);
     var ai=adInfo();
-    // 正片长视频（>5分钟）不是贴片，页面残留广告文案
-    // 不许误判卡死 fillPlayer；广告等待上限20秒强制正片
+    // 433 广告判定别把正片误判广告：dur>300必正片；
+    // dur>180且弱证据（仅残留容器）不认广告；
+    // 正片已稳定后只有强证据（跳过钮/倒计时文案）
+    // 才遮罩静音，弱证据不打断正片。旧20秒强制
+    // 正片会把真广告放声露脸再循环，改90秒上限
     if(ai.ad&&isFinite(v.duration)&&v.duration>300)ai.ad=false;
+    if(ai.ad&&!ai.strong&&isFinite(v.duration)&&
+      v.duration>180)ai.ad=false;
+    if(ai.ad&&state.played&&!ai.strong)ai.ad=false;
     if(ai.ad&&state.adSince&&
-      Date.now()-state.adSince>20000)ai.ad=false;
+      Date.now()-state.adSince>90000)ai.ad=false;
     if(ai.ad){
       state.adActive=true;
+      state.needPlayingNotify=true;
+      state.diagDone=false;
       if(!state.adSince)state.adSince=Date.now();
       state.adMuted=true;state.adGone=0;muteAll(true);
       // 419 广告期也要出画面铺满：此前广告分支直接
@@ -5806,8 +5997,16 @@ function tick(){
         return;
       }
       state.adMuted=false;state.adSince=0;state.adGone=0;
+      state.adDiagDone=false;
       muteAll(false);
       notify('diag:广告结束 已恢复声音播正片');
+      // 433 广告转正片补发playing：遮罩撤/影院栏
+      // 显示/续播触发，不等下一次playing事件
+      if(!v.paused&&v.videoWidth>0&&v.readyState>=2){
+        state.played=true;
+        state.needPlayingNotify=false;
+        notify('playing');
+      }
     }
     state.adActive=false;
     var box=fillPlayer(v);
@@ -5822,7 +6021,15 @@ function tick(){
       }
     }
     if(!v.paused&&v.videoWidth>0&&v.readyState>=2){
+      // 433 tick确认正片played时补发playing：首播/
+      // 广告转正片都通知宿主（此前只置played不报，
+      // 遮罩不撤影院栏0行，#481）
+      var wasPlayed=state.played;
       state.played=true;
+      if(!wasPlayed||state.needPlayingNotify){
+        state.needPlayingNotify=false;
+        notify('playing');
+      }
     }
     if(state.played){
       // 正片已播：藏封面/poster 黑层（盖住画面只剩声）
@@ -5906,6 +6113,8 @@ window.__lvguoKick=function(reset){
       state.closeClicks=0;state.stable=0;
       state.adActive=false;
       state.adSince=0;state.adGone=0;
+      state.adMuted=false;state.adDiagDone=false;
+      state.needPlayingNotify=true;
     }
     injectCss();preconnect();start();tick();
   }catch(e){}

@@ -1214,6 +1214,14 @@ data class WebPlayback(
     val vipLabel: String = "",
     val memberPlayback: Boolean = false,
     val originalPage: Boolean = false,
+    /** 433 源1.1.9 trialInfo试看/广告标记：源零请求只给
+     *  风险分级（isTrial/trialKnown恒false不假称已试看），
+     *  宿主按mayShowTrial/trialRisk门控截流与如实提示。 */
+    val trialRisk: String = "",
+    val mayShowTrial: Boolean = false,
+    val requiresVip: Boolean = false,
+    val adMayPlay: Boolean = false,
+    val trialNote: String = "",
 ) {
     companion object {
         fun parse(media: JSONObject): WebPlayback? {
@@ -1313,6 +1321,34 @@ data class WebPlayback(
                 originalPage = ModuleJson.bool(
                     d.opt("originalPage"),
                 ) || first(listOf("route")) == "page",
+                // 433 trialInfo三处容忍：trialInfo对象优先，
+                // 平铺mayShowTrial/trialRisk/requiresVip/
+                // adMayPlay兜底；note限长清洗防塞长文案
+                trialRisk = listOf(
+                    d.optJSONObject("trialInfo")
+                        ?.opt("trialRisk"),
+                    d.opt("trialRisk"),
+                ).firstNotNullOfOrNull { v ->
+                    ModuleJson.str(v).trim().lowercase()
+                        .takeIf {
+                            it in setOf("low", "medium", "high")
+                        }
+                } ?: "",
+                mayShowTrial = ModuleJson.bool(
+                    d.optJSONObject("trialInfo")
+                        ?.opt("mayShowTrial"),
+                ) || ModuleJson.bool(d.opt("mayShowTrial")),
+                requiresVip = ModuleJson.bool(
+                    d.optJSONObject("trialInfo")
+                        ?.opt("requiresVip"),
+                ) || ModuleJson.bool(d.opt("requiresVip")),
+                adMayPlay = ModuleJson.bool(
+                    d.optJSONObject("trialInfo")
+                        ?.opt("adMayPlay"),
+                ) || ModuleJson.bool(d.opt("adMayPlay")),
+                trialNote = ModuleJson.str(
+                    d.optJSONObject("trialInfo")?.opt("note"),
+                ).trim().take(200),
             )
         }
     }
