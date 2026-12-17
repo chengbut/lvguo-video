@@ -148,16 +148,20 @@ data class SyncFollowRecord(
     val title: String = "",
     val coverUrl: String = "",
     val knownEpisodes: Int = 0,
+    val latestEpisodes: Int = 0,
+    val alternates: List<String> = emptyList(),
     val followedAt: Long = 0L,
     val updatedAt: Long = 0L,
     val deleted: Boolean = false,
 ) {
+    /**
+     * 390 追剧合并键=标题归一（含季数），跨源一条；
+     * 历史/收藏仍 source:sourceId 源隔离。标题空才退
+     * dramaId。
+     */
     val key: String
-        get() = if (source.isNotEmpty() && sourceId.isNotEmpty()) {
-            "$source:$sourceId"
-        } else {
-            dramaId
-        }
+        get() = FollowStore.titleKey(title)
+            .ifEmpty { dramaId }
 
     companion object {
         fun from(entry: FollowEntry): SyncFollowRecord =
@@ -168,8 +172,12 @@ data class SyncFollowRecord(
                 title = entry.title,
                 coverUrl = entry.coverUrl,
                 knownEpisodes = entry.knownEpisodes,
+                latestEpisodes = entry.latestEpisodes,
+                alternates = entry.alternates,
                 followedAt = entry.followedAt,
-                updatedAt = entry.followedAt,
+                updatedAt = maxOf(
+                    entry.followedAt, entry.lastCheckedAt,
+                ),
             )
     }
 }
@@ -195,7 +203,39 @@ object LvguoSyncMerge {
             if (current == null ||
                 record.updatedAt >= current.updatedAt
             ) {
-                byKey[record.key] = record
+                // 390 进度不回退：同集取位置大者，集号
+                // 取大者（别端旧进度不顶掉本机新进度）；
+                // 墓碑仍按时间新者胜
+                byKey[record.key] = if (current != null &&
+                    !record.deleted && !current.deleted
+                ) {
+                    val episode = maxOf(
+                        record.episodeIndex,
+                        current.episodeIndex,
+                    )
+                    record.copy(
+                        episodeIndex = episode,
+                        position = if (
+                            record.episodeIndex ==
+                            current.episodeIndex
+                        ) {
+                            maxOf(
+                                record.position,
+                                current.position,
+                            )
+                        } else if (
+                            episode == current.episodeIndex
+                        ) {
+                            current.position
+                        } else {
+                            record.position
+                        },
+                        favorite = record.favorite ||
+                            current.favorite,
+                    )
+                } else {
+                    record
+                }
             }
         }
         return byKey.values.sortedByDescending { it.updatedAt }
@@ -206,18 +246,57 @@ object LvguoSyncMerge {
         remote: List<SyncFollowRecord>,
     ): List<SyncFollowRecord> {
         val byKey = LinkedHashMap<String, SyncFollowRecord>()
-        for (record in local) {
-            if (record.key.isNotEmpty()) byKey[record.key] = record
-        }
-        for (record in remote) {
-            if (record.key.isEmpty()) continue
+        fun put(record: SyncFollowRecord) {
+            if (record.key.isEmpty()) return
             val current = byKey[record.key]
-            if (current == null ||
+            if (current == null) {
+                byKey[record.key] = record
+                return
+            }
+            // 墓碑按时间：删得新才删，改得新则活
+            if (record.deleted || current.deleted) {
+                if (record.updatedAt >= current.updatedAt) {
+                    byKey[record.key] = record
+                }
+                return
+            }
+            // 跨源合并：主源取更新新者，备选源并集，
+            // 集数取最多，已知取小保更新标记
+            val winner = if (
                 record.updatedAt >= current.updatedAt
             ) {
-                byKey[record.key] = record
+                record
+            } else {
+                current
             }
+            val knowns = listOf(
+                record.knownEpisodes, current.knownEpisodes,
+            ).filter { it > 0 }
+            byKey[record.key] = winner.copy(
+                knownEpisodes = knowns.minOrNull()
+                    ?: winner.knownEpisodes,
+                latestEpisodes = maxOf(
+                    record.latestEpisodes,
+                    current.latestEpisodes,
+                    record.knownEpisodes,
+                    current.knownEpisodes,
+                ),
+                alternates = (record.alternates +
+                    current.alternates + listOf(
+                        record.dramaId, current.dramaId,
+                    )).filter {
+                        it.isNotEmpty() && it != winner.dramaId
+                    }.distinct(),
+                followedAt = listOf(
+                    record.followedAt, current.followedAt,
+                ).filter { it > 0 }.minOrNull() ?: 0L,
+                updatedAt = maxOf(
+                    record.updatedAt, current.updatedAt,
+                ),
+            )
         }
+        local.forEach(::put)
+        remote.forEach(::put)
         return byKey.values.sortedByDescending { it.updatedAt }
     }
 
@@ -502,6 +581,7 @@ class LvguoSyncClient(context: Context) {
     // ---- 记录映射：kind history 一条含进度，favorite 独立一条 ----
     private fun toServerRecords(
         store: HistoryStore,
+        followStore: FollowStore? = null,
     ): List<JSONObject> {
         val out = ArrayList<JSONObject>()
         for (e in store.entries) {
@@ -550,6 +630,50 @@ class LvguoSyncClient(context: Context) {
                     .put("updatedAt", deletedAt),
             )
         }
+        // 390 追剧合并记录：kind=follow，主源记 source/
+        // dramaId，备选源拼 chapterId（逗号分隔），
+        // known/latest 集数借 positionMs/durationMs；
+        // 墓碑 deleted=true。服务端须支持 follow kind
+        // （未支持时服务端跳过不报错，本地合并口径先行）
+        if (followStore != null) {
+            for (e in followStore.entries) {
+                if (e.source.isEmpty()) continue
+                out.add(
+                    JSONObject()
+                        .put("kind", "follow")
+                        .put("source", e.source)
+                        .put("dramaId", e.sourceId)
+                        .put(
+                            "chapterId",
+                            e.alternates.joinToString(",")
+                                .take(256),
+                        )
+                        .put("title", e.title)
+                        .put("cover", e.coverUrl)
+                        .put("positionMs", e.knownEpisodes)
+                        .put("durationMs", e.latestEpisodes)
+                        .put("deleted", false)
+                        .put(
+                            "updatedAt",
+                            maxOf(
+                                e.followedAt, e.lastCheckedAt,
+                            ),
+                        ),
+                )
+            }
+            for ((key, deletedAt) in followStore.tombstones()) {
+                out.add(
+                    JSONObject()
+                        .put("kind", "follow")
+                        .put("source", "follow")
+                        .put("dramaId", key)
+                        .put("chapterId", "")
+                        .put("title", "")
+                        .put("deleted", true)
+                        .put("updatedAt", deletedAt),
+                )
+            }
+        }
         return out
     }
 
@@ -560,6 +684,7 @@ class LvguoSyncClient(context: Context) {
      */
     suspend fun syncNow(
         store: HistoryStore,
+        followStore: FollowStore? = null,
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             if (!isLoggedIn) error("未登录绿果账号")
@@ -579,6 +704,7 @@ class LvguoSyncClient(context: Context) {
             // 远端 history/favorite 按 source:dramaId 汇合
             val remoteByKey = LinkedHashMap<String, SyncHistoryRecord>()
             val remoteFav = HashMap<String, Pair<Boolean, Long>>()
+            val remoteFollows = ArrayList<SyncFollowRecord>()
             for (i in 0 until remote.length()) {
                 val r = remote.optJSONObject(i) ?: continue
                 val source = r.optString("source")
@@ -610,6 +736,43 @@ class LvguoSyncClient(context: Context) {
                         ) {
                             remoteByKey[key] = rec
                         }
+                    }
+                    "follow" -> {
+                        // 追剧合并记录：墓碑 title 空、dramaId
+                        // 即标题合并键；活记录标题归一合并
+                        val deleted = r.optBoolean("deleted")
+                        val title = r.optString("title")
+                        remoteFollows.add(
+                            SyncFollowRecord(
+                                source = if (deleted) {
+                                    ""
+                                } else {
+                                    source
+                                },
+                                sourceId = if (deleted) {
+                                    ""
+                                } else {
+                                    sourceId
+                                },
+                                dramaId = if (deleted) {
+                                    sourceId
+                                } else {
+                                    "$source:$sourceId"
+                                },
+                                title = title,
+                                coverUrl = r.optString("cover"),
+                                knownEpisodes =
+                                    r.optLong("positionMs").toInt(),
+                                latestEpisodes =
+                                    r.optLong("durationMs").toInt(),
+                                alternates = r.optString(
+                                    "chapterId",
+                                ).split(",")
+                                    .filter { it.isNotEmpty() },
+                                updatedAt = r.optLong("updatedAt"),
+                                deleted = deleted,
+                            ),
+                        )
                     }
                     "favorite" -> {
                         val at = r.optLong("updatedAt")
@@ -685,8 +848,48 @@ class LvguoSyncClient(context: Context) {
                     )
                 },
             )
+            // 追剧合并：本地（含墓碑）与远端按标题键合并，
+            // 自有账号记录优先（updatedAt 新者胜+墓碑），
+            // 活条目写回，墓碑留在 FollowStore 防复活
+            if (followStore != null) {
+                val localFollows =
+                    followStore.entries.map {
+                        SyncFollowRecord.from(it)
+                    } + followStore.tombstones().map {
+                        (key, at) ->
+                        SyncFollowRecord(
+                            dramaId = key, updatedAt = at,
+                            deleted = true,
+                        )
+                    }
+                val mergedFollows = LvguoSyncMerge
+                    .mergeFollows(localFollows, remoteFollows)
+                followStore.replaceAll(
+                    mergedFollows.filter { !it.deleted }
+                        .filter {
+                            it.source.isNotEmpty() &&
+                                it.sourceId.isNotEmpty()
+                        }
+                        .map {
+                            FollowEntry(
+                                dramaId = it.dramaId.ifEmpty {
+                                    "${it.source}:${it.sourceId}"
+                                },
+                                source = it.source,
+                                sourceId = it.sourceId,
+                                title = it.title,
+                                coverUrl = it.coverUrl,
+                                knownEpisodes = it.knownEpisodes,
+                                latestEpisodes =
+                                    it.latestEpisodes,
+                                followedAt = it.followedAt,
+                                alternates = it.alternates,
+                            )
+                        },
+                )
+            }
             // 推本地全量（含墓碑），500 一批
-            val records = toServerRecords(store)
+            val records = toServerRecords(store, followStore)
             var index = 0
             while (index < records.size) {
                 val batch = records.subList(

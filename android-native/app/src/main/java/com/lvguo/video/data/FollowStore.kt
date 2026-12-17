@@ -25,6 +25,12 @@ data class FollowEntry(
     val failures: Int = 0,
     /** 已完结标记（detail 明确完结时置，之后不再检查）。 */
     val finished: Boolean = false,
+    /**
+     * 390 追剧不源隔离：同一剧跨源合并一条。主源为
+     * source/sourceId，其余源记 "source:sourceId" 备选，
+     * 更新检查主源失败时依次试备选；收藏/历史仍源隔离。
+     */
+    val alternates: List<String> = emptyList(),
 ) {
     val hasUpdate: Boolean get() = latestEpisodes > knownEpisodes
 
@@ -40,6 +46,7 @@ data class FollowEntry(
         .put("lastCheckedAt", lastCheckedAt)
         .put("failures", failures)
         .put("finished", finished)
+        .put("alternates", JSONArray(alternates))
 
     companion object {
         fun fromJSON(dict: JSONObject): FollowEntry? {
@@ -57,6 +64,14 @@ data class FollowEntry(
                 lastCheckedAt = dict.optLong("lastCheckedAt"),
                 failures = dict.optInt("failures"),
                 finished = dict.optBoolean("finished"),
+                alternates = dict.optJSONArray("alternates")
+                    ?.let { arr ->
+                        (0 until arr.length()).mapNotNull { i ->
+                            arr.optString(i).takeIf {
+                                it.isNotEmpty()
+                            }
+                        }
+                    } ?: emptyList(),
             )
         }
     }
@@ -82,14 +97,57 @@ class FollowStore(context: Context) {
 
     fun isFollowing(dramaId: String): Boolean = entryFor(dramaId) != null
 
-    /** 关注（已关注则刷新标题/封面，不重置已知集数）。返回落盘后的条目。 */
+    /** 390 跨源同剧判定：标题归一（去空白标点）相同即同剧。 */
+    fun entryForTitle(title: String): FollowEntry? {
+        val key = titleKey(title)
+        if (key.isEmpty()) return null
+        return entries.firstOrNull { titleKey(it.title) == key }
+    }
+
+    fun isFollowingTitle(title: String): Boolean =
+        entryForTitle(title) != null
+
+    /**
+     * 关注（已关注则刷新标题/封面，不重置已知集数）。
+     * 390 跨源同剧（标题归一相同）合并一条：主源保留
+     * 先关注的，新源记备选，集数取大、已知取小（更新
+     * 标记不丢）。返回落盘后的条目。
+     */
     fun follow(entry: FollowEntry): FollowEntry = synchronized(lock) {
+        // 明确追剧清同剧墓碑
+        val tKey = titleKey(entry.title)
+        if (tKey.isNotEmpty() && tKey in tombstoneMap()) {
+            saveTombstones(tombstoneMap() - tKey)
+        }
         val list = loadLocked().toMutableList()
-        val index = list.indexOfFirst { it.dramaId == entry.dramaId }
+        var index = list.indexOfFirst { it.dramaId == entry.dramaId }
+        if (index < 0 && entry.title.isNotBlank()) {
+            val key = titleKey(entry.title)
+            if (key.isNotEmpty()) {
+                index = list.indexOfFirst {
+                    titleKey(it.title) == key
+                }
+            }
+        }
         val saved = if (index >= 0) {
-            list[index].copy(
-                title = entry.title.ifEmpty { list[index].title },
-                coverUrl = entry.coverUrl.ifEmpty { list[index].coverUrl },
+            val old = list[index]
+            val knowns = listOf(
+                old.knownEpisodes, entry.knownEpisodes,
+            ).filter { it > 0 }
+            old.copy(
+                title = entry.title.ifEmpty { old.title },
+                coverUrl = entry.coverUrl.ifEmpty { old.coverUrl },
+                knownEpisodes = knowns.minOrNull()
+                    ?: old.knownEpisodes,
+                latestEpisodes = maxOf(
+                    old.latestEpisodes, entry.latestEpisodes,
+                    entry.knownEpisodes,
+                ),
+                alternates = (old.alternates + listOf(
+                    entry.dramaId,
+                ) + entry.alternates)
+                    .filter { it != old.dramaId }
+                    .distinct(),
             ).also { list[index] = it }
         } else {
             entry.copy(
@@ -106,10 +164,52 @@ class FollowStore(context: Context) {
     }
 
     fun unfollow(dramaId: String): Boolean = synchronized(lock) {
+        val removed = loadLocked()
+            .firstOrNull { it.dramaId == dramaId }
         val list = loadLocked().filter { it.dramaId != dramaId }
         if (list.size == loadLocked().size) return@synchronized false
         saveLocked(list)
+        // 390 删除墓碑：防源同步/自有同步把取消的追剧
+        // 推回来复活；用户明确重新追剧时清墓碑
+        if (removed != null) {
+            val key = titleKey(removed.title)
+            if (key.isNotEmpty()) {
+                val tombs = tombstoneMap().toMutableMap()
+                tombs[key] = System.currentTimeMillis()
+                saveTombstones(tombs)
+            }
+        }
         true
+    }
+
+    /** 追剧墓碑（标题合并键 -> 删除时间），同步防复活用。 */
+    fun tombstones(): Map<String, Long> = synchronized(lock) {
+        tombstoneMap()
+    }
+
+    fun isTombstoned(title: String): Boolean {
+        val key = titleKey(title)
+        return key.isNotEmpty() && key in tombstoneMap()
+    }
+
+    private fun tombstoneMap(): Map<String, Long> {
+        val text = prefs.getString(KEY_TOMBSTONES, "") ?: ""
+        if (text.isEmpty()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(text)
+            obj.keys().asSequence().associateWith {
+                obj.optLong(it)
+            }.filterValues { it > 0 }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveTombstones(map: Map<String, Long>) {
+        val obj = JSONObject()
+        // 只留最近 500 条墓碑防无限涨
+        map.entries.sortedByDescending { it.value }
+            .take(500).forEach { obj.put(it.key, it.value) }
+        prefs.edit().putString(KEY_TOMBSTONES, obj.toString())
+            .apply()
     }
 
     /** 更新一条（检查结果回写）；条目已被取关时不复活。 */
@@ -135,6 +235,10 @@ class FollowStore(context: Context) {
     }
 
     fun clear() = synchronized(lock) { saveLocked(emptyList()) }
+
+    /** 自有同步合并后整表写回（墓碑单独保留不清）。 */
+    fun replaceAll(next: List<FollowEntry>) =
+        synchronized(lock) { saveLocked(next) }
 
     /**
      * 到期该检查的条目（同 Flutter FollowUpdater._due）：未完结且
@@ -167,7 +271,43 @@ class FollowStore(context: Context) {
                 }
             }.getOrDefault(emptyList())
         }
-        val capped = list.distinctBy { it.dramaId }.take(500)
+        // 390 存量跨源同剧合并一条（标题归一相同）
+        val merged = ArrayList<FollowEntry>()
+        for (entry in list.distinctBy { it.dramaId }) {
+            val key = titleKey(entry.title)
+            val idx = if (key.isEmpty()) -1 else {
+                merged.indexOfFirst { titleKey(it.title) == key }
+            }
+            if (idx < 0) {
+                merged.add(entry)
+            } else {
+                val old = merged[idx]
+                val knowns = listOf(
+                    old.knownEpisodes, entry.knownEpisodes,
+                ).filter { it > 0 }
+                merged[idx] = old.copy(
+                    coverUrl = old.coverUrl.ifEmpty {
+                        entry.coverUrl
+                    },
+                    knownEpisodes = knowns.minOrNull()
+                        ?: old.knownEpisodes,
+                    latestEpisodes = maxOf(
+                        old.latestEpisodes, entry.latestEpisodes,
+                    ),
+                    followedAt = minOf(
+                        old.followedAt.takeIf { it > 0 }
+                            ?: Long.MAX_VALUE,
+                        entry.followedAt.takeIf { it > 0 }
+                            ?: Long.MAX_VALUE,
+                    ).takeIf { it != Long.MAX_VALUE } ?: 0L,
+                    alternates = (old.alternates +
+                        listOf(entry.dramaId) + entry.alternates)
+                        .filter { it != old.dramaId }
+                        .distinct(),
+                )
+            }
+        }
+        val capped = merged.take(500)
         cached = capped
         return capped
     }
@@ -181,8 +321,37 @@ class FollowStore(context: Context) {
     }
 
     companion object {
+        /**
+         * 标题归一合并键：去空白标点转小写；季数统一
+         * （第二季/第2季/Season 2/S02 同键），无季标记
+         * 与有季标记不同键，防同名不同季误合并。
+         */
+        fun titleKey(title: String): String {
+            var t = title.lowercase()
+            val cn = mapOf(
+                '一' to 1, '二' to 2, '三' to 3, '四' to 4,
+                '五' to 5, '六' to 6, '七' to 7, '八' to 8,
+                '九' to 9, '十' to 10,
+            )
+            var season = 0
+            val seasonRegex = Regex(
+                "第\\s*([0-9]+|[一二三四五六七八九十]+)\\s*[季部]" +
+                    "|season\\s*([0-9]+)|\\bs([0-9]{1,2})\\b",
+            )
+            seasonRegex.find(t)?.let { m ->
+                val raw = m.groupValues.drop(1)
+                    .firstOrNull { it.isNotEmpty() } ?: ""
+                season = raw.toIntOrNull()
+                    ?: raw.mapNotNull { cn[it] }.sum()
+                t = t.removeRange(m.range)
+            }
+            val base = t.filter { it.isLetterOrDigit() }
+            return if (season > 0) "$base#s$season" else base
+        }
+
         private const val PREFS_NAME = "lvguo_follow"
         private const val KEY_ENTRIES = "entries"
+        private const val KEY_TOMBSTONES = "tombstones"
 
         /** 单条复查间隔（同 Flutter recheck 6 小时）。 */
         const val DEFAULT_RECHECK_MS = 6L * 60 * 60 * 1000

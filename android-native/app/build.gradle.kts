@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 389 // 389 追剧海报流 我的页动态尺寸 顶部inset动态留白
-        versionName = "2.8.2"
+        versionCode = 390 // 390 三平台腾讯播放小窗/卡70/自动播放 三家扫码放大 登录假阳性
+        versionName = "2.8.3"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10021
-            versionName = "1.0.20"
+            versionCode = 10020
+            versionName = "1.0.19"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

@@ -196,14 +196,35 @@ class AppState(context: Context) {
         }
         lvguoSyncJob?.cancel()
         lvguoSyncJob = scope.launch {
-            val result = lvguoSync.syncNow(historyStore)
+            val result = lvguoSync.syncNow(
+                historyStore, followStore,
+            )
             lvguoSyncStatus = lvguoSync.status().copy(
                 message = result.fold(
                     { "已同步 $it 条历史/收藏/进度" },
                     { it.message ?: "同步失败，稍后重试" },
                 ),
             )
-            if (result.isSuccess) publishHistory()
+            if (result.isSuccess) {
+                publishHistory()
+                publishFollows()
+                lvguoSyncRetryCount = 0
+            } else if (lvguoSync.isLoggedIn &&
+                lvguoSyncRetryCount < 5
+            ) {
+                // 离线队列：失败退避重试（1/2/4/8/16 分钟
+                // 封顶），本地变更不丢，联网后自动补推；
+                // 增量水位保证补推不覆盖别端新数据
+                lvguoSyncRetryCount++
+                val backoffMs = minOf(
+                    60_000L shl (lvguoSyncRetryCount - 1),
+                    16 * 60_000L,
+                )
+                lvguoSyncJob = scope.launch {
+                    delay(backoffMs)
+                    syncLvguoNow()
+                }
+            }
         }
     }
 
@@ -975,6 +996,15 @@ class AppState(context: Context) {
         // 8.12：未知能力安装留痕（ModuleStore 不直接依赖 data 层）
         moduleStore.diaryNote = { DiaryStore.add(it) }
         publishFollows()
+        // 390 存量追剧补收藏（追剧=收藏口径，老条目
+        // 一次补齐；已收藏不动，取消追剧不删收藏）
+        followStore.entries.forEach { entry ->
+            ensureFavorite(
+                entry.dramaId, entry.source, entry.sourceId,
+                entry.title, entry.coverUrl,
+                entry.latestEpisodes,
+            )
+        }
         startFollowPeriodicCheck()
         CoverLoader.init(appContext)
         settings = readSettings()
@@ -5683,6 +5713,34 @@ class AppState(context: Context) {
     fun chaptersFor(dramaId: String): List<UiChapter> =
         chaptersRaw[dramaId]?.map { it.toUi() } ?: emptyList()
 
+    /**
+     * 390 追剧自动收藏：确保已收藏（已收藏不动、不取消）。
+     * 收藏走既有 historyStore.favoriteEntry，按源隔离
+     * （dramaId 含源前缀），并同步模块+绿果自有账号。
+     */
+    private fun ensureFavorite(
+        dramaId: String, source: String, sourceId: String,
+        title: String, coverUrl: String, totalEpisodes: Int,
+    ) {
+        if (historyStore.isFavorite(dramaId)) return
+        historyStore.favoriteEntry(
+            HistoryEntry(
+                dramaId = dramaId,
+                source = source,
+                sourceId = sourceId,
+                title = title,
+                coverURL = coverUrl,
+                totalEpisodes = totalEpisodes,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+        publishHistory()
+        scheduleHistoryPush(
+            source.ifEmpty { moduleStore.currentSourceId },
+        )
+        scheduleLvguoSync()
+    }
+
     fun toggleFavorite(drama: UiDrama) {
         if (historyStore.isFavorite(drama.id)) {
             historyStore.setFavorite(drama.id, false, touch = true)
@@ -6139,6 +6197,11 @@ class AppState(context: Context) {
 
     fun isFollowing(dramaId: String): Boolean = followStore.isFollowing(dramaId)
 
+    /** 390 追剧跨源合并：同剧任一源已追即显示已追。 */
+    fun isFollowing(drama: UiDrama): Boolean =
+        followStore.isFollowing(drama.id) ||
+            followStore.isFollowingTitle(drama.title)
+
     /** 355 追剧源同步：源声明 follow 才调，失败本机为准不报错。 */
     private fun syncFollowToSource(
         source: String, sourceId: String, action: String,
@@ -6192,6 +6255,13 @@ class AppState(context: Context) {
                                 .substringAfter(':', "")
                         }
                     if (sourceId.isEmpty()) continue
+                    // 390 本机已取消追剧（墓碑）不被源列表复活
+                    if (followStore.isTombstoned(
+                            ModuleJson.str(item.opt("title")),
+                        )
+                    ) {
+                        continue
+                    }
                     val dramaId = "$source:$sourceId"
                     val latest = maxOf(
                         ModuleJson.int(item.opt("latestEpisode")),
@@ -6209,6 +6279,8 @@ class AppState(context: Context) {
                             latest > 0 -> maxOf(0, latest - maxOf(1, newCount))
                         else -> latest
                     }
+                    val wasFollowing =
+                        followStore.isFollowing(dramaId)
                     followStore.follow(
                         FollowEntry(
                             dramaId = dramaId, source = source,
@@ -6223,6 +6295,21 @@ class AppState(context: Context) {
                             latestEpisodes = maxOf(latest, known),
                         ),
                     )
+                    // 390 源同步新追剧同样自动收藏
+                    if (!wasFollowing) {
+                        ensureFavorite(
+                            dramaId, source, sourceId,
+                            ModuleJson.str(item.opt("title")),
+                            ModuleJson.nativeText(
+                                item.opt("cover"),
+                            ).ifEmpty {
+                                ModuleJson.nativeText(
+                                    item.opt("coverUrl"),
+                                )
+                            },
+                            latest,
+                        )
+                    }
                     // follow() 对已存在条目不更新集数，补 update
                     followStore.entryFor(dramaId)?.let { cur ->
                         followStore.update(
@@ -6240,8 +6327,12 @@ class AppState(context: Context) {
 
     /** 关注/取关切换（详情页按钮）；关注时已知集数取当前条目集数。 */
     fun toggleFollow(drama: UiDrama) {
-        if (followStore.isFollowing(drama.id)) {
-            followStore.unfollow(drama.id)
+        // 390 跨源合并条目：任一源点取消即取消整条
+        // （收藏不连带删，用户明确取消收藏才删）
+        val existing = followStore.entryFor(drama.id)
+            ?: followStore.entryForTitle(drama.title)
+        if (existing != null) {
+            followStore.unfollow(existing.dramaId)
             syncFollowToSource(
                 drama.source.ifEmpty { moduleStore.currentSourceId },
                 sourceIdOf(drama), "unfollow", drama,
@@ -6267,9 +6358,17 @@ class AppState(context: Context) {
                 drama.source.ifEmpty { moduleStore.currentSourceId },
                 sourceIdOf(drama), "follow", drama,
             )
-            message = "已加入追剧「${drama.title}」，有新集会在更新列表里提醒"
+            // 390 追剧同时加入收藏（各入口一致走此处）
+            ensureFavorite(
+                drama.id,
+                drama.source.ifEmpty { moduleStore.currentSourceId },
+                sourceIdOf(drama), drama.title,
+                drama.coverUrl, known,
+            )
+            message = "已加入追剧「${drama.title}」并收藏，有新集会在更新列表里提醒"
         }
         publishFollows()
+        scheduleLvguoSync()
     }
 
     fun unfollow(dramaId: String) {
@@ -6279,6 +6378,7 @@ class AppState(context: Context) {
                 syncFollowToSource(entry.source, entry.sourceId, "unfollow")
             }
             publishFollows()
+            scheduleLvguoSync()
         }
     }
 
@@ -6340,17 +6440,52 @@ class AppState(context: Context) {
                             coverUrl = entry.coverUrl,
                             totalEpisodes = entry.knownEpisodes,
                         )
-                        val checked = runCatching {
-                            val detail = fetchDetail(drama)
-                            Triple(
-                                maxOf(
-                                    detail.second.size,
-                                    detail.first.totalEpisodes,
-                                ),
-                                detail.first.title,
-                                detail.first.coverURL,
-                            )
-                        }.getOrNull()
+                        // 390 合并条目：主源查不到依次试备选
+                        // 源（失败才试，不并发扇出）
+                        val candidates = listOf(drama) +
+                            entry.alternates.mapNotNull { alt ->
+                                val src = alt.substringBefore(
+                                    ':', "",
+                                )
+                                val sid = alt.substringAfter(
+                                    ':', "",
+                                )
+                                if (src.isEmpty() ||
+                                    sid.isEmpty()
+                                ) {
+                                    null
+                                } else {
+                                    UiDrama(
+                                        id = alt, source = src,
+                                        sourceId = sid,
+                                        title = entry.title,
+                                        coverUrl = entry.coverUrl,
+                                        totalEpisodes =
+                                            entry.knownEpisodes,
+                                    )
+                                }
+                            }
+                        var checked: Triple<Int, String, String>? =
+                            null
+                        for (candidate in candidates) {
+                            checked = runCatching {
+                                val detail =
+                                    fetchDetail(candidate)
+                                Triple(
+                                    maxOf(
+                                        detail.second.size,
+                                        detail.first.totalEpisodes,
+                                    ),
+                                    detail.first.title,
+                                    detail.first.coverURL,
+                                )
+                            }.getOrNull()
+                            if (checked != null &&
+                                checked.first > 0
+                            ) {
+                                break
+                            }
+                        }
                         val latest = checked?.first
                         if (checked != null && latest != null && latest > 0) {
                             followStore.update(
@@ -7906,6 +8041,9 @@ class AppState(context: Context) {
                 } else {
                     "已退出「$who」登录"
                 }
+                if (!stillLoggedIn) {
+                    clearSlotVerified(module.id, accountId)
+                }
                 if (!stillLoggedIn && accountId.isNotEmpty()) {
                     accountProfiles[module.id]?.let { profile ->
                         accountProfiles[module.id] = profile.copy(
@@ -8154,6 +8292,11 @@ class AppState(context: Context) {
                 refreshAccountStatus(request.moduleId)
                 when {
                     outcome.loggedIn && verified -> {
+                        // 390 核验通过写已核验记录，槽位显示
+                        // 已登录的证据（假阳性门认它）
+                        markSlotVerified(
+                            request.moduleId, request.accountId,
+                        )
                         clearSourceCooldown(request.moduleId)
                         // 355 cookie 只留模块一份：导入确认后
                         // 清 WebView 副本，防两份会话分叉互踢
@@ -8835,6 +8978,60 @@ class AppState(context: Context) {
         )
     }
 
+    // 390 登录假阳性门：多账号槽位显示已登录须有证据
+    // ——槽位昵称非空，或本机持久化的已核验记录（登录
+    // 终局核验通过时写、退出时清）。旧模块以游客 cookie
+    // 在场报已登录（真机 3/3 假阳性）在此降为未登录；
+    // 源 1.0.7 已整组证据判定，本门兜旧版缓存模块。
+    private fun verifiedSlotKeys(): Set<String> =
+        appContext.getSharedPreferences(
+            "verified_account_slots", 0,
+        ).getStringSet("keys", emptySet()) ?: emptySet()
+
+    private fun markSlotVerified(moduleId: String, slotId: String) {
+        if (slotId.isEmpty()) return
+        val prefs = appContext.getSharedPreferences(
+            "verified_account_slots", 0,
+        )
+        val keys = (prefs.getStringSet("keys", emptySet())
+            ?: emptySet()).toMutableSet()
+        keys.add("$moduleId:$slotId")
+        prefs.edit().putStringSet("keys", keys).apply()
+    }
+
+    private fun clearSlotVerified(moduleId: String, slotId: String) {
+        val prefs = appContext.getSharedPreferences(
+            "verified_account_slots", 0,
+        )
+        val keys = (prefs.getStringSet("keys", emptySet())
+            ?: emptySet()).toMutableSet()
+        if (slotId.isEmpty()) {
+            keys.removeAll { it.startsWith("$moduleId:") }
+        } else {
+            keys.remove("$moduleId:$slotId")
+        }
+        prefs.edit().putStringSet("keys", keys).apply()
+    }
+
+    /** 多账号槽位证据门：无昵称无核验记录的已登录降级。 */
+    private fun gateAccountSlots(
+        moduleId: String,
+        slots: List<ModuleAccountSlot>,
+    ): List<ModuleAccountSlot> {
+        if (slots.size <= 1) return slots
+        val verified = verifiedSlotKeys()
+        return slots.map { slot ->
+            if (slot.loggedIn &&
+                slot.accountName.isBlank() &&
+                "$moduleId:${slot.id}" !in verified
+            ) {
+                slot.copy(loggedIn = false)
+            } else {
+                slot
+            }
+        }
+    }
+
     fun refreshAccountStatuses() {
         modules.filter { it.hasLogin }.forEach { refreshAccountStatus(it.id) }
     }
@@ -8950,10 +9147,17 @@ class AppState(context: Context) {
                     val mergedAccounts = mergeAccountSlots(
                         oldProfile.accounts, profile.accounts,
                     )
+                    val gatedAccounts = gateAccountSlots(
+                        moduleId, mergedAccounts,
+                    )
                     profile.copy(
-                        accounts = mergedAccounts,
-                        loggedIn = profile.loggedIn ||
-                            mergedAccounts.any { it.loggedIn },
+                        accounts = gatedAccounts,
+                        loggedIn = if (gatedAccounts.size > 1) {
+                            gatedAccounts.any { it.loggedIn }
+                        } else {
+                            profile.loggedIn ||
+                                gatedAccounts.any { it.loggedIn }
+                        },
                         followingCount = if (
                             profile.followingCount > 0
                         ) {
@@ -8970,7 +9174,17 @@ class AppState(context: Context) {
                         },
                     )
                 } else {
-                    profile
+                    val gated = gateAccountSlots(
+                        moduleId, profile.accounts,
+                    )
+                    if (gated.size > 1) {
+                        profile.copy(
+                            accounts = gated,
+                            loggedIn = gated.any { it.loggedIn },
+                        )
+                    } else {
+                        profile
+                    }
                 }
                 publishModules()
                 if (accountProfiles[moduleId]?.loggedIn == true) {
@@ -9862,7 +10076,24 @@ class AppState(context: Context) {
 
     // MARK: - 日记自动上报（对齐 iOS DiaryUploader + MineView）
 
-    fun onForeground() = diaryUploader.noteForegroundActive()
+    private var lastForegroundSyncAt = 0L
+    private var lvguoSyncRetryCount = 0
+
+    /**
+     * 回前台：日记补发 + 自有账号增量同步（since 水位
+     * 只拉增量，5 分钟节流，多端同时在线靠 updatedAt
+     * 新者胜+墓碑防互相覆盖复活，不全量刷）。
+     */
+    fun onForeground() {
+        diaryUploader.noteForegroundActive()
+        val now = System.currentTimeMillis()
+        if (lvguoSync.isLoggedIn &&
+            now - lastForegroundSyncAt >= 5 * 60_000L
+        ) {
+            lastForegroundSyncAt = now
+            syncLvguoNow()
+        }
+    }
 
     /** 播放失败落日记（触发自动上报钩子，与 iOS 同口径）。 */
     fun notePlaybackFailure(reason: String) {
@@ -9909,7 +10140,12 @@ class AppState(context: Context) {
         devicesError = ""
         scope.launch {
             val result = runCatching {
-                diaryUploader.loadDevices(account)
+                diaryUploader.loadDevices(
+                    account,
+                    modules.joinToString("、") {
+                        "${it.name} ${it.version}"
+                    },
+                )
             }
             devicesLoading = false
             // 382 换号竞态：拉取在飞时退出/换号，旧账号
