@@ -393,10 +393,13 @@ class AppState(context: Context) {
                     { it.message ?: "同步失败，稍后重试" },
                 ),
             )
+            // 绿果账号会话同步不被历史同步成败绑架：
+            // 登录后历史推拉失败也要拉爱优腾等会话
+            // import 免登+刷新三平台头像昵称
+            pullSessionSync()
             if (result.isSuccess) {
                 publishHistory()
                 publishFollows()
-                pullSessionSync()
                 lvguoSyncRetryCount = 0
             } else if (lvguoSync.isLoggedIn &&
                 lvguoSyncRetryCount < 5
@@ -8816,13 +8819,24 @@ class AppState(context: Context) {
         for (slot in new) {
             val index = merged.indexOfFirst { it.id == slot.id }
             if (index >= 0) {
-                // 411 新槽位昵称/头像为空保留旧值，不闪没
+                // 411 已登录新槽位昵称/头像为空保留旧
+                // 值不闪没；已退出/失效必须清旧昵称
+                // 头像，不许合并把退出前的资料复活
                 val oldSlot = merged[index]
                 merged[index] = slot.copy(
-                    accountName = slot.accountName
-                        .ifBlank { oldSlot.accountName },
-                    avatarUrl = slot.avatarUrl
-                        .ifBlank { oldSlot.avatarUrl },
+                    accountName = if (slot.loggedIn) {
+                        slot.accountName
+                            .ifBlank { oldSlot.accountName }
+                    } else {
+                        ""
+                    },
+                    avatarUrl = if (slot.loggedIn) {
+                        slot.avatarUrl
+                            .ifBlank { oldSlot.avatarUrl }
+                    } else {
+                        ""
+                    },
+                    name = slot.name.ifBlank { oldSlot.name },
                     hosts = slot.hosts.ifEmpty { oldSlot.hosts },
                 )
             } else {
@@ -9210,7 +9224,17 @@ class AppState(context: Context) {
     private fun profileIncomplete(profile: AccountProfile?): Boolean {
         if (profile == null) return true
         if (!profile.loggedIn) return false
-        if (profile.accounts.isNotEmpty()) return false
+        // 多账号（爱优腾三平台各自头像昵称）：任一已
+        // 登录槽位缺昵称/头像即不完整，进我的 45 秒
+        // 短间隔补刷 status/profile，不再因 accounts
+        // 非空就判完整、头像昵称长期空白等 5 分钟
+        if (profile.accounts.isNotEmpty()) {
+            return profile.accounts.any { slot ->
+                slot.loggedIn &&
+                    (slot.accountName.isBlank() ||
+                        avatarUrlSuspicious(slot.avatarUrl))
+            }
+        }
         return profile.profilePending ||
             profile.name.isBlank() ||
             avatarUrlSuspicious(profile.avatarUrl)
@@ -9429,7 +9453,11 @@ class AppState(context: Context) {
                 slot.accountName.isBlank() &&
                 "$moduleId:${slot.id}" !in verified
             ) {
-                slot.copy(loggedIn = false)
+                slot.copy(
+                    loggedIn = false,
+                    accountName = "",
+                    avatarUrl = "",
+                )
             } else {
                 slot
             }

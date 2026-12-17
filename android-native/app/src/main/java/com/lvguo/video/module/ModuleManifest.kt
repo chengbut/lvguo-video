@@ -232,6 +232,60 @@ data class ModuleAccountSlot(
                         if (id.isEmpty()) {
                             null
                         } else {
+                            val loggedIn = ModuleJson.bool(
+                                entry.opt("loggedIn"),
+                            ) || ModuleJson.bool(
+                                entry.opt("isLoggedIn"),
+                            )
+                            // 昵称/头像也认 user/profile/account
+                            // 嵌套（源同步回来的资料形状不一）
+                            val nested = listOfNotNull(
+                                entry,
+                                entry.optJSONObject("user"),
+                                entry.optJSONObject("profile"),
+                                entry.optJSONObject("account"),
+                            )
+                            fun firstText(
+                                keys: List<String>,
+                            ): String {
+                                for (obj in nested) {
+                                    for (key in keys) {
+                                        val v = ModuleJson.str(
+                                            obj.opt(key),
+                                        ).trim()
+                                        if (v.isNotBlank()) {
+                                            return v
+                                        }
+                                    }
+                                }
+                                return ""
+                            }
+                            val rawAvatar = firstText(
+                                listOf(
+                                    "avatar", "avatarUrl",
+                                    "avatarURL", "avatar_url",
+                                    "headImg", "headimgurl",
+                                    "headUrl", "head_url",
+                                    "userAvatar", "profileImage",
+                                ),
+                            )
+                            // 头像规范化同单账号口径：协议
+                            // 相对补 https、http 升 https，
+                            // 非 http(s) 不进界面
+                            val avatar = when {
+                                rawAvatar.startsWith("//") ->
+                                    "https:$rawAvatar"
+                                rawAvatar.startsWith(
+                                    "http://",
+                                ) -> "https://" +
+                                    rawAvatar.removePrefix(
+                                        "http://",
+                                    )
+                                rawAvatar.startsWith(
+                                    "https://",
+                                ) -> rawAvatar
+                                else -> ""
+                            }
                             ModuleAccountSlot(
                                 id = id,
                                 name = listOf(
@@ -240,25 +294,31 @@ data class ModuleAccountSlot(
                                     ModuleJson.str(entry.opt(key))
                                         .takeIf { it.isNotBlank() }
                                 } ?: id,
-                                loggedIn = ModuleJson.bool(
-                                    entry.opt("loggedIn"),
-                                ) || ModuleJson.bool(
-                                    entry.opt("isLoggedIn"),
-                                ),
-                                accountName = listOf(
-                                    "accountName", "nickname",
-                                    "userName",
-                                ).firstNotNullOfOrNull { key ->
-                                    ModuleJson.str(entry.opt(key))
-                                        .takeIf { it.isNotBlank() }
-                                } ?: "",
-                                avatarUrl = listOf(
-                                    "avatar", "avatarUrl",
-                                    "avatarURL", "headImg",
-                                ).firstNotNullOfOrNull { key ->
-                                    ModuleJson.str(entry.opt(key))
-                                        .takeIf { it.isNotBlank() }
-                                } ?: "",
+                                loggedIn = loggedIn,
+                                // 未登录强制清昵称/头像：源
+                                // 退出/失效后 status 仍带旧
+                                // 资料，界面不许未登录还摆
+                                // 头像昵称误导（同单账号口径）
+                                accountName = if (loggedIn) {
+                                    firstText(
+                                        listOf(
+                                            "accountName",
+                                            "nickname",
+                                            "nickName",
+                                            "userName",
+                                            "displayName",
+                                            "user_name",
+                                            "screen_name",
+                                        ),
+                                    )
+                                } else {
+                                    ""
+                                },
+                                avatarUrl = if (loggedIn) {
+                                    avatar
+                                } else {
+                                    ""
+                                },
                                 hosts = ModuleJson.stringArray(
                                     entry.opt("hosts")
                                         ?: entry.opt("cookieDomains"),
