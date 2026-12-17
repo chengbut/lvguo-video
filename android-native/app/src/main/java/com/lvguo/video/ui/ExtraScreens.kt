@@ -3147,27 +3147,19 @@ fun WebPlaybackScreen(
     // TV 原生底栏：进度/播停/快进退/画质/选集/全屏，
     // 官方控件遥控够不着，宿主补齐正常播放控件
     var showEpisodes by remember { mutableStateOf(false) }
+    var showQuality by remember { mutableStateOf(false) }
+    var qualityLabel by remember { mutableStateOf("最高画质") }
     var posSec by remember { mutableIntStateOf(0) }
     var durSec by remember { mutableIntStateOf(0) }
     var pausedUi by remember { mutableStateOf(false) }
     val controlScroll = rememberScrollState()
     val episodeScroll = rememberScrollState()
+    // 1.0.4 无边框主路线（embed/lite）失败/超时回退原页一次
+    var currentUrl by remember(url) { mutableStateOf(url) }
+    var fellBack by remember(url) { mutableStateOf(false) }
     val effectiveBorderless = borderless ||
         hints?.borderless == true || route == "embed" ||
         hints?.route == "embed"
-    // TV 日记#449/#443：腾讯 embed 在 TV WebView 恒
-    // video=0x0 ready=0 不出画面（跨域 iframe），8 秒
-    // 假 playing 后永不回退。TV 有原页 fallback 时
-    // 直接走原播放页（主站会话/VIP 生效处），不绕
-    // embed；手机口径不变。截流 hook 在原页同样装。
-    val tvSkipEmbed = isTv && effectiveBorderless &&
-        fallbackUrl.isNotEmpty() && fallbackUrl != url
-    var currentUrl by remember(url) {
-        mutableStateOf(if (tvSkipEmbed) fallbackUrl else url)
-    }
-    var fellBack by remember(url) {
-        mutableStateOf(tvSkipEmbed)
-    }
     var customView by remember {
         mutableStateOf<android.view.View?>(null)
     }
@@ -3462,11 +3454,7 @@ fun WebPlaybackScreen(
         var progressStuckSince = startedAt
         while (true) {
             kotlinx.coroutines.delay(1000L)
-            // 假 playing（video=0x0、进度恒 0）不算播出：
-            // 必须进度推进才停兜底，否则 embed 黑屏永不回退
-            if ((playing && posSec > 0) || renderGone) {
-                return@LaunchedEffect
-            }
+            if (playing || renderGone) return@LaunchedEffect
             val now = System.currentTimeMillis()
             if (loadProgress != lastProgress) {
                 lastProgress = loadProgress
@@ -4320,6 +4308,52 @@ fun WebPlaybackScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
+            // 423 原生加载遮罩：截流/出画面前盖住网页
+            // 界面与官方加载页，只显原生标题/集数/单圈，
+            // 和其他源一样；出画面（playing）才撤，卡住/
+            // 出错撤下露出网页可操作
+            if (!playing && !stalled && loadError.isEmpty() &&
+                !renderGone
+            ) {
+                Box(
+                    Modifier.fillMaxSize()
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment =
+                            Alignment.CenterHorizontally,
+                        verticalArrangement =
+                            Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            title.ifEmpty { platform } +
+                                if (currentEpisode >= 0) {
+                                    " · 第${currentEpisode + 1}集"
+                                } else {
+                                    ""
+                                },
+                            color = Color.White, fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                        androidx.compose.material3
+                            .CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
+                                color = Color.White,
+                            )
+                        if (durSec > 0) {
+                            Text(
+                                "已播 ${posSec}秒 / 共${durSec}秒",
+                                color = Color.White.copy(
+                                    alpha = 0.7f,
+                                ),
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                }
+            }
             // 顶栏悬浮覆盖不占画面：进页即全屏画面，
             // 不等顶栏 4 秒隐藏才铺满
             if (showTopBar) Row(
@@ -4466,6 +4500,61 @@ fun WebPlaybackScreen(
                             }
                         }
                     }
+                    if (showQuality) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .horizontalScroll(
+                                    rememberScrollState(),
+                                )
+                                .padding(bottom = 8.dp),
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf(
+                                "最高画质" to "",
+                                "1080P" to "1080P",
+                                "720P" to "720P",
+                                "480P" to "480P",
+                                "360P" to "360P",
+                            ).forEach { (label, target) ->
+                                TextButton(
+                                    onClick = {
+                                        showQuality = false
+                                        qualityLabel = label
+                                        webVideoJs(
+                                            "if(window." +
+                                                "__lvguoQuality)" +
+                                                "window." +
+                                                "__lvguoQuality('" +
+                                                target + "');",
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .tvFocusHighlight(
+                                            RoundedCornerShape(50),
+                                        )
+                                        .background(
+                                            if (label ==
+                                                qualityLabel
+                                            ) {
+                                                Color.White.copy(
+                                                    alpha = 0.25f,
+                                                )
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                            RoundedCornerShape(50),
+                                        ),
+                                ) {
+                                    Text(
+                                        label,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     // 进度条（只显示，快进退走按钮/方向键）
                     Box(
                         Modifier.fillMaxWidth().height(4.dp)
@@ -4508,6 +4597,18 @@ fun WebPlaybackScreen(
                                 "%02d:%02d".format(m, ss)
                             }
                         }
+                        if (currentEpisode >= 0) {
+                            Text(
+                                "第${currentEpisode + 1}集" +
+                                    if (episodes.isNotEmpty()) {
+                                        "/共${episodes.size}集"
+                                    } else {
+                                        ""
+                                    },
+                                color = Color.White,
+                                fontSize = 13.sp,
+                            )
+                        }
                         Text(
                             fmt(posSec) + " / " + fmt(durSec),
                             color = Color.White,
@@ -4548,19 +4649,19 @@ fun WebPlaybackScreen(
                         }
                         TextButton(
                             onClick = {
-                                // 画质：调注入 JS 自动最高清
-                                webVideoJs(
-                                    "if(window.__lvguoQuality)" +
-                                        "window.__lvguoQuality();",
-                                )
+                                showQuality = !showQuality
+                                showEpisodes = false
                             },
                             modifier = Modifier.tvFocusHighlight(
                                 RoundedCornerShape(50),
                             ),
                         ) {
-                            Text("最高画质", color = Color.White)
+                            Text(
+                                "画质·$qualityLabel",
+                                color = Color.White,
+                            )
                         }
-                        if (episodes.size > 1) {
+                        if (episodes.isNotEmpty()) {
                             TextButton(
                                 onClick = {
                                     showEpisodes = !showEpisodes
@@ -4571,7 +4672,8 @@ fun WebPlaybackScreen(
                                     ),
                             ) {
                                 Text(
-                                    "选集(${episodes.size})",
+                                    "选集·第${currentEpisode + 1}集" +
+                                        "(${episodes.size})",
                                     color = Color.White,
                                 )
                             }
@@ -4861,11 +4963,7 @@ if(b&&b.onEvent)b.onEvent(k);}catch(e){}}
 function report(url,playlist){
   try{
     var key=(url||'')+'|'+(playlist?playlist.length:0);
-    // 去重 20 秒 TTL：验流瞬时失败后同址可重报，
-    // 不再永久去重整页永不进原生（与网络截流一致）
-    var nowMs=Date.now();
-    if(seen[key]&&nowMs-seen[key]<20000)return;
-    seen[key]=nowMs;
+    if(seen[key])return;seen[key]=1;
     notify('stream:'+JSON.stringify(
       {url:url||'',playlist:playlist||'',
        base:String(location.href||'').slice(0,512)}));
@@ -4920,7 +5018,7 @@ function relevant(u){
   var low=String(u||'').toLowerCase();
   // 分片/图片大响应不 clone 扫描，防拖垮播放与内存
   if(/\.(ts|m4s|m4a|aac|jpg|jpeg|png|webp|gif|woff2?)(\?|$)/.test(low))return false;
-  return /getvinfo|dash|ups|playlist|m3u8|vod|play|video|stream|proxyhttp|h5vv|txp/.test(low);
+  return /getvinfo|dash|ups|playlist|m3u8|vod|play|video|stream/.test(low);
 }
 try{
   var origFetch=window.fetch;
@@ -5446,9 +5544,7 @@ function bindVideo(v){
           Math.floor(isFinite(v.duration)?v.duration:0));
         return;
       }
-      if(v.videoWidth>0&&v.readyState>=2){
-        state.played=true;notify('playing');
-      }
+      state.played=true;notify('playing');
     });
     v.addEventListener('canplay',function(){
       notify('ready');
@@ -5526,7 +5622,8 @@ function qualityItems(box){
 function pickQuality(box){
   var items=qualityItems(box);
   if(!items.length)return false;
-  var labels=qualityLabels.length?qualityLabels:QUALITY_RANK;
+  var labels=state.qualityTarget?[state.qualityTarget]
+    :(qualityLabels.length?qualityLabels:QUALITY_RANK);
   for(var i=0;i<labels.length;i++){
     var label=String(labels[i]||'').trim();
     if(!label)continue;
@@ -5776,10 +5873,7 @@ function tick(){
         if(!tryClick(playSels))genericPlayClick(box);
       }
     }
-    // 真出画面才算 playing：TV 腾讯 MSE 元素 paused=false
-    // 但 videoWidth=0/readyState=0 恒黑屏，此前误报
-    // playing 骗过宿主卡死兜底、永不回退原页
-    if(!v.paused&&v.videoWidth>0&&v.readyState>=2){
+    if(!v.paused){
       state.played=true;
       if(!state.notified){
         state.notified=true;notify('playing');
@@ -5858,8 +5952,9 @@ function start(){
     }catch(e){}
   }
 }
-window.__lvguoQuality=function(){
-  try{state.qualityDone=false;state.qualityTries=0;
+window.__lvguoQuality=function(target){
+  try{state.qualityTarget=target||'';
+    state.qualityDone=false;state.qualityTries=0;
     tryQuality(state.container);}catch(e){}
 };
 window.__lvguoFullscreen=function(){

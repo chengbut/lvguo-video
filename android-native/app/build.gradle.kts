@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 422 // 422 爱优腾三平台各自历史同步
-        versionName = "2.9.25"
+        versionCode = 423 // 423 同步方案核对 多选删除逐条墓碑 无一键清空
+        versionName = "2.9.26"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10048
-            versionName = "1.0.47"
+            versionCode = 10047
+            versionName = "1.0.46"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

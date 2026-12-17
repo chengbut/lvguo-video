@@ -245,6 +245,9 @@ object LvguoSyncMerge {
                     else -> loser.position
                 },
                 duration = maxOf(winner.duration, loser.duration),
+                // 423 收藏新者胜：取 winner 值，OR 合并
+                // 会让取消收藏永远传不过来
+                favorite = winner.favorite,
                 updatedAt = maxOf(
                     winner.updatedAt, loser.updatedAt,
                 ),
@@ -454,15 +457,27 @@ class LvguoSyncClient(context: Context) {
         prefs.edit().putBoolean("pendingSync", false).apply()
     }
 
-    /** 服务端 v7 登录/注册带 device：稳定 key 本机生成
-     *  落盘（换账号同机同 key，服务端按 key 去重），
-     *  只带白名单字段，不带任何凭据。 */
+    /** 服务端 v7 登录/注册/配对带 device：与设备登记
+     *  同一随机编号（423 deviceRegistryIdV1 优先，
+     *  旧 deviceKey 兜底并回写两处统一），换账号同机
+     *  同 key、服务端按 key 去重；只带白名单字段，
+     *  不取串号/IMEI/位置，不带任何凭据。 */
     private fun devicePayload(): JSONObject {
-        var key = prefs.getString("deviceKey", "") ?: ""
+        val diaryPrefs = appContext.getSharedPreferences(
+            "diary-upload", Context.MODE_PRIVATE,
+        )
+        var key = diaryPrefs.getString(
+            "deviceRegistryIdV1", "",
+        ) ?: ""
+        if (key.isEmpty()) {
+            key = prefs.getString("deviceKey", "") ?: ""
+        }
         if (key.isEmpty()) {
             key = java.util.UUID.randomUUID().toString()
-            prefs.edit().putString("deviceKey", key).apply()
         }
+        diaryPrefs.edit()
+            .putString("deviceRegistryIdV1", key).apply()
+        prefs.edit().putString("deviceKey", key).apply()
         val uiMode = (appContext.getSystemService(
             Context.UI_MODE_SERVICE,
         ) as? UiModeManager)?.currentModeType
@@ -609,6 +624,7 @@ class LvguoSyncClient(context: Context) {
             .apply()
         return status()
     }
+
 
     suspend fun login(
         username: String,
@@ -761,6 +777,17 @@ class LvguoSyncClient(context: Context) {
                     .put("deleted", true)
                     .put("updatedAt", deletedAt),
             )
+            // 423 历史墓碑同发收藏墓碑，清服务端残留
+            // 收藏旧值，防收藏单独复活
+            out.add(
+                JSONObject()
+                    .put("kind", "favorite")
+                    .put("source", dramaId.substring(0, colon))
+                    .put("dramaId", dramaId.substring(colon + 1))
+                    .put("chapterId", "")
+                    .put("deleted", true)
+                    .put("updatedAt", deletedAt),
+            )
         }
         // 收藏墓碑逐条推（无历史条目的取消收藏也要到
         // 服务端，别端才不会把收藏推回来）
@@ -844,8 +871,16 @@ class LvguoSyncClient(context: Context) {
         val result = runCatching {
             if (!isLoggedIn) error("未登录绿果账号")
             val since = prefs.getLong("since", 0L)
+            // 423 增量重叠窗：服务端按客户端 updatedAt
+            // 过滤，离线迟推的旧时间戳记录若只按
+            // serverTime 水位拉会永久漏；回拉 7 天重叠
+            // 合并幂等，迟到记录补得回来
+            val pullSince = maxOf(
+                0L, since - 7L * 24 * 3600 * 1000,
+            )
             val pull = http(
-                "GET", "/sync/pull?since=$since", auth = true,
+                "GET", "/sync/pull?since=$pullSince",
+                auth = true,
             )
             if (pull.code == 401) {
                 logout()
@@ -1006,7 +1041,25 @@ class LvguoSyncClient(context: Context) {
                         updatedAt = fav.second,
                     )
                 }
-            val alive = (merged + favOnly).filter { !it.deleted }
+            // 423 收藏单独到达（含取消）也要落到已有
+            // 条目：新者为准，只认 true 会丢取消收藏
+            val mergedFavApplied = merged.map { rec ->
+                val fav = remoteFav[rec.key]
+                if (fav != null && !rec.deleted &&
+                    fav.second >= rec.updatedAt
+                ) {
+                    rec.copy(
+                        favorite = fav.first,
+                        updatedAt = maxOf(
+                            rec.updatedAt, fav.second,
+                        ),
+                    )
+                } else {
+                    rec
+                }
+            }
+            val alive = (mergedFavApplied + favOnly)
+                .filter { !it.deleted }
             store.replaceAll(
                 alive.map {
                     HistoryEntry(

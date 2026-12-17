@@ -398,19 +398,9 @@ class AppState(context: Context) {
     private val pullSessionPending =
         java.util.concurrent.atomic.AtomicBoolean(false)
 
-    private var lastPullSessionAt = 0L
-
-    /** 绿果登录后/启动拉会话 import（各带会话源）。
-     *  播放进度每轮 syncLvguoNow 连带全量拉会话约
-     *  25 秒一轮刷屏日记（TV #456）：非手动拉取
-     *  5 分钟节流，手动刷新同步 force 直达。 */
-    fun pullSessionSync(force: Boolean = false) {
+    /** 绿果登录后/启动拉会话 import（各带会话源）。 */
+    fun pullSessionSync() {
         if (!lvguoSync.isLoggedIn) return
-        val nowMs = System.currentTimeMillis()
-        if (!force && nowMs - lastPullSessionAt < 300_000L) {
-            return
-        }
-        lastPullSessionAt = nowMs
         // 单飞：刷新同步+syncLvguoNow 并发拉会重复
         // import/竞态消费重推标记
         if (!pullSessionInFlight.compareAndSet(false, true)) {
@@ -433,13 +423,8 @@ class AppState(context: Context) {
                     }
                 }
                 // 长久登录：无更新记录时 import 不触发注入，
-                // 启动仍把本机已有会话注入 WebView 免登。
-                // 只补缺失不覆盖：周期 pull 拿源旧串盖
-                // WebView 已轮换新令牌会把 VIP 盖失效
-                // 放广告/不起播（419 同因，审计 P0-1）
-                injectImportedCookies(
-                    module.id, overwrite = false,
-                )
+                // 启动仍把本机已有会话注入 WebView 免登
+                injectImportedCookies(module.id)
             }
             // 服务端会话是另一把密钥加密、本机解不开时
             // 不再静默装没同步：明说去已登录端重新登录
@@ -488,6 +473,12 @@ class AppState(context: Context) {
         }
     }
     private var lvguoSyncJob: Job? = null
+    // 防抖/退避计时与在飞同步分开记：计时协程到点调
+    // syncLvguoNow 时不能误判自己是「同步在飞」
+    private var lvguoSyncTimerJob: Job? = null
+    // 423 离线队列 dirty：同步在飞期间的新变更不丢，
+    // 本轮结束自动补推一轮
+    @Volatile private var lvguoSyncDirty = false
     var lvguoSyncStatus by mutableStateOf(lvguoSync.status())
         private set
 
@@ -501,7 +492,14 @@ class AppState(context: Context) {
             lvguoSyncStatus = lvguoSync.status()
             return
         }
-        lvguoSyncJob?.cancel()
+        if (lvguoSyncJob?.isActive == true) {
+            lvguoSyncDirty = true
+            return
+        }
+        // 立即同步作废待发防抖/退避计时，免重复一轮
+        lvguoSyncTimerJob?.cancel()
+        lvguoSyncTimerJob = null
+        lvguoSyncDirty = false
         lvguoSyncJob = scope.launch {
             val result = lvguoSync.syncNow(
                 historyStore, followStore,
@@ -526,6 +524,16 @@ class AppState(context: Context) {
                 historyStore.entries.map { it.source }
                     .filter { it.isNotEmpty() }.distinct()
                     .forEach { scheduleHistoryPush(it) }
+                // 423 dirty 补推：本轮在飞期间有新变更，
+                // 等本轮 job 收尾再排，免误判自己在飞
+                if (lvguoSyncDirty) {
+                    lvguoSyncDirty = false
+                    val finished = lvguoSyncJob
+                    scope.launch {
+                        finished?.join()
+                        scheduleLvguoSync()
+                    }
+                }
             } else if (lvguoSync.isLoggedIn &&
                 lvguoSyncRetryCount < 5
             ) {
@@ -537,7 +545,7 @@ class AppState(context: Context) {
                     60_000L shl (lvguoSyncRetryCount - 1),
                     16 * 60_000L,
                 )
-                lvguoSyncJob = scope.launch {
+                lvguoSyncTimerJob = scope.launch {
                     delay(backoffMs)
                     syncLvguoNow()
                 }
@@ -569,17 +577,26 @@ class AppState(context: Context) {
         }
     }
 
-    /** 391 同步时机：本地变更后约10秒推自有账号；
-     *  节流不取消重排，播放中持续变更也能周期推出，
+    /** 同步时机：本地变更后 1 秒防抖推自有账号；
+     *  防抖窗口内连发合并一轮，在飞期间变更记 dirty
+     *  本轮结束补推，播放中持续变更也能周期推出，
      *  切端接续不依赖退出。源官方同步另行限速。 */
     fun scheduleLvguoSync() {
         // 本地缓存先落离线队列：未登录/断网变更不丢，
         // 登录后/下次启动补推绿果总账本
         lvguoSync.markPendingSync()
         if (!lvguoSync.isLoggedIn) return
-        if (lvguoSyncJob?.isActive == true) return
-        lvguoSyncJob = scope.launch {
-            delay(10_000)
+        if (lvguoSyncJob?.isActive == true) {
+            lvguoSyncDirty = true
+            return
+        }
+        // 防抖/退避计时已排：窗口内变更随到点那轮
+        // 一起推（同步读的是到点时的最新账本）
+        if (lvguoSyncTimerJob?.isActive == true) return
+        lvguoSyncTimerJob = scope.launch {
+            // 423 进度 tick 本身 10 秒，推送再延 10 秒
+            // 跨端要等约 20 秒；防抖只留 1 秒合并连发
+            delay(1_000)
             syncLvguoNow()
         }
     }
@@ -1523,6 +1540,11 @@ class AppState(context: Context) {
                         webPlayChapter = chapterIndex
                     }
                     webPlayRequest = variant
+                    // 423 选集表为空先补拉详情，截流切
+                    // 原生后选集/集数才有表可显
+                    if (chaptersFor(drama.id).isEmpty()) {
+                        prefetchDetail(drama)
+                    }
                 }
             }
         } else {
@@ -5956,6 +5978,26 @@ class AppState(context: Context) {
 
     /** 进入全屏播放：先用缓存变体（推荐流预取的直接续播），没有再 resolve。 */
     fun beginPlay(drama: UiDrama, chapterIndex: Int) {
+        // 423 点集即记：不等首帧/10 秒 tick，历史先
+        // 落当前集（同集续播位保留），排同步推总账本
+        run {
+            val old = historyStore.entryFor(drama.id)
+            val pos = if (old != null &&
+                old.episodeIndex == chapterIndex
+            ) {
+                (old.position * 1000).toLong()
+            } else {
+                0L
+            }
+            val dur = if (old != null &&
+                old.episodeIndex == chapterIndex
+            ) {
+                (old.duration * 1000).toLong()
+            } else {
+                0L
+            }
+            recordProgress(drama, chapterIndex, pos, dur)
+        }
         // 311 抖音开播即预找免费映射，后续锁集无感顶播
         prefindDouyinFree(drama)
         playDramaId = drama.id
@@ -6768,8 +6810,16 @@ class AppState(context: Context) {
         positionMs: Long,
         durationMs: Long,
     ) {
-        if (positionMs <= 0) return
+        if (positionMs < 0) return
         if (!settings.recordHistory) return
+        // 423 进度只前进：点回旧集的 0 位不顶掉已看
+        // 到的更后集进度
+        val existing = historyStore.entryFor(drama.id)
+        if (existing != null && positionMs == 0L &&
+            existing.episodeIndex > chapterIndex
+        ) {
+            return
+        }
         val label = chaptersRaw[drama.id]?.getOrNull(chapterIndex)?.episodeLabel
             ?: (chapterIndex + 1).toString()
         historyStore.record(
@@ -6872,31 +6922,59 @@ class AppState(context: Context) {
     fun deleteHistory(item: UiHistoryItem) =
         deleteHistoryItems(listOf(item))
 
-    /** 多选删除历史：逐条删+逐条墓碑，逐源官方回推+
-     *  绿果总账本同步；不要一键清空。 */
+    /** 多选删除历史：逐条 remove 写逐条墓碑，
+     *  发布/排同步只一次，逐源官方回推+绿果总账本
+     *  同步；不要一键清空。 */
     fun deleteHistoryItems(items: List<UiHistoryItem>) {
         if (items.isEmpty()) return
-        historyStore.removeMany(items.map { it.drama.id })
+        val sources = LinkedHashSet<String>()
+        for (item in items.distinctBy { it.drama.id }) {
+            historyStore.remove(item.drama.id)
+            sources.add(
+                item.source.ifEmpty {
+                    moduleStore.currentSourceId
+                },
+            )
+        }
         publishHistory()
-        items.map { it.source.ifEmpty { moduleStore.currentSourceId } }
-            .filter { it.isNotEmpty() }.distinct()
+        sources.filter { it.isNotEmpty() }
             .forEach { scheduleHistoryPush(it) }
         scheduleLvguoSync()
         message = "已删除 ${items.size} 条历史"
     }
 
-    /** 多选取消收藏：逐条摘标记+逐条收藏墓碑，
-     *  不删观看进度、不要一键清空。 */
+    /** 423 批量删除入口（同 deleteHistoryItems，
+     *  逐条墓碑一份实现不重复）。 */
+    fun deleteHistoryBatch(items: List<UiHistoryItem>) =
+        deleteHistoryItems(items)
+
+    /** 多选取消收藏：逐条摘标记刷新时间+逐条收藏
+     *  墓碑，发布/排同步只一次，不删观看进度、
+     *  不要一键清空。 */
     fun unfavoriteHistoryItems(items: List<UiHistoryItem>) {
         if (items.isEmpty()) return
-        historyStore.unfavoriteMany(items.map { it.drama.id })
+        val sources = LinkedHashSet<String>()
+        for (item in items.distinctBy { it.drama.id }) {
+            historyStore.setFavorite(
+                item.drama.id, false, touch = true,
+            )
+            sources.add(
+                item.source.ifEmpty {
+                    moduleStore.currentSourceId
+                },
+            )
+        }
         publishHistory()
-        items.map { it.source.ifEmpty { moduleStore.currentSourceId } }
-            .filter { it.isNotEmpty() }.distinct()
+        sources.filter { it.isNotEmpty() }
             .forEach { scheduleHistoryPush(it) }
         scheduleLvguoSync()
         message = "已取消收藏 ${items.size} 条"
     }
+
+    /** 423 批量取消收藏入口（同
+     *  unfavoriteHistoryItems，一份实现不重复）。 */
+    fun unfavoriteBatch(items: List<UiHistoryItem>) =
+        unfavoriteHistoryItems(items)
 
     private fun publishHistory() {
         // 374 显式发布作废待发防抖，防 600ms 内重复全表发布
@@ -6955,6 +7033,8 @@ class AppState(context: Context) {
         scheduleHistoryPush(
             item.drama.source.ifEmpty { moduleStore.currentSourceId },
         )
+        // 423 取消/加收藏都要推自有总账本，不等下次变更
+        scheduleLvguoSync()
     }
 
     // MARK: - 设置持久化
@@ -7514,6 +7594,29 @@ class AppState(context: Context) {
             if (entry != null) {
                 syncFollowToSource(entry.source, entry.sourceId, "unfollow")
             }
+            publishFollows()
+            scheduleLvguoSync()
+        }
+    }
+
+    /** 423 多选取消追剧：逐条 unfollow 写逐条标题
+     *  墓碑+逐条源同步，发布/自有同步只一次。 */
+    fun unfollowBatch(dramaIds: List<String>) {
+        if (dramaIds.isEmpty()) return
+        var changed = false
+        for (dramaId in dramaIds) {
+            val entry = followStore.entryFor(dramaId)
+            if (followStore.unfollow(dramaId)) {
+                changed = true
+                if (entry != null) {
+                    syncFollowToSource(
+                        entry.source, entry.sourceId,
+                        "unfollow",
+                    )
+                }
+            }
+        }
+        if (changed) {
             publishFollows()
             scheduleLvguoSync()
         }
@@ -10255,7 +10358,7 @@ class AppState(context: Context) {
     /** 406 刷新同步：拉绿果会话自动免登+真刷状态+同步。 */
     fun refreshAccountAndSession() {
         message = "正在刷新同步登录状态…"
-        pullSessionSync(force = true)
+        pullSessionSync()
         refreshAccountStatuses()
         syncLvguoNow()
     }

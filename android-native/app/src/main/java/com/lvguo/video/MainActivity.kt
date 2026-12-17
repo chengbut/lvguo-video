@@ -1727,7 +1727,12 @@ fun LvguoApp(
                                 variants = appState.playVariants,
                                 variantsChapterIndex = appState.playVariantsChapter,
                                 chapters = req.chapters.ifEmpty {
-                                    appState.chaptersFor(req.drama.id)
+                                    appState.webPlayEpisodes()
+                                        .ifEmpty {
+                                            appState.chaptersFor(
+                                                req.drama.id,
+                                            )
+                                        }
                                 },
                             )
                         } else {
@@ -2331,8 +2336,8 @@ fun LvguoApp(
                             onOpen = { openDrama(it.drama) },
                             onContinue = { playHistory(it) },
                             onDelete = { appState.deleteHistory(it) },
-                            onDeleteSelected = {
-                                appState.deleteHistoryItems(it)
+                            onDeleteBatch = {
+                                appState.deleteHistoryBatch(it)
                             },
                             onSyncHistory = appState.modules
                                 .firstOrNull {
@@ -2354,8 +2359,9 @@ fun LvguoApp(
                                 onOpen = { openDrama(it.drama) },
                                 onContinue = { playHistory(it) },
                                 onDelete = { appState.deleteHistory(it) },
-                                onDeleteSelected = {
-                                    appState.unfavoriteHistoryItems(it)
+                                // 收藏多选=取消收藏，逐条墓碑
+                                onDeleteBatch = {
+                                    appState.unfavoriteBatch(it)
                                 },
                                 favoritesOnly = true,
                                 currentSourceId = appState.modules
@@ -2378,11 +2384,11 @@ fun LvguoApp(
                                 onOpen = { openDrama(it.drama) },
                                 onContinue = { playHistory(it) },
                                 onDelete = { appState.deleteHistory(it) },
-                                onDeleteSelected = {
-                                    appState.deleteHistoryItems(it)
+                                onDeleteHistoryBatch = {
+                                    appState.deleteHistoryBatch(it)
                                 },
-                                onUnfavoriteSelected = {
-                                    appState.unfavoriteHistoryItems(it)
+                                onUnfavoriteBatch = {
+                                    appState.unfavoriteBatch(it)
                                 },
                                 onSyncHistory = appState.modules
                                     .firstOrNull {
@@ -2405,8 +2411,8 @@ fun LvguoApp(
                                 appState.checkFollowUpdates(force = true)
                             },
                             onUnfollow = { appState.unfollow(it) },
-                            onUnfollowMany = {
-                                appState.unfollowMany(it)
+                            onUnfollowBatch = {
+                                appState.unfollowBatch(it)
                             },
                             onOpenFollow = { entry ->
                                 openDrama(
@@ -2542,6 +2548,9 @@ fun LvguoApp(
                                 appState.checkFollowUpdates(force = true)
                             },
                             onUnfollow = { appState.unfollow(it) },
+                            onUnfollowBatch = {
+                                appState.unfollowBatch(it)
+                            },
                             onOpenFollow = { entry ->
                                 openDrama(
                                     UiDrama(

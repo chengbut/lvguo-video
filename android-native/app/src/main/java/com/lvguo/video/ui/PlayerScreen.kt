@@ -819,6 +819,10 @@ fun PlayerScreen(
         if (engine != null) engine.play() else player.play()
     }
     fun doPause() {
+        // 423 暂停即记进度并排同步，不等 10 秒 tick
+        if (recordHistory && intentPlaying) {
+            onProgress(chapterIndex, curPosMs(), durationMs)
+        }
         intentPlaying = false
         // 暂停即停转圈：缓冲中暂停后引擎不再推进，
         // buffering 残留会盖着暂停画面一直转
@@ -3639,9 +3643,9 @@ fun PlayerScreen(
                 )
             }
             // 清晰度常显（单档也显示），位于顶栏下方
-            if (!locked && variant != null && variant.label.isNotBlank()) {
+            if (!locked && variant != null) {
                 Text(
-                    "画质 · ${variant.label}", color = Color.White, fontSize = 11.sp,
+                    "画质 · " + variant.label.ifBlank { "自动" }, color = Color.White, fontSize = 11.sp,
                     modifier = Modifier.align(Alignment.TopStart)
                         .padding(start = 12.dp + sideStart, top = topPad + 52.dp)
                         .background(
@@ -3945,7 +3949,14 @@ fun PlayerScreen(
                         LvIconView(LvIcon.CHEVRON_LEFT, size = 16.dp, tint = Color.White)
                     }
                     Text(
-                        request.drama.title, color = Color.White,
+                        request.drama.title +
+                            " · 第${chapter?.episodeLabel?.ifBlank { "${chapterIndex + 1}" } ?: (chapterIndex + 1)}集" +
+                            if (request.chapters.isNotEmpty()) {
+                                "/共${request.chapters.size}集"
+                            } else {
+                                ""
+                            },
+                        color = Color.White,
                         fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, softWrap = false,
                         overflow = TextOverflow.Ellipsis,
