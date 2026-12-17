@@ -398,9 +398,19 @@ class AppState(context: Context) {
     private val pullSessionPending =
         java.util.concurrent.atomic.AtomicBoolean(false)
 
-    /** 绿果登录后/启动拉会话 import（各带会话源）。 */
-    fun pullSessionSync() {
+    private var lastPullSessionAt = 0L
+
+    /** 绿果登录后/启动拉会话 import（各带会话源）。
+     *  播放进度每轮 syncLvguoNow 连带全量拉会话约
+     *  25 秒一轮刷屏日记（TV #456）：非手动拉取
+     *  5 分钟节流，手动刷新同步 force 直达。 */
+    fun pullSessionSync(force: Boolean = false) {
         if (!lvguoSync.isLoggedIn) return
+        val nowMs = System.currentTimeMillis()
+        if (!force && nowMs - lastPullSessionAt < 300_000L) {
+            return
+        }
+        lastPullSessionAt = nowMs
         // 单飞：刷新同步+syncLvguoNow 并发拉会重复
         // import/竞态消费重推标记
         if (!pullSessionInFlight.compareAndSet(false, true)) {
@@ -423,8 +433,13 @@ class AppState(context: Context) {
                     }
                 }
                 // 长久登录：无更新记录时 import 不触发注入，
-                // 启动仍把本机已有会话注入 WebView 免登
-                injectImportedCookies(module.id)
+                // 启动仍把本机已有会话注入 WebView 免登。
+                // 只补缺失不覆盖：周期 pull 拿源旧串盖
+                // WebView 已轮换新令牌会把 VIP 盖失效
+                // 放广告/不起播（419 同因，审计 P0-1）
+                injectImportedCookies(
+                    module.id, overwrite = false,
+                )
             }
             // 服务端会话是另一把密钥加密、本机解不开时
             // 不再静默装没同步：明说去已登录端重新登录
@@ -10240,7 +10255,7 @@ class AppState(context: Context) {
     /** 406 刷新同步：拉绿果会话自动免登+真刷状态+同步。 */
     fun refreshAccountAndSession() {
         message = "正在刷新同步登录状态…"
-        pullSessionSync()
+        pullSessionSync(force = true)
         refreshAccountStatuses()
         syncLvguoNow()
     }

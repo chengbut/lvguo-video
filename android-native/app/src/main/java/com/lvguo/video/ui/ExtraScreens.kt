@@ -3152,12 +3152,22 @@ fun WebPlaybackScreen(
     var pausedUi by remember { mutableStateOf(false) }
     val controlScroll = rememberScrollState()
     val episodeScroll = rememberScrollState()
-    // 1.0.4 无边框主路线（embed/lite）失败/超时回退原页一次
-    var currentUrl by remember(url) { mutableStateOf(url) }
-    var fellBack by remember(url) { mutableStateOf(false) }
     val effectiveBorderless = borderless ||
         hints?.borderless == true || route == "embed" ||
         hints?.route == "embed"
+    // TV 日记#449/#443：腾讯 embed 在 TV WebView 恒
+    // video=0x0 ready=0 不出画面（跨域 iframe），8 秒
+    // 假 playing 后永不回退。TV 有原页 fallback 时
+    // 直接走原播放页（主站会话/VIP 生效处），不绕
+    // embed；手机口径不变。截流 hook 在原页同样装。
+    val tvSkipEmbed = isTv && effectiveBorderless &&
+        fallbackUrl.isNotEmpty() && fallbackUrl != url
+    var currentUrl by remember(url) {
+        mutableStateOf(if (tvSkipEmbed) fallbackUrl else url)
+    }
+    var fellBack by remember(url) {
+        mutableStateOf(tvSkipEmbed)
+    }
     var customView by remember {
         mutableStateOf<android.view.View?>(null)
     }
@@ -3452,7 +3462,11 @@ fun WebPlaybackScreen(
         var progressStuckSince = startedAt
         while (true) {
             kotlinx.coroutines.delay(1000L)
-            if (playing || renderGone) return@LaunchedEffect
+            // 假 playing（video=0x0、进度恒 0）不算播出：
+            // 必须进度推进才停兜底，否则 embed 黑屏永不回退
+            if ((playing && posSec > 0) || renderGone) {
+                return@LaunchedEffect
+            }
             val now = System.currentTimeMillis()
             if (loadProgress != lastProgress) {
                 lastProgress = loadProgress
@@ -4847,7 +4861,11 @@ if(b&&b.onEvent)b.onEvent(k);}catch(e){}}
 function report(url,playlist){
   try{
     var key=(url||'')+'|'+(playlist?playlist.length:0);
-    if(seen[key])return;seen[key]=1;
+    // 去重 20 秒 TTL：验流瞬时失败后同址可重报，
+    // 不再永久去重整页永不进原生（与网络截流一致）
+    var nowMs=Date.now();
+    if(seen[key]&&nowMs-seen[key]<20000)return;
+    seen[key]=nowMs;
     notify('stream:'+JSON.stringify(
       {url:url||'',playlist:playlist||'',
        base:String(location.href||'').slice(0,512)}));
@@ -4902,7 +4920,7 @@ function relevant(u){
   var low=String(u||'').toLowerCase();
   // 分片/图片大响应不 clone 扫描，防拖垮播放与内存
   if(/\.(ts|m4s|m4a|aac|jpg|jpeg|png|webp|gif|woff2?)(\?|$)/.test(low))return false;
-  return /getvinfo|dash|ups|playlist|m3u8|vod|play|video|stream/.test(low);
+  return /getvinfo|dash|ups|playlist|m3u8|vod|play|video|stream|proxyhttp|h5vv|txp/.test(low);
 }
 try{
   var origFetch=window.fetch;
@@ -5428,7 +5446,9 @@ function bindVideo(v){
           Math.floor(isFinite(v.duration)?v.duration:0));
         return;
       }
-      state.played=true;notify('playing');
+      if(v.videoWidth>0&&v.readyState>=2){
+        state.played=true;notify('playing');
+      }
     });
     v.addEventListener('canplay',function(){
       notify('ready');
@@ -5756,7 +5776,10 @@ function tick(){
         if(!tryClick(playSels))genericPlayClick(box);
       }
     }
-    if(!v.paused){
+    // 真出画面才算 playing：TV 腾讯 MSE 元素 paused=false
+    // 但 videoWidth=0/readyState=0 恒黑屏，此前误报
+    // playing 骗过宿主卡死兜底、永不回退原页
+    if(!v.paused&&v.videoWidth>0&&v.readyState>=2){
       state.played=true;
       if(!state.notified){
         state.notified=true;notify('playing');

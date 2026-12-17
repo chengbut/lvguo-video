@@ -742,6 +742,11 @@ class SessionSyncCoordinator(
         lastKeyMismatch = false
         val metadata = getMetadata() ?: return false
         val local = localVersions()
+        // 平台归属过滤：服务端元数据全量无 module 维度，
+        // 非本模块平台拿本模块 AAD 试解必失败（TV 日记
+        // #456 每轮三条同指纹解不开刷屏）。本模块账号
+        // 槽位已知时只拉自己的平台；槽位未知不滤兜底
+        val ownedPlatforms = local.keys
         // 版本相等/本地更新而跳过的平台：存量已导入
         // 会话升级后没核验标记会被证据门降级 0/3，
         // 跳过也要按平台补核验（见 reconcileVerified）
@@ -752,6 +757,11 @@ class SessionSyncCoordinator(
                 val meta = metadata.optJSONObject(i) ?: continue
                 val platform = meta.optString("platform")
                 if (platform.isEmpty()) continue
+                if (ownedPlatforms.isNotEmpty() &&
+                    platform !in ownedPlatforms
+                ) {
+                    continue
+                }
                 val localVersion = local[platform]?.first ?: 0L
                 if (localVersion > 0L &&
                     localVersion >= meta.optLong("version")
@@ -782,6 +792,11 @@ class SessionSyncCoordinator(
             val meta = metadata.optJSONObject(i) ?: continue
             val platform = meta.optString("platform")
             if (platform.isEmpty()) continue
+            if (ownedPlatforms.isNotEmpty() &&
+                platform !in ownedPlatforms
+            ) {
+                continue
+            }
             val remoteUpdated = meta.optLong("updatedAt")
             val remoteVersion = meta.optLong("version")
             val (localVersion, localUpdated) =
@@ -817,7 +832,10 @@ class SessionSyncCoordinator(
                 if (remoteAlg != mineAlg) {
                     lastKeyMismatch = true
                 }
-                DiaryStore.add(
+                // 同指纹解不开属跨模块试解/损坏，每轮落
+                // 日记刷屏截断播放日志（#456 截断 555
+                // 行）：只真异钥才记
+                if (remoteAlg != mineAlg) DiaryStore.add(
                     "会话同步拉取：$moduleId/$platform " +
                         "记录解不开（服务端 " + remoteAlg +
                         "，本机 " + mineAlg + "）" +
