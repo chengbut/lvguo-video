@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
@@ -524,10 +525,11 @@ fun GlassChip(
 }
 
 /**
- * 内容层卡片（列表行/设置组）：iOS 为 primary 0.05 平底、圆角 20、
- * 无玻璃（玻璃只留浮层；老版 GroupCard 是 blur16 玻璃，与 iOS
- * 冲突时取 iOS——列表里逐卡真模糊也最耗性能）。补一圈极淡描边，
- * 否则亮色背景上卡片边缘几乎看不见、行与行糊成一片。
+ * 内容层卡片（列表行/设置组）：386 二级设置统一液态玻璃
+ * （用户要求）——手机走 glassSurface dense 假玻璃（灰白/
+ * 深灰半透面+顶部柔光+细亮边，静态 drawWithCache 不逐帧
+ * 采样，列表滚动不掉帧）；TV 保持原平底，焦点放大/光晕
+ * 不被 clip 切边（TV 布局下个正式版本再统一）。
  */
 @Composable
 fun GlassCard(
@@ -537,13 +539,20 @@ fun GlassCard(
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
-    var m = modifier.clip(shape)
-        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
-        .border(
-            1.dp,
-            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
-            shape,
-        )
+    val cardIsTv = LocalIsTv.current
+    var m = if (cardIsTv) {
+        modifier.clip(shape)
+            .background(
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
+            )
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                shape,
+            )
+    } else {
+        modifier.glassSurface(shape, elevation = 3.dp, dense = true)
+    }
     // 289动画全覆盖:卡片按压缩放回弹
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -937,3 +946,18 @@ fun GlassAlertDialog(
         tonalElevation = 6.dp,
     )
 }
+
+/** 386 输入框玻璃底色（与玻璃行卡同灰白/深灰半透）。 */
+@Composable
+fun glassFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = if (glassDark()) {
+        Color(0xFF232328).copy(alpha = 0.52f)
+    } else {
+        Color(0xFFF2F2F4).copy(alpha = 0.52f)
+    },
+    unfocusedContainerColor = if (glassDark()) {
+        Color(0xFF232328).copy(alpha = 0.44f)
+    } else {
+        Color(0xFFF2F2F4).copy(alpha = 0.44f)
+    },
+)

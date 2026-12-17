@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -331,7 +332,21 @@ fun DanmakuSettingsForm(
     onChange: (DanmakuPrefs) -> Unit,
 ) {
     var showWords by remember { mutableStateOf(false) }
-    Column(Modifier.padding(horizontal = 16.dp)) {
+    Column(
+        Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            .then(
+                if (LocalIsTv.current) {
+                    Modifier
+                } else {
+                    // 386 弹幕表单整块液态玻璃
+                    Modifier.glassSurface(
+                        RoundedCornerShape(18.dp),
+                        elevation = 2.dp, dense = true,
+                    )
+                },
+            )
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+    ) {
         DanmakuSection("外观")
         DanmakuSliderRow(
             "字号", "相对默认字号的比例",
@@ -347,8 +362,19 @@ fun DanmakuSettingsForm(
                 val selected = prefs.colorValue == value
                 Row(
                     Modifier.heightIn(min = 44.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(MaterialTheme.colorScheme.surface)
+                        .then(
+                            if (LocalIsTv.current) {
+                                Modifier.clip(RoundedCornerShape(50))
+                                    .background(
+                                        MaterialTheme.colorScheme.surface,
+                                    )
+                            } else {
+                                Modifier.glassSurface(
+                                    RoundedCornerShape(50),
+                                    elevation = 1.dp, dense = true,
+                                )
+                            },
+                        )
                         .border(
                             if (selected) 1.5.dp else 0.dp,
                             if (selected) MaterialTheme.colorScheme.primary
@@ -487,6 +513,12 @@ private fun DanmakuSliderRow(
         Slider(
             value = value, onValueChange = onChange,
             valueRange = range, steps = steps,
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.onSurface,
+                activeTrackColor = MaterialTheme.colorScheme.onSurface,
+                inactiveTrackColor = MaterialTheme.colorScheme
+                    .onSurface.copy(alpha = 0.18f),
+            ),
             // TV 获焦高亮：左右键调值、上下键移焦
             modifier = Modifier.tvFocusHighlight(RoundedCornerShape(12.dp)),
         )
@@ -510,8 +542,19 @@ private fun DanmakuChipRow(
             Text(
                 label, fontSize = 14.sp,
                 modifier = Modifier.heightIn(min = 44.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(MaterialTheme.colorScheme.surface)
+                    .then(
+                        if (LocalIsTv.current) {
+                            Modifier.clip(RoundedCornerShape(50))
+                                .background(
+                                    MaterialTheme.colorScheme.surface,
+                                )
+                        } else {
+                            Modifier.glassSurface(
+                                RoundedCornerShape(50),
+                                elevation = 1.dp, dense = true,
+                            )
+                        },
+                    )
                     .border(
                         if (selected) 1.5.dp else 0.dp,
                         if (selected) MaterialTheme.colorScheme.primary
@@ -561,6 +604,8 @@ private fun DanmakuWordsDialog(
                         input, { input = it }, Modifier.weight(1f),
                         placeholder = { Text("输入要屏蔽的词") },
                         singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
                     )
                     Spacer(Modifier.width(8.dp))
                     TextButton(

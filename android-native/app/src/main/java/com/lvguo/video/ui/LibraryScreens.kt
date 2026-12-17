@@ -971,6 +971,232 @@ private fun startOfDayOffset(days: Int): Long {
     return calendar.timeInMillis
 }
 
+/** 386 液态玻璃分段条（收藏/历史共用，样式同下载分段）。 */
+@Composable
+private fun GlassSegmentBar(
+    labels: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+) {
+    val isTv = LocalIsTv.current
+    BoxWithConstraints(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .then(
+                if (isTv) {
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(iosCardColor())
+                } else {
+                    Modifier.glassSurface(
+                        RoundedCornerShape(50),
+                        elevation = 2.dp, dense = true,
+                    )
+                },
+            )
+            .padding(4.dp),
+    ) {
+        val segWidth = maxWidth / labels.size
+        val indicatorX by animateDpAsState(
+            targetValue = segWidth * selected,
+            animationSpec = tween(
+                lvMotionDuration(LvMotion.MEDIUM),
+                easing = LvMotion.easeOutBack,
+            ),
+            label = "glassSegmentX",
+        )
+        Box(
+            Modifier.offset { IntOffset(indicatorX.roundToPx(), 0) }
+                .width(segWidth).height(40.dp)
+                .clip(RoundedCornerShape(50))
+                .background(
+                    if (glassDark()) {
+                        Color.White.copy(alpha = 0.22f)
+                    } else {
+                        Color.White
+                    },
+                )
+                .border(
+                    1.dp,
+                    MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = 0.06f),
+                    RoundedCornerShape(50),
+                ),
+        )
+        Row(Modifier.fillMaxWidth()) {
+            labels.forEachIndexed { index, label ->
+                Box(
+                    Modifier.weight(1f).height(40.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onSelect(index) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label, fontSize = 15.sp,
+                        fontWeight = if (selected == index) {
+                            FontWeight.SemiBold
+                        } else {
+                            FontWeight.Normal
+                        },
+                        color = if (selected == index) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 386 历史与收藏合并页（手机底栏单入口）：进去默认
+ * 收藏，分段可切换历史；清空/同步按当前分段走，
+ * 功能不丢。showHistory=false 时只看收藏不摆分段
+ * （外观「收藏页里显示历史切换」关），但已显式打开
+ * 历史段时仍摆分段可切回。
+ */
+@Composable
+fun LibraryScreen(
+    items: List<UiHistoryItem>,
+    sourceName: String = "",
+    blurCovers: Boolean = false,
+    favorites: Boolean = true,
+    showHistory: Boolean = true,
+    onSegmentChange: (Boolean) -> Unit = {},
+    onOpen: (UiHistoryItem) -> Unit = {},
+    onContinue: (UiHistoryItem) -> Unit = onOpen,
+    onDelete: (UiHistoryItem) -> Unit = {},
+    onClearHistory: () -> Unit = {},
+    onClearFavorites: () -> Unit = {},
+    onSyncHistory: (() -> Unit)? = null,
+    currentSourceId: String = "",
+    onToggleFavorite: (UiHistoryItem) -> Unit = {},
+) {
+    Column(Modifier.fillMaxSize()) {
+        if (showHistory || !favorites) {
+            GlassSegmentBar(
+                labels = listOf("收藏", "历史"),
+                selected = if (favorites) 0 else 1,
+                onSelect = { onSegmentChange(it == 0) },
+            )
+        }
+        Box(Modifier.weight(1f)) {
+            HistoryScreen(
+                items = items,
+                sourceName = sourceName,
+                blurCovers = blurCovers,
+                onOpen = onOpen,
+                onContinue = onContinue,
+                onDelete = onDelete,
+                onClearAll = if (favorites) {
+                    onClearFavorites
+                } else {
+                    onClearHistory
+                },
+                onSyncHistory = if (favorites) null else onSyncHistory,
+                favoritesOnly = favorites,
+                currentSourceId = currentSourceId,
+                onToggleFavorite = onToggleFavorite,
+            )
+        }
+    }
+}
+
+/** 追剧列表内容（导航追剧页与 TV 我的页追剧卡共用）。 */
+@Composable
+private fun FollowListContent(
+    follows: List<com.lvguo.video.data.FollowEntry>,
+    onCheckFollows: () -> Unit,
+    onUnfollow: (String) -> Unit,
+    onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit,
+) {
+    var followFocusTarget by remember { mutableStateOf<String?>(null) }
+    var followFocusTick by remember { mutableStateOf(0) }
+    if (follows.isEmpty()) {
+        ValueRow(
+            "还没有追剧",
+            "在详情页点「追剧」关注，有新集会在这里提醒",
+            showChevron = false,
+        ) {}
+    } else {
+        follows.forEach { entry ->
+            val hasUpdate = entry.latestEpisodes > entry.knownEpisodes
+            ValueRow(
+                (if (hasUpdate) "● 新集 · " else "") +
+                    entry.title.ifBlank { "未命名" },
+                when {
+                    hasUpdate ->
+                        "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
+                    entry.latestEpisodes > 0 ->
+                        "共 ${entry.latestEpisodes} 集，暂无更新"
+                    else -> "等待检查更新"
+                },
+                modifier = if (entry.dramaId == followFocusTarget) {
+                    Modifier.onFocusChanged {
+                        if (it.hasFocus) followFocusTarget = null
+                    }.tvInitialFocus(followFocusTick)
+                } else {
+                    Modifier
+                },
+            ) { onOpenFollow(entry) }
+            ValueRow("取消追剧「${entry.title}」", "") {
+                val idx = follows.indexOf(entry)
+                val neighbor = follows.getOrNull(idx + 1)
+                    ?: follows.getOrNull(idx - 1)
+                followFocusTarget = neighbor?.dramaId ?: "__check__"
+                followFocusTick++
+                onUnfollow(entry.dramaId)
+            }
+        }
+    }
+    ValueRow(
+        "检查追剧更新", "立即检查全部追剧有没有新集",
+        modifier = if (followFocusTarget == "__check__") {
+            Modifier.onFocusChanged {
+                if (it.hasFocus) followFocusTarget = null
+            }.tvInitialFocus(followFocusTick)
+        } else {
+            Modifier
+        },
+    ) { onCheckFollows() }
+}
+
+/** 386 追剧页（手机底栏「追剧」替下载位）。 */
+@Composable
+fun FollowsScreen(
+    follows: List<com.lvguo.video.data.FollowEntry>,
+    onCheckFollows: () -> Unit = {},
+    onUnfollow: (String) -> Unit = {},
+    onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit = {},
+) {
+    val updated = follows.count { it.latestEpisodes > it.knownEpisodes }
+    Column(Modifier.fillMaxSize()) {
+        PageHeader("追剧")
+        if (follows.isNotEmpty()) {
+            Text(
+                if (updated > 0) {
+                    "$updated 部有新集更新"
+                } else {
+                    "共 ${follows.size} 部，暂无更新"
+                },
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+            )
+        }
+        Column(
+            Modifier.fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(top = 4.dp, bottom = 96.dp),
+        ) {
+            FollowListContent(
+                follows, onCheckFollows, onUnfollow, onOpenFollow,
+            )
+        }
+    }
+}
+
 @Composable
 fun DownloadsScreen(
     items: List<UiDownloadItem>,
@@ -1044,8 +1270,17 @@ fun DownloadsScreen(
                     horizontal = if (isTv) 32.dp else 16.dp,
                     vertical = if (isTv) 4.dp else 6.dp,
                 )
-                .clip(RoundedCornerShape(50))
-                .background(iosCardColor())
+                .then(
+                    if (isTv) {
+                        Modifier.clip(RoundedCornerShape(50))
+                            .background(iosCardColor())
+                    } else {
+                        Modifier.glassSurface(
+                            RoundedCornerShape(50),
+                            elevation = 2.dp, dense = true,
+                        )
+                    },
+                )
                 .padding(4.dp),
         ) {
             val segWidth = maxWidth / 2
@@ -1182,8 +1417,17 @@ fun DownloadsScreen(
                 verticalArrangement = Arrangement.Center,
             ) {
                 Box(
-                    Modifier.size(84.dp).clip(CircleShape)
-                        .background(iosCardColor()),
+                    Modifier.size(84.dp).then(
+                        if (isTv) {
+                            Modifier.clip(CircleShape)
+                                .background(iosCardColor())
+                        } else {
+                            Modifier.glassSurface(
+                                CircleShape,
+                                elevation = 2.dp, dense = true,
+                            )
+                        },
+                    ),
                     contentAlignment = Alignment.Center,
                 ) {
                     LvIconView(
@@ -1243,8 +1487,18 @@ fun DownloadsScreen(
                                 Modifier
                             },
                         )
-                        .clip(RoundedCornerShape(28.dp))
-                        .background(iosCardColor())
+                        .then(
+                            if (isTv) {
+                                Modifier.clip(RoundedCornerShape(28.dp))
+                                    .background(iosCardColor())
+                            } else {
+                                // 386 下载行液态玻璃
+                                Modifier.glassSurface(
+                                    RoundedCornerShape(28.dp),
+                                    elevation = 3.dp, dense = true,
+                                )
+                            },
+                        )
                         .then(
                             // TV 整行不可点，焦点只走行内按钮，
                             // 不与播放/删除嵌套抢焦
@@ -1418,9 +1672,22 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                       onChange: (Boolean) -> Unit) {
     val isTv = LocalIsTv.current
     Column {
-        MineDivider()
+        // 386 二级设置液态玻璃：手机行改玻璃卡（静态假
+        // 玻璃不逐帧采样），TV 保持分隔线行保焦点
+        if (isTv) MineDivider()
         Row(
             Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                .then(
+                    if (isTv) {
+                        Modifier
+                    } else {
+                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                            .glassSurface(
+                                RoundedCornerShape(18.dp),
+                                elevation = 2.dp, dense = true,
+                            )
+                    },
+                )
                 // TV 整宽行只放大 1.02：1.09 横向溢出几十 dp
                 // 被滚动视口/邻行裁掉半边框（真机丑缺）；
                 // 外留白 14/7dp 容下光晕外扩完整显示
@@ -1436,7 +1703,7 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                     focusedScale = if (isTv) 1.02f else 1.09f,
                 )
                 .clickable { onChange(!checked) }
-                .padding(horizontal = 20.dp, vertical = 8.dp),
+                .padding(horizontal = if (isTv) 20.dp else 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
@@ -1476,9 +1743,20 @@ private fun ValueRow(
     val longValue = value.length > 14
     val isTv = LocalIsTv.current
     Column {
-        MineDivider()
+        if (isTv) MineDivider()
         Row(
             Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                .then(
+                    if (isTv) {
+                        Modifier
+                    } else {
+                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                            .glassSurface(
+                                RoundedCornerShape(18.dp),
+                                elevation = 2.dp, dense = true,
+                            )
+                    },
+                )
                 .then(
                     if (isTv && showChevron) {
                         Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
@@ -1501,7 +1779,7 @@ private fun ValueRow(
                         Modifier
                     },
                 )
-                .padding(horizontal = 20.dp, vertical = 10.dp),
+                .padding(horizontal = if (isTv) 20.dp else 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
@@ -1582,14 +1860,20 @@ private fun ChoiceRow(
                             if (isTv) Modifier else Modifier.glassSurface(
                                 RoundedCornerShape(28.dp),
                                 elevation = 10.dp, specular = true,
+                                // 386 solid 玻璃实体，不再叠实底
+                                // 盖住玻璃面（315 防透字靠 solid）
+                                solid = true,
                             ),
                         )
-                        .background(
-                            // 315 选项弹窗同登录弹窗加深实体，
-                            // 不再半透透出下层文字
-                            MaterialTheme.colorScheme.surface
-                                .copy(alpha = if (isTv) 1f else 0.94f),
-                            RoundedCornerShape(28.dp),
+                        .then(
+                            if (isTv) {
+                                Modifier.background(
+                                    MaterialTheme.colorScheme.surface,
+                                    RoundedCornerShape(28.dp),
+                                )
+                            } else {
+                                Modifier
+                            },
                         )
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1622,13 +1906,26 @@ private fun ChoiceRow(
                                         Modifier
                                     },
                                 )
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(
-                                    if (label == value) {
-                                        MaterialTheme.colorScheme.onSurface
-                                            .copy(alpha = 0.10f)
+                                .then(
+                                    if (isTv || label != value) {
+                                        Modifier.clip(
+                                            RoundedCornerShape(16.dp),
+                                        ).background(
+                                            if (label == value) {
+                                                MaterialTheme.colorScheme
+                                                    .onSurface.copy(
+                                                        alpha = 0.10f,
+                                                    )
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                        )
                                     } else {
-                                        Color.Transparent
+                                        Modifier.glassSurface(
+                                            RoundedCornerShape(16.dp),
+                                            elevation = 1.dp,
+                                            dense = true,
+                                        )
                                     },
                                 )
                                 .clickable {
@@ -1677,11 +1974,20 @@ private fun MineEntryIcon(kind: String) {
     val tint = MaterialTheme.colorScheme.onSurface
     val isTv = LocalIsTv.current
     Box(
-        Modifier.size(if (isTv) 38.dp else 46.dp).clip(CircleShape)
-            .background(
-                MaterialTheme.colorScheme.onSurface.copy(
-                    alpha = if (glassDark()) 0.14f else 0.07f,
-                ),
+        Modifier.size(if (isTv) 38.dp else 46.dp)
+            .then(
+                if (isTv) {
+                    Modifier.clip(CircleShape).background(
+                        MaterialTheme.colorScheme.onSurface.copy(
+                            alpha = if (glassDark()) 0.14f else 0.07f,
+                        ),
+                    )
+                } else {
+                    // 386 图标圆底同液态玻璃
+                    Modifier.glassSurface(
+                        CircleShape, elevation = 1.dp, dense = true,
+                    )
+                },
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -1838,6 +2144,9 @@ private fun MineEntryCard(
     onToggle: () -> Unit,
     initialFocus: Boolean = false,
     avatarUrl: String = "",
+    // 386 卡内页脚入口（账号卡里的「下载」入口），
+    // 摆在标题行下方、展开弹窗之外
+    footer: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     val isTv = LocalIsTv.current
@@ -1861,16 +2170,19 @@ private fun MineEntryCard(
             // 不 clip 视觉不变。手机保持原样
             .then(
                 if (isTv) {
-                    Modifier
+                    Modifier.background(iosCardColor()).border(
+                        1.dp,
+                        MaterialTheme.colorScheme.onSurface
+                            .copy(alpha = 0.05f),
+                        RoundedCornerShape(20.dp),
+                    )
                 } else {
-                    Modifier.clip(RoundedCornerShape(20.dp))
+                    // 386 我的页入口卡液态玻璃（与二级页一致）
+                    Modifier.glassSurface(
+                        RoundedCornerShape(20.dp),
+                        elevation = 3.dp, dense = true,
+                    )
                 },
-            )
-            .background(iosCardColor())
-            .border(
-                1.dp,
-                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
-                RoundedCornerShape(20.dp),
             ),
     ) {
         Row(
@@ -1935,6 +2247,7 @@ private fun MineEntryCard(
                 },
             )
         }
+        footer?.invoke()
         // 263 二级菜单点进去换一个界面：展开即全屏二级页
         // （返回钮+标题+内容），不再手风琴挤在我的页里
         if (expanded) {
@@ -1948,7 +2261,33 @@ private fun MineEntryCard(
                     Modifier.fillMaxSize().hapticTouch()
                         // TV 关入场动画、内容限宽居中不拉满
                         .then(if (isTv) Modifier else Modifier.lvEntrance())
-                        .background(MaterialTheme.colorScheme.background)
+                        .then(
+                            if (isTv) {
+                                Modifier.background(
+                                    MaterialTheme.colorScheme.background,
+                                )
+                            } else {
+                                // 386 二级页玻璃衬底：灰白/深灰
+                                // 纵向渐变，玻璃行卡压在上面有
+                                // 层次（静态渐变不逐帧采样）
+                                Modifier.background(
+                                    androidx.compose.ui.graphics.Brush
+                                        .verticalGradient(
+                                            if (glassDark()) {
+                                                listOf(
+                                                    Color(0xFF232328),
+                                                    Color(0xFF141416),
+                                                )
+                                            } else {
+                                                listOf(
+                                                    Color(0xFFF4F4F6),
+                                                    Color(0xFFE7E7EB),
+                                                )
+                                            },
+                                        ),
+                                )
+                            },
+                        )
                         .verticalScroll(rememberScrollState())
                         .padding(
                             start = if (isTv) 120.dp else 0.dp,
@@ -2008,14 +2347,43 @@ private fun AccountCapsule(
                 Color.White.copy(alpha = 0.95f)
             },
         )
-            .clip(RoundedCornerShape(50))
-            .background(
-                when {
-                    danger -> MaterialTheme.colorScheme.error
-                        .copy(alpha = if (glassDark()) 0.22f else 0.12f)
-                    dark -> MaterialTheme.colorScheme.onSurface
-                    else -> MaterialTheme.colorScheme.onSurface
-                        .copy(alpha = if (glassDark()) 0.16f else 0.08f)
+            .then(
+                if (dark || LocalIsTv.current) {
+                    Modifier.clip(RoundedCornerShape(50)).background(
+                        when {
+                            danger -> MaterialTheme.colorScheme.error
+                                .copy(
+                                    alpha = if (glassDark()) {
+                                        0.22f
+                                    } else {
+                                        0.12f
+                                    },
+                                )
+                            dark -> MaterialTheme.colorScheme.onSurface
+                            else -> MaterialTheme.colorScheme.onSurface
+                                .copy(
+                                    alpha = if (glassDark()) {
+                                        0.16f
+                                    } else {
+                                        0.08f
+                                    },
+                                )
+                        },
+                    )
+                } else {
+                    // 386 浅色/危险胶囊液态玻璃，危险档叠红
+                    Modifier.glassSurface(
+                        RoundedCornerShape(50),
+                        elevation = 1.dp, dense = true,
+                    ).background(
+                        if (danger) {
+                            MaterialTheme.colorScheme.error.copy(
+                                alpha = if (glassDark()) 0.22f else 0.12f,
+                            )
+                        } else {
+                            Color.Transparent
+                        },
+                    )
                 },
             )
             .clickable { onClick() }
@@ -2035,7 +2403,7 @@ private fun AccountCapsule(
 }
 
 /**
- * 我的：模块登录区、资源模块管理入口、播放/外观/弹幕/下载/存储/代理/诊断设置。
+ * 我的：模块登录区、资源模块管理入口、播放/外观/储存/我的系统（代理/备份/诊断）设置。
  * 设置变更经 onSettingsChange 回传整份 UiSettings，数据层负责落盘。
  */
 @Composable
@@ -2086,6 +2454,11 @@ fun MineScreen(
     devicesError: String = "",
     lvguoAccount: String = "",
     onLoadDevices: () -> Unit = {},
+    // 386 下载入口挪进第一张绿果账号卡（手机），
+    // 点进下载列表；TV 底栏/顶栏下载位不变
+    downloadsActiveCount: Int = 0,
+    downloadsDoneCount: Int = 0,
+    onOpenDownloads: () -> Unit = {},
 ) {
     val isTv = LocalIsTv.current
     // 真 TV 设备判定（不受界面模式手动档影响）：界面模式
@@ -2158,6 +2531,8 @@ fun MineScreen(
                         proxyDraft, { proxyDraft = it },
                         placeholder = { Text("http://127.0.0.1:7890") },
                         singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
                     )
                     Text(
                         "支持 HTTP、HTTPS、SOCKS5",
@@ -2217,11 +2592,6 @@ fun MineScreen(
         mutableStateOf<String?>(null)
     }
     var relationFocusTick by remember { mutableStateOf(0) }
-    // 取消追剧移除行后焦点交邻条目行（无邻交检查更新行）
-    var followFocusTarget by remember {
-        mutableStateOf<String?>(null)
-    }
-    var followFocusTick by remember { mutableStateOf(0) }
     fun loadRelation(
         module: UiModuleItem, kind: String, more: Boolean,
     ) {
@@ -2610,13 +2980,22 @@ fun MineScreen(
                     horizontal = if (isTv) 24.dp else 16.dp,
                     vertical = 2.dp,
                 )
-                .clip(RoundedCornerShape(28.dp))
-                .background(iosCardColor())
-                .border(
-                    1.dp,
-                    MaterialTheme.colorScheme.onSurface
-                        .copy(alpha = 0.05f),
-                    RoundedCornerShape(28.dp),
+                .then(
+                    if (isTv) {
+                        Modifier.clip(RoundedCornerShape(28.dp))
+                            .background(iosCardColor()).border(
+                                1.dp,
+                                MaterialTheme.colorScheme.onSurface
+                                    .copy(alpha = 0.05f),
+                                RoundedCornerShape(28.dp),
+                            )
+                    } else {
+                        // 386 源账号块液态玻璃
+                        Modifier.glassSurface(
+                            RoundedCornerShape(28.dp),
+                            elevation = 3.dp, dense = true,
+                        )
+                    },
                 )
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -2668,11 +3047,19 @@ fun MineScreen(
                     )
                 } else {
                     Box(
-                        Modifier.size(48.dp).clip(CircleShape)
-                            .background(
-                                MaterialTheme.colorScheme
-                                    .surfaceVariant,
-                            ),
+                        Modifier.size(48.dp).then(
+                            if (isTv) {
+                                Modifier.clip(CircleShape).background(
+                                    MaterialTheme.colorScheme
+                                        .surfaceVariant,
+                                )
+                            } else {
+                                Modifier.glassSurface(
+                                    CircleShape,
+                                    elevation = 1.dp, dense = true,
+                                )
+                            },
+                        ),
                         contentAlignment = Alignment.Center,
                     ) {
                         LvIconView(
@@ -2938,6 +3325,58 @@ fun MineScreen(
                     }
             },
             initialFocus = isTv,
+            footer = if (isTv) null else {
+                {
+                    // 386 下载入口在账号登录框里：点进
+                    // 下载列表，不塞进账号详情
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(
+                                start = 16.dp, end = 16.dp,
+                                bottom = 12.dp,
+                            )
+                            .glassSurface(
+                                RoundedCornerShape(18.dp),
+                                elevation = 2.dp, dense = true,
+                            )
+                            .clickable { onOpenDownloads() }
+                            .padding(
+                                horizontal = 16.dp, vertical = 12.dp,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LvIconView(
+                            LvIcon.DOWNLOAD, size = 22.dp,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "下载", fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                when {
+                                    downloadsActiveCount > 0 ->
+                                        "下载中 $downloadsActiveCount" +
+                                            " · 已下载 $downloadsDoneCount"
+                                    downloadsDoneCount > 0 ->
+                                        "已下载 $downloadsDoneCount"
+                                    else -> "暂无下载"
+                                },
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                        LvIconView(
+                            LvIcon.CHEVRON_RIGHT, size = 15.dp,
+                            tint = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                }
+            },
         ) {
             val syncClient = remember(mineContext) {
                 com.lvguo.video.data.LvguoSyncClient(mineContext)
@@ -3021,7 +3460,9 @@ fun MineScreen(
                     label = { Text("账号（或手机号）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = glassFieldColors(),
                 )
                 OutlinedTextField(
                     passDraft, { passDraft = it },
@@ -3031,14 +3472,18 @@ fun MineScreen(
                         androidx.compose.ui.text.input
                             .PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = glassFieldColors(),
                 )
                 OutlinedTextField(
                     inviteDraft, { inviteDraft = it },
                     label = { Text("邀请码（注册时填）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = glassFieldColors(),
                 )
                 ValueRow("登录", "已有绿果账号直接登录") {
                     if (!syncBusy && userDraft.isNotBlank() &&
@@ -3141,16 +3586,7 @@ fun MineScreen(
         if (isTv) sourceAccountCard()
         // 378 多账号行并入上方账号卡（见卡内紧凑单行），
         // 不再单独摆一张卡占半屏
-        // 325 资源删中间层：点卡直接进资源页（已安装 +
-        // 模块仓库一页到底），不再先展开「站源模块与商店」
-        // 一行再点进去。
-        MineEntryCard(
-            kind = "resources", title = "资源",
-            subtitle = "站源模块管理",
-            expanded = false,
-            onToggle = onOpenResources,
-            initialFocus = !isTv,
-        ) {}
+        // 386 顺序：1我的设备 2我的资源（用户定）
         // 382 我的设备只认绿果账号登录设备（用户定规：
         // 不允许拉全表，只允许从账号登录设备拉）：未登录
         // 不显示任何设备只提示先登录，已登录只显示同
@@ -3230,6 +3666,17 @@ fun MineScreen(
                 ValueRow("刷新设备列表", "") { onLoadDevices() }
             }
         }
+        // 325 资源删中间层：点卡直接进资源页（已安装 +
+        // 模块仓库一页到底），不再先展开「站源模块与商店」
+        // 一行再点进去。
+        MineEntryCard(
+            kind = "resources",
+            title = if (isTv) "资源" else "我的资源",
+            subtitle = "站源模块管理",
+            expanded = false,
+            onToggle = onOpenResources,
+            initialFocus = !isTv,
+        ) {}
         // TV 恒深色，但外观入口保留（首页布局等在此调整）
         MineEntryCard(
             kind = "appearance", title = "外观",
@@ -3322,8 +3769,11 @@ fun MineScreen(
             if (!isTv && settings.hapticFeedback) {
                 Column(
                     Modifier.padding(
-                        horizontal = 20.dp, vertical = 2.dp,
-                    ),
+                        horizontal = 16.dp, vertical = 4.dp,
+                    ).glassSurface(
+                        RoundedCornerShape(18.dp),
+                        elevation = 2.dp, dense = true,
+                    ).padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
                     Row(
                         Modifier.fillMaxWidth(),
@@ -3365,8 +3815,9 @@ fun MineScreen(
             }
             // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
             if (!isTv) SwitchRow(
-                "在主页底栏显示历史",
-                "关闭后仍可在「我的」里打开观看记录",
+                "收藏页里显示历史切换",
+                "历史与收藏已合并，关闭后收藏页只看收藏，" +
+                    "观看记录仍可在「我的系统」里打开",
                 settings.historyTab,
             ) {
                 onSettingsChange(settings.copy(historyTab = it))
@@ -3421,7 +3872,7 @@ fun MineScreen(
         }
         MineEntryCard(
             kind = "playback", title = "播放",
-            subtitle = "倍速、静音、跳过片头片尾、手势…",
+            subtitle = "倍速、静音、弹幕、跳过片头片尾、手势…",
             expanded = expandedSection == "播放",
             onToggle = {
                 expandedSection =
@@ -3519,6 +3970,8 @@ fun MineScreen(
                         Modifier.weight(1f),
                         placeholder = { Text("owner/repo") },
                         singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
                     )
                 }
                 if (!isTv) Row(
@@ -3532,6 +3985,8 @@ fun MineScreen(
                         Modifier.weight(1f),
                         placeholder = { Text("GitHub 令牌") },
                         singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
                         visualTransformation =
                             androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     )
@@ -3647,16 +4102,8 @@ fun MineScreen(
                     "4:3" to "4:3", "16:9" to "16:9",
                 ),
             ) { onSettingsChange(settings.copy(videoFit = it)) }
-        }
-        MineEntryCard(
-            kind = "danmaku", title = "弹幕",
-            subtitle = "字号、颜色、显示区域与屏蔽词",
-            expanded = expandedSection == "弹幕",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "弹幕") null else "弹幕"
-            },
-        ) {
+            // 386 弹幕挪进播放二级页
+            SectionTitle("弹幕")
             SwitchRow("弹幕", "", settings.danmakuEnabled) {
                 onSettingsChange(settings.copy(danmakuEnabled = it))
             }
@@ -3672,14 +4119,17 @@ fun MineScreen(
             }
         }
         MineEntryCard(
-            kind = "download", title = "下载",
-            subtitle = "默认画质、VIP集、同时下载数量",
-            expanded = expandedSection == "下载",
+            kind = "storage",
+            title = if (isTv) "存储" else "我的储存",
+            subtitle = "下载、下载目录、清理缓存、删除全部数据",
+            expanded = expandedSection == "存储",
             onToggle = {
                 expandedSection =
-                    if (expandedSection == "下载") null else "下载"
+                    if (expandedSection == "存储") null else "存储"
             },
         ) {
+            // 386 下载挪进我的储存二级页
+            SectionTitle("下载")
             ChoiceRow(
                 "默认画质",
                 when (settings.downloadQuality) {
@@ -3724,16 +4174,6 @@ fun MineScreen(
             ) {
                 onSettingsChange(settings.copy(downloadWifiOnly = it))
             }
-        }
-        MineEntryCard(
-            kind = "storage", title = "存储",
-            subtitle = "下载目录、清理缓存、删除全部数据",
-            expanded = expandedSection == "存储",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "存储") null else "存储"
-            },
-        ) {
             if (storage != null) {
                 ValueRow(
                     "已使用 ${StorageKit.sizeText(storage.usedBytes)}",
@@ -3810,15 +4250,19 @@ fun MineScreen(
                 "删除用户、记录、设置、站源模块、缓存和已下载的视频",
             ) { showDeleteAll = true }
         }
+        // 386 诊断改名我的系统，代理和备份挪进来，
+        // 排第五我的储存之后（第六），我的页不单独摆
         MineEntryCard(
-            kind = "proxy", title = "代理",
-            subtitle = "连接方式、代理地址",
-            expanded = expandedSection == "代理",
+            kind = "diagnostics",
+            title = if (isTv) "诊断" else "我的系统",
+            subtitle = "代理、备份、观看记录、老板键、检查更新",
+            expanded = expandedSection == "我的系统",
             onToggle = {
                 expandedSection =
-                    if (expandedSection == "代理") null else "代理"
+                    if (expandedSection == "我的系统") null else "我的系统"
             },
         ) {
+            SectionTitle("代理")
             if (settings.proxyMode == "manual" &&
                 com.lvguo.video.data.ProxySettings
                     .parseProxy(settings.proxyUrl) == null
@@ -3960,16 +4404,7 @@ fun MineScreen(
                     }
                 }
             }
-        }
-        MineEntryCard(
-            kind = "backup", title = "备份",
-            subtitle = "导出与恢复备份数据",
-            expanded = expandedSection == "备份",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "备份") null else "备份"
-            },
-        ) {
+            SectionTitle("备份")
             ValueRow(
                 "导出备份",
                 "包含本地用户、追剧、观看记录、设置、站源开关和已安装模块，不含视频文件",
@@ -3978,100 +4413,12 @@ fun MineScreen(
                 "恢复备份",
                 "替换本机的用户、追剧、观看记录、设置和站源开关，已下载视频保留，完成后重启应用生效",
             ) { onRestore() }
-        }
-        MineEntryCard(
-            kind = "follow", title = "追剧",
-            subtitle = run {
-                val updated = follows.count {
-                    it.latestEpisodes > it.knownEpisodes
-                }
-                when {
-                    updated > 0 -> "$updated 部有新集更新"
-                    follows.isNotEmpty() -> "共 ${follows.size} 部，暂无更新"
-                    else -> "新集更新提醒"
-                }
-            },
-            expanded = expandedSection == "追剧",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "追剧") null else "追剧"
-            },
-        ) {
-            if (follows.isEmpty()) {
-                ValueRow(
-                    "还没有追剧",
-                    "在详情页点「追剧」关注，有新集会在这里提醒",
-                    showChevron = false,
-                ) {}
-            } else {
-                follows.forEach { entry ->
-                    val hasUpdate = entry.latestEpisodes > entry.knownEpisodes
-                    ValueRow(
-                        (if (hasUpdate) "● 新集 · " else "") +
-                            entry.title.ifBlank { "未命名" },
-                        when {
-                            hasUpdate ->
-                                "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
-                            entry.latestEpisodes > 0 ->
-                                "共 ${entry.latestEpisodes} 集，暂无更新"
-                            else -> "等待检查更新"
-                        },
-                        modifier = if (
-                            entry.dramaId == followFocusTarget
-                        ) {
-                            Modifier.onFocusChanged {
-                                if (it.hasFocus) {
-                                    followFocusTarget = null
-                                }
-                            }.tvInitialFocus(followFocusTick)
-                        } else {
-                            Modifier
-                        },
-                    ) {
-                        // 先关二级弹窗再进详情，免详情被弹窗盖住
-                        expandedSection = null
-                        onOpenFollow(entry)
-                    }
-                    ValueRow("取消追剧「${entry.title}」", "") {
-                        // 移除前定邻条目：下邻优先、上邻
-                        // 次之，都没有交检查更新行，不丢焦
-                        val idx = follows.indexOf(entry)
-                        val neighbor = follows.getOrNull(idx + 1)
-                            ?: follows.getOrNull(idx - 1)
-                        followFocusTarget =
-                            neighbor?.dramaId ?: "__check__"
-                        followFocusTick++
-                        onUnfollow(entry.dramaId)
-                    }
-                }
-            }
-            ValueRow(
-                "检查追剧更新", "立即检查全部追剧有没有新集",
-                modifier = if (followFocusTarget == "__check__") {
-                    Modifier.onFocusChanged {
-                        if (it.hasFocus) followFocusTarget = null
-                    }.tvInitialFocus(followFocusTick)
-                } else {
-                    Modifier
-                },
-            ) {
-                onCheckFollows()
-            }
-        }
-        MineEntryCard(
-            kind = "diagnostics", title = "诊断",
-            subtitle = "观看记录、老板键、检查更新",
-            expanded = expandedSection == "诊断",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "诊断") null else "诊断"
-            },
-        ) {
+            SectionTitle("诊断")
             // 观看记录分组入口（9.1 对齐 iOS MineView）：恒显，
             // 底栏历史页签关闭时这是唯一入口
             ValueRow(
                 "观看记录",
-                if (settings.historyTab) "" else "底栏历史页签已关闭，从这里打开",
+                if (settings.historyTab) "" else "收藏页历史切换已关闭，从这里打开",
             ) { onOpenHistory() }
             ValueRow("诊断", "") { onDiagnostics() }
             ValueRow("老板键（快速隐藏）", "暂停播放并退到后台") { onBossKey() }
@@ -4101,6 +4448,34 @@ fun MineScreen(
                 UpdateChecker.setCheckEnabled(mineContext, it)
             }
         }
+        // 386 追剧已上手机底栏，我的页不再重复摆追剧卡；
+        // TV 保持原卡，下个正式版本再统一
+        if (isTv) MineEntryCard(
+            kind = "follow", title = "追剧",
+            subtitle = run {
+                val updated = follows.count {
+                    it.latestEpisodes > it.knownEpisodes
+                }
+                when {
+                    updated > 0 -> "$updated 部有新集更新"
+                    follows.isNotEmpty() -> "共 ${follows.size} 部，暂无更新"
+                    else -> "新集更新提醒"
+                }
+            },
+            expanded = expandedSection == "追剧",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "追剧") null else "追剧"
+            },
+        ) {
+            FollowListContent(
+                follows, onCheckFollows, onUnfollow,
+            ) { entry ->
+                // 先关二级弹窗再进详情，免详情被弹窗盖住
+                expandedSection = null
+                onOpenFollow(entry)
+            }
+        }
         if (settings.versionText.isNotBlank()) {
             Box(Modifier.fillMaxWidth()
                 .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp),
@@ -4126,10 +4501,22 @@ fun MineScreen(
 @Composable
 private fun AdultBadge() {
     Box(
-        Modifier.clip(RoundedCornerShape(50))
-            .background(
-                MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
-            )
+        Modifier.then(
+            if (LocalIsTv.current) {
+                Modifier.clip(RoundedCornerShape(50)).background(
+                    MaterialTheme.colorScheme.error
+                        .copy(alpha = 0.14f),
+                )
+            } else {
+                Modifier.glassSurface(
+                    RoundedCornerShape(50),
+                    elevation = 1.dp, dense = true,
+                ).background(
+                    MaterialTheme.colorScheme.error
+                        .copy(alpha = 0.14f),
+                )
+            },
+        )
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
         Text(
@@ -4187,8 +4574,20 @@ private fun ModuleCapsuleButton(
                         Color.White.copy(alpha = 0.95f)
                     },
             )
-            .clip(RoundedCornerShape(50))
-            .background(bg)
+            .then(
+                if (isTvBtn || (prominent && enabled)) {
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(bg)
+                } else {
+                    // 386 模块小胶囊液态玻璃，危险档叠红
+                    Modifier.glassSurface(
+                        RoundedCornerShape(50),
+                        elevation = 1.dp, dense = true,
+                    ).background(
+                        if (destructive) bg else Color.Transparent,
+                    )
+                },
+            )
             // TV busy/终态不禁用被聚焦钮：clickable 保持
             // 可聚焦、点按守卫忽略，焦点不丢；手机不变
             .clickable(
@@ -4447,13 +4846,22 @@ private fun BigCapsuleRow(
                         Color.White.copy(alpha = 0.95f)
                     },
             )
-            .clip(RoundedCornerShape(50))
-            .background(bg)
-            .border(
-                1.dp,
-                MaterialTheme.colorScheme.onSurface
-                    .copy(alpha = 0.06f),
-                RoundedCornerShape(50),
+            .then(
+                if (LocalIsTv.current || prominent) {
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(bg).border(
+                            1.dp,
+                            MaterialTheme.colorScheme.onSurface
+                                .copy(alpha = 0.06f),
+                            RoundedCornerShape(50),
+                        )
+                } else {
+                    // 386 大胶囊行液态玻璃
+                    Modifier.glassSurface(
+                        RoundedCornerShape(50),
+                        elevation = 2.dp, dense = true,
+                    )
+                },
             )
             .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 18.dp),
@@ -5036,6 +5444,8 @@ fun ResourcesScreen(
                                 Text("模块包 URL（.zip）")
                             },
                             singleLine = true,
+                            shape = RoundedCornerShape(18.dp),
+                            colors = glassFieldColors(),
                         )
                         BigCapsuleRow(
                             "下载并安装",
@@ -5074,7 +5484,7 @@ fun ResourcesScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
             Text(
-                "资源",
+                if (isTv) "资源" else "我的资源",
                 fontSize = if (isTv) 24.sp else 19.sp,
                 fontWeight = FontWeight.Bold,
                 color = tvTitleColor(),
@@ -5209,9 +5619,19 @@ fun ResourcesScreen(
 @Composable
 private fun CurrentBadge() {
     Box(
-        Modifier.clip(RoundedCornerShape(50))
-            .background(MaterialTheme.colorScheme.onSurface
-                .copy(alpha = 0.08f))
+        Modifier.then(
+            if (LocalIsTv.current) {
+                Modifier.clip(RoundedCornerShape(50)).background(
+                    MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = 0.08f),
+                )
+            } else {
+                Modifier.glassSurface(
+                    RoundedCornerShape(50),
+                    elevation = 1.dp, dense = true,
+                )
+            },
+        )
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
         Text("当前", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)

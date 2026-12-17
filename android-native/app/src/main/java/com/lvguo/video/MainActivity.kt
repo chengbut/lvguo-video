@@ -105,7 +105,9 @@ import com.lvguo.video.ui.GlassBottomBar
 import com.lvguo.video.ui.glassSurface
 import com.lvguo.video.ui.LvMotion
 import com.lvguo.video.ui.lvMotionDuration
+import com.lvguo.video.ui.FollowsScreen
 import com.lvguo.video.ui.HistoryScreen
+import com.lvguo.video.ui.LibraryScreen
 import com.lvguo.video.ui.UiChapter
 import com.lvguo.video.ui.UiHistoryItem
 import com.lvguo.video.ui.HomeMode
@@ -140,6 +142,9 @@ enum class Tab(val label: String, val icon: com.lvguo.video.ui.LvIcon) {
     HISTORY("历史", com.lvguo.video.ui.LvIcon.HISTORY),
     FAVORITES("收藏", com.lvguo.video.ui.LvIcon.STAR_FILL),
     DOWNLOADS("下载", com.lvguo.video.ui.LvIcon.DOWNLOAD),
+    // 386 手机底栏追剧替下载位；TV 不摆此页签，
+    // 下载/追剧位置下个正式版本再统一
+    FOLLOWS("追剧", com.lvguo.video.ui.LvIcon.STAR),
     MINE("我的", com.lvguo.video.ui.LvIcon.PERSON),
 }
 
@@ -572,6 +577,8 @@ fun LvguoApp(
     }
     var detailDrama by remember { mutableStateOf<UiDrama?>(null) }
     var playRequest by remember { mutableStateOf<PlayRequest?>(null) }
+    // 386 历史/收藏合并页分段：默认收藏，进页重置
+    var libraryFavorites by remember { mutableStateOf(true) }
     var showResources by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     // 首页是否正处 feed 真全屏（HomeScreen 内部 searching/榜单/
@@ -809,13 +816,27 @@ fun LvguoApp(
             else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
-    val visibleTabs = remember(settings.historyTab) {
-        Tab.entries.filter {
-            it != Tab.HISTORY || settings.historyTab
+    // 386 手机底栏：首页/收藏（历史合并内切换，默认
+    // 收藏）/追剧（替下载）/我的；TV 保持原页签
+    val visibleTabs = remember(isTv, settings.historyTab) {
+        if (isTv) {
+            Tab.entries.filter {
+                it != Tab.FOLLOWS &&
+                    (it != Tab.HISTORY || settings.historyTab)
+            }
+        } else {
+            listOf(Tab.HOME, Tab.FAVORITES, Tab.FOLLOWS, Tab.MINE)
         }
     }
-    LaunchedEffect(settings.historyTab) {
-        if (!settings.historyTab && tab == Tab.HISTORY) tab = Tab.HOME
+    LaunchedEffect(isTv, settings.historyTab) {
+        if (!isTv && tab == Tab.HISTORY) {
+            libraryFavorites = false
+            tab = Tab.FAVORITES
+        }
+        if (isTv && !settings.historyTab && tab == Tab.HISTORY) {
+            tab = Tab.HOME
+        }
+        if (isTv && tab == Tab.FOLLOWS) tab = Tab.DOWNLOADS
     }
     val message = appState.message
     LaunchedEffect(message) {
@@ -1114,7 +1135,8 @@ fun LvguoApp(
         BackHandler(
             enabled = login == null && (playRequest != null ||
                 detailDrama != null || showResources ||
-                showDiagnostics)
+                showDiagnostics ||
+                (!isTv && tab == Tab.DOWNLOADS))
         ) {
             when {
                 playRequest != null -> {
@@ -1127,6 +1149,7 @@ fun LvguoApp(
                 }
                 showDiagnostics -> showDiagnostics = false
                 showResources -> showResources = false
+                !isTv && tab == Tab.DOWNLOADS -> tab = Tab.MINE
                 else -> if (exitingKey == null) {
                     exitingKey = "detail:${detailDrama?.id}"
                 }
@@ -1145,7 +1168,7 @@ fun LvguoApp(
         // 列表原有 96 底栏避让在此之上照常成立）。TV 走 48/27
         // 过扫描边距，不垫。横屏挖孔走 displayCutout 横向垫。
         val noSubPage = detailDrama == null && !showResources &&
-            !showDiagnostics
+            !showDiagnostics && (isTv || tab != Tab.DOWNLOADS)
         val immersive = !isTv && login == null &&
             (playRequest != null ||
                 (tab == Tab.HOME && noSubPage)) // 263 首页恒边到边，顶栏下透内容
@@ -2222,19 +2245,73 @@ fun LvguoApp(
                                 appState.toggleHistoryFavorite(it)
                             },
                         )
-                        Tab.FAVORITES -> HistoryScreen(
-                            items = appState.historyItems,
-                            sourceName = appState.currentSourceName,
-                            blurCovers = appState.blursCover(explore = false),
-                            onOpen = { openDrama(it.drama) },
-                            onContinue = { playHistory(it) },
-                            onDelete = { appState.deleteHistory(it) },
-                            onClearAll = { appState.clearFavorites() },
-                            favoritesOnly = true,
-                            currentSourceId = appState.modules
-                                .firstOrNull { it.isCurrent }?.id ?: "",
-                            onToggleFavorite = {
-                                appState.toggleHistoryFavorite(it)
+                        Tab.FAVORITES -> if (isTv) {
+                            HistoryScreen(
+                                items = appState.historyItems,
+                                sourceName = appState.currentSourceName,
+                                blurCovers = appState.blursCover(explore = false),
+                                onOpen = { openDrama(it.drama) },
+                                onContinue = { playHistory(it) },
+                                onDelete = { appState.deleteHistory(it) },
+                                onClearAll = { appState.clearFavorites() },
+                                favoritesOnly = true,
+                                currentSourceId = appState.modules
+                                    .firstOrNull { it.isCurrent }?.id ?: "",
+                                onToggleFavorite = {
+                                    appState.toggleHistoryFavorite(it)
+                                },
+                            )
+                        } else {
+                            // 386 历史/收藏合并，默认收藏
+                            LibraryScreen(
+                                items = appState.historyItems,
+                                sourceName = appState.currentSourceName,
+                                blurCovers = appState.blursCover(explore = false),
+                                favorites = libraryFavorites,
+                                showHistory = settings.historyTab,
+                                onSegmentChange = {
+                                    libraryFavorites = it
+                                },
+                                onOpen = { openDrama(it.drama) },
+                                onContinue = { playHistory(it) },
+                                onDelete = { appState.deleteHistory(it) },
+                                onClearHistory = {
+                                    appState.clearHistory()
+                                },
+                                onClearFavorites = {
+                                    appState.clearFavorites()
+                                },
+                                onSyncHistory = appState.modules
+                                    .firstOrNull {
+                                        it.isCurrent && it.hasLogin
+                                    }?.let { m ->
+                                        { appState.syncHistory(m) }
+                                    },
+                                currentSourceId = appState.modules
+                                    .firstOrNull { it.isCurrent }?.id ?: "",
+                                onToggleFavorite = {
+                                    appState.toggleHistoryFavorite(it)
+                                },
+                            )
+                        }
+                        Tab.FOLLOWS -> FollowsScreen(
+                            follows = appState.follows,
+                            onCheckFollows = {
+                                appState.checkFollowUpdates(force = true)
+                            },
+                            onUnfollow = { appState.unfollow(it) },
+                            onOpenFollow = { entry ->
+                                openDrama(
+                                    UiDrama(
+                                        id = entry.dramaId,
+                                        source = entry.source,
+                                        sourceId = entry.sourceId,
+                                        title = entry.title,
+                                        coverUrl = entry.coverUrl,
+                                        totalEpisodes =
+                                            entry.latestEpisodes,
+                                    ),
+                                )
                             },
                         )
                         Tab.DOWNLOADS -> DownloadsScreen(
@@ -2337,7 +2414,25 @@ fun LvguoApp(
                             onDiaryManualUpload = {
                                 appState.manualDiaryUpload()
                             },
-                            onOpenHistory = { tab = Tab.HISTORY },
+                            onOpenHistory = {
+                                if (isTv) {
+                                    tab = Tab.HISTORY
+                                } else {
+                                    libraryFavorites = false
+                                    tab = Tab.FAVORITES
+                                }
+                            },
+                            downloadsActiveCount = appState.downloads
+                                .count {
+                                    it.state !=
+                                        com.lvguo.video.ui.DownloadState.DONE
+                                },
+                            downloadsDoneCount = appState.downloads
+                                .count {
+                                    it.state ==
+                                        com.lvguo.video.ui.DownloadState.DONE
+                                },
+                            onOpenDownloads = { tab = Tab.DOWNLOADS },
                             storage = appState.storageBreakdown,
                             onRefreshStorage = {
                                 appState.refreshStorage()
@@ -2608,7 +2703,7 @@ fun LvguoApp(
               ),
           ) {
               val anySelected = detailDrama == null && !showResources &&
-                  !showDiagnostics
+                  !showDiagnostics && tab != Tab.DOWNLOADS
               GlassBottomBar(
                   // 262: feed 全屏时底栏不用真模糊——Haze 模糊的
                   // 是海报层而非视频 surface，每帧离屏渲染纯
@@ -2622,6 +2717,9 @@ fun LvguoApp(
                   tabCount = visibleTabs.size,
                   onDragSelect = { idx ->
                       visibleTabs.getOrNull(idx)?.let { t ->
+                          if (t == Tab.FAVORITES) {
+                              libraryFavorites = true
+                          }
                           tab = t; detailDrama = null
                           showResources = false
                           showDiagnostics = false
@@ -2685,6 +2783,9 @@ fun LvguoApp(
                                   interactionSource = tabInteraction,
                                   indication = null,
                               ) {
+                                  if (t == Tab.FAVORITES) {
+                                      libraryFavorites = true
+                                  }
                                   tab = t; detailDrama = null
                                   showResources = false
                                   showDiagnostics = false
