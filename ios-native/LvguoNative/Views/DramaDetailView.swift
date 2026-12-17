@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import WebKit
+import CryptoKit
 
 /// 详情页：模块 detail() 拉剧目信息与集数列表，
 /// 点集 → resolveMedia() 拿播放计划 → PlayerPage 播放（headers 沿用一期注入）。
@@ -585,14 +586,18 @@ struct DramaDetailView: View {
         }
     }
 
-    /// 网页播放关页回传会话：只在源标记需重登时做
-    /// （正常播放关页零额外调用、不探活）。用户在
-    /// 页内重登后，把本平台 cookie 经 pullSession
-    /// 交回源，失效标记才清得掉；没重登交回的仍是
-    /// 旧 cookie，源按失效判定继续提示，无害
+    /// 网页播放关页回传最新会话（171 长久登录）：
+    /// 官方播放页会在页内刷新/轮换 cookie，正常播
+    /// 放关页也要把最新 cookie 经 pullSession 交回
+    /// 源存档并触发会话同步，否则源里存的永远是登
+    /// 录那一刻的旧会话，过期即掉登录、其他端同步
+    /// 到的也是旧的。只读本机持久化 cookie 库交回
+    /// 源，不向平台发任何请求、不探活；cookie 串
+    /// 指纹（哈希）与上次交付一致且非需重登时跳
+    /// 过，不重复调用。交付成功才记指纹，失败下
+    /// 次关页重试
     private func reportWebSessionIfNeeded() {
         guard let target = lastWebTarget,
-              target.needsRelogin,
               !target.accountId.isEmpty else { return }
         lastWebTarget = nil
         let provider = self.provider
@@ -605,9 +610,27 @@ struct DramaDetailView: View {
             box.accountId = target.accountId
             box.cookieDomains = target.cookieDomains
             box.update(all)
-            _ = await provider.pullSession(
-                payload: box.payload)
+            let payload = box.payload
+            let header = payload["cookie"] as? String ?? ""
             box.discard()
+            guard !header.isEmpty else { return }
+            let fingerprint = SHA256.hash(
+                data: Data(header.utf8))
+                .map { String(format: "%02x", $0) }
+                .joined()
+            let key = "webSessionReported:"
+                + target.moduleId + ":" + target.accountId
+            if !target.needsRelogin,
+               UserDefaults.standard.string(forKey: key)
+                   == fingerprint {
+                return
+            }
+            let result = await provider.pullSession(
+                payload: payload)
+            if result != nil {
+                UserDefaults.standard.set(
+                    fingerprint, forKey: key)
+            }
         }
     }
 

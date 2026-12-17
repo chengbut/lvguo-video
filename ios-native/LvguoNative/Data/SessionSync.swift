@@ -43,6 +43,7 @@ final class SessionSyncCoordinator {
     private nonisolated(unsafe) weak var moduleStore: ModuleStore?
     private var inFlight = false
     private var lastPullAt: Date = .distantPast
+    private var lastRestoreAt: Date = .distantPast
     /// 已处理过的远端信封 updatedAt（模块:平台）：
     /// 同一信封不反复 import；解密失败不记账，密
     /// 钥配对到位后下次还能拉
@@ -59,6 +60,30 @@ final class SessionSyncCoordinator {
                 newValue.mapValues { NSNumber(value: $0) },
                 forKey: "sessionSyncSeen")
         }
+    }
+
+    /// 已推送记录指纹（绿果账号:模块:平台 → 哈希）：
+    /// 只存哈希不存 cookie，换账号不串
+    private var pushedFingerprints: [String: String] {
+        get {
+            (UserDefaults.standard
+                .dictionary(forKey: "sessionSyncPushed")
+                ?? [:]).compactMapValues { $0 as? String }
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: "sessionSyncPushed")
+        }
+    }
+
+    private nonisolated static func recordFingerprint(
+        _ record: [String: Any]
+    ) -> String {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: record, options: [.sortedKeys])
+        else { return "" }
+        return SHA256.hash(data: data)
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     nonisolated func register(moduleStore: ModuleStore) {
@@ -80,7 +105,7 @@ final class SessionSyncCoordinator {
     }
 
     private func exportAndPushNow(
-        provider: ModuleProvider
+        provider: ModuleProvider, force: Bool = false
     ) async {
         // 密钥信封没同步到位（旧版升级后还没重新
         // 登录绿果账号/服务端还没上 /session-key）
@@ -105,10 +130,23 @@ final class SessionSyncCoordinator {
         }
         var pushed = 0
         var stale = 0
+        let username = OwnAccountStore.shared.state.username
         for record in records {
             let platform = JSON.dictString(record["platform"])
-            guard !platform.isEmpty,
-                  let envelope = encrypt(
+            guard !platform.isEmpty else { continue }
+            // 同一记录（内容指纹一致）不重复 PUT：
+            // 刷新后的 cookie 会让记录变化、指纹随之
+            // 变，最新会话照常同步；没变化不打服务端、
+            // 不复活其他端已墓碑的会话。密钥更换后
+            // reexportAll 走 force 绕过
+            let printKey = username + ":" + manifest.id
+                + ":" + platform
+            let fingerprint = Self.recordFingerprint(record)
+            if !force, !fingerprint.isEmpty,
+               pushedFingerprints[printKey] == fingerprint {
+                continue
+            }
+            guard let envelope = encrypt(
                       record: record, moduleId: manifest.id,
                       platform: platform) else { continue }
             let status = await put(
@@ -116,9 +154,15 @@ final class SessionSyncCoordinator {
             if status == 200 {
                 pushed += 1
                 var seen = seenUpdatedAt
-                seen["\(manifest.id):\(platform)"] =
+                seen[username + ":" + manifest.id
+                    + ":" + platform] =
                     JSON.dictInt64(record["updatedAt"])
                 seenUpdatedAt = seen
+                if !fingerprint.isEmpty {
+                    var prints = pushedFingerprints
+                    prints[printKey] = fingerprint
+                    pushedFingerprints = prints
+                }
             } else if status == 409 {
                 stale += 1
             }
@@ -134,7 +178,82 @@ final class SessionSyncCoordinator {
 
     nonisolated func pullAll(force: Bool = false) {
         Task { @MainActor in
+            await self.restoreLocalSessions(force: force)
             await self.pullNow(force: force)
+        }
+    }
+
+    /// 本地会话恢复注入（171 长久登录）：启动/回
+    /// 前台把源已存档的 active 会话 cookie 重新注
+    /// 入模块持久化网页库。网页库被系统清理、会话
+    /// cookie（无过期时间）重启丢失时，靠源存档的
+    /// 最新会话恢复免登，不用重新登录；只读源本地
+    /// exportSession，不向平台发请求、不探活。网
+    /// 页库已有该平台 cookie 时不覆盖（页内刷新过
+    /// 的更新），60 秒节流
+    private func restoreLocalSessions(
+        force: Bool
+    ) async {
+        if !force,
+           Date().timeIntervalSince(lastRestoreAt) < 60 {
+            return
+        }
+        guard let moduleStore else { return }
+        lastRestoreAt = Date()
+        for module in moduleStore.modules
+        where module.enabled
+            && module.manifest?.hasSessionSync == true {
+            guard let provider = moduleStore.provider(
+                for: module.id),
+                let raw = await provider.accountEntry(
+                    action: provider.manifest
+                        .sessionSyncExportAction,
+                    timeout: 20),
+                let dict = Self.unwrap(raw),
+                let records = dict["records"]
+                    as? [[String: Any]] else { continue }
+            for record in records
+            where JSON.dictString(record["state"])
+                == "active" {
+                let platform = JSON.dictString(
+                    record["platform"])
+                let domains = cookieDomains(
+                    provider: provider, platform: platform)
+                guard !platform.isEmpty,
+                      !domains.isEmpty,
+                      !(await hasCookies(
+                          domains: domains,
+                          moduleId: module.id))
+                else { continue }
+                await injectCookies(
+                    header: JSON.dictString(
+                        record["cookie"]),
+                    domains: domains,
+                    expiresMs: JSON.dictInt64(
+                        record["cookieExpiresAt"]),
+                    moduleId: module.id)
+                DiaryStore.shared.add(
+                    "会话恢复：模块 \(module.id) 平台 \(platform) 网页库无 cookie，已用源存档会话恢复注入")
+            }
+        }
+    }
+
+    private func hasCookies(
+        domains: [String], moduleId: String
+    ) async -> Bool {
+        let normalized = domains.map {
+            $0.lowercased().trimmingCharacters(
+                in: CharacterSet(charactersIn: "."))
+        }
+        let store = ModuleWebDataStore.store(
+            for: moduleId).httpCookieStore
+        return await store.allCookies().contains { cookie in
+            let domain = cookie.domain.lowercased()
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+            return normalized.contains {
+                domain == $0 || domain.hasSuffix("." + $0)
+            }
         }
     }
 
@@ -166,8 +285,9 @@ final class SessionSyncCoordinator {
             let updatedAt = JSON.dictInt64(meta["updatedAt"])
             guard !platform.isEmpty else { continue }
             for provider in providers {
-                let seenKey =
-                    "\(provider.manifest.id):\(platform)"
+                let seenKey = OwnAccountStore.shared
+                    .state.username + ":"
+                    + provider.manifest.id + ":" + platform
                 if updatedAt > 0,
                    updatedAt <= (seenUpdatedAt[seenKey] ?? 0) {
                     continue
@@ -216,8 +336,30 @@ final class SessionSyncCoordinator {
             let results = dict["results"] as? [[String: Any]],
             let result = results.first(where: {
                 JSON.dictString($0["platform"]) == platform
-            }) ?? results.first,
-            JSON.dictBool(result["applied"]) else {
+            }) ?? results.first
+        else { return false }
+        let applied = JSON.dictBool(result["applied"])
+        if !applied {
+            // 源裁决不采纳（本地同版/更新）但网页库
+            // 已无该平台 cookie（被清理/重装后源存
+            // 档还在）：仍注入恢复免登，不重复登录；
+            // 网页库有 cookie 则尊重裁决不动
+            let state = JSON.dictString(record["state"])
+            let domains = cookieDomains(
+                provider: provider, platform: platform)
+            if state == "active", !domains.isEmpty,
+               !(await hasCookies(
+                   domains: domains,
+                   moduleId: manifest.id)) {
+                await injectCookies(
+                    header: JSON.dictString(record["cookie"]),
+                    domains: domains,
+                    expiresMs: JSON.dictInt64(
+                        record["cookieExpiresAt"]),
+                    moduleId: manifest.id)
+                DiaryStore.shared.add(
+                    "会话同步导入：模块 \(manifest.id) 平台 \(platform) 未采纳但网页库为空，已注入恢复")
+            }
             return false
         }
         ModuleProvider.invalidateAccountProfileCache(
@@ -264,6 +406,43 @@ final class SessionSyncCoordinator {
         }
         let store = ModuleWebDataStore.store(
             for: moduleId).httpCookieStore
+        // 长久登录：注入 cookie 一律带长效过期（至
+        // 少 180 天）。源记录无过期/已临近过期时若
+        // 按原样注入会成会话 cookie，重启即丢、要
+        // 重新登录；客户端过期只是本地保留期限，服
+        // 务端令牌有效性由平台刷新决定，保留住才有
+        // 机会被页内刷新续命
+        let floor = Date().addingTimeInterval(
+            180 * 24 * 3600)
+        let recorded = expiresMs > 0
+            ? Date(timeIntervalSince1970:
+                Double(expiresMs) / 1000) : floor
+        let expiry = max(recorded, floor)
+        // 先清同名旧 cookie（不同域/路径的残留会
+        // 遮蔽新值，官方页读到旧会话判失效）
+        let newNames = Set(header.split(separator: ";")
+            .compactMap { pair -> String? in
+                let name = pair.split(
+                    separator: "=", maxSplits: 1).first?
+                    .trimmingCharacters(in: .whitespaces)
+                return (name?.isEmpty == false) ? name : nil
+            })
+        let normalized = domains.map {
+            $0.lowercased().trimmingCharacters(
+                in: CharacterSet(charactersIn: "."))
+        }
+        for cookie in await store.allCookies()
+        where newNames.contains(cookie.name) {
+            let cookieDomain = cookie.domain.lowercased()
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+            if normalized.contains(where: {
+                cookieDomain == $0
+                    || cookieDomain.hasSuffix("." + $0)
+            }) {
+                await store.deleteCookie(cookie)
+            }
+        }
         var count = 0
         for pair in header.split(separator: ";") {
             let parts = pair.split(
@@ -274,18 +453,14 @@ final class SessionSyncCoordinator {
             let value = parts[1].trimmingCharacters(
                 in: .whitespaces)
             guard !name.isEmpty else { continue }
-            var properties: [HTTPCookiePropertyKey: Any] = [
+            let properties: [HTTPCookiePropertyKey: Any] = [
                 .name: name,
                 .value: value,
                 .domain: "." + domain,
                 .path: "/",
                 .secure: "TRUE",
+                .expires: expiry,
             ]
-            if expiresMs > 0 {
-                properties[.expires] = Date(
-                    timeIntervalSince1970:
-                        Double(expiresMs) / 1000)
-            }
             if let cookie = HTTPCookie(
                 properties: properties) {
                 await store.setCookie(cookie)
@@ -425,7 +600,8 @@ final class SessionSyncCoordinator {
             && module.manifest?.hasSessionSync == true {
             if let provider = moduleStore.provider(
                 for: module.id) {
-                await exportAndPushNow(provider: provider)
+                await exportAndPushNow(
+                    provider: provider, force: true)
             }
         }
     }

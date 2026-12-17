@@ -1597,9 +1597,18 @@ struct ModuleProvider {
             lock.lock()
             defer { lock.unlock() }
             if !force, !bypassHit,
-               let entry = entries[key],
-               Date().timeIntervalSince(entry.at) < 300 {
-                return .hit(entry.profile)
+               let entry = entries[key] {
+                // 已登录不探活（171 长久登录）：已
+                // 登录资料缓存 6 小时，不反复打源
+                // status（源 status 可能向平台探活，
+                // 探多了触发风控/挤掉登录）；未登录
+                // 仍 5 分钟，登录后尽快刷出。登录/
+                // 退出/pullSession 显式失效不受影响
+                let ttl: TimeInterval =
+                    entry.profile.loggedIn ? 21_600 : 300
+                if Date().timeIntervalSince(entry.at) < ttl {
+                    return .hit(entry.profile)
+                }
             }
             if let flight = inFlight[key] {
                 if let task = flight.task {
