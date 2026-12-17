@@ -285,6 +285,7 @@ class AppState(context: Context) {
         moduleId: String,
         extraDomains: List<String> = emptyList(),
         overwrite: Boolean = true,
+        onlyPlatform: String = "",
     ) {
         runCatching {
             val engine = moduleStore.engineFor(moduleId) ?: return
@@ -303,6 +304,10 @@ class AppState(context: Context) {
                     r.optString("state") == "expired"
                 ) continue
                 val platform = r.optString("platform")
+                // 防风控：播放前只注入目标平台，不三家全灌
+                if (onlyPlatform.isNotEmpty() &&
+                    platform != onlyPlatform
+                ) continue
                 val slotHosts = manifestFor(moduleId)?.accountSlots
                     ?.firstOrNull { it.id == platform }?.hosts
                     .orEmpty()
@@ -412,9 +417,18 @@ class AppState(context: Context) {
     private val pullSessionPending =
         java.util.concurrent.atomic.AtomicBoolean(false)
 
-    /** 绿果登录后/启动拉会话 import（各带会话源）。 */
-    fun pullSessionSync() {
+    @Volatile private var lastPullSessionAt = 0L
+
+    /** 绿果登录后/启动拉会话 import（各带会话源）。
+     *  防风控：非手动 5 分钟节流，播放进度 tick 连带
+     *  的同步不再每 10 秒全量拉会话/注入/查状态。 */
+    fun pullSessionSync(force: Boolean = false) {
         if (!lvguoSync.isLoggedIn) return
+        val nowPull = System.currentTimeMillis()
+        if (!force && nowPull - lastPullSessionAt < 300_000L) {
+            return
+        }
+        lastPullSessionAt = nowPull
         // 单飞：刷新同步+syncLvguoNow 并发拉会重复
         // import/竞态消费重推标记
         if (!pullSessionInFlight.compareAndSet(false, true)) {
@@ -438,7 +452,10 @@ class AppState(context: Context) {
                 }
                 // 长久登录：无更新记录时 import 不触发注入，
                 // 启动仍把本机已有会话注入 WebView 免登
-                injectImportedCookies(module.id)
+                // 只补缺失不覆盖，防旧串盖轮换新令牌
+                injectImportedCookies(
+                    module.id, overwrite = false,
+                )
             }
             // 服务端会话是另一把密钥加密、本机解不开时
             // 不再静默装没同步：明说去已登录端重新登录
@@ -481,7 +498,7 @@ class AppState(context: Context) {
           } finally {
             pullSessionInFlight.set(false)
             if (pullSessionPending.getAndSet(false)) {
-                pullSessionSync()
+                pullSessionSync(force = true)
             }
           }
         }
@@ -772,17 +789,12 @@ class AppState(context: Context) {
     /** 369 外部播放请求（三平台官方 App）：MainActivity
      *  消费后拉起官方 App/网页并关播放页。 */
     var externalPlayRequest by mutableStateOf<UiVariant?>(null)
-    var externalPlayTitle by mutableStateOf("")
-        private set
     /** 376 网页播放请求（三平台绿果内官方网页）：
      *  MainActivity 消费后全屏 WebView 打开，不进播放器。 */
     var webPlayRequest by mutableStateOf<UiVariant?>(null)
     var webPlayTitle by mutableStateOf("")
         private set
     private var webPlayModuleId = ""
-    private var webPlayAccountId = ""
-    private var webPlayCookieDomains: List<String> = emptyList()
-    private var selectWebEpisodeJob: kotlinx.coroutines.Job? = null
     /** 网页播放当前剧/集（播放内选集面板用，TV 遥控切集）。 */
     var webPlayDrama by mutableStateOf<UiDrama?>(null)
         private set
@@ -798,22 +810,6 @@ class AppState(context: Context) {
         )
     }
 
-    /** 播放内切集：走 beginPlay 全链（缓存/取流/注入
-     *  会话/发布），不另开旁路。 */
-    fun selectWebEpisode(chapterIndex: Int) {
-        val drama = webPlayDrama ?: return
-        if (chapterIndex == webPlayChapter) return
-        // 425 防风控：狂切只播落定集，中间集不发请求
-        selectWebEpisodeJob?.cancel()
-        selectWebEpisodeJob = scope.launch {
-            kotlinx.coroutines.delay(600L)
-            if (webPlayDrama?.id == drama.id &&
-                chapterIndex != webPlayChapter
-            ) {
-                beginPlay(drama, chapterIndex)
-            }
-        }
-    }
     /** 截流进原生播放器：官方页主流上报后验时长滤贴片
      *  广告（<100 秒拒），收集画质变体后切系统/内置
      *  播放器（暂停/拖进度/倍速/画质/选集全可用），
@@ -833,12 +829,12 @@ class AppState(context: Context) {
         )
     private var capturedPublishJob:
         kotlinx.coroutines.Job? = null
-    // TV 慢修：验流限并发 2 路。旧版每个候选各开一路
+    // 防风控串行限速：验流只开 1 路。旧版每个候选各开一路
     // IO 验流（JS 一次可报几十个地址），清单/MP4 探测
     // 与 WebView 正片抢带宽和低端 TV CPU，越验越卡、
     // 画面越不出；同址在验中也不重复验。
     private val capturedVerifySemaphore =
-        kotlinx.coroutines.sync.Semaphore(2)
+        kotlinx.coroutines.sync.Semaphore(1)
     private val capturedInFlight =
         java.util.Collections.synchronizedSet(
             mutableSetOf<String>(),
@@ -864,6 +860,23 @@ class AppState(context: Context) {
     ) {
         val drama = webPlayDrama ?: return
         if (webPlayRequest == null) return
+        // 先认 VIP 再取源：VIP 集且该平台槽位缓存未认
+        // 已登录时，截到的多半是试看/贴片，不发布进
+        // 本地播放器，留原页等官方认会员后重报主流；
+        // 槽位无缓存（未查过）不拦，防误杀免登同步态
+        val vipSlot = accountProfiles[webPlayModuleId]
+            ?.accounts?.firstOrNull {
+                it.id == webPlayRequest?.webAccountId
+            }
+        if (vipSlot != null && !vipSlot.loggedIn &&
+            isVipChapter(drama.id, webPlayChapter)
+        ) {
+            DiaryStore.add(
+                "截流未认VIP不取源 平台=" + vipSlot.id +
+                    " 集=" + (webPlayChapter + 1),
+            )
+            return
+        }
         // 防横跳只锁失败：原生终局失败后 3 分钟内同址
         // 不再截流（留网页兜底）；成功出过首帧不锁，
         // 用户正常重进/切回本集照常截流。无结果记录且
@@ -1206,17 +1219,6 @@ class AppState(context: Context) {
                     return@launch
                 }
             }
-            // 425 VIP集试看流过滤：网页时长未知时，
-            // VIP集<10分钟多为试看，不锁死本地播放器
-            if (isVipChapter(drama.id, webPlayChapter) &&
-                durationSec < 600.0
-            ) {
-                DiaryStore.add(
-                    "截流滤VIP试看 时长=" +
-                        durationSec.toInt() + "秒",
-                )
-                return@launch
-            }
             if (effectiveUrl.isEmpty()) return@launch
             val quality = when {
                 height >= 1800 -> 2160
@@ -1301,17 +1303,17 @@ class AppState(context: Context) {
                     if (quality > capturedBestQuality) {
                         capturedBestQuality = quality
                         capturedPublishDeadlineMs = minOf(
-                            capturedPublishStartedAt + 4_000L,
+                            capturedPublishStartedAt + 2_500L,
                             maxOf(
                                 capturedPublishDeadlineMs,
-                                nowWin + 800L,
+                                nowWin + 600L,
                             ),
                         )
                     }
                     null
                 } else {
                     capturedPublishStartedAt = nowWin
-                    capturedPublishDeadlineMs = nowWin + 1_200L
+                    capturedPublishDeadlineMs = nowWin + 800L
                     capturedBestQuality = quality
                     scope.launch {
                 while (true) {
@@ -1325,10 +1327,10 @@ class AppState(context: Context) {
                     // 短延等它落池，总上限 2.5s 不突破
                     if (capturedInFlight.isNotEmpty() &&
                         System.currentTimeMillis() -
-                        capturedPublishStartedAt < 4_000L
+                        capturedPublishStartedAt < 2_500L
                     ) {
                         capturedPublishDeadlineMs = minOf(
-                            capturedPublishStartedAt + 4_000L,
+                            capturedPublishStartedAt + 2_500L,
                             System.currentTimeMillis() + 500L,
                         )
                         continue
@@ -1465,15 +1467,17 @@ class AppState(context: Context) {
         // 本机 cookie，不探活、不重复登录、不打官方接口，
         // cookie 值绝不进日记。回传后刷新该源三平台各自
         // 头像/昵称显示，shouldExport 时推会话同步最新。
-        val accountId = webPlayRequest?.webAccountId?.ifEmpty { webPlayAccountId } ?: webPlayAccountId
-        val domains = webPlayRequest?.webCookieDomains?.ifEmpty { webPlayCookieDomains } ?: webPlayCookieDomains
+        val accountId = webPlayRequest?.webAccountId.orEmpty()
+        val domains = webPlayRequest?.webCookieDomains.orEmpty()
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val manager =
                     android.webkit.CookieManager.getInstance()
                 val pairs = LinkedHashMap<String, String>()
-                // 425 只读当前平台域，杜绝三家 cookie 交叉污染
-                val hosts = domains.map {
+                val hosts = (domains + listOf(
+                    "v.qq.com", "www.iqiyi.com",
+                    "www.youku.com",
+                )).map {
                     it.removePrefix("*.").removePrefix(".")
                         .substringBefore("/").lowercase()
                 }.filter { it.contains(".") }.distinct()
@@ -1558,31 +1562,11 @@ class AppState(context: Context) {
             val moduleId = drama.source.ifEmpty {
                 moduleStore.currentSourceId
             }
-            // 425 先认 VIP：embed/lite 不认会员免广告，
-            // 有原播放页直接走原页取源进本地播放器，
-            // embed 只作超时兜底（route=page 不因广告切回）
-            val effective = if (
-                variant.webFallbackUrl.isNotEmpty() &&
-                variant.webRoute in setOf("embed", "lite")
-            ) {
-                DiaryStore.add(
-                    "425 VIP原页取源 平台=" +
-                        variant.webPlatform +
-                        " 跳过" + variant.webRoute,
-                )
-                variant.copy(
-                    webPlayUrl = variant.webFallbackUrl,
-                    webFallbackUrl = variant.webPlayUrl,
-                    webRoute = "page",
-                    webBorderless = false,
-                )
-            } else {
-                variant
-            }
             scope.launch {
                 withContext(Dispatchers.IO) {
                     injectImportedCookies(
-                        moduleId, effective.webCookieDomains,
+                        moduleId, variant.webCookieDomains,
+                        onlyPlatform = variant.webAccountId,
                         // 419 播放前只补缺失，不拿源存储
                         // 旧串覆盖 WebView 已轮换的新令牌
                         overwrite = false,
@@ -1590,15 +1574,12 @@ class AppState(context: Context) {
                 }
                 if (playDramaId == drama.id) {
                     webPlayModuleId = moduleId
-                    webPlayAccountId = effective.webAccountId
-                    webPlayCookieDomains =
-                        effective.webCookieDomains
                     webPlayTitle = drama.title
                     webPlayDrama = drama
                     if (chapterIndex >= 0) {
                         webPlayChapter = chapterIndex
                     }
-                    webPlayRequest = effective
+                    webPlayRequest = variant
                     // 423 选集表为空先补拉详情，截流切
                     // 原生后选集/集数才有表可显
                     if (chaptersFor(drama.id).isEmpty()) {
@@ -1607,7 +1588,6 @@ class AppState(context: Context) {
                 }
             }
         } else {
-            externalPlayTitle = drama.title
             externalPlayRequest = variant
         }
         playVariants = emptyList()
@@ -10471,7 +10451,7 @@ class AppState(context: Context) {
     /** 406 刷新同步：拉绿果会话自动免登+真刷状态+同步。 */
     fun refreshAccountAndSession() {
         message = "正在刷新同步登录状态…"
-        pullSessionSync()
+        pullSessionSync(force = true)
         refreshAccountStatuses()
         syncLvguoNow()
     }

@@ -1686,11 +1686,6 @@ fun LvguoApp(
                             .background(androidx.compose.ui.graphics.Color.Black),
                     ) {
                         val web = appState.webPlayRequest!!
-                        // 425 切集重建网页屏，旧集画面/状态不残留
-                        androidx.compose.runtime.key(
-                            web.webPlayUrl,
-                            appState.webPlayChapter,
-                        ) {
                         WebPlaybackScreen(
                             title = appState.webPlayTitle,
                             platform = web.webPlatform
@@ -1710,19 +1705,14 @@ fun LvguoApp(
                             onSessionRefreshed = {
                                 appState.onWebPlaybackSessionRefreshed()
                             },
-                            episodes = appState.webPlayEpisodes(),
                             currentEpisode =
                                 appState.webPlayChapter,
-                            onSelectEpisode = { idx ->
-                                appState.selectWebEpisode(idx)
-                            },
                             onStreamCaptured = { u, h, pos, dur, pl ->
                                 appState.onWebStreamCaptured(
                                     u, h, pos, dur, pl,
                                 )
                             },
                         )
-                        }
                     }
                     req != null -> {
                         val effective = if (

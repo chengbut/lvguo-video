@@ -50,7 +50,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -3110,9 +3109,7 @@ fun WebPlaybackScreen(
     onClose: () -> Unit,
     onOpenOfficialApp: () -> Unit,
     onSessionRefreshed: () -> Unit = {},
-    episodes: List<UiChapter> = emptyList(),
     currentEpisode: Int = -1,
-    onSelectEpisode: (Int) -> Unit = {},
     onStreamCaptured: (
         String, Map<String, String>, Long, Long, String,
     ) -> Unit = { _, _, _, _, _ -> },
@@ -3124,7 +3121,6 @@ fun WebPlaybackScreen(
     val isTv = LocalIsTv.current
     var topBarVisible by remember { mutableStateOf(true) }
     val rootFocus = remember { FocusRequester() }
-    var loading by remember { mutableStateOf(true) }
     var loadProgress by remember { mutableIntStateOf(0) }
     var playing by remember { mutableStateOf(false) }
     var stalled by remember { mutableStateOf(false) }
@@ -3146,17 +3142,20 @@ fun WebPlaybackScreen(
     val capturedStreams = remember(url) { java.util.Collections.synchronizedMap(mutableMapOf<String, Long>()) }
     // TV 原生底栏：进度/播停/快进退/画质/选集/全屏，
     // 官方控件遥控够不着，宿主补齐正常播放控件
-    var showEpisodes by remember { mutableStateOf(false) }
-    var showQuality by remember { mutableStateOf(false) }
-    var qualityLabel by remember { mutableStateOf("最高画质") }
     var posSec by remember { mutableIntStateOf(0) }
     var durSec by remember { mutableIntStateOf(0) }
-    var pausedUi by remember { mutableStateOf(false) }
-    val controlScroll = rememberScrollState()
-    val episodeScroll = rememberScrollState()
     // 1.0.4 无边框主路线（embed/lite）失败/超时回退原页一次
-    var currentUrl by remember(url) { mutableStateOf(url) }
-    var fellBack by remember(url) { mutableStateOf(false) }
+    // 新安排先认 VIP：TV 不走 embed 分享播放器（不认
+    // VIP 免广告/不出画面），有原页直接开原播放页，
+    // 官方在原页认会员后生成签名源，截流进本地播放器
+    val tvDirectOriginal = isTv &&
+        fallbackUrl.isNotEmpty() && fallbackUrl != url
+    var currentUrl by remember(url) {
+        mutableStateOf(if (tvDirectOriginal) fallbackUrl else url)
+    }
+    var fellBack by remember(url) {
+        mutableStateOf(tvDirectOriginal)
+    }
     val effectiveBorderless = borderless ||
         hints?.borderless == true || route == "embed" ||
         hints?.route == "embed"
@@ -3217,7 +3216,6 @@ fun WebPlaybackScreen(
             val parts = kind.split(":")
             posSec = parts.getOrNull(1)?.toIntOrNull() ?: posSec
             durSec = parts.getOrNull(2)?.toIntOrNull() ?: durSec
-            pausedUi = parts.getOrNull(3) == "1"
         }
         if (kind.startsWith("stream:")) {
             // 421 JS hook 从 API JSON 抽出的主流/内嵌清单
@@ -3272,8 +3270,6 @@ fun WebPlaybackScreen(
                 // 播放成立即官方已认会话：flush+同步最新
                 onSessionRefreshed()
                 playing = true
-                pausedUi = false
-                loading = false
                 stalled = false
                 // 390 播放开始即藏顶栏，只剩视频画面
                 topBarVisible = false
@@ -3291,10 +3287,6 @@ fun WebPlaybackScreen(
             }
             // 390 点画面唤回顶栏（关闭/刷新/官方App）
             "tap" -> topBarVisible = true
-            // ready（canplay）只撤转圈：自动播放被拦停在首帧
-            // 时 canplay 照样来，置 playing 会让 25 秒可重试
-            // 小条永不出现；也不清 stalled，已出小条不撤
-            "ready" -> loading = false
             // 409 广告/画面诊断进日记（定位黑屏广告声）
             else -> if (kind.startsWith("diag:")) {
                 DiaryStore.add(
@@ -3312,7 +3304,6 @@ fun WebPlaybackScreen(
     }
     fun resetForLoad() {
         loadError = ""
-        loading = true
         loadProgress = 0
         playing = false
         stalled = false
@@ -3324,7 +3315,12 @@ fun WebPlaybackScreen(
         // 同 path 时不被旧集吞掉永不进原生播放器
         capturedStreams.clear()
     }
+    var lastReloadAt by remember { mutableStateOf(0L) }
     fun reloadPage() {
+        // 防风控：刷新 3 秒冷却，连按不刷官方页
+        val now = System.currentTimeMillis()
+        if (now - lastReloadAt < 3000L) return
+        lastReloadAt = now
         resetForLoad()
         stallNonce++
         if (renderGone) {
@@ -3372,7 +3368,7 @@ fun WebPlaybackScreen(
     // 切原播放页主站路线；原页再放广告只切一次，
     // 广告期静音铺满等结束，不循环切换
     LaunchedEffect(adSeen) {
-        if (adSeen && !fellBack && route == "embed" &&
+        if (adSeen && !fellBack &&
             fallbackUrl.isNotEmpty() &&
             fallbackUrl != currentUrl
         ) {
@@ -3385,10 +3381,6 @@ fun WebPlaybackScreen(
         }
     }
     BackHandler {
-        if (showEpisodes) {
-            showEpisodes = false
-            return@BackHandler
-        }
         val cb = customCallback
         if (customView != null && cb != null) {
             cb.onCustomViewHidden()
@@ -3401,11 +3393,9 @@ fun WebPlaybackScreen(
     // 390 顶栏自动隐藏（手机+TV）：播放画面只剩视频，
     // 点画面或点顶部条唤回；TV 隐藏后焦点归根节点吃播放键
     LaunchedEffect(
-        isTv, topBarVisible, customView, stalled, showEpisodes,
+        isTv, topBarVisible, customView, stalled,
     ) {
-        if (topBarVisible && customView == null &&
-            !showEpisodes
-        ) {
+        if (topBarVisible && customView == null) {
             kotlinx.coroutines.delay(4000L)
             topBarVisible = false
         }
@@ -4120,8 +4110,7 @@ fun WebPlaybackScreen(
                                             autoReinjected = false
                                             stallNonce++
                                         }
-                                        loading = true
-                                        loadProgress = 0
+                                                                        loadProgress = 0
                                         lastProgressInject = -1
                                         // 页面一开始就注入原生化
                                         // CSS/JS，不等加载完成，
@@ -4162,7 +4151,6 @@ fun WebPlaybackScreen(
                                                     "加载失败",
                                                 )
                                             ) {
-                                                loading = false
                                                 loadError =
                                                     "官方网页没打开，可点" +
                                                     "重新加载或改用官方App"
@@ -4187,7 +4175,6 @@ fun WebPlaybackScreen(
                                             ) {
                                                 return
                                             }
-                                            loading = false
                                             val code = errorResponse
                                                 ?.statusCode ?: 0
                                             loadError =
@@ -4211,7 +4198,6 @@ fun WebPlaybackScreen(
                                         // 渲染进程退出不崩宿主：
                                         // 提示+重新加载时重建
                                         renderGone = true
-                                        loading = false
                                         playing = false
                                         stalled = false
                                         loadError =
@@ -4415,286 +4401,6 @@ fun WebPlaybackScreen(
                         .clickable { topBarVisible = true },
                 )
             }
-            // 加载中只留小转圈，不显示「正在打开…官方
-            // 网页」文字提示（用户定：别让人觉得在开网页）
-            if (loading && !playing) {
-                androidx.compose.material3
-                    .CircularProgressIndicator(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(16.dp)
-                            .size(22.dp),
-                        color = Color.White,
-                    )
-            }
-            // 原生底栏控件（手机+TV，与顶栏同显隐）：进度+
-            // 播停/快退/快进/画质/选集/全屏；官方网页控件
-            // 缩角/够不着靠它补齐正常播放界面
-            if (showTopBar) {
-                Column(
-                    Modifier.fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .background(
-                            Color.Black.copy(alpha = 0.55f),
-                        )
-                        .padding(
-                            horizontal = if (isTv) 24.dp else 12.dp,
-                            vertical = 8.dp,
-                        ),
-                ) {
-                    if (showEpisodes && episodes.isNotEmpty()) {
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .horizontalScroll(
-                                    episodeScroll,
-                                )
-                                .padding(bottom = 8.dp),
-                            horizontalArrangement =
-                                Arrangement.spacedBy(8.dp),
-                        ) {
-                            episodes.forEachIndexed { idx, ep ->
-                                val label = ep.episodeLabel
-                                    .ifBlank {
-                                        ep.title.ifBlank {
-                                            "第${idx + 1}集"
-                                        }
-                                    }
-                                TextButton(
-                                    onClick = {
-                                        showEpisodes = false
-                                        onSelectEpisode(idx)
-                                    },
-                                    modifier = Modifier
-                                        .then(
-                                            if (idx ==
-                                                currentEpisode
-                                            ) {
-                                                Modifier
-                                                    .tvInitialFocus(idx)
-                                            } else {
-                                                Modifier
-                                            },
-                                        )
-                                        .tvFocusHighlight(
-                                            RoundedCornerShape(50),
-                                        )
-                                        .background(
-                                            if (idx ==
-                                                currentEpisode
-                                            ) {
-                                                Color.White.copy(
-                                                    alpha = 0.25f,
-                                                )
-                                            } else {
-                                                Color.Transparent
-                                            },
-                                            RoundedCornerShape(50),
-                                        ),
-                                ) {
-                                    Text(
-                                        label,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (showQuality) {
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .horizontalScroll(
-                                    rememberScrollState(),
-                                )
-                                .padding(bottom = 8.dp),
-                            horizontalArrangement =
-                                Arrangement.spacedBy(8.dp),
-                        ) {
-                            listOf(
-                                "最高画质" to "",
-                                "1080P" to "1080P",
-                                "720P" to "720P",
-                                "480P" to "480P",
-                                "360P" to "360P",
-                            ).forEach { (label, target) ->
-                                TextButton(
-                                    onClick = {
-                                        showQuality = false
-                                        qualityLabel = label
-                                        webVideoJs(
-                                            "if(window." +
-                                                "__lvguoQuality)" +
-                                                "window." +
-                                                "__lvguoQuality('" +
-                                                target + "');",
-                                        )
-                                    },
-                                    modifier = Modifier
-                                        .tvFocusHighlight(
-                                            RoundedCornerShape(50),
-                                        )
-                                        .background(
-                                            if (label ==
-                                                qualityLabel
-                                            ) {
-                                                Color.White.copy(
-                                                    alpha = 0.25f,
-                                                )
-                                            } else {
-                                                Color.Transparent
-                                            },
-                                            RoundedCornerShape(50),
-                                        ),
-                                ) {
-                                    Text(
-                                        label,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    // 进度条（只显示，快进退走按钮/方向键）
-                    Box(
-                        Modifier.fillMaxWidth().height(4.dp)
-                            .background(
-                                Color.White.copy(alpha = 0.25f),
-                                RoundedCornerShape(50),
-                            ),
-                    ) {
-                        val frac = if (durSec > 0) {
-                            (posSec.toFloat() / durSec)
-                                .coerceIn(0f, 1f)
-                        } else {
-                            0f
-                        }
-                        Box(
-                            Modifier.fillMaxWidth(frac)
-                                .height(4.dp)
-                                .background(
-                                    Color.White,
-                                    RoundedCornerShape(50),
-                                ),
-                        )
-                    }
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .horizontalScroll(controlScroll)
-                            .padding(top = 4.dp),
-                        verticalAlignment =
-                            Alignment.CenterVertically,
-                        horizontalArrangement =
-                            Arrangement.spacedBy(8.dp),
-                    ) {
-                        fun fmt(sec: Int): String {
-                            val h = sec / 3600
-                            val m = (sec % 3600) / 60
-                            val ss = sec % 60
-                            return if (h > 0) {
-                                "%d:%02d:%02d".format(h, m, ss)
-                            } else {
-                                "%02d:%02d".format(m, ss)
-                            }
-                        }
-                        if (currentEpisode >= 0) {
-                            Text(
-                                "第${currentEpisode + 1}集" +
-                                    if (episodes.isNotEmpty()) {
-                                        "/共${episodes.size}集"
-                                    } else {
-                                        ""
-                                    },
-                                color = Color.White,
-                                fontSize = 13.sp,
-                            )
-                        }
-                        Text(
-                            fmt(posSec) + " / " + fmt(durSec),
-                            color = Color.White,
-                            fontSize = 13.sp,
-                        )
-                        TextButton(
-                            onClick = {
-                                webVideoJs(WEB_TOGGLE_JS)
-                            },
-                            modifier = Modifier.tvFocusHighlight(
-                                RoundedCornerShape(50),
-                            ),
-                        ) {
-                            Text(
-                                if (pausedUi) "播放" else "暂停",
-                                color = Color.White,
-                            )
-                        }
-                        TextButton(
-                            onClick = {
-                                webVideoJs(webSeekJs(-10))
-                            },
-                            modifier = Modifier.tvFocusHighlight(
-                                RoundedCornerShape(50),
-                            ),
-                        ) {
-                            Text("快退10秒", color = Color.White)
-                        }
-                        TextButton(
-                            onClick = {
-                                webVideoJs(webSeekJs(10))
-                            },
-                            modifier = Modifier.tvFocusHighlight(
-                                RoundedCornerShape(50),
-                            ),
-                        ) {
-                            Text("快进10秒", color = Color.White)
-                        }
-                        TextButton(
-                            onClick = {
-                                showQuality = !showQuality
-                                showEpisodes = false
-                            },
-                            modifier = Modifier.tvFocusHighlight(
-                                RoundedCornerShape(50),
-                            ),
-                        ) {
-                            Text(
-                                "画质·$qualityLabel",
-                                color = Color.White,
-                            )
-                        }
-                        if (episodes.isNotEmpty()) {
-                            TextButton(
-                                onClick = {
-                                    showEpisodes = !showEpisodes
-                                },
-                                modifier = Modifier
-                                    .tvFocusHighlight(
-                                        RoundedCornerShape(50),
-                                    ),
-                            ) {
-                                Text(
-                                    "选集·第${currentEpisode + 1}集" +
-                                        "(${episodes.size})",
-                                    color = Color.White,
-                                )
-                            }
-                        }
-                        TextButton(
-                            onClick = {
-                                webVideoJs(
-                                    "if(window.__lvguoFullscreen)" +
-                                        "window.__lvguoFullscreen();",
-                                )
-                            },
-                            modifier = Modifier.tvFocusHighlight(
-                                RoundedCornerShape(50),
-                            ),
-                        ) {
-                            Text("全屏", color = Color.White)
-                        }
-                    }
-                }
-            }
-            // 25 秒未播放小条：页面保持可见可操作，只占底部
             if (stalled && !playing && !renderGone) {
                 Row(
                     Modifier.align(Alignment.BottomCenter)
@@ -5237,7 +4943,7 @@ var GENERIC_HIDE_JS=[
   '[class*="Banner"]','[id*="banner"]'];
 var QUALITY_RANK=['4K','臻彩','蓝光','1080','超清','720',
   '高清','流畅','标清'];
-var state={played:false,notified:false,playClicks:0,
+var state={played:false,playClicks:0,
   closeClicks:0,qualityTries:0,qualityDone:false,
   qualityTimer:null,fsTried:false,ticks:0,stable:0,
   deadline:Date.now()+30000,poll:null,observer:null,
@@ -5544,10 +5250,11 @@ function bindVideo(v){
           Math.floor(isFinite(v.duration)?v.duration:0));
         return;
       }
-      state.played=true;notify('playing');
-    });
-    v.addEventListener('canplay',function(){
-      notify('ready');
+      // 先认画面再报 playing：videoWidth=0/readyState<2
+      // 是黑屏缓冲，报了会骗过卡死兜底永不回退
+      if(v.videoWidth>0&&v.readyState>=2){
+        state.played=true;notify('playing');
+      }
     });
     var lastTime=0;
     function reportTime(){
@@ -5622,8 +5329,7 @@ function qualityItems(box){
 function pickQuality(box){
   var items=qualityItems(box);
   if(!items.length)return false;
-  var labels=state.qualityTarget?[state.qualityTarget]
-    :(qualityLabels.length?qualityLabels:QUALITY_RANK);
+  var labels=qualityLabels.length?qualityLabels:QUALITY_RANK;
   for(var i=0;i<labels.length;i++){
     var label=String(labels[i]||'').trim();
     if(!label)continue;
@@ -5873,11 +5579,8 @@ function tick(){
         if(!tryClick(playSels))genericPlayClick(box);
       }
     }
-    if(!v.paused){
+    if(!v.paused&&v.videoWidth>0&&v.readyState>=2){
       state.played=true;
-      if(!state.notified){
-        state.notified=true;notify('playing');
-      }
     }
     if(state.played){
       // 正片已播：藏封面/poster 黑层（盖住画面只剩声）
@@ -5952,18 +5655,6 @@ function start(){
     }catch(e){}
   }
 }
-window.__lvguoQuality=function(target){
-  try{state.qualityTarget=target||'';
-    state.qualityDone=false;state.qualityTries=0;
-    tryQuality(state.container);}catch(e){}
-};
-window.__lvguoFullscreen=function(){
-  try{
-    if(fsSels.length&&tryClick(fsSels))return;
-    var box=state.container||state.video;
-    if(box&&box.requestFullscreen)box.requestFullscreen();
-  }catch(e){}
-};
 window.__lvguoKick=function(reset){
   try{
     if(reset){
@@ -5971,7 +5662,7 @@ window.__lvguoKick=function(reset){
       state.qualityTries=0;state.qualityDone=false;
       state.fsTried=false;state.playClicks=0;
       state.closeClicks=0;state.stable=0;
-      state.notified=false;state.adActive=false;
+      state.adActive=false;
       state.adSince=0;state.adGone=0;
     }
     injectCss();preconnect();start();tick();
