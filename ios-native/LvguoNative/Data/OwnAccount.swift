@@ -384,6 +384,8 @@ final class OwnAccountStore: ObservableObject {
             try self.acceptAuth(dict)
         }
         DiaryStore.shared.add("绿果账号：登录成功")
+        // 绿果账号登录后拉会话同步密文（源契约时序）
+        SessionSyncCoordinator.shared.pullAll(force: true)
         // 设备与绿果账号挂钩（153）：账号变化绕过
         // 6 小时节流立即重报设备登记
         DiaryUploader.shared.reportDeviceBinding()
@@ -428,6 +430,7 @@ final class OwnAccountStore: ObservableObject {
             try self.acceptAuth(dict)
         }
         DiaryStore.shared.add("绿果账号：注册成功")
+        SessionSyncCoordinator.shared.pullAll(force: true)
         DiaryUploader.shared.reportDeviceBinding()
     }
 

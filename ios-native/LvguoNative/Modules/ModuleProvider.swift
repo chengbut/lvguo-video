@@ -614,6 +614,17 @@ struct ModuleProvider {
         // status 拿新登录态（调用方关页后 force）
         Self.invalidateAccountProfileCache(
             moduleId: manifest.id)
+        // 会话同步（源契约）：pullSession 回
+        // shouldExport 即导出加密推送，宿主不判断
+        // 登录证据，源说推就推
+        let syncHint = (dict["sessionSync"]
+            as? [String: Any])
+            ?? (dict["sessionSyncExport"]
+                as? [String: Any])
+        if JSON.dictBool(syncHint?["shouldExport"]) {
+            SessionSyncCoordinator.shared
+                .exportAndPush(provider: self)
+        }
         return dict
     }
 
@@ -2086,6 +2097,21 @@ struct ModuleProvider {
             throw ModuleError.bridge(
                 message.isEmpty ? "退出登录失败" : message
             )
+        }
+        // 会话同步（源契约）：logout 回 shouldExport
+        // 即导出墓碑加密 PUT（绝不 DELETE 真删，
+        // 防旧端复活已退出会话）
+        if let dict = raw as? [String: Any] {
+            let data = (dict["data"] as? [String: Any])
+                ?? dict
+            let syncHint = (data["sessionSync"]
+                as? [String: Any])
+                ?? (data["sessionSyncExport"]
+                    as? [String: Any])
+            if JSON.dictBool(syncHint?["shouldExport"]) {
+                SessionSyncCoordinator.shared
+                    .exportAndPush(provider: self)
+            }
         }
         // status 复查：退出后缓存失效 + force 重
         // 查，查不到按未确认处理（false），调用

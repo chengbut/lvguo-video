@@ -123,6 +123,18 @@ struct ModuleManifest: Equatable {
         capabilities.contains("multiAccount")
             || accountSlots.count > 1
     }
+    /// 会话同步契约（源 sessionSync 声明，triple
+    /// 1.1.0 起）：export/import 动作名由源声明，
+    /// 宿主只提供通用加密/同步/注入接口，不写源
+    /// 专属逻辑。capabilities 含 sessionSync 或
+    /// manifest.sessionSync 给了动作名即认
+    var sessionSyncExportAction: String = ""
+    var sessionSyncImportAction: String = ""
+    var hasSessionSync: Bool {
+        capabilities.contains("sessionSync")
+            || !sessionSyncExportAction.isEmpty
+    }
+
     var hasShortVideoMode: Bool {
         capabilities.contains("shortVideoMode")
             && !shortVideoSettingKey.isEmpty
@@ -191,6 +203,7 @@ struct ModuleManifest: Equatable {
         "shortVideo", "shortVideoMode",
         "externalPlayback", "multiAccount", "webPlayback", "webNativeHints",
         "borderlessPlayback", "qrLoginHints",
+        "sessionSync", "sharedDeviceSlot",
         "noPrefetch",
         // comments：短视频评论（抖音 shortComments/
         // shortCommentPost），宿主已消费，登记后不再
@@ -281,6 +294,17 @@ struct ModuleManifest: Equatable {
         if let web = dict["webPlayback"] as? [String: Any] {
             manifest.webPlaybackEntry =
                 JSON.dictString(web["entry"])
+        }
+        if let sync = dict["sessionSync"] as? [String: Any] {
+            manifest.sessionSyncExportAction =
+                JSON.dictString(sync["exportAction"])
+            manifest.sessionSyncImportAction =
+                JSON.dictString(sync["importAction"])
+        }
+        if manifest.sessionSyncExportAction.isEmpty,
+           manifest.capabilities.contains("sessionSync") {
+            manifest.sessionSyncExportAction = "exportSession"
+            manifest.sessionSyncImportAction = "importSession"
         }
         let multi = dict["multiAccount"] as? [String: Any]
         manifest.accountSlots = ModuleAccountSlot.parseList(

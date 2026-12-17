@@ -40,6 +40,8 @@ struct LvguoNativeApp: App {
             dataDirectory: dataDirectory
         )
         let modules = ModuleStore()
+        SessionSyncCoordinator.shared
+            .register(moduleStore: modules)
         // 冷启动预热当前模块 JS 运行时（首条无感播
         // 放）：后台 evaluate 整份模块代码，与首屏
         // 渲染并行，首页首调直接用热实例
@@ -156,6 +158,10 @@ struct LvguoNativeApp: App {
                         // init 只配了 category，激活在此补调；
                         // 已激活或仍在后台时内部直接返回
                         PlaybackEngine.retryAudioSessionActivationIfNeeded()
+                        // 会话同步拉取（启动/回前台，
+                        // 自带节流，未登录绿果账号静默）
+                        SessionSyncCoordinator.shared
+                            .pullAll()
                         // 回前台增量拉（159，自带节流）
                         Task { @MainActor in
                             await OwnAccountStore.shared
