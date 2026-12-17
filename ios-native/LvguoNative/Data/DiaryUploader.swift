@@ -167,7 +167,6 @@ enum DiaryUploadToken {
 
     /// 当前在用的是不是内置令牌（界面/日记口径用，
     /// 只报来源不报值）
-    static var usingBuiltInToken: Bool { isBuiltInMode }
 }
 
 /// 连接检测结果（2.2.7，用户点名要「当场知道连没连

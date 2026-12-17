@@ -2270,7 +2270,7 @@ struct DramaDetailView: View {
         // 相邻集预解析（修复轮 25）：只取址存缓存，
         // 不推进 index；失败静默（切集时会正常再取），
         // 失败写的 lastError 还原，不污染当前集提示
-        session.onPrefetchEpisode = { [self] session, index in
+        session.onPrefetchEpisode = provider.manifest.noPrefetch ? nil : { [self] session, index in
             guard sessionChapters.indices.contains(index),
                   session.cachedEpisode(index) == nil else { return }
             let savedError = session.lastError

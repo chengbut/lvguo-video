@@ -1815,6 +1815,10 @@ struct ModuleProvider {
         slot.name = JSON.dictString(dict["name"])
         slot.accountName = JSON.dictString(dict["accountName"])
         slot.loggedIn = JSON.dictBool(dict["loggedIn"])
+        slot.vip = slot.loggedIn
+            && JSON.dictBool(dict["vip"])
+        slot.vipLabel = slot.vip
+            ? JSON.dictString(dict["vipLabel"]) : ""
         let avatar = JSON.dictString(dict["avatar"])
         if let url = URL(string: avatar),
            url.scheme == "https" || url.scheme == "http" {
@@ -1838,6 +1842,8 @@ struct ModuleProvider {
             "accountName": slot.accountName,
             "avatar": slot.avatarURL?.absoluteString ?? "",
             "loggedIn": true,
+            "vip": slot.vip,
+            "vipLabel": slot.vipLabel,
             "updatedAt": Date().timeIntervalSince1970,
         ], forKey: key)
     }
@@ -1931,6 +1937,11 @@ struct ModuleProvider {
                     if slot.avatarURL == nil {
                         slot.avatarURL = snap?.avatarURL
                     }
+                    if !slot.vip, slot.loggedIn,
+                       let snap, snap.vip {
+                        slot.vip = true
+                        slot.vipLabel = snap.vipLabel
+                    }
                     if slot.cookieDomains.isEmpty {
                         slot.cookieDomains = base.cookieDomains
                     }
@@ -1943,6 +1954,8 @@ struct ModuleProvider {
                     }
                     slot.accountName = snap.accountName
                     slot.avatarURL = snap.avatarURL
+                    slot.vip = snap.vip
+                    slot.vipLabel = snap.vipLabel
                     if slot.cookieDomains.isEmpty {
                         slot.cookieDomains = base.cookieDomains
                     }

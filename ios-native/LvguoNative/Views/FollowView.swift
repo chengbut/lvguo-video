@@ -128,7 +128,6 @@ final class FollowBadgeStore: ObservableObject {
 struct FollowView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var historyStore: HistoryStore
-    @EnvironmentObject private var appearance: AppearanceStore
     @State private var items: [FollowDramaItem] = []
     @State private var loading = true
     @State private var notice: String?

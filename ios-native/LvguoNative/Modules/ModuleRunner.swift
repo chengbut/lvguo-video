@@ -58,6 +58,14 @@ final class ModuleSharedState {
     var logs: [String] = []
     var ticketCounter = 0
     var issuedTickets = Set<Int>()
+    /// reserve 票据的 lane/background（185 真限速）：
+    /// 票号 → (host, background)，fetch 消费时
+    /// 按此过限速门，不再只发号不排队
+    var ticketMeta: [Int: (host: String, background: Bool)] = [:]
+    /// 宿主限速/冷却（185 防风控）：同 host 最小
+    /// 间隔 + 403/429/拦截后冷却，跨实例共用
+    var lastStartByHost: [String: Date] = [:]
+    var cooldownUntilByHost: [String: Date] = [:]
     /// host → 上次成功的传输变体编号（ModuleHostBridge.TransportVariant），
     /// 修复轮 3：个别站源网关对某些 TLS 协商形态不响应（握手黑洞）
     /// 或边缘节点连接异常时，换变体重连成功后记住，下次直达。
@@ -120,6 +128,61 @@ final class ModuleHostBridge {
         print("[Module \(manifest.id)] \(message)")
         // 同步进播放调试日记（诊断页可见，与 Flutter DiaryService 汇流一致）
         DiaryStore.shared.add("[模块 \(manifest.id)] \(message)")
+    }
+
+    /// 限速门（185）：同 host 前台最小间隔
+    /// 150ms、后台 800ms（防抖串行化突发）；
+    /// 冷却期内后台直接拒、前台带会话也拒并
+    /// 回 429 形状供源熔断。返回非 nil 即拒发
+    func hostGateError(
+        host: String, background: Bool,
+        authenticated: Bool
+    ) -> String? {
+        let key = host.lowercased()
+        while true {
+            shared.lock.lock()
+            let now = Date()
+            if let until = shared.cooldownUntilByHost[key],
+               until > now, background || authenticated {
+                shared.lock.unlock()
+                return envelope([
+                    "error": "请求冷却中，请稍后再试",
+                    "status": 429,
+                    "blocked": true,
+                ])
+            }
+            let interval: TimeInterval =
+                background ? 0.8 : 0.15
+            if let last = shared.lastStartByHost[key] {
+                let wait = interval
+                    - now.timeIntervalSince(last)
+                if wait > 0 {
+                    shared.lock.unlock()
+                    Thread.sleep(forTimeInterval: wait)
+                    continue
+                }
+            }
+            shared.lastStartByHost[key] = now
+            shared.lock.unlock()
+            return nil
+        }
+    }
+
+    /// 403/429/拦截记冷却（185）：429 冷却
+    /// 120 秒、403/拦截 60 秒，期间不再扇出
+    func noteHostRisk(host: String, status: Int, blocked: Bool) {
+        guard status == 429 || status == 403 || blocked
+        else { return }
+        let seconds: TimeInterval =
+            status == 429 ? 120 : 60
+        shared.lock.lock()
+        let until = Date().addingTimeInterval(seconds)
+        let key = host.lowercased()
+        if (shared.cooldownUntilByHost[key] ?? .distantPast)
+            < until {
+            shared.cooldownUntilByHost[key] = until
+        }
+        shared.lock.unlock()
     }
 
     // MARK: - 同步 HTTP（在 JS 执行线程上阻塞等待，与 goja 的同步语义一致）
@@ -608,6 +671,16 @@ final class ModuleHostBridge {
                 request.setValue(JSON.dictString(value), forHTTPHeaderField: name)
             }
         }
+        // UA 固定身份（185）：模块没给 UA 时用
+        // 与 fetchText 同一默认 UA，不走 URLSession
+        // 的 CFNetwork 指纹分叉
+        if !headerDict.keys.contains(where: {
+            $0.lowercased() == "user-agent"
+        }) {
+            request.setValue(
+                Self.defaultUserAgent,
+                forHTTPHeaderField: "User-Agent")
+        }
         if let bodyText = payload["bodyText"] as? String {
             request.httpBody = Data(bodyText.utf8)
         } else if let bodyB64 = payload["bodyB64"] as? String,
@@ -624,6 +697,27 @@ final class ModuleHostBridge {
             if !consumed {
                 return envelope(["error": "站源请求名额已失效"])
             }
+        }
+        // 限速门（185）：ticket 的 background
+        // 优先，其次 payload.background
+        var gateBackground =
+            JSON.dictBool(payload["background"])
+        if ticket > 0 {
+            shared.lock.lock()
+            if let meta = shared.ticketMeta.removeValue(
+                forKey: ticket) {
+                gateBackground = meta.background
+            }
+            shared.lock.unlock()
+        }
+        let gateAuthenticated = headerDict.keys.contains {
+            ["cookie", "authorization"].contains(
+                $0.lowercased())
+        }
+        if let gateError = hostGateError(
+            host: host, background: gateBackground,
+            authenticated: gateAuthenticated) {
+            return gateError
         }
         let timeoutMs = JSON.dictInt(payload["timeoutMs"])
         // timeoutMs 钳 <=30 秒：模块给再大也不许
@@ -728,6 +822,8 @@ final class ModuleHostBridge {
                 headers: response.allHeaderFields, body: data
             )
             let blocked = !reason.isEmpty
+            noteHostRisk(
+                host: host, status: status, blocked: blocked)
             let acceptedByList = !blocked && acceptStatus.contains(status)
                 && (try? JSONSerialization.jsonObject(with: data)) != nil
             let acceptable = anyStatus || acceptedByList
@@ -1079,11 +1175,17 @@ final class ModuleHostBridge {
         shared.ticketCounter += 1
         let ticket = shared.ticketCounter
         shared.issuedTickets.insert(ticket)
+        shared.ticketMeta[ticket] = (
+            host: host,
+            background: JSON.dictBool(payload["background"]))
         // 未消费票据上限（批次 D）：只发不用时集合
         // 无上限增长；票号单调递增，淘汰最旧的一批
         if shared.issuedTickets.count > 1024 {
             shared.issuedTickets = shared.issuedTickets
                 .filter { $0 > ticket - 1024 }
+            shared.ticketMeta = shared.ticketMeta.filter {
+                $0.key > ticket - 1024
+            }
         }
         shared.lock.unlock()
         return envelope(["ticket": ticket])
@@ -1160,11 +1262,18 @@ final class ModuleHostBridge {
                 min(30, max(0.1, Double(budgetMs) / 1000.0))
             )
             : nil
+        if let gateError = hostGateError(
+            host: host,
+            background: JSON.dictBool(payload["background"]),
+            authenticated: !cookie.isEmpty) {
+            return gateError
+        }
         var lastError = "请求失败"
         var lastStatus = 0
         var lastBlocked = false
         var lastBody = ""
         var tried = 0
+        var stopAllCandidates = false
         for candidate in candidates {
             guard let candidateURL = URL(string: candidate) else { continue }
             for attempt in 1...attemptsPerCandidate {
@@ -1252,13 +1361,25 @@ final class ModuleHostBridge {
                     lastError = Self.responseErrorText(
                         host: candidateURL.host ?? host, status: status, reason: reason
                     )
+                    noteHostRisk(
+                        host: candidateURL.host ?? host,
+                        status: status,
+                        blocked: !reason.isEmpty)
                     if !reason.isEmpty
                         || (400..<500).contains(status) && status != 408 {
                         abandonCandidate = true
                     }
+                    // 风控信号停全部镜像（185）：403/
+                    // 429/拦截后逐个镜像带会话连打
+                    // 正是域名轮换扇出，立即停
+                    if status == 403 || status == 429
+                        || !reason.isEmpty {
+                        stopAllCandidates = true
+                    }
                 }
                 if abandonCandidate { break }
             }
+            if stopAllCandidates { break }
         }
         // 抛错带 status/blocked/body：源 catch 里靠
         // e.status 判 403/429 熔断，裸 Error 它判不出
@@ -2510,6 +2631,7 @@ var __hostObject = {
       noCache: !!request.noCache,
       body: request.body || '',
       mirrors: request.mirrors || [],
+      background: !!request.background,
       timeoutMs: request.timeoutMs || 0
     })));
     if (env.error) { __throwFetchError(env); }

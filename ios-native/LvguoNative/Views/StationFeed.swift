@@ -430,7 +430,7 @@ enum StationPlaybackFactory {
         }
         // 相邻集预解析（修复轮 25）：只取址存缓存，
         // 不推进 index；失败静默（切集时会正常再取）
-        session.onPrefetchEpisode = { session, index in
+        session.onPrefetchEpisode = provider.manifest.noPrefetch ? nil : { session, index in
             guard chapters.indices.contains(index),
                   session.cachedEpisode(index) == nil else { return }
             let savedError = session.lastError
@@ -663,7 +663,6 @@ enum FeedSeenStore {
         AppData.directory.appendingPathComponent("feed-seen.json")
     }
 
-    static func seenIDs() -> Set<String> { Set(loadIDs()) }
 
     /// 清缓存全清（181 合并核验）：内存+待落盘
     /// 任务+文件（含 .bak）一起清，防清完后台

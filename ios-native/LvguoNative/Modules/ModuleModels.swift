@@ -1421,6 +1421,25 @@ struct ExternalPlayback: Equatable {
             ext.accountId = JSON.dictString(
                 hints["platform"] ?? hints["accountId"])
         }
+        // accountId 归一（185）：源给中文展示名/
+        // 别名时映射回槽位 id，截流门控精确匹配
+        // 不再静默不装 hook
+        if !["tencent", "iqiyi", "youku"]
+            .contains(ext.accountId) {
+            let raw = (ext.accountId + " " + ext.platform)
+                .lowercased()
+            if raw.contains("tencent") || raw.contains("腾讯")
+                || raw.contains("qq") {
+                ext.accountId = "tencent"
+            } else if raw.contains("iqiyi")
+                || raw.contains("qiyi")
+                || raw.contains("爱奇艺") {
+                ext.accountId = "iqiyi"
+            } else if raw.contains("youku")
+                || raw.contains("优酷") {
+                ext.accountId = "youku"
+            }
+        }
         ext.userAgent = firstText(["userAgent"])
         // cookieDomains 在 webPlayback 对象与顶层各
         // 给一份，取第一份非空；域名归一小写去点

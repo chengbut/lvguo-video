@@ -527,6 +527,11 @@ struct ModuleAccountSlot: Identifiable, Equatable {
     /// status 是否明确给过该槽（180）：manifest
     /// 占位/快照回填为 false，未确认不出登录按钮
     var known: Bool = false
+    /// VIP/会员认到（185 先认VIP）：源 status
+    /// 给 vip/member 等字段才为真，宿主不猜；
+    /// vipLabel 是源给的档位文案（如 VIP/黄金）
+    var vip: Bool = false
+    var vipLabel: String = ""
 
     static func parseList(_ value: Any?) -> [ModuleAccountSlot] {
         var seen = Set<String>()
@@ -583,6 +588,19 @@ struct ModuleAccountSlot: Identifiable, Equatable {
                 dict["needsRelogin"])
                 || slot.sessionExpired || slot.sessionStale
             slot.sessionHint = firstText(["sessionHint"])
+            slot.vipLabel = firstText(
+                ["vipLabel", "memberLabel", "vipLevel",
+                 "memberLevel", "levelName"])
+            slot.vip = JSON.dictBool(dict["vip"])
+                || JSON.dictBool(dict["isVip"])
+                || JSON.dictBool(dict["is_vip"])
+                || JSON.dictBool(dict["member"])
+                || JSON.dictBool(dict["isMember"])
+                || JSON.dictBool(dict["is_member"])
+                || !slot.vipLabel.isEmpty
+            if slot.vip, slot.vipLabel.isEmpty {
+                slot.vipLabel = "VIP"
+            }
             slot.cookieDomains = JSON.dictStringArray(
                 dict["cookieDomains"])
                 .map {
@@ -598,6 +616,8 @@ struct ModuleAccountSlot: Identifiable, Equatable {
             // 再守一道，防旧源/别名形状误报）
             if slot.sessionExpired || slot.sessionStale {
                 slot.loggedIn = false
+                slot.vip = false
+                slot.vipLabel = ""
             }
             slot.known = true
             guard !slot.id.isEmpty,

@@ -974,7 +974,7 @@ struct MineView: View {
                      : (slot.sessionStale
                         ? "登录可能已失效"
                         : (slot.loggedIn
-                           ? "已登录" : "未登录")))))
+                           ? ("已登录" + (slot.vip ? " · " + (slot.vipLabel.isEmpty ? "VIP" : slot.vipLabel) : "")) : "未登录")))))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

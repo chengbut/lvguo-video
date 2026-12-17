@@ -339,7 +339,6 @@ final class OwnAccountStore: ObservableObject {
         !state.username.isEmpty && hasToken
     }
 
-    var hasEndpoint: Bool { state.endpointURL != nil }
 
     /// 进我的页/账号页时重读落盘态（备份恢复等外部
     /// 改动后不摆旧态）
@@ -360,44 +359,6 @@ final class OwnAccountStore: ObservableObject {
         syncError = "登录已过期，请重新登录"
         persist()
         DiaryUploader.shared.reportDeviceBinding()
-    }
-
-    // MARK: 端点
-
-    /// 保存服务地址：先探活候选地址（验 /health
-    /// 响应确是 lvguo-sync），通了才落盘——探活
-    /// 失败保留原地址，不覆盖可用配置。地址变了
-    /// 且已登录时先退本机登录（旧 token/历史绝不
-    /// 发给新地址），返回是否因此退出。
-    @discardableResult
-    func saveEndpoint(_ raw: String) async throws -> Bool {
-        let trimmed = raw.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        var candidate = state
-        candidate.endpoint = trimmed
-        guard let candidateURL = candidate.endpointURL else {
-            throw OwnAccountError.message(
-                "服务地址需为 https:// 开头（本地联调可用 http://127.0.0.1）")
-        }
-        let health = try await request(
-            path: "health", method: "GET", body: nil,
-            authed: false, baseOverride: candidateURL)
-        guard JSON.dictBool(health["ok"]),
-              JSON.dictString(health["service"]) == "lvguo-sync" else {
-            throw OwnAccountError.message(
-                "该地址不是绿果同步服务，请检查地址")
-        }
-        let changed = trimmed != state.endpoint
-        var didLogout = false
-        if changed, isLoggedIn {
-            logout()
-            didLogout = true
-        }
-        state.endpoint = trimmed
-        persist()
-        DiaryStore.shared.add("绿果账号：同步服务探活成功")
-        return didLogout
     }
 
     // MARK: 登录 / 注册 / 退出
@@ -1523,9 +1484,9 @@ final class OwnAccountStore: ObservableObject {
     private func request(
         path: String, method: String,
         body: [String: Any]?, authed: Bool,
-        baseOverride: URL? = nil, timeout: TimeInterval = 15
+        timeout: TimeInterval = 15
     ) async throws -> [String: Any] {
-        guard let base = baseOverride ?? state.endpointURL else {
+        guard let base = state.endpointURL else {
             throw OwnAccountError.message(
                 "同步服务还没配置：先在下方填服务地址")
         }

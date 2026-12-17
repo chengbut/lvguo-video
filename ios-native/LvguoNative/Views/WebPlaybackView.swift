@@ -101,7 +101,7 @@ struct WebPlaybackTarget: Identifiable {
     /// 登录中途不许被切走）、调用方已接回调才装
     var captureEnabled: Bool {
         ["tencent", "iqiyi", "youku"].contains(accountId)
-            && !needsRelogin && onCaptured != nil
+            && onCaptured != nil
     }
 
     /// 生效 hints：平台与账号槽位对不上时整段不认
@@ -118,16 +118,34 @@ struct WebPlaybackTarget: Identifiable {
               let scheme = web.scheme?.lowercased(),
               scheme == "https" || scheme == "http"
         else { return nil }
-        let borderlessRoute =
+        // 185 不走 embed：有原官方页就先开原页
+        // 认 VIP 会话、官方生成签名主流、截流进
+        // 本地播放器；embed 只在源没给原页时用，
+        // 不作回退（回退 embed 等于再走一轮广告）
+        let originalPage =
             provider.manifest.hasBorderlessPlayback
-            ? ext.route : ""
-        let borderless =
-            provider.manifest.hasBorderlessPlayback
+            ? ext.fallbackURL : nil
+        let useOriginal = originalPage != nil
+            && (ext.route == "embed"
+                || ext.route == "lite")
+        let playURL = useOriginal
+            ? (originalPage ?? web) : web
+        let borderlessRoute = useOriginal ? "page"
+            : (provider.manifest.hasBorderlessPlayback
+               ? ext.route : "")
+        let borderless = !useOriginal
+            && provider.manifest.hasBorderlessPlayback
             && ext.borderless
         var gatedHints: WebNativeHints?
         if provider.manifest.hasWebNativeHints,
            var hints = ext.nativeHints {
-            if borderless || hints.borderless {
+            if useOriginal {
+                // 原页要藏边框：embed 口径的清选择器
+                // 不适用，route 改 page 防脚本按
+                // borderless 放行整页边框
+                hints.borderless = false
+                hints.route = "page"
+            } else if borderless || hints.borderless {
                 hints.hideSelectors = []
                 hints.hideChrome = false
                 hints.closeSelectors = []
@@ -140,7 +158,7 @@ struct WebPlaybackTarget: Identifiable {
             gatedHints = hints
         }
         return WebPlaybackTarget(
-            url: web, title: title,
+            url: playURL, title: title,
             platform: ext.platform,
             moduleId: provider.manifest.id,
             appURL: ext.appURL,
@@ -149,9 +167,10 @@ struct WebPlaybackTarget: Identifiable {
             needsRelogin: ext.needsRelogin,
             userAgent: ext.userAgent,
             nativeHints: gatedHints,
-            fallbackURL: provider.manifest
-                .hasBorderlessPlayback
-                ? ext.fallbackURL : nil,
+            fallbackURL: useOriginal ? nil
+                : (provider.manifest
+                   .hasBorderlessPlayback
+                   ? ext.fallbackURL : nil),
             route: borderlessRoute,
             borderless: borderless)
     }
@@ -913,7 +932,7 @@ enum WebStreamCapture {
     /// hook 只进三家域 frame（含跨域 iframe），
     /// 原生桥再按 frame origin + base 双重收窄
     static let platformDomains = [
-        "qq.com", "iqiyi.com", "youku.com",
+        "qq.com", "iqiyi.com", "qiyi.com", "youku.com",
     ]
     static let adHosts = [
         "doubleclick.net", "googlesyndication.com",
@@ -1045,6 +1064,41 @@ struct CapturedStreamCandidate {
 /// 单个分片不许当整集切进原生播放器）；master
 /// 清单下钻最高码率变体验总时长
 enum WebStreamVerifier {
+    /// 清单相对地址绝对化（185）：分片行与
+    /// URI="..." 属性按基准解析，清单型变体
+    /// url 置空后引擎仍能找到分片
+    static func absolutizePlaylist(
+        _ text: String, base: URL
+    ) -> String {
+        text.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { rawLine in
+                let line = String(rawLine)
+                let trimmed = line.trimmingCharacters(
+                    in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                    if let range = line.range(of: "URI=\""),
+                       let end = line[range.upperBound...]
+                           .firstIndex(of: "\"") {
+                        let uri = String(
+                            line[range.upperBound..<end])
+                        if !uri.hasPrefix("http"),
+                           let abs = URL(
+                               string: uri, relativeTo: base)?
+                               .absoluteString {
+                            return line.replacingOccurrences(
+                                of: "URI=\"" + uri + "\"",
+                                with: "URI=\"" + abs + "\"")
+                        }
+                    }
+                    return line
+                }
+                if trimmed.hasPrefix("http") { return line }
+                return URL(string: trimmed, relativeTo: base)?
+                    .absoluteString ?? line
+            }
+            .joined(separator: "\n")
+    }
+
     static func verify(
         url: URL?, playlistText: String,
         headers: [String: String], referer: URL
@@ -1052,6 +1106,14 @@ enum WebStreamVerifier {
         // 爱奇艺内嵌清单文本：EXTINF 总时长验正片，
         // 变体 url 作相对分片解析基准（官方页地址）
         if playlistText.contains("#EXTM3U") {
+            // JSON 转义还原（185 爱奇艺）：清单在
+            // JSON 里换行是字面 \n，不还原整表
+            // 是一行注释、切本地必黑屏横跳
+            let playlistText = playlistText
+                .replacingOccurrences(of: "\\n", with: "\n")
+                .replacingOccurrences(of: "\\r", with: "")
+                .replacingOccurrences(of: "\\\"", with: "\"")
+                .replacingOccurrences(of: "\\/", with: "/")
             // 内嵌 master 清单（181）：无 EXTINF
             // 只有变体行，旧版 extinfSum=0 直接拒；
             // 下钻最高档变体清单验时长，候选直接
@@ -1090,8 +1152,12 @@ enum WebStreamVerifier {
             let variant = PlaybackVariant(
                 quality: WebStreamCapture.quality(
                     height: height, bandwidth: bandwidth),
-                url: url ?? referer,
-                playlistText: playlistText,
+                // url 置空（185）：清单型变体 url
+                // 填官方页会被软件内核当流打开；
+                // 相对分片先按基准绝对化
+                url: nil,
+                playlistText: absolutizePlaylist(
+                    playlistText, base: url ?? referer),
                 headers: headers)
             return CapturedStreamCandidate(
                 variant: variant, duration: duration,
@@ -1413,7 +1479,7 @@ enum WebStreamCaptureScript {
 try{
 if(window.__lvguoStreamHook)return;
 var host0=(location.hostname||'').toLowerCase();
-var inScope=['qq.com','iqiyi.com','youku.com'].some(function(d){
+var inScope=['qq.com','iqiyi.com','qiyi.com','youku.com'].some(function(d){
   return host0===d||host0.endsWith('.'+d);});
 if(!inScope)return;
 window.__lvguoStreamHook=true;
@@ -1452,7 +1518,9 @@ function report(url,playlist){
   }catch(e){}
 }
 function clean(t){
-  return String(t||'').replace(/\\\//g,'/')
+  return String(t||'').replace(/\\n/g,'\n')
+    .replace(/\\r/g,'').replace(/\\t/g,' ')
+    .replace(/\\"/g,'"').replace(/\\\//g,'/')
     .replace(/\\u0026/g,'&').replace(/&amp;/g,'&');
 }
 function scan(raw){

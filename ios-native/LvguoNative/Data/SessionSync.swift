@@ -66,6 +66,9 @@ final class SessionSyncCoordinator: ObservableObject {
     /// 时找声明了 sessionSync 能力的已装模块
     private nonisolated(unsafe) weak var moduleStore: ModuleStore?
     private var inFlight = false
+    /// 导出单飞（185）：同模块并发 export 只跑
+    /// 一轮，后到记 dirty 待补推不重复 PUT
+    private var exportInFlight: Set<String> = []
     /// 拉取进行中又来强制拉取（对齐完成/推送撞
     /// 409）：排队在本轮结束后立刻重拉，不丢弃。
     /// 旧版直接丢弃：对齐前启动的那轮拉取用旧密
@@ -274,6 +277,12 @@ final class SessionSyncCoordinator: ObservableObject {
         // 同，推上去会用解不开的密文覆盖好会话。
         // 本地登录不受影响，下次密码登录后自动补
         let manifest = provider.manifest
+        guard !exportInFlight.contains(manifest.id) else {
+            markDirty(manifest.id)
+            return false
+        }
+        exportInFlight.insert(manifest.id)
+        defer { exportInFlight.remove(manifest.id) }
         guard envelopeReady() else {
             markDirty(manifest.id)
             DiaryStore.shared.add(

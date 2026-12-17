@@ -67,6 +67,7 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
             != "manual" else { return nil }
         final class Box: @unchecked Sendable {
             var result: WebFetchResult?
+            var cancelled = false
         }
         let box = Box()
         let semaphore = DispatchSemaphore(value: 0)
@@ -74,7 +75,8 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
             box.result = await WebFetchBridge.shared.enqueue(
                 moduleId: moduleId, url: url, method: method,
                 headers: headers, bodyText: bodyText,
-                timeout: timeout, limit: limit
+                timeout: timeout, limit: limit,
+                isCancelled: { box.cancelled }
             )
             semaphore.signal()
         }
@@ -86,6 +88,9 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
         // 落，队列任务继续把页面备好，下次即用
         let wait = waitLimit ?? max(10, timeout + 12)
         guard semaphore.wait(timeout: .now() + wait) == .success else {
+            // 超时取消排队任务（185）：调用方回落
+            // 直连后页面 fetch 不许迟到重放同请求
+            box.cancelled = true
             return nil
         }
         return box.result
@@ -94,11 +99,13 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
     private func enqueue(
         moduleId: String, url: URL, method: String,
         headers: [String: String], bodyText: String?,
-        timeout: TimeInterval, limit: Int
+        timeout: TimeInterval, limit: Int,
+        isCancelled: @escaping @Sendable () -> Bool
     ) async -> WebFetchResult? {
         let previous = tail
         let task = Task { @MainActor () -> WebFetchResult? in
             _ = await previous?.value
+            if isCancelled() { return nil }
             return await self.performOnPage(
                 moduleId: moduleId, url: url, method: method,
                 headers: headers, bodyText: bodyText,
