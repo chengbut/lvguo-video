@@ -95,6 +95,24 @@ private const val TV_QR_POLL_JS = """
 (function(){try{
 var out={state:'waiting',qr:'',hint:''};
 var H=__QR_HINTS__;
+var LVGUO_TV=__LVGUO_TV__;
+// 1.0.9 视口宽 1280：wide viewport 无 meta 时布局宽
+// 默认 980、meta device-width 时按屏宽，爱奇艺窄屏
+// 响应式收起顶栏/藏扫码 tab。TV 按源 viewport.width
+// 钉 meta（幂等），innerWidth 才真到 1280；手机呈现
+// 脚本另钉 device-width，不在此抢
+try{
+if(LVGUO_TV&&H&&H.viewportWidth>=800){
+var vm=document.querySelector('meta[name="viewport"]');
+var want='width='+H.viewportWidth+',initial-scale=1';
+if(!vm){vm=document.createElement('meta');vm.name='viewport';
+(document.head||document.documentElement).appendChild(vm);}
+if(vm.getAttribute('content')!==want)
+vm.setAttribute('content',want);
+}}catch(vpErr){}
+// 防风控：源 autoOpenQr=false（已登录）绝不点登录入口、
+// 不重复登录；只观察提取
+var canClick=!H||H.autoOpenQr!==false;
 // 源 1.0.7 loginCss：登录弹窗居中放大（腾讯），
 // 宿主已清洗，只作 style 文本注入，每轮幂等
 try{
@@ -235,9 +253,22 @@ var got=extractEl(els[j]);
 if(got){out.hint='hint-qr';return got;}}}
 return '';}
 function clickEl(el){try{
+var r=el.getBoundingClientRect();
+var cx=Math.round(r.left+r.width/2);
+var cy=Math.round(r.top+r.height/2);
+try{if(el.focus)el.focus();}catch(fe){}
 ['pointerdown','mousedown','pointerup','mouseup','click']
-.forEach(function(t){try{el.dispatchEvent(
-new MouseEvent(t,{bubbles:true,cancelable:true}));}catch(e){}});
+.forEach(function(t){try{
+var ev;
+if(window.PointerEvent&&t.indexOf('pointer')===0){
+ev=new PointerEvent(t,{bubbles:true,cancelable:true,
+view:window,clientX:cx,clientY:cy,pointerId:1,
+pointerType:'mouse',isPrimary:true});
+}else{
+ev=new MouseEvent(t,{bubbles:true,cancelable:true,
+view:window,clientX:cx,clientY:cy,button:0});
+}
+el.dispatchEvent(ev);}catch(e){}});
 }catch(e){try{el.click();}catch(e2){}}}
 function clickSelectors(sels,key,maxClicks){
 if(!sels||!sels.length)return false;
@@ -283,6 +314,28 @@ if(fd&&fd.body)out.qr=scanDoc(fd);
 }catch(cross){
 var fs=frames[f].src||'';
 if(/qr|login|passport/i.test(fs))out.hint='iframe';}}}
+// 1.0.9 diagnostics 回报：trigger/dialog/qr 是否找到、
+// 最终 URL（只 host+path，query 可能带票据不回报）、
+// innerWidth、UA。宿主记日记排查不出码卡在哪一步
+try{
+function anyVisible(sels){
+if(!sels)return false;
+for(var di=0;di<sels.length;di++){
+try{var dels=document.querySelectorAll(sels[di]);
+for(var dj=0;dj<dels.length;dj++){
+var dr=dels[dj].getBoundingClientRect();
+if(dr.width>=10&&dr.height>=10&&shown(window,dels[dj]))
+return true;}}catch(de){}}
+return false;}
+out.triggerFound=H?anyVisible(H.loginTriggerSelectors):false;
+out.dialogFound=/扫码登录|短信登录|验证码登录|密码登录|微信登录|QQ登录/
+.test(text)||(H?anyVisible(H.loginMethodSelectors):false);
+out.qrFound=!!out.qr;
+out.finalUrl=location.protocol+'//'+location.host+
+location.pathname;
+out.innerWidth=window.innerWidth||0;
+out.userAgent=navigator.userAgent||'';
+}catch(diagErr){}
 var strong=text.indexOf('退出登录')>=0||
 text.indexOf('退出账号')>=0||text.indexOf('注销账号')>=0;
 if(strong){out.state='loggedin';return JSON.stringify(out);}
@@ -310,17 +363,17 @@ text.indexOf('二维码失效')>=0||
 (text.indexOf('二维码')>=0&&text.indexOf('点击刷新')>=0);
 if(expired){
 out.state='expired';
-if(H&&clickSelectors(H.refreshSelectors,
+if(canClick&&H&&clickSelectors(H.refreshSelectors,
 '__lvguoHintRefresh',10)){
 out.hint='clicked-hint-refresh';
 return JSON.stringify(out);}
 var now=Date.now();
-if(now-(window.__lvguoQrRefreshAt||0)>5000){
+if(canClick&&now-(window.__lvguoQrRefreshAt||0)>5000){
 var btns=document.querySelectorAll('div,span,a,button');
 for(var k=0;k<btns.length;k++){
 if((btns[k].innerText||'').trim()==='点击刷新'){
 window.__lvguoQrRefreshAt=now;
-btns[k].click();out.hint='clicked-refresh';break;}}}
+clickEl(btns[k]);out.hint='clicked-refresh';break;}}}
 return JSON.stringify(out);}
 if(out.qr){out.state='qr';return JSON.stringify(out);}
 // hints 点选顺序：先登录入口开弹窗，再切扫码（二维码
@@ -330,25 +383,31 @@ if(out.qr){out.state='qr';return JSON.stringify(out);}
 // 旧版每 4 秒重点击入口把弹窗 toggle 关掉，且入口
 // 点击成功即 return，扫码 tab 永远轮不到点
 var modalOpenHint=/扫码登录|短信登录|验证码登录|密码登录|微信登录|QQ登录/.test(text);
-if(H&&!modalOpenHint&&clickSelectors(H.loginTriggerSelectors,
-'__lvguoHintTrigger',5)){
+// 1.0.9 waitForTriggerMs=30000：点击重试窗口须覆盖
+// SPA 渲染全程（4s 节流下旧上限 5 次约 20s 就停手）
+var waitMs=(H&&H.waitForTriggerMs)||0;
+var trigCap=Math.max(5,Math.ceil(waitMs/4000)+2);
+var methCap=Math.max(6,Math.ceil(waitMs/4000)+2);
+if(canClick&&H&&!modalOpenHint&&clickSelectors(
+H.loginTriggerSelectors,'__lvguoHintTrigger',trigCap)){
 out.hint='clicked-hint-trigger';
 return JSON.stringify(out);}
-if(H&&!modalOpenHint&&clickTexts(H.loginTriggerTexts,
-'__lvguoHintTriggerText',5)){
+if(canClick&&H&&!modalOpenHint&&clickTexts(
+H.loginTriggerTexts,'__lvguoHintTriggerText',trigCap)){
 out.hint='clicked-hint-trigger-text';
 return JSON.stringify(out);}
-if(H&&clickSelectors(H.loginMethodSelectors,
-'__lvguoHintMethod',6)){
+if(canClick&&H&&clickSelectors(H.loginMethodSelectors,
+'__lvguoHintMethod',methCap)){
 out.hint='clicked-hint-method';
 return JSON.stringify(out);}
-if(H&&clickTexts(H.loginMethodTexts,
-'__lvguoHintMethodText',6)){
+if(canClick&&H&&clickTexts(H.loginMethodTexts,
+'__lvguoHintMethodText',methCap)){
 out.hint='clicked-hint-method-text';
 return JSON.stringify(out);}
 var now2=Date.now();
 var modalOpen=modalOpenHint||/手机号登录|请使用.*扫码|打开.*扫一扫/.test(text);
-if(!modalOpen&&(window.__lvguoLoginBtnClicks||0)<5&&
+if(canClick&&!modalOpen&&
+(window.__lvguoLoginBtnClicks||0)<trigCap&&
 now2-(window.__lvguoLoginBtnAt||0)>5000){
 var cands2=document.querySelectorAll('button,a,div,span');
 var best=null;var bestScore=-1;
@@ -367,9 +426,9 @@ if(best){
 window.__lvguoLoginBtnAt=now2;
 window.__lvguoLoginBtnClicks=
 (window.__lvguoLoginBtnClicks||0)+1;
-best.click();out.hint='clicked-login-btn';
+clickEl(best);out.hint='clicked-login-btn';
 return JSON.stringify(out);}}
-if((window.__lvguoScanTabClicks||0)<8&&
+if(canClick&&(window.__lvguoScanTabClicks||0)<methCap+2&&
 now2-(window.__lvguoScanTabAt||0)>4000){
 var tabs=document.querySelectorAll('div,span,a,button,li');
 for(var t=0;t<tabs.length;t++){
@@ -383,9 +442,10 @@ if(!shown(window,tabs[t]))continue;
 window.__lvguoScanTabAt=now2;
 window.__lvguoScanTabClicks=
 (window.__lvguoScanTabClicks||0)+1;
-tabs[t].click();out.hint='clicked-scan-tab';
+clickEl(tabs[t]);out.hint='clicked-scan-tab';
 return JSON.stringify(out);}}
-if(modalOpen&&(window.__lvguoScanIconClicks||0)<6&&
+if(canClick&&modalOpen&&
+(window.__lvguoScanIconClicks||0)<6&&
 now2-(window.__lvguoScanIconAt||0)>4000){
 var icons=document.querySelectorAll(
 '[title*=扫码],[aria-label*=扫码],[class*=scan],'+
@@ -398,7 +458,7 @@ if(!shown(window,icons[s]))continue;
 window.__lvguoScanIconAt=now2;
 window.__lvguoScanIconClicks=
 (window.__lvguoScanIconClicks||0)+1;
-icons[s].click();out.hint='clicked-scan-icon';break;}}
+clickEl(icons[s]);out.hint='clicked-scan-icon';break;}}
 return JSON.stringify(out);
 }catch(e){return JSON.stringify(
 {state:'waiting',qr:'',hint:'err'});}})()
@@ -564,18 +624,9 @@ if(!meta){meta=document.createElement('meta');
 meta.name='viewport';
 (document.head||document.documentElement).appendChild(meta);}
 meta.setAttribute('content',
-'width='+((H&&H.viewportWidth)||'device-width')+
-',initial-scale=1,maximum-scale=1');
+'width=device-width,initial-scale=1,maximum-scale=1');
 }catch(e){}
 closeBanners();
-// 398 三平台登录只显示登录界面：先遮整页，
-// 登录卡出现后只露卡内全部官方选项
-if(!document.getElementById('lvguo-login-mask')){
-var mask=document.createElement('div');
-mask.id='lvguo-login-mask';
-mask.style.cssText='position:fixed;inset:0;background:#111;'+
-'z-index:2147483646;pointer-events:none;';
-(document.body||document.documentElement).appendChild(mask);}
 var qr=findQr();
 hideAds(qr);
 if(!qr)return 'noqr';
@@ -894,6 +945,7 @@ fun LoginWebViewScreen(
         mutableStateOf<Set<String>?>(null)
     }
     var tvQrHintLogged by remember { mutableStateOf("") }
+    var tvDiagLogged by remember { mutableStateOf("") }
     var tvQrStartMs by remember {
         mutableStateOf(System.currentTimeMillis())
     }
@@ -936,14 +988,31 @@ fun LoginWebViewScreen(
                 )
                 .put("qrImgSelectors", arr(h.qrImgSelectors))
                 .put("loginCss", h.loginCss)
+                // 1.0.9：等入口上限/已登录不点/诊断字段
+                .put("waitForTriggerMs", h.waitForTriggerMs)
+                .put("autoOpenQr", h.autoOpenQr)
+                .put("diagnostics", arr(h.diagnostics))
                 .toString()
                 .replace("\u2028", "\\u2028")
                 .replace("\u2029", "\\u2029")
         } ?: "null"
     }
+    // __LVGUO_TV__：TV 才钉 1280 meta 视口，手机轮询
+    // 同脚本但不抢呈现脚本的 device-width
     val tvQrPollJs = remember(qrHintsJson) {
         TV_QR_POLL_JS.replace("__QR_HINTS__", qrHintsJson)
+            .replace("__LVGUO_TV__", "1")
     }
+    val phoneQrPollJs = remember(qrHintsJson) {
+        TV_QR_POLL_JS.replace("__QR_HINTS__", qrHintsJson)
+            .replace("__LVGUO_TV__", "0")
+    }
+    // 1.0.9 源 injectScript（已清洗禁网络/探活）：页面
+    // 加载后透传注入，脚本自带 500ms 重试至 30s 点
+    // 官方登录入口/扫码 tab；已登录 autoOpenQr=false
+    // 不注入不重复登录
+    val qrInjectScript = qrHints?.injectScript.orEmpty()
+    val qrAutoOpen = qrHints?.autoOpenQr != false
     // 390 手机三平台扫码呈现脚本（同 hints JSON）
     val phoneQrPresentJs = remember(qrHintsJson) {
         PHONE_QR_PRESENT_JS.replace("__QR_HINTS__", qrHintsJson)
@@ -1128,8 +1197,16 @@ fun LoginWebViewScreen(
             // 25 秒还没提取到二维码：自动显示网页兜底
             // （二维码区域放大滚中），不让用户对着转圈
             // 干等；只自动一次，回到扫码后不再弹
+            // 1.0.9 waitForTriggerMs=30000 时揭开兜底
+            // 不早于源等入口窗口（旧 25s 会在脚本还在
+            // 等 SPA 渲染时就把网页弹出来）
+            val revealSec = maxOf(
+                25,
+                ((qrHints?.waitForTriggerMs ?: 0L) + 999L)
+                    .div(1000L).toInt(),
+            )
             if (tvQrBitmap == null && !tvQrRevealed &&
-                !tvQrAutoRevealed && tvQrWaitSec >= 25 &&
+                !tvQrAutoRevealed && tvQrWaitSec >= revealSec &&
                 tvQrStatus != "scanned" &&
                 tvQrStatus != "verifying"
             ) {
@@ -1200,6 +1277,34 @@ fun LoginWebViewScreen(
                 ) {
                     tvQrHintLogged = hint
                     DiaryStore.add("登录页TV扫码轮询：$hint")
+                }
+                // 1.0.9 diagnostics：状态变化才记（防刷屏），
+                // 只记 host+path/innerWidth/UA 类型，不记
+                // query/cookie。查不出码卡在 UA 重定向移动
+                // 页、视口没到 1280、还是触发器没找到
+                val diagUa = obj.optString("userAgent")
+                val diag = "trigger=" +
+                    obj.optBoolean("triggerFound") +
+                    " dialog=" + obj.optBoolean("dialogFound") +
+                    " qr=" + obj.optBoolean("qrFound") +
+                    " innerWidth=" + obj.optInt("innerWidth") +
+                    " ua=" + if (
+                        diagUa.contains("Windows NT") ||
+                        diagUa.contains("Macintosh")
+                    ) {
+                        "desktop"
+                    } else {
+                        "mobile/other"
+                    } +
+                    " url=" + obj.optString("finalUrl")
+                if (diag != tvDiagLogged &&
+                    (obj.optBoolean("triggerFound") ||
+                        obj.optBoolean("dialogFound") ||
+                        obj.optBoolean("qrFound") ||
+                        tvQrWaitSec >= 10)
+                ) {
+                    tvDiagLogged = diag
+                    DiaryStore.add("登录页TV诊断：$diag")
                 }
                 when (state) {
                     "loggedin" -> onLoggedInSignal("页面标记")
@@ -1326,7 +1431,7 @@ fun LoginWebViewScreen(
                     DiaryStore.add("登录页手机二维码已放大居中：$state")
                 }
             }
-            webView.evaluateJavascript(tvQrPollJs) { result ->
+            webView.evaluateJavascript(phoneQrPollJs) { result ->
                 if (tvClosed) return@evaluateJavascript
                 val raw = runCatching {
                     org.json.JSONTokener(result ?: "null")
@@ -1714,6 +1819,41 @@ fun LoginWebViewScreen(
                                     "登录页TV二维码放大：" +
                                         result.orEmpty().trim('"'),
                                 )
+                            }
+                        }
+                    }
+                    // 1.0.9 源 injectScript 透传注入：脚本
+                    // 自带重试点官方入口/tab，宿主只负责在
+                    // 页面加载后送进去。页内守卫防延迟重注入
+                    // 叠出多条定时器；新导航守卫随文档重置。
+                    // 已登录 autoOpenQr=false 不注入（不重复
+                    // 登录不探活）；脚本已清洗禁网络 API
+                    var qrScriptLogged = false
+                    fun injectQrHintsScript(target: WebView) {
+                        if (qrInjectScript.isEmpty() ||
+                            !qrAutoOpen
+                        ) {
+                            return
+                        }
+                        if (loginWebViewRef !== target) return
+                        val script = "(function(){try{" +
+                            "if(window.__lvguoQrInjected)" +
+                            "return 'dup';" +
+                            "window.__lvguoQrInjected=1;" +
+                            qrInjectScript +
+                            ";return 'injected';" +
+                            "}catch(e){return 'err';}})()"
+                        runCatching {
+                            target.evaluateJavascript(script) {
+                                result ->
+                                if (!qrScriptLogged) {
+                                    qrScriptLogged = true
+                                    DiaryStore.add(
+                                        "登录页qrHints注入脚本：" +
+                                            result.orEmpty()
+                                                .trim('"'),
+                                    )
+                                }
                             }
                         }
                     }
@@ -2197,6 +2337,26 @@ fun LoginWebViewScreen(
                                         }
                                     },
                                     1500L,
+                                )
+                            }
+                            // 1.0.9 injectScript：加载完成
+                            // 注入（SPA 空壳 finished 早，
+                            // 脚本内 500ms 重试至 30s 等
+                            // 顶栏渲染）；延迟两发兜底文档
+                            // 被换，页内守卫防重复定时器
+                            if (view != null) {
+                                injectQrHintsScript(view)
+                                view.postDelayed(
+                                    {
+                                        injectQrHintsScript(view)
+                                    },
+                                    1500L,
+                                )
+                                view.postDelayed(
+                                    {
+                                        injectQrHintsScript(view)
+                                    },
+                                    4000L,
                                 )
                             }
                             // TV 扫码放大（二维码常晚于

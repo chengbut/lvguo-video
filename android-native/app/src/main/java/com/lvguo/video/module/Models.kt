@@ -515,6 +515,29 @@ private fun cleanModuleCss(raw: String): String {
 }
 
 /**
+ * 源 1.0.9 qrHints.injectScript 清洗：宿主透传注入登录页
+ * （只点官方登录入口/扫码 tab）。防风控：上限 8000 字符，
+ * 含网络/探活/动态执行向量整段丢弃——注入脚本只许观察
+ * DOM 与点击官方选项，不许打接口、不许探活、不许换身份。
+ */
+private fun cleanModuleInjectScript(raw: String): String {
+    val v = raw.trim()
+    if (v.isEmpty() || v.length > 8000) return ""
+    if (v.any { it.isISOControl() && it != '\n' && it != '\t' }) {
+        return ""
+    }
+    val low = v.lowercase()
+    val banned = listOf(
+        "fetch(", "xmlhttprequest", "websocket", "sendbeacon",
+        "eventsource", "eval(", "import(",
+        "document.cookie", "localstorage", "sessionstorage",
+        "navigator.sendbeacon", "<script", "</script",
+    )
+    if (banned.any { low.contains(it) }) return ""
+    return v
+}
+
+/**
  * 网页播放原生化提示（源 1.0.3 nativeHints，宿主消费）：
  * 隐藏页面 chrome、点播放/画质/全屏/关闭的选择器、播放器/
  * video 容器、画质文案（最高档在前，保序）、预连接 origin
@@ -990,6 +1013,17 @@ data class QrLoginHints(
     val qrIframeSelectors: List<String> = emptyList(),
     val qrImgSelectors: List<String> = emptyList(),
     val viewportWidth: Int = 0,
+    /** 1.0.9 源现成注入脚本（爱奇艺：重试点顶栏登录→
+     *  扫码 tab，完整鼠标事件链），已清洗禁网络/探活。 */
+    val injectScript: String = "",
+    /** 1.0.9 宿主回报诊断字段名（triggerFound 等）。 */
+    val diagnostics: List<String> = emptyList(),
+    /** 1.0.9 等登录入口出现上限（爱奇艺 30000ms）：
+     *  SPA 渲染慢，宿主点击重试/兜底揭开不早于此。 */
+    val waitForTriggerMs: Long = 0L,
+    /** 已登录守卫：源回 false 时宿主不注入、不点登录
+     *  入口（不重复登录、不探活），只观察。 */
+    val autoOpenQr: Boolean = true,
 ) {
     companion object {
         fun parse(dict: JSONObject?): QrLoginHints? {
@@ -1073,6 +1107,9 @@ data class QrLoginHints(
             }
             val viewportWidth = obj.optJSONObject("viewport")
                 ?.optInt("width", 0)?.coerceIn(0, 4096) ?: 0
+            val diagNameOk = Regex("[A-Za-z][A-Za-z0-9]{0,63}")
+            val diagnostics = list(obj, "diagnostics")
+                .filter { diagNameOk.matches(it) }
             val interval = poll?.optLong("intervalMs", 1500L)
                 ?: 1500L
             val hints = QrLoginHints(
@@ -1106,6 +1143,15 @@ data class QrLoginHints(
                     list(obj, "qrIframeSelectors"),
                 qrImgSelectors = list(obj, "qrImgSelectors"),
                 viewportWidth = viewportWidth,
+                injectScript = cleanModuleInjectScript(
+                    ModuleJson.str(obj.opt("injectScript")),
+                ),
+                diagnostics = diagnostics,
+                waitForTriggerMs = obj.optLong(
+                    "waitForTriggerMs", 0L,
+                ).coerceIn(0L, 60000L),
+                autoOpenQr = obj.optBoolean("autoOpenQr", true) &&
+                    dict?.optBoolean("autoOpenQr", true) != false,
             )
             val any = listOf(
                 hints.loginTriggerSelectors,
@@ -1117,6 +1163,7 @@ data class QrLoginHints(
                 hints.qrIframeSelectors, hints.qrImgSelectors,
             ).any { it.isNotEmpty() } ||
                 hints.loginCss.isNotEmpty() ||
+                hints.injectScript.isNotEmpty() ||
                 hints.requiredCookieGroups.isNotEmpty()
             return hints.takeIf { any }
         }
