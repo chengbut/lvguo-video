@@ -1837,6 +1837,7 @@ private fun MineEntryCard(
     expanded: Boolean,
     onToggle: () -> Unit,
     initialFocus: Boolean = false,
+    avatarUrl: String = "",
     content: @Composable () -> Unit,
 ) {
     val isTv = LocalIsTv.current
@@ -1893,7 +1894,16 @@ private fun MineEntryCard(
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            MineEntryIcon(kind)
+            if (avatarUrl.isNotBlank()) {
+                CoverImage(
+                    avatarUrl, title,
+                    Modifier.size(48.dp).clip(CircleShape),
+                    maxPixelSize = 160,
+                    placeholderIcon = LvIcon.PERSON,
+                )
+            } else {
+                MineEntryIcon(kind)
+            }
             Spacer(Modifier.width(if (isTv) 14.dp else 16.dp))
             Column(
                 Modifier.weight(1f),
@@ -2585,197 +2595,15 @@ fun MineScreen(
         // 所有源历史/收藏/进度，不走各源官方登录。
         // 契约由安卓线牵头，未定版前只摆入口与配对
         // 方式，如实报准备中，不假配对/假同步
-        MineEntryCard(
-            kind = "sync", title = "绿果账号",
-            subtitle = "三端同步历史/收藏/进度 · 冲突以绿果账号为准",
-            expanded = expandedSection == "绿果账号",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "绿果账号") {
-                        null
-                    } else {
-                        "绿果账号"
-                    }
-            },
-            initialFocus = isTv,
-        ) {
-            val syncClient = remember(mineContext) {
-                com.lvguo.video.data.LvguoSyncClient(mineContext)
-            }
-            var syncTick by remember { mutableStateOf(0) }
-            var syncNotice by remember { mutableStateOf<String?>(null) }
-            var syncBusy by remember { mutableStateOf(false) }
-            var pairCode by remember { mutableStateOf("") }
-            var userDraft by remember { mutableStateOf("") }
-            var passDraft by remember { mutableStateOf("") }
-            var inviteDraft by remember { mutableStateOf("") }
-            val loggedIn = remember(syncTick) { syncClient.isLoggedIn }
-            val accountName = remember(syncTick) { syncClient.username }
-            fun afterAuth(result: Result<*>, okText: String) {
-                syncBusy = false
-                syncNotice = result.fold(
-                    { okText },
-                    { it.message ?: "操作失败，稍后重试" },
-                )
-                if (result.isSuccess) {
-                    syncTick++
-                    onLvguoSyncNow()
-                }
-            }
-            ValueRow(
-                "账号状态",
-                if (loggedIn) {
-                    "已登录 $accountName，安卓/iOS/电视同账号自动汇合"
-                } else {
-                    "未登录，历史/收藏/进度只保存在本机"
-                },
-                showChevron = false,
-            ) {}
-            if (!loggedIn) {
-                ValueRow(
-                    "配对登录（推荐）",
-                    if (pairCode.isEmpty()) {
-                        "电视出配对码，手机绿果登录后输入确认"
-                    } else {
-                        "配对码 $pairCode，5 分钟内在手机绿果输入"
-                    },
-                ) {
-                    if (!syncBusy) {
-                        syncBusy = true
-                        syncNotice = "正在生成配对码…"
-                        mineScope.launch {
-                            val r = syncClient.requestPairingCode()
-                            syncBusy = false
-                            r.fold(
-                                { code ->
-                                    pairCode = code
-                                    syncNotice =
-                                        "配对码 $code，等待手机确认…"
-                                    // 轮询确认，成功自动登录同步
-                                    repeat(60) {
-                                        kotlinx.coroutines.delay(5_000)
-                                        val poll =
-                                            syncClient.pollPairing(code)
-                                        if (poll.getOrNull() != null) {
-                                            pairCode = ""
-                                            afterAuth(
-                                                poll, "配对登录成功",
-                                            )
-                                            return@launch
-                                        }
-                                    }
-                                    syncNotice =
-                                        "配对码已过期，请重新生成"
-                                    pairCode = ""
-                                },
-                                {
-                                    syncNotice =
-                                        it.message ?: "配对暂不可用"
-                                },
-                            )
-                        }
-                    }
-                }
-                OutlinedTextField(
-                    userDraft, { userDraft = it },
-                    label = { Text("账号（或手机号）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp),
-                )
-                OutlinedTextField(
-                    passDraft, { passDraft = it },
-                    label = { Text("密码") },
-                    singleLine = true,
-                    visualTransformation =
-                        androidx.compose.ui.text.input
-                            .PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp),
-                )
-                OutlinedTextField(
-                    inviteDraft, { inviteDraft = it },
-                    label = { Text("邀请码（注册时填）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp),
-                )
-                ValueRow("登录", "已有绿果账号直接登录") {
-                    if (!syncBusy && userDraft.isNotBlank() &&
-                        passDraft.isNotEmpty()
-                    ) {
-                        syncBusy = true
-                        mineScope.launch {
-                            afterAuth(
-                                syncClient.login(userDraft, passDraft),
-                                "登录成功，正在同步",
-                            )
-                        }
-                    }
-                }
-                ValueRow("注册", "新账号需邀请码") {
-                    if (!syncBusy && userDraft.isNotBlank() &&
-                        passDraft.isNotEmpty() &&
-                        inviteDraft.isNotBlank()
-                    ) {
-                        syncBusy = true
-                        mineScope.launch {
-                            afterAuth(
-                                syncClient.register(
-                                    userDraft, passDraft, inviteDraft,
-                                ),
-                                "注册成功，正在同步",
-                            )
-                        }
-                    }
-                }
-            } else {
-                ValueRow("立即同步", "推拉历史/收藏/进度") {
-                    onLvguoSyncNow()
-                    syncNotice = "同步中…"
-                }
-                ValueRow("退出登录", "本机历史保留，不再同步") {
-                    syncClient.logout()
-                    syncTick++
-                    syncNotice = "已退出登录"
-                    // 382 退出后设备列表清空、不再登记补报
-                    onLvguoSyncNow()
-                }
-            }
-            ValueRow(
-                "按源隔离",
-                "每个源的历史/收藏分开记、分开显示，" +
-                    "卡片标来源，切源只看该源，不混",
-                showChevron = false,
-            ) {}
-            syncNotice?.let { notice ->
-                ValueRow("提示", notice, showChevron = false) {}
-            }
-        }
-        if (isTv) {
-            Text(
-                "源账号 · 管源内",
-                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(
-                    horizontal = 28.dp, vertical = 2.dp,
-                ),
-            )
-            Text(
-                "只管当前源的登录与源内同步，最终汇入绿果账号",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(
-                    horizontal = 28.dp, vertical = 0.dp,
-                ),
-            )
-        }
-        // 312 账号卡只显示当前源一个：切换源就用该源登录，
-        // 不再把多个源的登录行堆叠在一张卡里（太丑）。
-        // 当前源无登录能力时只摆当前源名+无需登录，无按钮。
+        // 385 布局（用户截图定版）：第一张绿果账号卡用
+        // 红果昵称和头像；源登录显示块挪进绿果账号详情
+        // 展开区，我的页不再重复摆源账号大卡（TV 保持原
+        // 布局单独迭代）。控件一个不少：源同步/登录/退出、
+        // 关注粉丝、多账号槽位都在详情区源账号分区里。
         val currentModule = modules.firstOrNull { it.isCurrent }
-        // 326 我的页头像昵称对齐 iOS：第一行头像+昵称+
-        // 当前源，第二行源名+同步历史+登录/退出。
+        val hongguoModule = modules.firstOrNull { it.id == "lvguo" }
+            ?: modules.firstOrNull { it.name.contains("绿果视频") }
+        val sourceAccountCard: @Composable () -> Unit = {
         Column(
             Modifier.fillMaxWidth()
                 .padding(
@@ -3008,7 +2836,7 @@ fun MineScreen(
                             currentModule.accountLoggedIn
                         ) {
                             AccountCapsule(
-                                "退出登录", dark = false,
+                                "退出源账号", dark = false,
                                 danger = true,
                             ) {
                                 onModuleLogin(currentModule)
@@ -3018,7 +2846,7 @@ fun MineScreen(
                         if (!currentModule.hasMultiAccount &&
                             !currentModule.accountLoggedIn
                         ) {
-                            AccountCapsule("登录", dark = true) {
+                            AccountCapsule("源登录", dark = true) {
                                 onModuleLogin(currentModule)
                             }
                         }
@@ -3088,6 +2916,229 @@ fun MineScreen(
                 }
             }
         }
+        }
+        MineEntryCard(
+            kind = "sync",
+            title = hongguoModule?.accountName
+                ?.takeIf { it.isNotBlank() }
+                ?: lvguoAccount.ifBlank { "绿果账号" },
+            subtitle = if (lvguoAccount.isBlank()) {
+                "绿果账号 · 未登录 · 点开登录/同步"
+            } else {
+                "绿果账号 · 已登录 $lvguoAccount · 三端同步"
+            },
+            avatarUrl = hongguoModule?.accountAvatarUrl ?: "",
+            expanded = expandedSection == "绿果账号",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "绿果账号") {
+                        null
+                    } else {
+                        "绿果账号"
+                    }
+            },
+            initialFocus = isTv,
+        ) {
+            val syncClient = remember(mineContext) {
+                com.lvguo.video.data.LvguoSyncClient(mineContext)
+            }
+            var syncTick by remember { mutableStateOf(0) }
+            var syncNotice by remember { mutableStateOf<String?>(null) }
+            var syncBusy by remember { mutableStateOf(false) }
+            var pairCode by remember { mutableStateOf("") }
+            var userDraft by remember { mutableStateOf("") }
+            var passDraft by remember { mutableStateOf("") }
+            var inviteDraft by remember { mutableStateOf("") }
+            val loggedIn = remember(syncTick) { syncClient.isLoggedIn }
+            val accountName = remember(syncTick) { syncClient.username }
+            fun afterAuth(result: Result<*>, okText: String) {
+                syncBusy = false
+                syncNotice = result.fold(
+                    { okText },
+                    { it.message ?: "操作失败，稍后重试" },
+                )
+                if (result.isSuccess) {
+                    syncTick++
+                    onLvguoSyncNow()
+                }
+            }
+            ValueRow(
+                "账号状态",
+                if (loggedIn) {
+                    "已登录 $accountName，安卓/iOS/电视同账号自动汇合"
+                } else {
+                    "未登录，历史/收藏/进度只保存在本机"
+                },
+                showChevron = false,
+            ) {}
+            if (!loggedIn) {
+                ValueRow(
+                    "配对登录（推荐）",
+                    if (pairCode.isEmpty()) {
+                        "电视出配对码，手机绿果登录后输入确认"
+                    } else {
+                        "配对码 $pairCode，5 分钟内在手机绿果输入"
+                    },
+                ) {
+                    if (!syncBusy) {
+                        syncBusy = true
+                        syncNotice = "正在生成配对码…"
+                        mineScope.launch {
+                            val r = syncClient.requestPairingCode()
+                            syncBusy = false
+                            r.fold(
+                                { code ->
+                                    pairCode = code
+                                    syncNotice =
+                                        "配对码 $code，等待手机确认…"
+                                    // 轮询确认，成功自动登录同步
+                                    repeat(60) {
+                                        kotlinx.coroutines.delay(5_000)
+                                        val poll =
+                                            syncClient.pollPairing(code)
+                                        if (poll.getOrNull() != null) {
+                                            pairCode = ""
+                                            afterAuth(
+                                                poll, "配对登录成功",
+                                            )
+                                            return@launch
+                                        }
+                                    }
+                                    syncNotice =
+                                        "配对码已过期，请重新生成"
+                                    pairCode = ""
+                                },
+                                {
+                                    syncNotice =
+                                        it.message ?: "配对暂不可用"
+                                },
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    userDraft, { userDraft = it },
+                    label = { Text("账号（或手机号）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                )
+                OutlinedTextField(
+                    passDraft, { passDraft = it },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    visualTransformation =
+                        androidx.compose.ui.text.input
+                            .PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                )
+                OutlinedTextField(
+                    inviteDraft, { inviteDraft = it },
+                    label = { Text("邀请码（注册时填）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                )
+                ValueRow("登录", "已有绿果账号直接登录") {
+                    if (!syncBusy && userDraft.isNotBlank() &&
+                        passDraft.isNotEmpty()
+                    ) {
+                        syncBusy = true
+                        mineScope.launch {
+                            afterAuth(
+                                syncClient.login(userDraft, passDraft),
+                                "登录成功，正在同步",
+                            )
+                        }
+                    }
+                }
+                ValueRow("注册", "新账号需邀请码") {
+                    if (!syncBusy && userDraft.isNotBlank() &&
+                        passDraft.isNotEmpty() &&
+                        inviteDraft.isNotBlank()
+                    ) {
+                        syncBusy = true
+                        mineScope.launch {
+                            afterAuth(
+                                syncClient.register(
+                                    userDraft, passDraft, inviteDraft,
+                                ),
+                                "注册成功，正在同步",
+                            )
+                        }
+                    }
+                }
+            } else {
+                ValueRow("立即同步", "推拉历史/收藏/进度") {
+                    onLvguoSyncNow()
+                    syncNotice = "同步中…"
+                }
+                ValueRow("退出绿果账号", "本机历史保留，不再同步") {
+                    syncClient.logout()
+                    syncTick++
+                    syncNotice = "已退出登录"
+                    // 382 退出后设备列表清空、不再登记补报
+                    onLvguoSyncNow()
+                }
+            }
+            ValueRow(
+                "按源隔离",
+                "每个源的历史/收藏分开记、分开显示，" +
+                    "卡片标来源，切源只看该源，不混",
+                showChevron = false,
+            ) {}
+            syncNotice?.let { notice ->
+                ValueRow("提示", notice, showChevron = false) {}
+            }
+            if (!isTv) {
+                Text(
+                    "源账号 · 管源内",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                    modifier = Modifier.padding(
+                        horizontal = 28.dp, vertical = 2.dp,
+                    ),
+                )
+                Text(
+                    "当前源登录与源内同步，与绿果账号分开，" +
+                        "最终汇入绿果账号",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                    modifier = Modifier.padding(
+                        horizontal = 28.dp, vertical = 0.dp,
+                    ),
+                )
+                sourceAccountCard()
+            }
+        }
+        if (isTv) {
+            Text(
+                "源账号 · 管源内",
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(
+                    horizontal = 28.dp, vertical = 2.dp,
+                ),
+            )
+            Text(
+                "只管当前源的登录与源内同步，最终汇入绿果账号",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(
+                    horizontal = 28.dp, vertical = 0.dp,
+                ),
+            )
+        }
+        // 312 账号卡只显示当前源一个：切换源就用该源登录，
+        // 不再把多个源的登录行堆叠在一张卡里（太丑）。
+        // 当前源无登录能力时只摆当前源名+无需登录，无按钮。
+        // 326 我的页头像昵称对齐 iOS：第一行头像+昵称+
+        // 当前源，第二行源名+同步历史+登录/退出。
+        if (isTv) sourceAccountCard()
         // 378 多账号行并入上方账号卡（见卡内紧凑单行），
         // 不再单独摆一张卡占半屏
         // 325 资源删中间层：点卡直接进资源页（已安装 +

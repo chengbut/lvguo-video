@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 384 // 384 设备双写共用注册表供空间+拉列表自愈登记本机
-        versionName = "2.7.7"
+        versionCode = 385 // 385 我的页绿果卡用红果头像昵称 源登录块挪进账号详情
+        versionName = "2.7.8"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
