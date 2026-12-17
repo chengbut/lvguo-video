@@ -104,10 +104,9 @@ struct HomeView: View {
     /// 到新批官方顺序（同分类合并逻辑只并尾不换批，
     /// 不够表达用户主动刷新）
     @State private var feedRefreshGeneration = 0
-    /// 大海报轮播（161 参考布局）：当前页 + 进
-    /// 详情 zoom 共享动效命名空间（官方
-    /// matchedTransitionSource/navigationTransition）
-    @State private var heroIndex = 0
+    /// 海报横滚进详情 zoom 共享动效命名空间
+    /// （官方 matchedTransitionSource/
+    /// navigationTransition）
     @Namespace private var heroNamespace
 
     /// 冷启动种子（推荐流首开不转圈）：init 同步读落
@@ -231,18 +230,18 @@ struct HomeView: View {
                         }
                     }
                 } else {
+                    ScrollViewReader { scrollProxy in
                     VStack(alignment: .leading, spacing: 0) {
-                        headerRow(provider: provider)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 8)
-                            .padding(.bottom, 8)
-                        ScrollViewReader { scrollProxy in
+                        headerRow(
+                            provider: provider,
+                            scrollProxy: scrollProxy
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 8)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
-                                stationContent(
-                                    provider: provider,
-                                    scrollProxy: scrollProxy
-                                )
+                                stationContent(provider: provider)
                             }
                             .padding(.horizontal, 16)
                             .padding(.bottom, 16)
@@ -250,13 +249,13 @@ struct HomeView: View {
                                 GlassAnim.fade, value: homeContentState
                             )
                         }
-                        }
                         // 下拉刷新（抖音 1.0.15 换批）：只
                         // 有用户下拉才传 refresh+seen，首
                         // 开/后台刷新不传（见 loadFirstPage）
                         .refreshable {
                             await refreshHomeManually()
                         }
+                    }
                     }
                 }
             }
@@ -471,7 +470,8 @@ struct HomeView: View {
     /// 本就落在 .clear 容器上，透明度保持），36×36；
     /// 流内保持原 .regular 玻璃圆钮 38×38
     private func stationHeaderActions(
-        floating: Bool, provider: ModuleProvider?
+        floating: Bool, provider: ModuleProvider?,
+        viewAllAction: (() -> Void)? = nil
     ) -> some View {
         // 间距 0：各圆钮命中框 44、视觉圆 36/38
         // 居中，圆间视觉间隙与旧版 spacing 8 对齐
@@ -551,6 +551,27 @@ struct HomeView: View {
                     TapGesture().onEnded { navSuspended = true }
                 )
             }
+            if let viewAllAction {
+                // 网格页头（176）：搜索位换查看全部，
+                // 点按滚到下方完整网格（原第二排功能）；
+                // 搜索走底栏独立搜索圆钮，不丢入口
+                Button {
+                    Haptics.selection()
+                    viewAllAction()
+                } label: {
+                    HStack(spacing: 2) {
+                        Text("查看全部")
+                        Image(systemName: "chevron.right")
+                    }
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular, in: Capsule())
+                .accessibilityLabel("查看全部")
+            } else {
             NavigationLink {
                 SearchView()
             } label: {
@@ -583,25 +604,49 @@ struct HomeView: View {
             .simultaneousGesture(
                 TapGesture().onEnded { navSuspended = true }
             )
+            }
         }
     }
 
-    /// 自定义页头（流内版，网格模式）：模块名 +
-    /// 页头按钮一行（搜索/眼睛靠右）。悬浮版已由
+    /// 自定义页头（流内版，网格模式）：源名 + 分类名 +
+    /// 页头按钮一行（查看全部/榜单/眼睛靠右，176）。
+    /// 悬浮版已由
     /// floatingHeader 独立承载（修复轮 19），不再走
     /// 这里。「首页」标题行删除（修复轮 21，条目 1）：
     /// 与悬浮页头同口径——底部 Tab 已标「首页」，页
     /// 头标题纯占高，删后其余控件整体上移
-    private func headerRow(provider: ModuleProvider?) -> some View {
+    private func headerRow(
+        provider: ModuleProvider?,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
         // 间距 5：右侧圆钮命中框 44（视觉圆 38
         // 居中），与旧版视觉间距对齐
         HStack(spacing: 5) {
-            // 当前模块名字；搜索按钮保留原位（右侧不动）
+            // 源名 + 当前分类名一行（176：原第二排
+            // 分类名并入第一排，不再单独占一行）
             Text(currentSourceName)
                 .font(.headline)
                 .lineLimit(1)
+            if let categoryName = categories.first(where: {
+                $0.id == selectedCategory
+            })?.name, categoryName != currentSourceName {
+                Text(categoryName)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             Spacer()
-            stationHeaderActions(floating: false, provider: provider)
+            stationHeaderActions(
+                floating: false, provider: provider,
+                // 有分类才有查看全部（滚到完整网格）；
+                // 无分类回落搜索，不摆死按钮
+                viewAllAction: categories.isEmpty ? nil : {
+                    withAnimation(GlassAnim.select) {
+                        scrollProxy.scrollTo(
+                            "homeGrid", anchor: .top)
+                    }
+                }
+            )
         }
     }
 
@@ -612,124 +657,125 @@ struct HomeView: View {
     }
 
 
-    /// 大海报轮播（161 参考布局）：官方 TabView
-    /// page 样式横滑翻页，指示点玻璃胶囊、源胶囊、
-    /// 年份/类型/时长/评分胶囊、简介压图；点海报
-    /// 进详情走官方 zoom 共享动效。取当前分类前
-    /// 5 条，网格内容与功能原样保留在下方
+    /// 海报横滚（177：161 的 420 高全宽大海报
+    /// 一张占大半屏，缩到 232 高、一屏露两张多
+    /// 加下一张边，横滑滚动）：取当前分类前
+    /// 10 条，源胶囊、年份/类型/时长/评分胶囊、
+    /// 简介压图，点海报进详情走官方 zoom 共享
+    /// 动效；网格内容与功能原样保留在下方
     @ViewBuilder
     private func heroCarousel(provider: ModuleProvider) -> some View {
-        let heroItems = Array(items.prefix(5))
+        let heroItems = Array(items.prefix(10))
         if heroItems.count >= 2 {
-            ZStack(alignment: .bottom) {
-                TabView(selection: $heroIndex) {
-                    ForEach(
-                        Array(heroItems.enumerated()),
-                        id: \.element.id
-                    ) { index, item in
-                        NavigationLink {
-                            DramaDetailView(
-                                provider: provider, item: item,
-                                zoomNamespace: heroNamespace,
-                                zoomSourceID: "hero-" + item.id
-                            )
-                        } label: {
-                            ZStack(alignment: .bottomLeading) {
-                                Color.clear
-                                    .overlay {
-                                        CoverImageView(
-                                            url: CoverURL.make(
-                                                item.coverURL),
-                                            maxPixelSize: 720
-                                        )
-                                        .frame(
-                                            maxWidth: .infinity,
-                                            maxHeight: .infinity
-                                        )
-                                        .clipped()
-                                    }
-                                    .coverBlur(
-                                        source: provider.manifest.id,
-                                        explore: true
-                                    )
-                                LinearGradient(
-                                    colors: [
-                                        .clear,
-                                        Color.black.opacity(0.72),
-                                    ],
-                                    startPoint: .center,
-                                    endPoint: .bottom
+            GeometryReader { geo in
+                // 卡宽在下面 frame 里按屏宽算：一屏
+                // 两张整 + 下一张露边提示可滚；
+                // iPad 封顶 220 不再放大成巨图，
+                // 小屏保底 148
+                ScrollView(
+                    .horizontal, showsIndicators: false
+                ) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(heroItems) { item in
+                            NavigationLink {
+                                DramaDetailView(
+                                    provider: provider,
+                                    item: item,
+                                    zoomNamespace: heroNamespace,
+                                    zoomSourceID:
+                                        "hero-" + item.id
                                 )
-                                VStack(
-                                    alignment: .leading,
-                                    spacing: 8
+                            } label: {
+                                ZStack(
+                                    alignment: .bottomLeading
                                 ) {
-                                    Text(item.title)
-                                        .font(.title3.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(2)
-                                    DramaMetaChips(
-                                        item: item,
-                                        sourceName: currentSourceName,
-                                        onDark: true
+                                    Color.clear
+                                        .overlay {
+                                            CoverImageView(
+                                                url: CoverURL.make(
+                                                    item.coverURL),
+                                                maxPixelSize: 540
+                                            )
+                                            .frame(
+                                                maxWidth: .infinity,
+                                                maxHeight: .infinity
+                                            )
+                                            .clipped()
+                                        }
+                                        .coverBlur(
+                                            source:
+                                                provider.manifest.id,
+                                            explore: true
+                                        )
+                                    LinearGradient(
+                                        colors: [
+                                            .clear,
+                                            Color.black
+                                                .opacity(0.72),
+                                        ],
+                                        startPoint: .center,
+                                        endPoint: .bottom
                                     )
-                                    if !item.desc.isEmpty {
-                                        Text(item.desc)
-                                            .font(.caption)
-                                            .foregroundStyle(
-                                                .white.opacity(0.88))
+                                    VStack(
+                                        alignment: .leading,
+                                        spacing: 6
+                                    ) {
+                                        Text(item.title)
+                                            .font(
+                                                .headline
+                                                    .weight(.bold))
+                                            .foregroundStyle(.white)
                                             .lineLimit(2)
+                                        DramaMetaChips(
+                                            item: item,
+                                            sourceName:
+                                                currentSourceName,
+                                            onDark: true
+                                        )
+                                        if !item.desc.isEmpty {
+                                            Text(item.desc)
+                                                .font(.caption2)
+                                                .foregroundStyle(
+                                                    .white
+                                                        .opacity(0.88))
+                                                .lineLimit(1)
+                                        }
                                     }
+                                    .padding(12)
                                 }
-                                .padding(16)
-                                .padding(.bottom, 18)
+                                .frame(
+                                    width: min(
+                                        220,
+                                        max(
+                                            148,
+                                            (geo.size.width - 12)
+                                                / 2.18)),
+                                    height: 232)
+                                .clipShape(
+                                    RoundedRectangle(
+                                        cornerRadius: 18))
+                                .matchedTransitionSource(
+                                    id: "hero-" + item.id,
+                                    in: heroNamespace
+                                )
+                                .contentShape(
+                                    RoundedRectangle(
+                                        cornerRadius: 18))
                             }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 420)
-                            .clipShape(
-                                RoundedRectangle(cornerRadius: 24))
-                            .matchedTransitionSource(
-                                id: "hero-" + item.id,
-                                in: heroNamespace
-                            )
-                            .contentShape(
-                                RoundedRectangle(cornerRadius: 24))
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                        .tag(index)
                     }
+                    .scrollTargetLayout()
                 }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .frame(height: 420)
-                // 指示点：玻璃胶囊托底，当前页拉长
-                HStack(spacing: 6) {
-                    ForEach(heroItems.indices, id: \.self) { index in
-                        Capsule()
-                            .fill(Color.white.opacity(
-                                index == heroIndex ? 0.95 : 0.45))
-                            .frame(
-                                width: index == heroIndex ? 18 : 7,
-                                height: 7
-                            )
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(minHeight: 24)
-                .glassEffect(.clear, in: Capsule())
-                .padding(.bottom, 10)
-                .allowsHitTesting(false)
-                .animation(GlassAnim.select, value: heroIndex)
+                .scrollTargetBehavior(.viewAligned)
             }
-            .onChange(of: items.first?.id) { _, _ in
-                heroIndex = 0
-            }
+            .frame(height: 232)
         }
     }
 
     @ViewBuilder
     private func stationContent(
-        provider: ModuleProvider?,
-        scrollProxy: ScrollViewProxy? = nil
+        provider: ModuleProvider?
     ) -> some View {
         if store.currentModule == nil {
             // 空状态统一到 ContentUnavailableView（修复轮 15，UI-2）
@@ -742,34 +788,8 @@ struct HomeView: View {
             .padding(.vertical, 24)
         } else {
             if !categories.isEmpty {
-              // 分类行（161 参考布局）：当前分类名 +
-              // 查看全部（滚到下方完整网格，功能不变）
-              HStack {
-                Text(categories.first {
-                    $0.id == selectedCategory
-                }?.name ?? "分类")
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                Button {
-                    Haptics.selection()
-                    withAnimation(GlassAnim.select) {
-                        scrollProxy?.scrollTo(
-                            "homeGrid", anchor: .top)
-                    }
-                } label: {
-                    HStack(spacing: 2) {
-                        Text("查看全部")
-                        Image(systemName: "chevron.right")
-                    }
-                    .font(.subheadline)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular, in: Capsule())
-              }
+              // 分类胶囊条（176：分类名+查看全部已
+              // 并入页头第一排，这里只留胶囊条）
               ScrollViewReader { chipProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     // 分类多时懒加载横排，只建可见胶囊

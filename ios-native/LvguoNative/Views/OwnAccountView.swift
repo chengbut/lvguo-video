@@ -39,20 +39,17 @@ struct OwnAccountView: View {
 
     var body: some View {
         SettingsGroupPage(title: "绿果账号") {
-            statusCard
-            if let notice {
-                SettingsNote(
-                    text: notice,
-                    color: noticeIsError ? .red : .green)
-            }
             if account.isLoggedIn {
-                if sessionSync.needsKeyAlignment {
-                    keyAlignCard
-                }
-                syncCard
-                phoneCard
-                logoutCard
+                accountCard
             } else {
+                statusCard
+                if let notice {
+                    SettingsNote(
+                        text: notice,
+                        color: noticeIsError ? .red : .green)
+                }
+            }
+            if !account.isLoggedIn {
                 authCard
             }
             // 源官方登录块（当前源，分开退出）
@@ -110,8 +107,45 @@ struct OwnAccountView: View {
 
     // MARK: 状态卡
 
+    /// 已登录：账号卡/跨设备同步/手机号/退出登录
+    /// 四块整合为一张卡，段间分隔线，功能不变
+    private var accountCard: some View {
+        GlassSettingsCard {
+            VStack(alignment: .leading, spacing: 0) {
+                statusContent
+                if let notice {
+                    SettingsNote(
+                        text: notice,
+                        color: noticeIsError ? .red : .green)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                }
+                if sessionSync.needsKeyAlignment {
+                    cardDivider
+                    keyAlignContent
+                }
+                cardDivider
+                syncContent
+                cardDivider
+                phoneContent
+                cardDivider
+                logoutContent
+            }
+        }
+    }
+
+    private var cardDivider: some View {
+        Divider()
+            .padding(.horizontal, 16)
+    }
+
     private var statusCard: some View {
         GlassSettingsCard {
+            statusContent
+        }
+    }
+
+    private var statusContent: some View {
             HStack(spacing: 12) {
                 Image(systemName: "person.crop.circle.fill")
                     .font(.system(size: 40))
@@ -132,7 +166,6 @@ struct OwnAccountView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-        }
     }
 
     private var statusSubtitle: String {
@@ -238,8 +271,7 @@ struct OwnAccountView: View {
     /// 本机密钥没与三端信封对齐，安卓已登录的爱
     /// 优腾会话密文解不开、不能免登。输入绿果密
     /// 码重新登录一次即自动对齐并拉会话，之后免登
-    private var keyAlignCard: some View {
-        GlassSettingsCard {
+    private var keyAlignContent: some View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("爱优腾跨端免登待对齐")
                     .font(.body.weight(.semibold))
@@ -263,7 +295,6 @@ struct OwnAccountView: View {
                 }
             }
             .padding(16)
-        }
     }
 
     private func alignKey() async {
@@ -284,8 +315,7 @@ struct OwnAccountView: View {
         }
     }
 
-    private var syncCard: some View {
-        GlassSettingsCard {
+    private var syncContent: some View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("跨设备同步")
                     .font(.body.weight(.semibold))
@@ -301,7 +331,6 @@ struct OwnAccountView: View {
                 }
             }
             .padding(16)
-        }
     }
 
     private func sync() async {
@@ -324,8 +353,7 @@ struct OwnAccountView: View {
         }
     }
 
-    private var phoneCard: some View {
-        GlassSettingsCard {
+    private var phoneContent: some View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(account.state.phone.isEmpty
                     ? "绑定手机号" : "手机号")
@@ -366,7 +394,6 @@ struct OwnAccountView: View {
                 }
             }
             .padding(16)
-        }
     }
 
     private func bindPhone(_ value: String) async {
@@ -384,8 +411,7 @@ struct OwnAccountView: View {
         }
     }
 
-    private var logoutCard: some View {
-        GlassSettingsCard {
+    private var logoutContent: some View {
             Button(role: .destructive) {
                 Haptics.tap()
                 confirmLogout = true
@@ -399,7 +425,6 @@ struct OwnAccountView: View {
             .buttonStyle(.plain)
             .disabled(busy)
             .opacity(busy ? 0.5 : 1)
-        }
     }
 
     // MARK: 通用件
