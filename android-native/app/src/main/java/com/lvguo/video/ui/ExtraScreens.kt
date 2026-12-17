@@ -3180,7 +3180,7 @@ fun WebPlaybackScreen(
             "JSON.stringify(window.__triplePlayDiag||null)",
         ) { result ->
             val diag = result?.trim()?.trim('"')
-                ?.replace("\\"", "\"").orEmpty()
+                ?.replace("\\\"", "\"").orEmpty()
             if (diag.isNotEmpty() && diag != "null") {
                 DiaryStore.add(
                     "网页播放出画面诊断 平台=" + platform +
