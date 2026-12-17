@@ -3372,7 +3372,7 @@ fun WebPlaybackScreen(
     // 切原播放页主站路线；原页再放广告只切一次，
     // 广告期静音铺满等结束，不循环切换
     LaunchedEffect(adSeen) {
-        if (adSeen && !fellBack &&
+        if (adSeen && !fellBack && route == "embed" &&
             fallbackUrl.isNotEmpty() &&
             fallbackUrl != currentUrl
         ) {

@@ -780,6 +780,9 @@ class AppState(context: Context) {
     var webPlayTitle by mutableStateOf("")
         private set
     private var webPlayModuleId = ""
+    private var webPlayAccountId = ""
+    private var webPlayCookieDomains: List<String> = emptyList()
+    private var selectWebEpisodeJob: kotlinx.coroutines.Job? = null
     /** 网页播放当前剧/集（播放内选集面板用，TV 遥控切集）。 */
     var webPlayDrama by mutableStateOf<UiDrama?>(null)
         private set
@@ -800,7 +803,16 @@ class AppState(context: Context) {
     fun selectWebEpisode(chapterIndex: Int) {
         val drama = webPlayDrama ?: return
         if (chapterIndex == webPlayChapter) return
-        beginPlay(drama, chapterIndex)
+        // 425 防风控：狂切只播落定集，中间集不发请求
+        selectWebEpisodeJob?.cancel()
+        selectWebEpisodeJob = scope.launch {
+            kotlinx.coroutines.delay(600L)
+            if (webPlayDrama?.id == drama.id &&
+                chapterIndex != webPlayChapter
+            ) {
+                beginPlay(drama, chapterIndex)
+            }
+        }
     }
     /** 截流进原生播放器：官方页主流上报后验时长滤贴片
      *  广告（<100 秒拒），收集画质变体后切系统/内置
@@ -1194,6 +1206,17 @@ class AppState(context: Context) {
                     return@launch
                 }
             }
+            // 425 VIP集试看流过滤：网页时长未知时，
+            // VIP集<10分钟多为试看，不锁死本地播放器
+            if (isVipChapter(drama.id, webPlayChapter) &&
+                durationSec < 600.0
+            ) {
+                DiaryStore.add(
+                    "截流滤VIP试看 时长=" +
+                        durationSec.toInt() + "秒",
+                )
+                return@launch
+            }
             if (effectiveUrl.isEmpty()) return@launch
             val quality = when {
                 height >= 1800 -> 2160
@@ -1278,17 +1301,17 @@ class AppState(context: Context) {
                     if (quality > capturedBestQuality) {
                         capturedBestQuality = quality
                         capturedPublishDeadlineMs = minOf(
-                            capturedPublishStartedAt + 2_500L,
+                            capturedPublishStartedAt + 4_000L,
                             maxOf(
                                 capturedPublishDeadlineMs,
-                                nowWin + 600L,
+                                nowWin + 800L,
                             ),
                         )
                     }
                     null
                 } else {
                     capturedPublishStartedAt = nowWin
-                    capturedPublishDeadlineMs = nowWin + 800L
+                    capturedPublishDeadlineMs = nowWin + 1_200L
                     capturedBestQuality = quality
                     scope.launch {
                 while (true) {
@@ -1302,10 +1325,10 @@ class AppState(context: Context) {
                     // 短延等它落池，总上限 2.5s 不突破
                     if (capturedInFlight.isNotEmpty() &&
                         System.currentTimeMillis() -
-                        capturedPublishStartedAt < 2_500L
+                        capturedPublishStartedAt < 4_000L
                     ) {
                         capturedPublishDeadlineMs = minOf(
-                            capturedPublishStartedAt + 2_500L,
+                            capturedPublishStartedAt + 4_000L,
                             System.currentTimeMillis() + 500L,
                         )
                         continue
@@ -1442,17 +1465,15 @@ class AppState(context: Context) {
         // 本机 cookie，不探活、不重复登录、不打官方接口，
         // cookie 值绝不进日记。回传后刷新该源三平台各自
         // 头像/昵称显示，shouldExport 时推会话同步最新。
-        val accountId = webPlayRequest?.webAccountId.orEmpty()
-        val domains = webPlayRequest?.webCookieDomains.orEmpty()
+        val accountId = webPlayRequest?.webAccountId?.ifEmpty { webPlayAccountId } ?: webPlayAccountId
+        val domains = webPlayRequest?.webCookieDomains?.ifEmpty { webPlayCookieDomains } ?: webPlayCookieDomains
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val manager =
                     android.webkit.CookieManager.getInstance()
                 val pairs = LinkedHashMap<String, String>()
-                val hosts = (domains + listOf(
-                    "v.qq.com", "www.iqiyi.com",
-                    "www.youku.com",
-                )).map {
+                // 425 只读当前平台域，杜绝三家 cookie 交叉污染
+                val hosts = domains.map {
                     it.removePrefix("*.").removePrefix(".")
                         .substringBefore("/").lowercase()
                 }.filter { it.contains(".") }.distinct()
@@ -1537,10 +1558,31 @@ class AppState(context: Context) {
             val moduleId = drama.source.ifEmpty {
                 moduleStore.currentSourceId
             }
+            // 425 先认 VIP：embed/lite 不认会员免广告，
+            // 有原播放页直接走原页取源进本地播放器，
+            // embed 只作超时兜底（route=page 不因广告切回）
+            val effective = if (
+                variant.webFallbackUrl.isNotEmpty() &&
+                variant.webRoute in setOf("embed", "lite")
+            ) {
+                DiaryStore.add(
+                    "425 VIP原页取源 平台=" +
+                        variant.webPlatform +
+                        " 跳过" + variant.webRoute,
+                )
+                variant.copy(
+                    webPlayUrl = variant.webFallbackUrl,
+                    webFallbackUrl = variant.webPlayUrl,
+                    webRoute = "page",
+                    webBorderless = false,
+                )
+            } else {
+                variant
+            }
             scope.launch {
                 withContext(Dispatchers.IO) {
                     injectImportedCookies(
-                        moduleId, variant.webCookieDomains,
+                        moduleId, effective.webCookieDomains,
                         // 419 播放前只补缺失，不拿源存储
                         // 旧串覆盖 WebView 已轮换的新令牌
                         overwrite = false,
@@ -1548,12 +1590,15 @@ class AppState(context: Context) {
                 }
                 if (playDramaId == drama.id) {
                     webPlayModuleId = moduleId
+                    webPlayAccountId = effective.webAccountId
+                    webPlayCookieDomains =
+                        effective.webCookieDomains
                     webPlayTitle = drama.title
                     webPlayDrama = drama
                     if (chapterIndex >= 0) {
                         webPlayChapter = chapterIndex
                     }
-                    webPlayRequest = variant
+                    webPlayRequest = effective
                     // 423 选集表为空先补拉详情，截流切
                     // 原生后选集/集数才有表可显
                     if (chaptersFor(drama.id).isEmpty()) {

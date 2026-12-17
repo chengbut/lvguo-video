@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 424 // 424 爱优腾官方历史真同步 逐条回推契约对齐
-        versionName = "2.9.27"
+        versionCode = 425 // 425 先认VIP原页取源本地播放防风控
+        versionName = "2.9.28"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
