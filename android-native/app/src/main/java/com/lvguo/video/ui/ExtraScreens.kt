@@ -1145,6 +1145,34 @@ fun LoginWebViewScreen(
     var loginWebViewRef by remember {
         mutableStateOf<WebView?>(null)
     }
+    fun exportCookiesAndClose(profileJson: String) {
+        // 全量导出声明域 Cookie（通配域展开 www/裸域），
+        // 按名去重后拼 header 交数据层转模块 importCookie；
+        // 值不进日记、不落盘
+        val manager = CookieManager.getInstance()
+        manager.flush()
+        val merged = LinkedHashMap<String, String>()
+        for (host in cookieHosts) {
+            val bare = host.removePrefix("*.")
+            for (candidate in listOf(bare, "www.$bare", "sso.$bare")) {
+                val header = manager.getCookie(
+                    "https://$candidate/",
+                ) ?: continue
+                for (part in header.split(";")) {
+                    val kv = part.trim()
+                    val eq = kv.indexOf('=')
+                    if (eq > 0) {
+                        merged[kv.substring(0, eq)] =
+                            kv.substring(eq + 1)
+                    }
+                }
+            }
+        }
+        val cookieHeader = merged.entries.joinToString("; ") {
+            it.key + "=" + it.value
+        }
+        onClose(cookieHeader, effectiveUa, profileJson)
+    }
     fun closeWithCookies() {
         if (tvClosed) return
         tvClosed = true
@@ -1179,34 +1207,6 @@ fun LoginWebViewScreen(
                 if (json.startsWith("{")) json else "",
             )
         }
-    }
-    fun exportCookiesAndClose(profileJson: String) {
-        // 全量导出声明域 Cookie（通配域展开 www/裸域），
-        // 按名去重后拼 header 交数据层转模块 importCookie；
-        // 值不进日记、不落盘
-        val manager = CookieManager.getInstance()
-        manager.flush()
-        val merged = LinkedHashMap<String, String>()
-        for (host in cookieHosts) {
-            val bare = host.removePrefix("*.")
-            for (candidate in listOf(bare, "www.$bare", "sso.$bare")) {
-                val header = manager.getCookie(
-                    "https://$candidate/",
-                ) ?: continue
-                for (part in header.split(";")) {
-                    val kv = part.trim()
-                    val eq = kv.indexOf('=')
-                    if (eq > 0) {
-                        merged[kv.substring(0, eq)] =
-                            kv.substring(eq + 1)
-                    }
-                }
-            }
-        }
-        val cookieHeader = merged.entries.joinToString("; ") {
-            it.key + "=" + it.value
-        }
-        onClose(cookieHeader, effectiveUa, profileJson)
     }
     // TV 取消：不导出 cookie、不走核验、不标记登录，
     // 直接关页（点了就算登录是 bug，成功只认核验）
