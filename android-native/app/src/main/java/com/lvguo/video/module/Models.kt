@@ -732,7 +732,7 @@ data class WebNativeHints(
                                 ModuleJson.str(
                                     it.opt("injectScript"),
                                 ),
-                            ).ifEmpty { null }
+                            ).takeIf { v -> v.isNotEmpty() }
                         }
                     } ?: "",
             )
@@ -1722,7 +1722,7 @@ fun buildSeasonEntries(
     fallbackSource: String,
 ): List<SeasonEntry> {
     val seriesBase = SeriesSeason.parse(active.title)?.base
-        ?: SeriesSeason.normalizeBase(active.title).ifEmpty { null }
+        ?: SeriesSeason.normalizeBase(active.title).takeIf { v -> v.isNotEmpty() }
     val found = LinkedHashMap<Int, SeasonEntry>()
     for (item in items) {
         val built = seasonEntryFrom(item, seriesBase, fallbackSource) ?: continue

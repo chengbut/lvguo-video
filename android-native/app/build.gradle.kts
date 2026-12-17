@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 413 // 413 爱优腾播放出画面铺满控件合并TV
-        versionName = "2.9.16"
+        versionCode = 414 // 414 爱优腾播放出画面铺满控件
+        versionName = "2.9.17"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
