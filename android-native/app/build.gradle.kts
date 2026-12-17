@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 434 // 434 源1.2.0播放契约顶层embed账号回传
-        versionName = "2.9.37"
+        versionCode = 435 // 435 VIP短正片广告期放行本地播放器cookie覆盖注入
+        versionName = "2.9.38"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

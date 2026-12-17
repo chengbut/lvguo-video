@@ -1457,12 +1457,24 @@ class AppState(context: Context) {
             if (webDurationMs in 1L..100_000L &&
                 durationSec < 600.0
             ) {
-                DiaryStore.add(
-                    "截流滤广告期短流 时长=" +
-                        durationSec.toInt() + "秒 网页=" +
-                        (webDurationMs / 1000),
-                )
-                return@launch
+                // 435 VIP已认短正片放行：#485仙逆171
+                // 正片本身209秒，广告期截到主流被当
+                // 试看滤掉，本地播放器0次只能等广告。
+                // VIP已认+时长>100秒即正片主流，放行
+                // 进本地播放器跳广告；未认仍滤防试看
+                if (webVipRecognized()) {
+                    DiaryStore.add(
+                        "截流VIP短正片广告期放行 时长=" +
+                            durationSec.toInt() + "秒",
+                    )
+                } else {
+                    DiaryStore.add(
+                        "截流滤广告期短流 时长=" +
+                            durationSec.toInt() + "秒 网页=" +
+                            (webDurationMs / 1000),
+                    )
+                    return@launch
+                }
             }
             // 426 VIP集试看过滤（425 口径恢复）：VIP集
             // <10分钟且与网页正片时长不吻合一律拒，
@@ -1472,8 +1484,10 @@ class AppState(context: Context) {
             // 正是 426 卡死根因）
             if (isVipChapter(drama.id, webPlayChapter) &&
                 durationSec < 600.0 &&
-                !(webVipRecognized() &&
-                    capturedWebDurationMs > 100_000L &&
+                // 435 VIP已认不滤短正片（广告期网页
+                // 时长是贴片15秒，吻合校验永不成立）
+                !webVipRecognized() &&
+                !(capturedWebDurationMs > 100_000L &&
                     kotlin.math.abs(
                         durationSec -
                             capturedWebDurationMs / 1000.0,
@@ -2036,9 +2050,12 @@ class AppState(context: Context) {
                     injectImportedCookies(
                         moduleId, effective.webCookieDomains,
                         onlyPlatform = effective.webAccountId,
-                        // 419 播放前只补缺失，不拿源存储
-                        // 旧串覆盖 WebView 已轮换的新令牌
-                        overwrite = false,
+                        // 435 播放前覆盖注入：#485补缺失
+                        // 条数4/0，WebView存量旧/匿名令牌
+                        // 永不被源VIP会话替换，embed按
+                        // 未认VIP放广告+209试看。源会话经
+                        // 被动回传保持最新，覆盖为权威值
+                        overwrite = true,
                     )
                 }
                 DiaryStore.add(
@@ -11150,7 +11167,8 @@ class AppState(context: Context) {
             val incomplete = profileIncomplete(profile)
             val interval = if (incomplete) 45_000L else 300_000L
             if (now - (accountRefreshAt[module.id] ?: 0L) >= interval) {
-                accountRefreshAt[module.id] = now
+                // 435 时间戳由refreshAccountStatus内记，
+                // 此处预记会触发其60秒降频误拦
                 refreshAccountStatus(module.id)
             }
         }
@@ -11254,6 +11272,18 @@ class AppState(context: Context) {
     }
 
     private fun refreshAccountStatus(moduleId: String) {
+        // 435 降频：#485先认VIP每隔几秒刷一轮三
+        // 平台+会话注入反复，播放期尤其刷屏。已有
+        // 资料时60秒内不重复刷新（登录/import路径
+        // 先清accountRefreshAt，不受影响）
+        val nowMs435 = System.currentTimeMillis()
+        if (accountProfiles[moduleId] != null &&
+            nowMs435 - (accountRefreshAt[moduleId] ?: 0L) <
+            60_000L
+        ) {
+            return
+        }
+        accountRefreshAt[moduleId] = nowMs435
         // 289：无账号能力模块（hgai/ai2048/taiav 等）
         // 直接跳过，afterInstall/启用/同步后调用都经此门
         val manifest = moduleStore.modules
