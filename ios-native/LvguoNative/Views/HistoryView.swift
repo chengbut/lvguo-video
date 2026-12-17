@@ -24,9 +24,18 @@ struct HistoryView: View {
     /// 示收藏；false = 历史页签，显示全部。默认 false，
     /// 历史页签与「我的」里的观看记录入口都不用传参
     let lockedFavoritesOnly: Bool
+    /// 合并模式（底栏收藏位）：页内分段切收藏/历史，
+    /// 默认收藏
+    let merged: Bool
+    @State private var showFavorites = true
 
-    init(lockedFavoritesOnly: Bool = false) {
+    init(lockedFavoritesOnly: Bool = false, merged: Bool = false) {
         self.lockedFavoritesOnly = lockedFavoritesOnly
+        self.merged = merged
+    }
+
+    private var favoritesOnly: Bool {
+        merged ? showFavorites : lockedFavoritesOnly
     }
 
     var body: some View {
@@ -60,15 +69,25 @@ struct HistoryView: View {
             .onChange(of: moduleStore.currentSourceId) { _, _ in
                 notice = nil
             }
-            .navigationTitle(lockedFavoritesOnly ? "收藏" : "历史")
+            .navigationTitle(favoritesOnly ? "收藏" : "历史")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if merged {
+                    ToolbarItem(placement: .principal) {
+                        Picker("收藏历史", selection: $showFavorites) {
+                            Text("收藏").tag(true)
+                            Text("历史").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 160)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         // 清空只清当前模块（绝不能走全清，
                         // 会误删其他源的历史）；锁定模式下
                         // 语义是取消收藏、不是删记录
-                        if lockedFavoritesOnly {
+                        if favoritesOnly {
                             Button("清空当前源收藏", role: .destructive) {
                                 clearCurrentFavorites()
                             }
@@ -167,7 +186,7 @@ struct HistoryView: View {
         }
         // 收藏过滤（2.2.21）：锁定模式只显示收藏，
         // 与按源分开叠加生效；历史模式不过滤，显示全部
-        if lockedFavoritesOnly, !entry.favorite {
+        if favoritesOnly, !entry.favorite {
             return false
         }
         if keyword.isEmpty { return true }
@@ -203,7 +222,7 @@ struct HistoryView: View {
                         (moduleStore.currentSourceId.isEmpty
                             || $0.source
                                 == moduleStore.currentSourceId)
-                            && (!lockedFavoritesOnly || $0.favorite)
+                            && (!favoritesOnly || $0.favorite)
                     }.compactMap { CoverURL.make($0.coverURL) }
                         .prefix(42)
                 )
@@ -255,7 +274,7 @@ struct HistoryView: View {
             matches($0, keyword: keyword)
         }
         if visible.isEmpty {
-            if lockedFavoritesOnly {
+            if favoritesOnly {
                 ContentUnavailableView(
                     "暂无收藏",
                     systemImage: "star",

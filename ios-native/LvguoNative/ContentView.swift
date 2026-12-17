@@ -10,6 +10,7 @@ final class TabSelectionStore: ObservableObject {
     static let home = 0
     static let history = 1
     static let favorites = 2
+    static let follow = 3
     static let downloads = 3
     static let mine = 4
 
@@ -75,37 +76,15 @@ struct ContentView: View {
             )
                 .tabItem { Label("首页", systemImage: "house.fill") }
                 .tag(TabSelectionStore.home)
-            if appearance.historyTab {
-                HistoryView()
-                    .tabItem {
-                        Label("历史", systemImage: "clock.arrow.circlepath")
-                    }
-                    .tag(TabSelectionStore.history)
-            }
-            // 收藏页签（2.2.21，用户定）：底栏 2 号位
-            // 原资源页签改放收藏（HistoryView 锁定模
-            // 式，只显示收藏）；资源页移进「我的」
-            //（见 MineView 的资源入口行）
-            Group {
-                if moduleStore.currentModule?.manifest?.hasFollowCapability == true {
-                    FollowView()
-                } else {
-                    HistoryView(lockedFavoritesOnly: true)
-                }
-            }
-                .tabItem {
-                    Label(
-                        moduleStore.currentModule?.manifest?.hasFollowCapability == true
-                            ? "追剧" : "收藏",
-                        systemImage: moduleStore.currentModule?.manifest?
-                            .hasFollowCapability == true ? "heart.fill" : "star.fill"
-                    )
-                }
-                .badge(followBadge.updateCount)
+            // 收藏+历史合并（默认收藏，页内分段切历史）
+            HistoryView(merged: true)
+                .tabItem { Label("收藏", systemImage: "star.fill") }
                 .tag(TabSelectionStore.favorites)
-            DownloadsView()
-                .tabItem { Label("下载", systemImage: "arrow.down.circle.fill") }
-                .tag(TabSelectionStore.downloads)
+            // 追剧替下载位（下载入口挪进我的账号框）
+            FollowView()
+                .tabItem { Label("追剧", systemImage: "heart.fill") }
+                .badge(followBadge.updateCount)
+                .tag(TabSelectionStore.follow)
             MineView()
                 .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
                 .tag(TabSelectionStore.mine)
@@ -118,12 +97,9 @@ struct ContentView: View {
         // 下方 onChange 的 Haptics.selection()
         .background(
             TabBarSwipeInstaller(
-                visibleTags: appearance.historyTab
-                    ? [TabSelectionStore.home, TabSelectionStore.history,
-                       TabSelectionStore.favorites,
-                       TabSelectionStore.downloads, TabSelectionStore.mine]
-                    : [TabSelectionStore.home, TabSelectionStore.favorites,
-                       TabSelectionStore.downloads, TabSelectionStore.mine],
+                visibleTags: [TabSelectionStore.home,
+                    TabSelectionStore.favorites,
+                    TabSelectionStore.follow, TabSelectionStore.mine],
                 selected: tabSelection.selected,
                 onSwitch: { tabSelection.selected = $0 }
             )
@@ -153,12 +129,10 @@ struct ContentView: View {
         }
         // 状态一致：正停在历史页签时关掉历史页签，
         // selection 不能指向已不存在的 tag（会留空白页）
-        .onChange(of: tabSelection.selected) { _, _ in
+        .onChange(of: tabSelection.selected) { _, newValue in
             Haptics.selection()
-        }
-        .onChange(of: appearance.historyTab) { _, shown in
-            if !shown, tabSelection.selected == TabSelectionStore.history {
-                tabSelection.selected = TabSelectionStore.home
+            if newValue == TabSelectionStore.history {
+                tabSelection.selected = TabSelectionStore.favorites
             }
         }
     }

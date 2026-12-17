@@ -15,6 +15,9 @@ struct MineView: View {
     /// 绿果自有账号（我的页预备）：顶部入口副标题
     /// 跟随登录/同步状态刷新
     @ObservedObject private var ownAccount = OwnAccountStore.shared
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// 红果昵称/头像（绿果卡展示用）：独立于当前源
+    @State private var hongguoProfile: ModuleAccountProfile?
     @State private var loginWebTarget: ModuleLoginWebTarget?
     @State private var loginNotice: LoginNotice?
     @State private var invokingModuleId: String?
@@ -96,32 +99,10 @@ struct MineView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(spacing: 12) {
-                    // 账号区布局（用户定）：绿果账号
-                    // 主账号置顶大卡（登录/注册直达），
-                    // 当前源官方账号在其下分区，两边
-                    // 互不干扰；设置入口再往下
+                LazyVStack(spacing: 10) {
+                    // 绿果账号卡置顶（红果昵称头像），
+                    // 源登录块在账号详情页内
                     ownAccountCard
-                    moduleLoginSection
-                    // 资源入口（2.2.21，用户定）：底栏资源
-                    // 页签已改成收藏，资源页搬进「我的」、
-                    // 放在「外观」上面
-                    buttonEntry(
-                        icon: "square.stack.3d.up.fill",
-                        title: "资源",
-                        subtitle: accountBusy
-                            ? "账号处理中，稍候再打开"
-                            : "站源模块管理"
-                    ) {
-                        showResources = true
-                    }
-                    // 账号动作在途时禁用资源入口：结果
-                    // 回来撞上全屏资源页会被丢弃
-                    .disabled(accountBusy)
-                    .opacity(accountBusy ? 0.5 : 1)
-                    // 我的设备（153，与安卓同位：资源下
-                    // 方；156 口径入口未登录也显示，列表
-                    // 只看同绿果账号设备）
                     entry(
                         icon: "iphone.and.arrow.forward",
                         title: "我的设备",
@@ -129,67 +110,32 @@ struct MineView: View {
                             ? "已绑定绿果账号 "
                                 + ownAccount.state.username
                             : "登录绿果账号后查看同账号设备"
-                    ) {
-                        MyDevicesView()
-                    }
+                    ) { MyDevicesView() }
+                    buttonEntry(
+                        icon: "square.stack.3d.up.fill",
+                        title: "我的资源",
+                        subtitle: accountBusy
+                            ? "账号处理中，稍候再打开"
+                            : "站源模块管理"
+                    ) { showResources = true }
+                    .disabled(accountBusy)
+                    .opacity(accountBusy ? 0.5 : 1)
                     entry(
-                        icon: "paintpalette",
-                        title: "外观",
+                        icon: "paintpalette", title: "外观",
                         subtitle: appearanceSummary
-                    ) {
-                        AppearanceSettingsView()
-                    }
+                    ) { AppearanceSettingsView() }
                     entry(
-                        icon: "play.circle",
-                        title: "播放",
-                        subtitle: "倍速、静音、跳过片头片尾、手势与显示"
-                    ) {
-                        PlaybackSettingsView()
-                    }
+                        icon: "play.circle", title: "播放",
+                        subtitle: "播放设置、弹幕、倍速与手势"
+                    ) { PlaybackHubView() }
                     entry(
-                        icon: "captions.bubble",
-                        title: "弹幕",
-                        subtitle: "字号、颜色、显示区域与屏蔽词"
-                    ) {
-                        DanmakuSettingsView()
-                    }
+                        icon: "folder", title: "我的储存",
+                        subtitle: "储存空间、下载设置、清理缓存"
+                    ) { StorageHubView() }
                     entry(
-                        icon: "arrow.down.circle",
-                        title: "下载",
-                        subtitle: "默认画质、VIP 集、同时下载数量"
-                    ) {
-                        DownloadSettingsView()
-                    }
-                    entry(
-                        icon: "folder",
-                        title: "存储",
-                        subtitle: "下载目录、清理缓存、删除全部数据"
-                    ) {
-                        StorageSettingsView()
-                    }
-                    entry(
-                        icon: "globe",
-                        title: "代理",
-                        subtitle: "连接方式、代理地址"
-                    ) {
-                        ProxySettingsView()
-                    }
-                    entry(
-                        icon: "list.bullet.clipboard",
-                        title: "诊断",
-                        subtitle: "播放调试日记、备份与恢复"
-                    ) {
-                        DiagnosticsView()
-                    }
-                    if !appearance.historyTab {
-                        entry(
-                            icon: "clock.arrow.circlepath",
-                            title: "观看记录",
-                            subtitle: "底栏历史页签已关闭，从这里打开"
-                        ) {
-                            HistoryView()
-                        }
-                    }
+                        icon: "gearshape", title: "我的系统",
+                        subtitle: "代理、诊断、备份与更新"
+                    ) { SystemHubView() }
                     Text(AppVersion.display)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -198,16 +144,7 @@ struct MineView: View {
                 }
                 .padding(16)
             }
-            .background(
-                LinearGradient(
-                    colors: [
-                        appearance.themeColor.seed.opacity(0.10),
-                        Color(.systemBackground),
-                    ],
-                    startPoint: .top, endPoint: .bottom
-                )
-                .ignoresSafeArea()
-            )
+            .neutralPageBackground()
             .navigationTitle("我的")
             .navigationBarTitleDisplayMode(.inline)
             // 模块自有登录页（修复轮 35）：与资源页同一套
@@ -266,6 +203,14 @@ struct MineView: View {
             // 就显示模块给的头像 + 账号名
             .onAppear {
                 Task { await refreshLoginProfile() }
+                Task {
+                    if let profile = await moduleStore
+                        .provider(for: "lvguo")?
+                        .accountProfile(force: false),
+                       profile.loggedIn {
+                        hongguoProfile = profile
+                    }
+                }
                 ownAccount.reload()
                 // 已登录且距上次同步超半小时：后台
                 // 自动同步一次（单飞+失败只记日记，
@@ -336,24 +281,43 @@ struct MineView: View {
     /// 账号名与同步状态，点进账号页同步/绑手机。
     /// 服务地址内置不展示
     private var ownAccountCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("绿果账号 · 主账号")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             NavigationLink {
-                OwnAccountView()
+                OwnAccountView(
+                    sourceSection: AnyView(moduleLoginSection))
             } label: {
             HStack(spacing: 12) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 40))
-                    .foregroundStyle(
-                        ownAccount.isLoggedIn
-                            ? Color.green : Color.secondary)
-                    .frame(width: 40, height: 40)
+                // 红果头像优先，没登录红果回落通用图标
+                if let avatarURL = hongguoProfile?.avatarURL {
+                    AsyncImage(url: avatarURL) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image.resizable().scaledToFill()
+                        default:
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.system(size: 40))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                    .clipShape(Circle())
+                } else {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 40))
+                        .foregroundStyle(
+                            ownAccount.isLoggedIn
+                                ? Color.green : Color.secondary)
+                        .frame(width: 44, height: 44)
+                }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(ownAccount.isLoggedIn
-                        ? ownAccount.state.username
-                        : "未登录")
+                    // 红果昵称优先，其次绿果账号名
+                    Text(hongguoProfile?.name.isEmpty == false
+                        ? hongguoProfile!.name
+                        : (ownAccount.isLoggedIn
+                            ? ownAccount.state.username : "未登录"))
                         .font(.body.weight(.semibold))
                         .lineLimit(1)
                     Text(ownAccountSubtitle)
@@ -368,17 +332,42 @@ struct MineView: View {
             .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            // 下载入口紧凑小行（底栏下载位已换追剧）
+            NavigationLink { DownloadsView() } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle")
+                        .foregroundStyle(.secondary)
+                    Text("我的下载")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .contentShape(RoundedRectangle(cornerRadius: 14))
+            }
+            .buttonStyle(.plain)
+            .background(
+                Color.primary.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: 14))
             if !ownAccount.isLoggedIn {
                 HStack(spacing: 8) {
                     Spacer(minLength: 8)
                     NavigationLink {
-                        OwnAccountView(initialMode: "register")
+                        OwnAccountView(
+                            initialMode: "register",
+                            sourceSection: AnyView(moduleLoginSection))
                     } label: {
                         capsuleLabel("注册", busy: false)
                     }
                     .buttonStyle(.plain)
                     NavigationLink {
-                        OwnAccountView(initialMode: "login")
+                        OwnAccountView(
+                            initialMode: "login",
+                            sourceSection: AnyView(moduleLoginSection))
                     } label: {
                         capsuleLabel(
                             "登录", busy: false, prominent: true)
@@ -389,14 +378,7 @@ struct MineView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(
-            Color.primary.opacity(0.05),
-            in: RoundedRectangle(cornerRadius: 20)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
-        )
+        .liquidGlassCard()
         .contentShape(RoundedRectangle(cornerRadius: 20))
     }
 
@@ -475,6 +457,13 @@ struct MineView: View {
     /// 入口行共用外观（2.2.21）：entry（跳转）与
     /// buttonEntry（动作，如全屏打开资源页）同一套
     /// 玻璃行，只差外层是 NavigationLink 还是 Button
+    private var entryMinHeight: CGFloat {
+        let screen = UIScreen.main.bounds.height
+        let base = min(max(screen * 0.082, 58), 76)
+        return dynamicTypeSize.isAccessibilitySize
+            ? base + 18 : base
+    }
+
     private func entryLabel(
         icon: String, title: String, subtitle: String
     ) -> some View {
@@ -490,25 +479,19 @@ struct MineView: View {
                 Text(subtitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             Image(systemName: "chevron.right")
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 16)
-        .frame(height: 72)
-        // 入口卡是内容层（批次 B）：不用液态玻璃，
-        // 半透明次级底 + 细描边压在主题渐变上，
-        // 玻璃只留系统浮层（底栏/工具栏）
-        .background(
-            Color.primary.opacity(0.05),
-            in: RoundedRectangle(cornerRadius: 20)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
-        )
+        .padding(.vertical, 10)
+        // 卡片动态大小：屏高+字体缩放，不写死，
+        // 副标题不截断（lineLimit 2 + 自适应高）
+        .frame(minHeight: entryMinHeight)
+        .liquidGlassCard()
         .contentShape(RoundedRectangle(cornerRadius: 20))
     }
 
@@ -641,14 +624,7 @@ struct MineView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .background(
-                Color.primary.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 20)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 20)
-                    .stroke(Color.primary.opacity(0.06), lineWidth: 1)
-            )
+            .liquidGlassCard()
         }
     }
 
@@ -1608,7 +1584,10 @@ struct PlaybackSettingsView: View {
                 }
             }
         }
-        .navigationTitle("播放")
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .neutralPageBackground()
+        .navigationTitle("播放设置")
         .navigationBarTitleDisplayMode(.inline)
         // 令牌草稿与 Keychain 同步（2.2.6 线 3）：进页载
         // 入一次，之后每次改动写回 Keychain（清空即删除）。

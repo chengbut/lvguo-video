@@ -137,7 +137,7 @@ struct FollowView: View {
                 } else {
                     ScrollView {
                         LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
+                            columns: [GridItem(.adaptive(minimum: 100, maximum: 160), spacing: 12)],
                             spacing: 14
                         ) {
                             ForEach(items) { item in
@@ -167,6 +167,19 @@ struct FollowView: View {
             }
             .navigationTitle("追剧")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await load(force: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("检查更新")
+                    .disabled(provider?.supportsFollow != true)
+                }
+            }
             .overlay(alignment: .bottom) {
                 if let notice {
                     Text(notice).font(.footnote).padding(10)
@@ -196,6 +209,16 @@ struct FollowView: View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 CoverFrame(coverURL: item.coverURL, cornerRadius: 10)
+                if item.totalEpisodes > 0 || item.latestEpisode > 0 {
+                    Text("\(max(item.latestEpisode, item.totalEpisodes))集")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .padding(6)
+                        .frame(maxWidth: .infinity,
+                               alignment: .topLeading)
+                }
                     .coverBlur(source: moduleStore.currentSourceId, explore: false)
                 if item.hasUpdate {
                     Text(item.updateBadge.isEmpty

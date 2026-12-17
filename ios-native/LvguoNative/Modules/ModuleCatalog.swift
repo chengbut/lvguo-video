@@ -93,9 +93,15 @@ enum ModuleCatalog {
     /// 索引响应上限：故障镜像大响应不许吃满内存
     private static let maxIndexBytes = 512 * 1024
 
-    /// 索引全部候选线路：直连在前，镜像随后（竞速用）
+    /// 索引全部候选线路：直连在前，镜像随后（竞速用）。
+    /// 每轮拉取带时间戳防缓存参数：raw CDN 自带
+    /// max-age=300、镜像也各有缓存 TTL，不带参数时
+    /// 仓库刚更新的清单会被旧缓存挡住（用户报「源
+    /// 没更新」），参数让每条线路都回源拿最新
     private static var indexURLs: [String] {
-        [indexURL] + mirrorPrefixes.map { $0 + indexURL }
+        let bust = "?t=\(Int(Date().timeIntervalSince1970))"
+        return [indexURL + bust]
+            + mirrorPrefixes.map { $0 + indexURL + bust }
     }
 
     /// 模块包全部候选线路：镜像在前、原址兜底。安装
@@ -108,7 +114,11 @@ enum ModuleCatalog {
     static func packageURLs(for module: CatalogModule) -> [String] {
         let url = module.url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isGitHubURL(url) else { return [url] }
-        return mirrorPrefixes.map { $0 + url } + [url]
+        // 同清单口径带时间戳防缓存：镜像缓存的旧包
+        // 虽会被 sha256 拦下，但会白试一圈才轮到新
+        // 包，带参数直接回源拿当前版本
+        let bust = url.contains("?") ? "" : "?t=\(Int(Date().timeIntervalSince1970))"
+        return mirrorPrefixes.map { $0 + url + bust } + [url + bust]
     }
 
     private static func isGitHubURL(_ url: String) -> Bool {
@@ -116,13 +126,16 @@ enum ModuleCatalog {
             || url.hasPrefix("https://github.com/")
     }
 
-    /// 拉取并解析商店索引：直连与镜像并行竞速、首个
-    /// 解析出非空模块列表的响应胜出，其余取消；全部
-    /// 失败抛中文可展示错误，UI 给重试
+    /// 拉取并解析商店索引：直连与镜像并行竞速。首个
+    /// 成功不再直接胜出——镜像旧缓存往往回得最快，
+    /// 首胜会把刚更新的版本挡在外面（「源没更新」）。
+    /// 改为首个成功后宽限 2.5 秒继续收其余线路，
+    /// 按 id 合并取版本最新的一条；宽限到或全部线
+    /// 路都回来即返回。全部失败抛中文可展示错误
     static func fetch() async throws -> [CatalogModule] {
         let urls = indexURLs
         return try await withThrowingTaskGroup(
-            of: Result<[CatalogModule], Error>.self
+            of: Result<[CatalogModule], Error>?.self
         ) { group in
             for url in urls {
                 group.addTask {
@@ -133,20 +146,48 @@ enum ModuleCatalog {
                     }
                 }
             }
+            var pending = urls.count
+            var merged: [CatalogModule] = []
             var lastError: Error?
             // 子任务已用 Result 包住不抛错，这个 try
-            // 只是 ThrowingTaskGroup.next() 的签名要求
-            while let result = try await group.next() {
+            // 只是 ThrowingTaskGroup.next() 的签名要求；
+            // nil 是宽限计时任务的到期信号
+            while pending > 0, let result = try await group.next() {
+                guard let result else {
+                    // 宽限到期：手里已有清单就用它，
+                    // 其余慢线路取消
+                    if !merged.isEmpty {
+                        group.cancelAll()
+                        return merged
+                    }
+                    continue
+                }
+                pending -= 1
                 switch result {
                 case .success(let modules):
-                    group.cancelAll()
-                    return modules
+                    if merged.isEmpty {
+                        // 首个成功：起宽限计时收新版
+                        group.addTask {
+                            try? await Task.sleep(
+                                nanoseconds: 2_500_000_000
+                            )
+                            return nil
+                        }
+                    }
+                    merged = mergeNewest(merged, modules)
+                    if pending == 0 {
+                        group.cancelAll()
+                        return merged
+                    }
                 case .failure(let error):
                     // 竞速取消的线路不算失败原因
                     if !(error is CancellationError) {
                         lastError = error
                     }
                 }
+            }
+            if !merged.isEmpty {
+                return merged
             }
             // 面板关闭触发的取消原样透传，UI 靠它区分
             // 「用户关了面板」和真失败，不留假错误
@@ -162,6 +203,29 @@ enum ModuleCatalog {
         }
     }
 
+    /// 两份清单按 id 合并：同 id 取版本新的一条
+    /// （镜像旧缓存不许盖掉直连新清单），顺序保持
+    /// 先到清单在前、后到独有的条目追加在后
+    private static func mergeNewest(
+        _ base: [CatalogModule],
+        _ incoming: [CatalogModule]
+    ) -> [CatalogModule] {
+        var result = base
+        for module in incoming {
+            if let index = result.firstIndex(
+                where: { $0.id == module.id }
+            ) {
+                if isNewer(module.version,
+                           than: result[index].version) {
+                    result[index] = module
+                }
+            } else {
+                result.append(module)
+            }
+        }
+        return result
+    }
+
     /// 单条线路拉索引：15 秒超时、流式限读 512KB，
     /// 超限作废该路；镜像限流时可能 200 回错误页/
     /// 错误 JSON，解析出非空模块列表才认这一路
@@ -171,9 +235,17 @@ enum ModuleCatalog {
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
+        // 清单必须拿最新：本地与中间缓存一律绕过，
+        // 配合 indexURLs 的时间戳参数双保险
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("LvguoVideo iOS", forHTTPHeaderField: "User-Agent")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.requestCachePolicy =
+            .reloadIgnoringLocalAndRemoteCacheData
+        configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 15
         let session = URLSession(configuration: configuration)

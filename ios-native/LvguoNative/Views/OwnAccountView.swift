@@ -8,9 +8,14 @@ struct OwnAccountView: View {
     @EnvironmentObject private var historyStore: HistoryStore
     @ObservedObject private var account = OwnAccountStore.shared
 
+    /// 源登录块（我的页传入，挪进账号详情）
+    var sourceSection: AnyView? = nil
+
     /// 我的页「注册」按钮直达注册档
-    init(initialMode: String = "login") {
+    init(initialMode: String = "login",
+         sourceSection: AnyView? = nil) {
         _mode = State(initialValue: initialMode)
+        self.sourceSection = sourceSection
     }
 
     @State private var mode = "login"
@@ -43,6 +48,10 @@ struct OwnAccountView: View {
                 logoutCard
             } else {
                 authCard
+            }
+            // 源官方登录块（当前源，分开退出）
+            if let sourceSection {
+                sourceSection
             }
             SettingsNote(
                 text: "绿果账号同步所有源的观看历史、收藏和进度，"

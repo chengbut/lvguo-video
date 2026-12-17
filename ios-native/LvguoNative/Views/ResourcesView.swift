@@ -1061,12 +1061,14 @@ struct ResourcesView: View {
             catalogModuleSection(
                 title: "模块仓库 · 非 18+",
                 modules: catalogModules.filter { !$0.adult },
-                showFooter: catalogModules.allSatisfy { !$0.adult }
+                showFooter: catalogModules.allSatisfy { !$0.adult },
+                showRefresh: true
             )
             catalogModuleSection(
                 title: "模块仓库 · 18+",
                 modules: catalogModules.filter { $0.adult },
-                showFooter: catalogModules.contains { $0.adult }
+                showFooter: catalogModules.contains { $0.adult },
+                showRefresh: catalogModules.allSatisfy { $0.adult }
             )
         }
     }
@@ -1075,7 +1077,7 @@ struct ResourcesView: View {
     @ViewBuilder
     private func catalogModuleSection(
         title: String, modules: [CatalogModule],
-        showFooter: Bool
+        showFooter: Bool, showRefresh: Bool = false
     ) -> some View {
         if !modules.isEmpty {
             Section {
@@ -1083,7 +1085,25 @@ struct ResourcesView: View {
                     catalogRow(module)
                 }
             } header: {
-                Text(title)
+                // 清单非空也要有手动刷新入口：仓库刚
+                // 更新时不用关面板重开就能重拉最新版
+                HStack {
+                    Text(title)
+                    if showRefresh {
+                        Spacer()
+                        Button {
+                            Task { await loadCatalog() }
+                        } label: {
+                            capsuleLabel(
+                                catalogLoading ? "刷新中" : "刷新清单",
+                                systemImage: "arrow.clockwise",
+                                busy: catalogLoading
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(catalogLoading)
+                    }
+                }
             } footer: {
                 if showFooter {
                     Text("模块来自 GitHub 仓库 chengbut/lvguo-video 的 module-config 目录，点「安装」即下载安装；仓库更新后这里会出现「更新」。")

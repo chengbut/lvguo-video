@@ -33,3 +33,59 @@ extension View {
             .presentationBackground(SolidPopup.background)
     }
 }
+
+/// 中性液态玻璃卡（参考图口径）：灰白实体、
+/// 细亮边 + 柔影，去蓝紫；深色下灰黑实体。
+struct LiquidGlassCard: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    var cornerRadius: CGFloat = 20
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                (scheme == .dark
+                    ? Color.white.opacity(0.08)
+                    : Color.white.opacity(0.72)),
+                in: RoundedRectangle(cornerRadius: cornerRadius)
+            )
+            .glassEffect(
+                .regular.tint(
+                    scheme == .dark
+                        ? Color.white.opacity(0.06)
+                        : Color.white.opacity(0.35)),
+                in: RoundedRectangle(cornerRadius: cornerRadius)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .stroke(
+                        scheme == .dark
+                            ? Color.white.opacity(0.22)
+                            : Color.white.opacity(0.9),
+                        lineWidth: 1)
+            )
+            .shadow(
+                color: Color.black.opacity(
+                    scheme == .dark ? 0.35 : 0.10),
+                radius: 14, y: 5)
+    }
+}
+
+extension View {
+    func liquidGlassCard(cornerRadius: CGFloat = 20) -> some View {
+        modifier(LiquidGlassCard(cornerRadius: cornerRadius))
+    }
+
+    /// 中性页底：灰白渐变，不带主题蓝紫
+    func neutralPageBackground() -> some View {
+        background(
+            LinearGradient(
+                colors: [
+                    Color(.secondarySystemBackground),
+                    Color(.systemBackground),
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
+            .ignoresSafeArea()
+        )
+    }
+}

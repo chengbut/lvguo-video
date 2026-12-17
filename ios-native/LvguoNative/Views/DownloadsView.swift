@@ -45,7 +45,7 @@ struct DownloadsView: View {
         let active = activeJobs
         let completed = completedJobs
         let visible = tab == 0 ? active : completed
-        return NavigationStack {
+        return Group {
             VStack(spacing: 0) {
                 Picker("下载分类", selection: $tab) {
                     Text("下载中 \(active.count)").tag(0)

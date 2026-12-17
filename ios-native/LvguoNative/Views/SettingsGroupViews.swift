@@ -19,16 +19,7 @@ struct SettingsGroupPage<Content: View>: View {
             }
             .padding(16)
         }
-        .background(
-            LinearGradient(
-                colors: [
-                    appearance.themeColor.seed.opacity(0.10),
-                    Color(.systemBackground),
-                ],
-                startPoint: .top, endPoint: .bottom
-            )
-            .ignoresSafeArea()
-        )
+        .neutralPageBackground()
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -48,14 +39,7 @@ struct GlassSettingsCard<Content: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
-        .background(
-            Color.primary.opacity(0.05),
-            in: RoundedRectangle(cornerRadius: 20)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
-        )
+        .liquidGlassCard()
     }
 }
 
@@ -246,6 +230,89 @@ func storageSizeText(_ bytes: Int64) -> String {
 
 // MARK: - 外观
 
+
+/// 聚合页导航行（二级全液态玻璃）：整行可点
+struct SettingsNavRow<Destination: View>: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+    @ViewBuilder var destination: () -> Destination
+    var body: some View {
+        NavigationLink { destination() } label: {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.title3).foregroundStyle(.secondary)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text(subtitle).font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(minHeight: 64)
+            .contentShape(RoundedRectangle(cornerRadius: 20))
+        }
+        .buttonStyle(.plain)
+        .liquidGlassCard()
+    }
+}
+
+/// 播放聚合：播放设置 + 弹幕（弹幕挪进播放）
+struct PlaybackHubView: View {
+    var body: some View {
+        SettingsGroupPage(title: "播放") {
+            SettingsNavRow(
+                icon: "play.circle", title: "播放设置",
+                subtitle: "内核、倍速、静音、跳过片头片尾、手势与显示"
+            ) { PlaybackSettingsView() }
+            SettingsNavRow(
+                icon: "captions.bubble", title: "弹幕",
+                subtitle: "字号、颜色、显示区域与屏蔽词"
+            ) { DanmakuSettingsView() }
+        }
+    }
+}
+
+/// 我的储存聚合：储存 + 下载设置（下载设置挪进储存）
+struct StorageHubView: View {
+    var body: some View {
+        SettingsGroupPage(title: "我的储存") {
+            SettingsNavRow(
+                icon: "folder", title: "储存空间",
+                subtitle: "下载目录、清理缓存、删除全部数据"
+            ) { StorageSettingsView() }
+            SettingsNavRow(
+                icon: "arrow.down.circle", title: "下载设置",
+                subtitle: "默认画质、VIP 集、同时下载数量"
+            ) { DownloadSettingsView() }
+        }
+    }
+}
+
+/// 我的系统聚合：诊断改名 + 代理/备份挪进
+struct SystemHubView: View {
+    var body: some View {
+        SettingsGroupPage(title: "我的系统") {
+            SettingsNavRow(
+                icon: "globe", title: "代理",
+                subtitle: "连接方式、代理地址"
+            ) { ProxySettingsView() }
+            SettingsNavRow(
+                icon: "list.bullet.clipboard", title: "诊断与备份",
+                subtitle: "播放调试日记、备份与恢复、应用更新"
+            ) { DiagnosticsView() }
+        }
+    }
+}
+
 struct AppearanceSettingsView: View {
     @EnvironmentObject private var appearance: AppearanceStore
     /// 强度滑杆预览震的档位记账：拖动跨过 10% 一档
@@ -282,12 +349,6 @@ struct AppearanceSettingsView: View {
                 swatches
             }
             GlassSettingsCard {
-                SwitchSettingsRow(
-                    title: "在主页底栏显示历史",
-                    subtitle: "关闭后仍可在「我的」里打开观看记录",
-                    isOn: $appearance.historyTab
-                )
-                SettingsRowDivider()
                 SwitchSettingsRow(
                     title: "打开应用时显示收藏页",
                     subtitle: "打开后进应用直接显示收藏页，关闭则显示首页",
@@ -695,7 +756,7 @@ struct StorageSettingsView: View {
     private var dataDirectory: URL { AppData.directory }
 
     var body: some View {
-        SettingsGroupPage(title: "存储") {
+        SettingsGroupPage(title: "我的储存") {
             GlassSettingsCard {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("已使用 \(storageSizeText(usage?.totalBytes ?? 0))")
@@ -1376,7 +1437,7 @@ struct DiagnosticsView: View {
         let activeJobs = downloadManager.jobs.filter {
             $0.state == "downloading" || $0.state == "converting"
         }.count
-        return SettingsGroupPage(title: "诊断") {
+        return SettingsGroupPage(title: "我的系统") {
             GlassSettingsCard {
                 ValueSettingsRow(
                     title: "绿果视频（原生版）", value: versionText
