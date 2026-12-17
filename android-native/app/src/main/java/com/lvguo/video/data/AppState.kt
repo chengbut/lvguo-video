@@ -146,6 +146,20 @@ private data class HistoryPushOutcome(
     val sent: Int = 0,
     val result: PushHistoryResult? = null,
 )
+
+/** 424 历史拉取结果：warning 是源给的真实原因
+ *  （如三平台未登录），count=0 时顶替空文案展示。 */
+private data class HistorySyncOutcome(
+    val count: Int,
+    val push: HistoryPushOutcome,
+    val hasMore: Boolean,
+    val warning: String = "",
+)
+
+/** 424 librarySync 单条写只认这三个平台段
+ *  （sourceId 冒号前段），其余条目跳过不发。 */
+private val LIBRARY_SYNC_PLATFORMS =
+    setOf("tencent", "iqiyi", "youku")
 /** 截流切原生结果登记：首帧=成功、终局失败=失败。
  *  防横跳锁只锁失败/秒退回网页，不锁成功后正常重进
  *  （旧版发布即锁 3 分钟，不分成功失败）。只在内存
@@ -7402,7 +7416,10 @@ class AppState(context: Context) {
         followStore.isFollowing(drama.id) ||
             followStore.isFollowingTitle(drama.title)
 
-    /** 355 追剧源同步：源声明 follow 才调，失败本机为准不报错。 */
+    /** 355 追剧源同步：源声明 follow 才调，失败本机为准不报错。
+     *  424 librarySync 源（triple）follow 是读列表、unfollow
+     *  未知动作，写映射 setFollow+follow 布尔；followSeen
+     *  源无此概念，不发。 */
     private fun syncFollowToSource(
         source: String, sourceId: String, action: String,
         drama: UiDrama? = null,
@@ -7411,22 +7428,51 @@ class AppState(context: Context) {
         if ("follow" !in manifest.capabilities &&
             "favorites" !in manifest.capabilities
         ) return
+        val librarySync = "librarySync" in manifest.capabilities
+        if (librarySync && action == "followSeen") return
         val engine = moduleStore.engineFor(source) ?: return
         scope.launch(Dispatchers.IO) {
             runCatching {
-                unwrapAccountEnvelope(
+                if (librarySync) {
+                    val follow = when (action) {
+                        "follow" -> true
+                        "unfollow" -> false
+                        else -> return@runCatching
+                    }
+                    val platform = sourceId.substringBefore(':')
                     engine.accountEntry(
-                        action,
+                        "setFollow",
                         JSONObject()
+                            .put("accountId", platform)
+                            .put("platform", platform)
                             .put("sourceId", sourceId)
+                            .put("follow", follow)
                             .put("title", drama?.title ?: "")
                             .put("cover", drama?.coverUrl ?: "")
                             .put(
                                 "totalEpisodes",
                                 drama?.totalEpisodes ?: 0,
+                            )
+                            .put(
+                                "updatedAt",
+                                System.currentTimeMillis(),
                             ),
-                    ),
-                )
+                    )
+                } else {
+                    unwrapAccountEnvelope(
+                        engine.accountEntry(
+                            action,
+                            JSONObject()
+                                .put("sourceId", sourceId)
+                                .put("title", drama?.title ?: "")
+                                .put("cover", drama?.coverUrl ?: "")
+                                .put(
+                                    "totalEpisodes",
+                                    drama?.totalEpisodes ?: 0,
+                                ),
+                        ),
+                    )
+                }
             }
         }
     }
@@ -7442,19 +7488,39 @@ class AppState(context: Context) {
         for (source in sources) {
             val engine = moduleStore.engineFor(source) ?: continue
             runCatching {
+                // 424 librarySync 源无 followList，读列表
+                // 动作就是 follow；其余源保持 followList
+                val librarySync = manifestFor(source)
+                    ?.capabilities?.contains("librarySync") == true
                 val data = unwrapAccountEnvelope(
-                    engine.accountEntry("followList", JSONObject()),
-                ) as? JSONObject ?: return@runCatching
-                val items = data.optJSONArray("items")
-                    ?: data.optJSONArray("follows") ?: return@runCatching
+                    engine.accountEntry(
+                        if (librarySync) "follow" else "followList",
+                        JSONObject(),
+                    ),
+                )
+                val items = when (data) {
+                    is JSONArray -> data
+                    is JSONObject -> data.optJSONArray("items")
+                        ?: data.optJSONArray("follows")
+                    else -> null
+                } ?: return@runCatching
                 for (i in 0 until items.length()) {
                     val item = items.optJSONObject(i) ?: continue
-                    val sourceId = ModuleJson.str(item.opt("sourceId"))
+                    var sourceId = ModuleJson.str(item.opt("sourceId"))
                         .ifEmpty {
                             ModuleJson.str(item.opt("id"))
                                 .substringAfter(':', "")
                         }
                     if (sourceId.isEmpty()) continue
+                    // 源条目 sourceId 不带平台段时用 platform
+                    // 字段补齐，与历史条目同一复合键口径
+                    val itemPlatform =
+                        ModuleJson.str(item.opt("platform"))
+                    if (':' !in sourceId &&
+                        itemPlatform in LIBRARY_SYNC_PLATFORMS
+                    ) {
+                        sourceId = "$itemPlatform:$sourceId"
+                    }
                     // 390 本机已取消追剧（墓碑）不被源列表复活
                     if (followStore.isTombstoned(
                             ModuleJson.str(item.opt("title")),
@@ -7468,6 +7534,8 @@ class AppState(context: Context) {
                         ModuleJson.int(item.opt("latestEpisodes")),
                         ModuleJson.int(item.opt("totalEpisodes")),
                         ModuleJson.int(item.opt("totalEpisode")),
+                        // 424 librarySync 条目集数在 episode
+                        ModuleJson.int(item.opt("episode")),
                     )
                     val existing = followStore.entryFor(dramaId)
                     val newCount = ModuleJson.int(
@@ -10685,20 +10753,122 @@ class AppState(context: Context) {
                     if (freshLoggedIn == false) {
                         freshLoggedIn = true
                     }
-                    val hasMore = (data as? JSONObject)
+                    // 424 librarySync 拉取 payload 带
+                    // warning/results（每平台登录态/条数/
+                    // 原因），旧版全吞、空结果只报「没有
+                    // 新的观看历史」误导；逐平台记日记，
+                    // warning 留给文案。data 是 JSONArray
+                    // 时无这些字段，跳过。
+                    val dataObj = data as? JSONObject
+                    val pullWarning = dataObj?.let {
+                        ModuleJson.str(it.opt("warning"))
+                    }.orEmpty()
+                    val pullResults =
+                        dataObj?.optJSONArray("results")
+                    if (pullResults != null) {
+                        for (i in 0 until pullResults.length()) {
+                            val r = pullResults.optJSONObject(i)
+                                ?: continue
+                            val rItems = r.optJSONArray("items")
+                                ?.length()
+                                ?: ModuleJson.int(r.opt("items"))
+                            DiaryStore.add(
+                                "历史同步平台：模块 ${module.id}" +
+                                    " platform=" +
+                                    ModuleJson.str(
+                                        r.opt("platform"),
+                                    ) +
+                                    " loggedIn=" +
+                                    ModuleJson.bool(
+                                        r.opt("loggedIn"),
+                                    ) +
+                                    " supported=" +
+                                    ModuleJson.bool(
+                                        r.opt("supported"),
+                                    ) +
+                                    " items=$rItems" +
+                                    " warning=" +
+                                    ModuleJson.str(
+                                        r.opt("warning"),
+                                    ).take(120),
+                            )
+                        }
+                    }
+                    val hasMore = dataObj
                         ?.opt("hasMore")?.let { ModuleJson.bool(it) }
                         ?: false
-                    val merged = mergeSyncedHistory(data, module.id)
-                    Triple(
+                    var merged = mergeSyncedHistory(data, module.id)
+                    // 424 librarySync 源收藏与历史分开读：
+                    // 历史拉完再拉 favorites，逐条标
+                    // favorite=true 合并；失败不影响
+                    // 历史结果，只记日记。
+                    if ("librarySync" in manifest.capabilities) {
+                        runCatching {
+                            val favData = unwrapAccountEnvelope(
+                                engine.accountEntry(
+                                    "favorites",
+                                    JSONObject().put("limit", 1000),
+                                ),
+                            )
+                            val favObj = favData as? JSONObject
+                            val favRows = when (favData) {
+                                is JSONArray -> favData
+                                is JSONObject ->
+                                    favData.optJSONArray("items")
+                                        ?: favData
+                                            .optJSONArray("favorites")
+                                else -> null
+                            }
+                            var favMerged = 0
+                            if (favRows != null &&
+                                favRows.length() > 0
+                            ) {
+                                val marked = JSONArray()
+                                for (i in 0 until favRows.length()) {
+                                    val item =
+                                        favRows.optJSONObject(i)
+                                            ?: continue
+                                    marked.put(
+                                        JSONObject(item.toString())
+                                            .put("favorite", true),
+                                    )
+                                }
+                                if (marked.length() > 0) {
+                                    favMerged = mergeSyncedHistory(
+                                        marked, module.id,
+                                    )
+                                }
+                            }
+                            merged += favMerged
+                            DiaryStore.add(
+                                "收藏同步：模块 ${module.id}" +
+                                    " 并入 $favMerged 条" +
+                                    " warning=" +
+                                    favObj?.let {
+                                        ModuleJson.str(
+                                            it.opt("warning"),
+                                        )
+                                    }.orEmpty().take(120),
+                            )
+                        }.onFailure {
+                            DiaryStore.add(
+                                "收藏同步失败：模块 ${module.id}" +
+                                    "（${it.message ?: ""}），" +
+                                    "历史结果不受影响",
+                            )
+                        }
+                    }
+                    HistorySyncOutcome(
                         merged,
                         pushHistoryBlocking(
                             module.id,
                             knownLoggedIn = freshLoggedIn,
                         ),
                         hasMore,
+                        pullWarning,
                     )
                 }
-                val (count, push, hasMore) = outcome
+                val (count, push, hasMore, pullWarning) = outcome
                 publishHistory()
                 val pushResult = push.result
                 val pushedCount = pushResult?.pushed
@@ -10730,6 +10900,10 @@ class AppState(context: Context) {
                 )
                 message = prefix + (if (count > 0) {
                     "已同步 $count 条观看历史"
+                } else if (pullWarning.isNotBlank()) {
+                    // 424 空结果带源 warning（如未登录）时
+                    // 说真实原因，不误导成没有新历史
+                    pullWarning.trim().take(60)
                 } else {
                     "没有新的观看历史"
                 }) + pushText +
@@ -10830,7 +11004,27 @@ class AppState(context: Context) {
             .filter { it.source == moduleId && it.updatedAt > watermark }
             .sortedByDescending { it.updatedAt }
             .take(200)
-        val maxSentAt = changed.maxOfOrNull { it.updatedAt } ?: watermark
+        val tombstoneEntries = historyStore.tombstones.entries
+            .filter { (dramaId, deletedAt) ->
+                dramaId.startsWith("$moduleId:") &&
+                    deletedAt > watermark
+            }.map { it.key to it.value }
+        // 424 墓碑时间纳入水位：旧版只算 changed，
+        // 只有墓碑的轮次水位不推进、每轮重发删除
+        val maxSentAt = maxOf(
+            watermark,
+            changed.maxOfOrNull { it.updatedAt } ?: watermark,
+            tombstoneEntries.maxOfOrNull { it.second } ?: watermark,
+        )
+        // 424 librarySync 源（triple）是单条写契约：
+        // 批量{items}被源拒绝且返回无 accepted，
+        // 批量路径必报回推失败，改走逐条单发
+        if ("librarySync" in engine.manifest.capabilities) {
+            return pushHistoryLibrarySync(
+                moduleId, engine, changed, tombstoneEntries,
+                watermark, maxSentAt,
+            )
+        }
         val items = JSONArray()
         for (entry in changed) {
             items.put(
@@ -10857,9 +11051,7 @@ class AppState(context: Context) {
         }
         // 326 删除墓碑随回推发 deleted 标记；模块不认时
         // 宿主墓碑仍拦本地复活。
-        for ((dramaId, deletedAt) in historyStore.tombstones) {
-            if (!dramaId.startsWith("$moduleId:")) continue
-            if (deletedAt <= watermark) continue
+        for ((dramaId, deletedAt) in tombstoneEntries) {
             val sourceId = dramaId.substringAfter(":", dramaId)
             items.put(
                 JSONObject()
@@ -10888,6 +11080,160 @@ class AppState(context: Context) {
             )
         }
         return HistoryPushOutcome("ok", items.length(), result)
+    }
+
+    /**
+     * 424 librarySync 单条回推（triple 1.1.5 契约）：
+     * changed 逐条 pushHistory（progressSec/durationSec
+     * 秒字段、updatedAt 毫秒数，绝不带 favorite——源把
+     * favorite:false 判删除）、收藏条目另发 setFavorite、
+     * 墓碑逐条 deleteHistory；platform 取 sourceId 冒号
+     * 前段，非三平台跳过计 skipped。返回信封
+     * {ok,data:{ok,queued,warning,reason}}：ok 计 pushed，
+     * ok 或 queued（源持久队列退避重试）计 accepted。
+     * sent 计全部单发单元（含收藏另发与跳过），水位只在
+     * 非跳过单元全被接受时推进，免失败条目被水位吞掉。
+     */
+    private fun pushHistoryLibrarySync(
+        moduleId: String,
+        engine: ModuleEngine,
+        changed: List<HistoryEntry>,
+        tombstones: List<Pair<String, Long>>,
+        watermark: Long,
+        maxSentAt: Long,
+    ): HistoryPushOutcome {
+        var sent = 0
+        var accepted = 0
+        var pushed = 0
+        var skipped = 0
+        var reason = ""
+        fun noteReason(text: String) {
+            if (reason.isEmpty() && text.isNotBlank()) {
+                reason = text.trim()
+            }
+        }
+        fun dispatch(action: String, payload: JSONObject) {
+            sent++
+            val raw = try {
+                engine.accountEntry(action, payload)
+            } catch (e: Exception) {
+                noteReason(e.message ?: (action + "失败"))
+                return
+            }
+            val data = libraryWriteData(raw)
+            if (data == null) {
+                noteReason(action + "返回异常")
+                return
+            }
+            val ok = ModuleJson.bool(data.opt("ok"))
+            val queued = ModuleJson.bool(data.opt("queued"))
+            if (ok) pushed++
+            if (ok || queued) accepted++
+            noteReason(ModuleJson.str(data.opt("warning")))
+            noteReason(ModuleJson.str(data.opt("reason")))
+            if (!ok && !queued) {
+                noteReason(ModuleJson.str(data.opt("error")))
+                noteReason(ModuleJson.str(data.opt("message")))
+            }
+        }
+        for (entry in changed) {
+            val sourceId = entry.resolvedSourceId
+            val platform = sourceId.substringBefore(':')
+            if (platform !in LIBRARY_SYNC_PLATFORMS) {
+                sent++
+                skipped++
+                if (entry.favorite) {
+                    sent++
+                    skipped++
+                }
+                continue
+            }
+            dispatch(
+                "pushHistory",
+                JSONObject()
+                    .put("accountId", platform)
+                    .put("platform", platform)
+                    .put("sourceId", sourceId)
+                    .put("title", entry.title)
+                    .put("cover", entry.coverURL)
+                    .put("episode", entry.episodeNumber)
+                    .put("progressSec", entry.position)
+                    .put("durationSec", entry.duration)
+                    .put("updatedAt", entry.updatedAt),
+            )
+            if (entry.favorite) {
+                dispatch(
+                    "setFavorite",
+                    JSONObject()
+                        .put("accountId", platform)
+                        .put("platform", platform)
+                        .put("sourceId", sourceId)
+                        .put("favorite", true)
+                        .put("updatedAt", entry.updatedAt),
+                )
+            }
+        }
+        for ((dramaId, deletedAt) in tombstones) {
+            val sourceId = dramaId.substringAfter(":", dramaId)
+            val platform = sourceId.substringBefore(':')
+            if (platform !in LIBRARY_SYNC_PLATFORMS) {
+                sent++
+                skipped++
+                continue
+            }
+            dispatch(
+                "deleteHistory",
+                JSONObject()
+                    .put("accountId", platform)
+                    .put("platform", platform)
+                    .put("sourceId", sourceId)
+                    .put("deleted", true)
+                    .put("updatedAt", deletedAt),
+            )
+        }
+        if (sent == 0) {
+            return HistoryPushOutcome("noItems")
+        }
+        // 催源把持久队列立即落一轮，失败队列自会退避重试
+        runCatching {
+            engine.accountEntry("flushLibraryQueue", JSONObject())
+        }
+        val result = PushHistoryResult(
+            accepted, pushed, skipped, reason,
+        )
+        if (accepted == 0) {
+            DiaryStore.add(
+                "历史回推失败：模块 $moduleId 单条回推" +
+                    "发送=$sent 跳过=$skipped reason=$reason",
+            )
+            return HistoryPushOutcome("failed", sent, result)
+        }
+        if (accepted >= sent - skipped &&
+            maxSentAt > watermark
+        ) {
+            settingsStore.put(
+                "historyPushWatermark:$moduleId",
+                maxSentAt.toString(),
+            )
+        }
+        return HistoryPushOutcome("ok", sent, result)
+    }
+
+    /**
+     * librarySync 写返回信封剥到 data 层：内层
+     * {ok:false,queued,warning} 是业务结果，unwrap 的
+     * 抛错解包会把 warning/reason 全丢，这里只剥层。
+     */
+    private fun libraryWriteData(raw: Any?): JSONObject? {
+        var current = raw as? JSONObject ?: return null
+        while (!current.has("queued") &&
+            !current.has("warning") &&
+            !current.has("reason")
+        ) {
+            val inner = current.optJSONObject("data") ?: break
+            current = inner
+        }
+        return current
     }
 
     /**
@@ -11086,14 +11432,19 @@ class AppState(context: Context) {
             ).firstNotNullOfOrNull { key ->
                 ModuleJson.int(dict.opt(key)).takeIf { it > 0 }
             } ?: 0
+            // 424 librarySync 条目进度在 progressSec/
+            // durationSec，旧版不认、拉取进度全丢
             val position = syncedSeconds(
                 dict, "positionMs", "positionSeconds", "position",
+                "progressSec",
             )
             val duration = syncedSeconds(
                 dict, "durationMs", "durationSeconds", "duration",
+                "durationSec",
             )
             val hasPosition = listOf(
-                "positionMs", "positionSeconds", "position",
+                "positionMs", "progressSec",
+                "positionSeconds", "position",
             ).any {
                 dict.has(it) && dict.opt(it) !== JSONObject.NULL
             }
@@ -11176,15 +11527,22 @@ class AppState(context: Context) {
         return merged
     }
 
-    /** 同步条目进度秒数：毫秒字段优先，其次秒字段。 */
+    /** 同步条目进度秒数：毫秒 > progressSec 类秒字段
+     *  （altSecondsKey，424 librarySync）> 旧秒字段 >
+     *  兜底字段。 */
     private fun syncedSeconds(
         dict: JSONObject,
         msKey: String,
         secondsKey: String,
         fallbackKey: String,
+        altSecondsKey: String = "",
     ): Double {
         val ms = doubleOf(dict.opt(msKey))
         if (ms > 0) return ms / 1000.0
+        if (altSecondsKey.isNotEmpty()) {
+            val alt = doubleOf(dict.opt(altSecondsKey))
+            if (alt > 0) return alt
+        }
         val seconds = doubleOf(dict.opt(secondsKey))
         if (seconds > 0) return seconds
         return doubleOf(dict.opt(fallbackKey))

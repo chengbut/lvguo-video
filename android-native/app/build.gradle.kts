@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 423 // 423 同步方案核对 多选删除逐条墓碑 无一键清空
-        versionName = "2.9.26"
+        versionCode = 424 // 424 爱优腾官方历史真同步 逐条回推契约对齐
+        versionName = "2.9.27"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
