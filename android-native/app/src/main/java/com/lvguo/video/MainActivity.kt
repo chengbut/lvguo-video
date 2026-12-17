@@ -106,6 +106,8 @@ import com.lvguo.video.ui.glassSurface
 import com.lvguo.video.ui.LvMotion
 import com.lvguo.video.ui.lvMotionDuration
 import com.lvguo.video.ui.HistoryScreen
+import com.lvguo.video.ui.LibraryScreen
+import com.lvguo.video.ui.FollowsScreen
 import com.lvguo.video.ui.UiChapter
 import com.lvguo.video.ui.UiHistoryItem
 import com.lvguo.video.ui.HomeMode
@@ -139,6 +141,7 @@ enum class Tab(val label: String, val icon: com.lvguo.video.ui.LvIcon) {
     HOME("首页", com.lvguo.video.ui.LvIcon.HOUSE),
     HISTORY("历史", com.lvguo.video.ui.LvIcon.HISTORY),
     FAVORITES("收藏", com.lvguo.video.ui.LvIcon.STAR_FILL),
+    FOLLOWS("追剧", com.lvguo.video.ui.LvIcon.STAR_FILL),
     DOWNLOADS("下载", com.lvguo.video.ui.LvIcon.DOWNLOAD),
     MINE("我的", com.lvguo.video.ui.LvIcon.PERSON),
 }
@@ -571,6 +574,22 @@ fun LvguoApp(
         )
     }
     var detailDrama by remember { mutableStateOf<UiDrama?>(null) }
+    var libraryFavorites by remember { mutableStateOf(true) }
+    // 394 下滑底栏收回/上滑弹回（短视频渐透不冲突）
+    var navHidden by remember { mutableStateOf(false) }
+    val navScrollConn = remember {
+        object : NestedScrollConnection {
+            var acc = 0f
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.Drag) {
+                    acc += available.y
+                    if (acc < -90f) { navHidden = true; acc = 0f }
+                    else if (acc > 60f) { navHidden = false; acc = 0f }
+                }
+                return Offset.Zero
+            }
+        }
+    }
     var playRequest by remember { mutableStateOf<PlayRequest?>(null) }
     var showResources by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
@@ -809,9 +828,12 @@ fun LvguoApp(
             else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
-    val visibleTabs = remember(settings.historyTab) {
+    val visibleTabs = remember(settings.historyTab, isTv) {
         Tab.entries.filter {
-            it != Tab.HISTORY || settings.historyTab
+            if (isTv) it != Tab.FOLLOWS &&
+                (it != Tab.HISTORY || settings.historyTab)
+            else it == Tab.HOME || it == Tab.FAVORITES ||
+                it == Tab.FOLLOWS || it == Tab.MINE
         }
     }
     LaunchedEffect(settings.historyTab) {

@@ -564,9 +564,18 @@ if(!meta){meta=document.createElement('meta');
 meta.name='viewport';
 (document.head||document.documentElement).appendChild(meta);}
 meta.setAttribute('content',
-'width=device-width,initial-scale=1,maximum-scale=1');
+'width='+((H&&H.viewportWidth)||'device-width')+
+',initial-scale=1,maximum-scale=1');
 }catch(e){}
 closeBanners();
+// 398 三平台登录只显示登录界面：先遮整页，
+// 登录卡出现后只露卡内全部官方选项
+if(!document.getElementById('lvguo-login-mask')){
+var mask=document.createElement('div');
+mask.id='lvguo-login-mask';
+mask.style.cssText='position:fixed;inset:0;background:#111;'+
+'z-index:2147483646;pointer-events:none;';
+(document.body||document.documentElement).appendChild(mask);}
 var qr=findQr();
 hideAds(qr);
 if(!qr)return 'noqr';

@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 396 // 396 修NestedScrollSource.Drag编译
-        versionName = "2.8.9"
+        versionCode = 398 // 398 布局真玻璃底栏收回 三平台登录只显登录界面
+        versionName = "2.9.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

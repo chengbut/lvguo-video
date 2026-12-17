@@ -292,6 +292,7 @@ fun DetailScreen(
         else -> "播放"
     }
     Box(Modifier.fillMaxSize()) {
+      val detailHaze = remember { HazeState() }
       BoxWithConstraints(Modifier.fillMaxSize()) {
         // iOS LazyVGrid adaptive(minimum: 76) spacing 10：列数按
         // 可用宽算（TV 最小宽 108）。选集按行进 LazyColumn，
@@ -345,6 +346,20 @@ fun DetailScreen(
             maxWidth >= 840.dp -> 760.dp
             maxWidth >= 600.dp -> 640.dp
             else -> maxWidth
+        }
+        // 394 整页背景封面模糊染色（手机，TV保持原底保焦点）
+        if (!isTv && drama.coverUrl.isNotBlank()) {
+            CoverImage(
+                drama.coverUrl, drama.title,
+                Modifier.fillMaxSize(), blur = true,
+                maxPixelSize = 256,
+            )
+            Box(
+                Modifier.fillMaxSize().background(
+                    MaterialTheme.colorScheme.background
+                        .copy(alpha = 0.82f),
+                ),
+            )
         }
         LazyColumn(
             // 272 widthIn 顺序：先限宽再 fill，旧序 fillMaxSize
