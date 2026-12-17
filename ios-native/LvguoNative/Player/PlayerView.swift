@@ -555,7 +555,7 @@ final class PlaybackKeepAlive {
             saveAdoptedProgress(engine, software: false)
             engine.pause()
             engine.pictureInPictureActive = false
-            activityManager?.end()
+            activityManager?.endFromNonisolatedContext()
             activityManager = nil
             if let bridge, bridge.isActiveOrStarting {
                 bridge.autoStartEnabled = false
@@ -573,7 +573,7 @@ final class PlaybackKeepAlive {
             saveAdoptedProgress(softwareEngine, software: true)
             softwareEngine.pause()
             softwareEngine.pictureInPictureActive = false
-            activityManager?.end()
+            activityManager?.endFromNonisolatedContext()
             activityManager = nil
             if let softwareBridge,
                softwareBridge.isActiveOrStarting {
@@ -747,7 +747,7 @@ final class PlaybackKeepAlive {
             engine?.pictureInPictureActive = false
             bridge?.autoStartEnabled = false
             // 关窗终局收岛（181）
-            self.activityManager?.end()
+            self.activityManager?.endFromNonisolatedContext()
             self.activityManager = nil
             self.engine = nil
             self.bridge = nil
@@ -802,7 +802,7 @@ final class PlaybackKeepAlive {
             bridge?.autoStartEnabled = false
             bridge?.runDeferredTeardown()
             // 关窗终局收岛（181）
-            self.activityManager?.end()
+            self.activityManager?.endFromNonisolatedContext()
             self.activityManager = nil
             self.softwareEngine = nil
             self.softwareBridge = nil
@@ -852,7 +852,7 @@ final class PlaybackKeepAlive {
                 // 新页已 begin 自己的活动，end 同一
                 // 管理器会误收——只在停播分支收
                 if timedOutStillPlaying {
-                    self.activityManager?.end()
+                    self.activityManager?.endFromNonisolatedContext()
                 }
                 self.activityManager = nil
                 return

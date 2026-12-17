@@ -950,13 +950,28 @@ final class SessionSyncCoordinator: ObservableObject {
         func allowed(_ domains: [String]) -> [String] {
             // 域名白名单（180）：必须命中 manifest
             // hosts 或其子域，防会话种到外域
+            // 只捕获 Sendable 的 hosts（183 编译修复）：
+            // 闭包里再摸 provider（非 Sendable）报捕获
+            // 错误；allowsHost 本就只看 hosts，内联同
+            // 口径判定（精确匹配或 *. 通配后缀）
             let hosts = provider.manifest.hosts
             guard !hosts.isEmpty else { return domains }
             return domains.filter { domain in
                 guard domain.contains(".") else {
                     return false
                 }
-                provider.manifest.allowsHost(domain)
+                hosts.contains { rawPattern in
+                    let pattern = rawPattern
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        .lowercased()
+                    if pattern.hasPrefix("*.") {
+                        return domain.lowercased()
+                            .hasSuffix(String(pattern.dropFirst(1)))
+                    }
+                    return !pattern.isEmpty
+                        && pattern == domain.lowercased()
+                }
                     || hosts.contains {
                         let host = $0.lowercased()
                             .replacingOccurrences(

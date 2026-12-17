@@ -291,6 +291,15 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         unwireRemoteCommands()
     }
 
+    /// 非主 actor 上下文收尾（183 编译修复）：
+    /// 托管方 PlaybackKeepAlive 未做主 actor 隔离，
+    /// 其退小窗/关窗回调里直接调 end() 报主 actor
+    /// 隔离错误。切回主 actor 异步执行同一收尾，
+    /// 强引用留到任务跑完，岛/锁屏/远程命令照常清
+    nonisolated func endFromNonisolatedContext() {
+        Task { @MainActor in self.end() }
+    }
+
     // MARK: - 正在播放与远程命令
 
     private func updateNowPlaying(
