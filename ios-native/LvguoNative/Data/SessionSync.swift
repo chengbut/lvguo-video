@@ -553,9 +553,7 @@ final class SessionSyncCoordinator {
     ) async -> Data? {
         await Task.detached(priority: .userInitiated) {
             var derived = Data(count: 32)
-            let passwordBytes = Array(password.utf8).map {
-                Int8(bitPattern: $0)
-            }
+            let passwordBytes: [Int8] = Array(password.utf8).map { Int8(bitPattern: $0) }
             let status = derived.withUnsafeMutableBytes {
                 (derivedPointer: UnsafeMutableBufferPointer<UInt8>) in
                 salt.withUnsafeBytes {
