@@ -521,7 +521,11 @@ class LvguoSyncClient(context: Context) {
             if (r.code != 200) {
                 error(errorOf(r, "登录失败"))
             }
-            saveAuth(r.json)
+            val status = saveAuth(r.json)
+            // 密钥信封：密码只在本机派生包裹密钥拉/传
+            // 同步密钥，重新登录即三端同密钥（iOS 168）
+            syncKeyEnvelope(password)
+            status
         }
     }
 
@@ -541,7 +545,9 @@ class LvguoSyncClient(context: Context) {
             if (r.code != 200) {
                 error(errorOf(r, "注册失败"))
             }
-            saveAuth(r.json)
+            val status = saveAuth(r.json)
+            syncKeyEnvelope(password)
+            status
         }
     }
 
@@ -943,6 +949,39 @@ class LvguoSyncClient(context: Context) {
         val r = http("GET", "/sessions/$platform", auth = true)
         if (r.code == 200) r.json else null
     }.getOrNull()
+
+    // ---- 服务端密钥信封 /session-key（iOS 168 同格式）：
+    // 只传密码包裹的密文，服务端不解密、不回显明文 ----
+    fun sessionKeyEnvelope(): Pair<Int, JSONObject?> =
+        runCatching {
+            val r = http("GET", "/session-key", auth = true)
+            r.code to if (r.code == 200) r.json else null
+        }.getOrDefault(0 to null)
+
+    fun putSessionKeyEnvelope(body: JSONObject): Int =
+        runCatching {
+            http("PUT", "/session-key", body, auth = true).code
+        }.getOrDefault(0)
+
+    /**
+     * 密码登录/注册成功后同步密钥信封（重新登录自动
+     * 同密钥）：拉信封解包采纳，或首台包裹上传。密码
+     * 只在本机派生，绝不落盘/进日记/明文上送。失败
+     * 静默保留本机密钥不影响登录，推送门控见
+     * SessionSyncCoordinator。须在 IO 线程调用。
+     */
+    private fun syncKeyEnvelope(password: String) {
+        runCatching {
+            val name = username
+            if (name.isEmpty() || password.isEmpty()) return
+            SessionKeyEnvelopeSync(
+                keyStore = SessionSyncKeyStore(appContext, name),
+                username = name,
+                getEnvelope = { sessionKeyEnvelope() },
+                putEnvelope = { putSessionKeyEnvelope(it) },
+            ).sync(password)
+        }
+    }
 
     companion object {
         private const val KEY_ALIAS = "com.lvguo.video.sync"

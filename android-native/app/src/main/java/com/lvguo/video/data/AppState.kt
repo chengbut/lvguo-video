@@ -284,6 +284,27 @@ class AppState(context: Context) {
                     sessionSyncFor(module.id).pullAndImport()
                 }
             }
+            // 密钥信封采纳换了密钥（重新登录自动同密
+            // 钥）：本机旧密钥推过的会话密文其他端解不
+            // 开，拉取 import 后用新密钥把本地记录重推
+            // 一遍（updatedAt 旧于服务端会被 409 挡下，
+            // 不覆盖更新的会话；对齐 iOS reexportAll）
+            val keyStore = SessionSyncKeyStore(
+                appContext, lvguoSync.username,
+            )
+            if (keyStore.consumeReexportPending()) {
+                for (module in modules) {
+                    if (!hasAccountCapability(
+                            manifestFor(module.id),
+                        )
+                    ) {
+                        continue
+                    }
+                    runCatching {
+                        sessionSyncFor(module.id).pushExported()
+                    }
+                }
+            }
         }
     }
     private var lvguoSyncJob: Job? = null
