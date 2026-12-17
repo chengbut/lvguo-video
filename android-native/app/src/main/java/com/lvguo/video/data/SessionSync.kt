@@ -9,6 +9,9 @@ import org.json.JSONObject
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -43,14 +46,17 @@ import javax.crypto.spec.SecretKeySpec
  * 独立随机同步密钥：生成后 KeyStore 加密存 prefs。
  * 按绿果账号分槽（对齐 iOS Keychain
  * sync-key-v1:<username>，换账号不串钥）；无账号
- * 时用旧单槽。旧单槽存量密钥在账号槽为空时读作
- * 迁移兜底，下次写入落账号槽。
+ * 时不读不写任何槽（旧单槽不再当无主兜底）。旧
+ * 单槽存量密钥只许被一个账号认领迁移：认领成功
+ * 即删旧单槽并记 owner，别的账号再读不到；信封
+ * 指纹已证明属于其他账号的旧单槽拒绝认领。
  */
 class SessionSyncKeyStore(
     context: Context,
     private val account: String = "",
 ) {
-    private val prefs = context.applicationContext
+    private val appContext = context.applicationContext
+    private val prefs = appContext
         .getSharedPreferences("lvguo-session-sync", Context.MODE_PRIVATE)
 
     private val ivKey: String
@@ -83,23 +89,57 @@ class SessionSyncKeyStore(
         return gen.generateKey()
     }
 
-    /** 取密钥；无则 SecureRandom 生成 32B 并加密落盘。 */
-    @Synchronized
-    fun keyOrCreate(): ByteArray {
+    /**
+     * 取密钥；无则 SecureRandom 生成 32B 并加密落盘。
+     * 无账号不生成（旧单槽无主密钥正是串钥源头）；
+     * 落盘失败抛错，不拿一把没存住的密钥去推/包信封
+     * 假报对齐（调用方均在 runCatching/门控之后）。
+     */
+    fun keyOrCreate(): ByteArray = synchronized(LOCK) {
+        check(account.isNotEmpty()) { "未登录绿果账号不生成同步密钥" }
         read()?.let { return it }
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        storeKey(key)
-        return key
+        check(storeKey(key)) { "同步密钥落盘失败" }
+        key
     }
 
-    fun read(): ByteArray? =
-        readSlot(ivKey, cipherKey)
-            // 迁移兜底：账号槽空时读旧单槽存量密钥
-            ?: if (account.isNotEmpty()) {
-                readSlot("kiv", "kcipher")
-            } else {
-                null
-            }
+    fun read(): ByteArray? = synchronized(LOCK) {
+        if (account.isEmpty()) return null
+        readSlot(ivKey, cipherKey) ?: claimLegacyKey()
+    }
+
+    /**
+     * 旧单槽认领迁移：只许一个账号拿走，认领即落
+     * 账号槽+删旧单槽+记 owner，换账号读不到同一
+     * 把。信封指纹已记在别的账号名下且与旧单槽一
+     * 致的，证明是别家密钥，拒绝认领；本账号指纹
+     * 一致或全无指纹记录（纯存量升级）才认领。落
+     * 盘/删除任一失败不返回密钥，不留跨账号复用口。
+     */
+    private fun claimLegacyKey(): ByteArray? {
+        val legacy = readSlot("kiv", "kcipher") ?: return null
+        val owner = prefs.getString("legacyKeyOwner", null)
+        if (owner != null && owner != account) return null
+        val legacyPrint = SessionSyncCrypto.fingerprint(legacy)
+        val claimedByOther = prefs.all.any { (name, value) ->
+            name.startsWith("keyEnvelopeFingerprint:") &&
+                name != "keyEnvelopeFingerprint:$account" &&
+                value == legacyPrint
+        }
+        if (claimedByOther) return null
+        if (!storeKey(legacy)) return null
+        val removed = prefs.edit()
+            .remove("kiv").remove("kcipher")
+            .putString("legacyKeyOwner", account)
+            .commit()
+        if (!removed) {
+            // 旧单槽没删掉就回滚账号槽，防两账号同钥
+            prefs.edit().remove(ivKey).remove(cipherKey).commit()
+            return null
+        }
+        DiaryStore.add("会话同步：旧单槽密钥已认领迁移到当前账号槽")
+        return legacy
+    }
 
     private fun readSlot(
         ivName: String,
@@ -119,22 +159,68 @@ class SessionSyncKeyStore(
         }.getOrNull()
     }
 
-    /** 配对/同步分发采纳的密钥（Base64 32B）加密存入。 */
-    fun adoptBase64(encoded: String): Boolean {
+    /**
+     * 配对/同步分发采纳的密钥（Base64 32B）。
+     * @param expectedKeyId 服务端密钥信封 keyId（调用
+     * 方拉 /session-key 核对）：指纹对上才算信封对
+     * 齐并放行推送；对不上整把拒绝、不覆盖本机。
+     * 无 keyId 可核时只存密钥不标对齐（采纳≠对齐，
+     * 待密码登录信封同步/存量指纹自愈再放行），且
+     * 本机已有已对齐密钥时拒绝被未核异钥覆盖。
+     * @return 是否已采纳落盘（落盘失败回 false）。
+     */
+    fun adoptBase64(
+        encoded: String,
+        expectedKeyId: String = "",
+    ): Boolean = synchronized(LOCK) {
+        if (account.isEmpty()) return false
         val key = runCatching {
             Base64.decode(encoded, Base64.NO_WRAP)
         }.getOrNull() ?: return false
         if (key.size != 32) return false
-        storeKey(key)
-        // 配对分发采纳即视为信封对齐，否则 envelopeReady
-        // 恒假、无存量记录时推送被永久挡
-        markEnvelopeSynced(key)
-        markReexportPending()
-        return true
+        val verified = expectedKeyId.isNotEmpty() &&
+            SessionSyncCrypto.fingerprint(key) == expectedKeyId
+        if (expectedKeyId.isNotEmpty() && !verified) {
+            DiaryStore.add(
+                "会话同步：分发密钥与服务端信封 keyId " +
+                    "不一致，拒绝采纳不覆盖本机密钥",
+            )
+            return false
+        }
+        val existing = read()
+        val changed = existing?.contentEquals(key) != true
+        if (changed && existing != null && !verified &&
+            envelopeReady()
+        ) {
+            DiaryStore.add(
+                "会话同步：本机密钥已与信封对齐，未核 " +
+                    "keyId 的异钥分发拒绝覆盖",
+            )
+            return false
+        }
+        if (!storeKey(key)) return false
+        if (verified) {
+            if (!markEnvelopeSynced(key)) return false
+        } else if (changed) {
+            // 换了未核密钥：旧对齐标记作废，推送暂停
+            clearEnvelopeSynced()
+        }
+        if (changed && !markReexportPending()) {
+            DiaryStore.add(
+                "会话同步：采纳新密钥但重推标记落盘失败",
+            )
+        }
+        true
     }
 
-    /** 信封解包采纳/首台上传的密钥加密存入账号槽。 */
-    fun storeKey(key: ByteArray) {
+    /**
+     * 信封解包采纳/首台上传的密钥加密存入账号槽。
+     * @return 是否真落盘（commit 结果），失败不假报。
+     */
+    fun storeKey(key: ByteArray): Boolean = synchronized(LOCK) {
+        if (account.isEmpty() || key.size != 32) {
+            return false
+        }
         runCatching {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, wrapKey())
@@ -148,8 +234,8 @@ class SessionSyncKeyStore(
                     cipherKey,
                     Base64.encodeToString(sealed, Base64.NO_WRAP),
                 )
-                .apply()
-        }
+                .commit()
+        }.getOrDefault(false)
     }
 
     /**
@@ -167,23 +253,32 @@ class SessionSyncKeyStore(
         return synced == SessionSyncCrypto.fingerprint(key)
     }
 
-    fun markEnvelopeSynced(key: ByteArray) {
-        if (account.isEmpty()) return
-        prefs.edit().putString(
-            "keyEnvelopeFingerprint:$account",
-            SessionSyncCrypto.fingerprint(key),
-        ).apply()
+    /** 标信封对齐；@return 是否真落盘。 */
+    fun markEnvelopeSynced(key: ByteArray): Boolean =
+        synchronized(LOCK) {
+            if (account.isEmpty()) return false
+            prefs.edit().putString(
+                "keyEnvelopeFingerprint:$account",
+                SessionSyncCrypto.fingerprint(key),
+            ).commit()
+        }
+
+    fun clearEnvelopeSynced(): Boolean = synchronized(LOCK) {
+        if (account.isEmpty()) return false
+        prefs.edit()
+            .remove("keyEnvelopeFingerprint:$account")
+            .commit()
     }
 
     /** 信封采纳换了密钥：本地记录需用新密钥重推一遍。 */
-    fun markReexportPending() {
-        if (account.isEmpty()) return
+    fun markReexportPending(): Boolean = synchronized(LOCK) {
+        if (account.isEmpty()) return false
         prefs.edit()
             .putBoolean("keyEnvelopeReexport:$account", true)
-            .apply()
+            .commit()
     }
 
-    fun consumeReexportPending(): Boolean {
+    fun consumeReexportPending(): Boolean = synchronized(LOCK) {
         if (account.isEmpty()) return false
         val pending = prefs.getBoolean(
             "keyEnvelopeReexport:$account", false,
@@ -191,13 +286,80 @@ class SessionSyncKeyStore(
         if (pending) {
             prefs.edit()
                 .remove("keyEnvelopeReexport:$account")
-                .apply()
+                .commit()
         }
-        return pending
+        pending
+    }
+
+    /**
+     * 退出/换账号隔离：清本账号密钥槽+信封标记+重
+     * 推标记；旧单槽 owner 是本账号的一并清。别的
+     * 账号槽不动（隔离不是全清）。
+     */
+    fun clearAccount(): Boolean = synchronized(LOCK) {
+        if (account.isEmpty()) return false
+        val editor = prefs.edit()
+            .remove(ivKey).remove(cipherKey)
+            .remove("keyEnvelopeFingerprint:$account")
+            .remove("keyEnvelopeReexport:$account")
+        if (prefs.getString("legacyKeyOwner", null) == account) {
+            editor.remove("kiv").remove("kcipher")
+                .remove("legacyKeyOwner")
+        }
+        editor.commit()
+    }
+
+    // ---- 已核验槽位标记（与 AppState 同一 prefs 口径
+    // verified_account_slots/keys，key=moduleId:slotId）----
+    private fun verifiedPrefs() = appContext
+        .getSharedPreferences("verified_account_slots", 0)
+
+    fun verifiedSlotKeysSnapshot(): Set<String> =
+        synchronized(LOCK) {
+            (verifiedPrefs().getStringSet("keys", emptySet())
+                ?: emptySet()).toSet()
+        }
+
+    fun restoreVerifiedSlotKeys(keys: Set<String>): Boolean =
+        synchronized(LOCK) {
+            verifiedPrefs().edit()
+                .putStringSet("keys", keys.toSet()).commit()
+        }
+
+    fun markSlotVerified(
+        moduleId: String,
+        slotId: String,
+    ): Boolean = synchronized(LOCK) {
+        if (moduleId.isEmpty() || slotId.isEmpty()) {
+            return false
+        }
+        val keys = verifiedSlotKeysSnapshot().toMutableSet()
+        keys.add("$moduleId:$slotId")
+        restoreVerifiedSlotKeys(keys)
+    }
+
+    fun clearSlotVerified(
+        moduleId: String,
+        slotId: String,
+    ): Boolean = synchronized(LOCK) {
+        if (moduleId.isEmpty() || slotId.isEmpty()) {
+            return false
+        }
+        val keys = verifiedSlotKeysSnapshot().toMutableSet()
+        keys.remove("$moduleId:$slotId")
+        restoreVerifiedSlotKeys(keys)
+    }
+
+    /** 退出/换账号清全部核验标记，不串到下一个账号。 */
+    fun clearAllVerifiedSlots(): Boolean = synchronized(LOCK) {
+        verifiedPrefs().edit().remove("keys").commit()
     }
 
     companion object {
         private const val WRAP_ALIAS = "lvguo-session-sync-wrap"
+
+        /** 跨实例互斥：认领/采纳/清账号不并发串槽。 */
+        private val LOCK = Any()
     }
 }
 
@@ -471,7 +633,17 @@ class SessionSyncCoordinator(
             return false
         }
         val records = exportRecords() ?: return false
-        val key = keyStore.keyOrCreate()
+        val key = runCatching { keyStore.keyOrCreate() }
+            .getOrNull() ?: run {
+            DiaryStore.add("会话同步推送：同步密钥不可用，本次不推送")
+            return false
+        }
+        // 密钥必须真落盘且读回一致才推，防没存住的
+        // 一次性密钥加密出三端都解不开的密文
+        if (keyStore.read()?.contentEquals(key) != true) {
+            DiaryStore.add("会话同步推送：同步密钥未落盘，本次不推送")
+            return false
+        }
         var conflict = false
         var pushed = 0
         for (i in 0 until records.length()) {
@@ -525,7 +697,13 @@ class SessionSyncCoordinator(
             if (platform.isEmpty()) continue
             val envelope = getEnvelope(platform) ?: continue
             if (envelope.optString("alg") == mine) {
-                keyStore.markEnvelopeSynced(key)
+                if (!keyStore.markEnvelopeSynced(key)) {
+                    DiaryStore.add(
+                        "会话同步：信封自愈标记落盘失败，" +
+                            "不报已对齐、本次不推送",
+                    )
+                    return false
+                }
                 DiaryStore.add(
                     "会话同步：本机密钥与服务端存量" +
                         "记录指纹一致，信封标记自愈" +
@@ -537,13 +715,53 @@ class SessionSyncCoordinator(
         return false
     }
 
-    /** 启动/前台/绿果登录后：元数据比本地新才拉密文。 */
+    /**
+     * 启动/前台/绿果登录后拉取。单飞改排队：已有
+     * 拉取在跑时本次入队等它跑完再跑，不丢弃（登
+     * 录/对齐发生在拉取途中时，排队这轮用新状态
+     * 重拉）。同线程重入（回调里再拉）直接跑防自锁。
+     */
     fun pullAndImport(): Boolean {
+        if (pullDrainerThread.get() == Thread.currentThread()) {
+            return pullOnce()
+        }
+        val request = PullRequest(this)
+        pullQueue.add(request)
+        drainPullQueue()
+        try {
+            request.latch.await()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        }
+        return request.result
+    }
+
+    private fun pullOnce(): Boolean {
         if (!isLvguoLoggedIn()) return false
         lastKeyMismatch = false
         val metadata = getMetadata() ?: return false
+        val local = localVersions()
+        // 版本相等/本地更新而跳过的平台：存量已导入
+        // 会话升级后没核验标记会被证据门降级 0/3，
+        // 跳过也要按平台补核验（见 reconcileVerified）
+        val skipped = ArrayList<String>()
         val key = keyStore.read()
         if (key == null) {
+            for (i in 0 until metadata.length()) {
+                val meta = metadata.optJSONObject(i) ?: continue
+                val platform = meta.optString("platform")
+                if (platform.isEmpty()) continue
+                val localVersion = local[platform]?.first ?: 0L
+                if (localVersion > 0L &&
+                    localVersion >= meta.optLong("version")
+                ) {
+                    skipped.add(platform)
+                }
+            }
+            val marked = reconcileVerified(
+                skipped.associateWith { null }, null,
+            )
             // 配对登录无密码不触信封、本机从未有密钥：
             // 服务端有会话却静默返回，用户只见 0/3。
             // 标记未对齐，界面提示在本机密码登录对齐
@@ -555,10 +773,10 @@ class SessionSyncCoordinator(
                         "用账号密码登录绿果账号对齐密钥",
                 )
             }
-            return false
+            return marked > 0
         }
-        val local = localVersions()
         val toImport = JSONArray()
+        val imported = LinkedHashMap<String, JSONObject>()
         var undecryptable = 0
         for (i in 0 until metadata.length()) {
             val meta = metadata.optJSONObject(i) ?: continue
@@ -578,7 +796,10 @@ class SessionSyncCoordinator(
                 remoteVersion > localVersion ||
                 (remoteVersion == localVersion &&
                     remoteUpdated > localUpdated)
-            if (!newer && localVersion > 0L) continue
+            if (!newer && localVersion > 0L) {
+                skipped.add(platform)
+                continue
+            }
             val envelope = getEnvelope(platform) ?: continue
             val record = SessionSyncCrypto.decrypt(
                 key, moduleId, platform,
@@ -611,15 +832,239 @@ class SessionSyncCoordinator(
                 continue
             }
             toImport.put(record)
+            imported[platform] = record
         }
-        if (undecryptable > 0 && toImport.length() == 0) {
-            return false
+        if (toImport.length() == 0) {
+            // 全跳过（版本相等）也要补核验标记并通知
+            // 刷新，否则存量已导入会话永远 0/3
+            val decisions = skipped.associateWith { null }
+            val marked = reconcileVerified(
+                decisions, null,
+                remoteAlivePlatforms(skipped, key),
+            )
+            if (marked > 0) {
+                DiaryStore.add(
+                    "会话同步拉取：$moduleId 版本相等跳过" +
+                        "导入，按平台补核验 $marked 家",
+                )
+            }
+            return marked > 0 && undecryptable == 0
         }
-        if (toImport.length() == 0) return false
         val result = importRecords(toImport)
         DiaryStore.add("会话同步拉取导入：${toImport.length()}条")
+        // 核验只认 applied 按平台定：采纳且 active 才
+        // 标，采纳墓碑/失效清，未采纳看本地存量是否
+        // 存活（同版已导入补标）。跳过平台一并补标。
+        val decisions = LinkedHashMap<String, JSONObject?>()
+        skipped.forEach { decisions[it] = null }
+        imported.forEach { (platform, record) ->
+            decisions[platform] = record
+        }
+        val marked = reconcileVerified(
+            decisions, result,
+            remoteAlivePlatforms(skipped, key),
+        )
+        return result != null && (marked > 0 ||
+            appliedPlatforms(result, imported.keys).isNotEmpty())
+    }
+
+    /**
+     * 按平台定核验标记并通知调用方刷新/注入。
+     * @param decisions 平台 -> 本轮 import 的远端记录；
+     * 值 null = 版本相等跳过导入的平台。
+     * @param result import 回包（results[].applied）；
+     * null = 无 import（全跳过/无密钥补标）。
+     * 调用方 onImported 若无条件全槽位标核验，快照
+     * 恢复先撤销其标记、保留此前合法标记，再按本
+     * 函数逐平台结论落标，最终状态只认 applied/存活。
+     * @return 本轮标为已核验的平台数。
+     */
+    private fun reconcileVerified(
+        decisions: Map<String, JSONObject?>,
+        result: JSONObject?,
+        preVerified: Set<String> = emptySet(),
+    ): Int {
+        if (decisions.isEmpty()) return 0
+        val applied = if (result != null) {
+            appliedPlatforms(
+                result,
+                decisions.filterValues { it != null }.keys,
+            )
+        } else {
+            emptySet()
+        }
+        val hasAppliedInfo = result != null &&
+            (result.optJSONArray("results") != null ||
+                result.optJSONArray("appliedPlatforms") != null ||
+                result.opt("applied") is Boolean)
+        val localRecords = exportRecordsByPlatform()
+        val verdict = LinkedHashMap<String, Boolean>()
+        for ((platform, remote) in decisions) {
+            val local = localRecords[platform]
+            verdict[platform] = when {
+                // 版本相等跳过且远端密文解密核存活：补标
+                platform in preVerified -> true
+                // 采纳墓碑/失效：清核验，不许假登录
+                remote != null && platform in applied &&
+                    !isAliveRecord(remote) -> false
+                // 采纳且 active：标核验
+                remote != null && platform in applied -> true
+                // 回包无 applied 信息：只认本地存活证据
+                remote != null && !hasAppliedInfo ->
+                    local != null && isAliveRecord(local)
+                // 未采纳/版本相等跳过：本地存量存活才补
+                // 标（已导入同版会话），本地已死/无记录
+                // 不标；本地无记录时不清旧标记（export
+                // 可能省略），有死记录才清
+                local != null -> isAliveRecord(local)
+                else -> continue
+            }
+        }
+        if (verdict.isEmpty()) return 0
+        val snapshot = keyStore.verifiedSlotKeysSnapshot()
         onImported(result)
-        return result != null
+        keyStore.restoreVerifiedSlotKeys(snapshot)
+        var marked = 0
+        for ((platform, verified) in verdict) {
+            if (verified) {
+                if (keyStore.markSlotVerified(moduleId, platform)) {
+                    marked++
+                }
+            } else {
+                keyStore.clearSlotVerified(moduleId, platform)
+            }
+        }
+        return marked
+    }
+
+    /**
+     * 版本相等跳过的平台里，本地 export 无记录（源
+     * 省略存量记录）且还没核验标记的，拉远端密文
+     * 解密核存活作补标证据；已标的不重复拉，本地
+     * 有死记录的不用远端存活冒充本地登录。
+     */
+    private fun remoteAlivePlatforms(
+        skipped: List<String>,
+        key: ByteArray,
+    ): Set<String> {
+        if (skipped.isEmpty()) return emptySet()
+        val localRecords = exportRecordsByPlatform()
+        val verified = keyStore.verifiedSlotKeysSnapshot()
+        val out = HashSet<String>()
+        for (platform in skipped) {
+            if (localRecords.containsKey(platform)) continue
+            if ("$moduleId:$platform" in verified) continue
+            val envelope = getEnvelope(platform) ?: continue
+            val record = SessionSyncCrypto.decrypt(
+                key, moduleId, platform,
+                envelope.optString("ciphertext"),
+                envelope.optString("nonce"),
+            ) ?: continue
+            if (isAliveRecord(record)) out.add(platform)
+        }
+        return out
+    }
+
+    /** import 回包里 applied=true 的平台集合。 */
+    private fun appliedPlatforms(
+        result: JSONObject,
+        importedPlatforms: Set<String>,
+    ): Set<String> {
+        val out = HashSet<String>()
+        val results = result.optJSONArray("results")
+        if (results != null) {
+            for (i in 0 until results.length()) {
+                val item = results.optJSONObject(i) ?: continue
+                val platform = item.optString("platform")
+                    .ifEmpty { item.optString("accountId") }
+                if (platform.isNotEmpty() &&
+                    item.optBoolean("applied")
+                ) {
+                    out.add(platform)
+                }
+            }
+            return out
+        }
+        val listed = result.optJSONArray("appliedPlatforms")
+        if (listed != null) {
+            for (i in 0 until listed.length()) {
+                listed.optString(i).takeIf { it.isNotEmpty() }
+                    ?.let { out.add(it) }
+            }
+            return out
+        }
+        if (result.opt("applied") is Boolean &&
+            result.optBoolean("applied")
+        ) {
+            out.addAll(importedPlatforms)
+        }
+        return out
+    }
+
+    private fun exportRecordsByPlatform():
+        Map<String, JSONObject> {
+        val records = runCatching { exportRecords() }
+            .getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, JSONObject>()
+        for (i in 0 until records.length()) {
+            val record = records.optJSONObject(i) ?: continue
+            val platform = record.optString("platform")
+                .ifEmpty { record.optString("accountId") }
+            if (platform.isNotEmpty()) out[platform] = record
+        }
+        return out
+    }
+
+    /** 源记录是否存活会话（active，或无 state 但有 cookie）。 */
+    private fun isAliveRecord(record: JSONObject): Boolean {
+        if (record.optBoolean("deleted")) return false
+        return when (record.optString("state")) {
+            "active" -> true
+            "deleted", "expired" -> false
+            "" -> record.optString("cookie").isNotEmpty()
+            else -> false
+        }
+    }
+
+    private class PullRequest(
+        val coordinator: SessionSyncCoordinator,
+    ) {
+        val latch = CountDownLatch(1)
+
+        @Volatile
+        var result: Boolean = false
+    }
+
+    companion object {
+        private val pullQueue =
+            ConcurrentLinkedQueue<PullRequest>()
+        private val pullRunning = AtomicBoolean(false)
+        private val pullDrainerThread =
+            ThreadLocal<Thread?>()
+
+        /**
+         * 排队单飞排水：抢到 runner 的线程逐个跑队列
+         * 里每个请求（各自协调器/模块），跑完回查队
+         * 列防竞态丢请求；没抢到的调用方等自己 latch。
+         */
+        private fun drainPullQueue() {
+            while (pullRunning.compareAndSet(false, true)) {
+                pullDrainerThread.set(Thread.currentThread())
+                try {
+                    while (true) {
+                        val next = pullQueue.poll() ?: break
+                        next.result = runCatching {
+                            next.coordinator.pullOnce()
+                        }.getOrDefault(false)
+                        next.latch.countDown()
+                    }
+                } finally {
+                    pullDrainerThread.remove()
+                    pullRunning.set(false)
+                }
+                if (pullQueue.isEmpty()) break
+            }
+        }
     }
 }
 
@@ -629,9 +1074,25 @@ class SessionSyncCoordinator(
  * 密钥。拉信封解包采纳三端共用密钥，或首台设备把本
  * 机密钥包裹上传；PUT 撞 409（另一端刚上传）重新拉
  * 取采纳不强覆盖，最多两轮。服务端无 /session-key
- * 端点时静默保留本机密钥、推送暂停，不影响登录。
+ * 端点时保留本机密钥、推送暂停并如实回未对齐，
+ * 不影响登录本身。
  * 须在后台线程调用（PBKDF2 60 万轮）。
  */
+/**
+ * 信封同步真值结果：失败与「已对齐且密钥没变」
+ * 严格区分，不再都回 false 假报/吞失败。
+ */
+enum class SessionKeyEnvelopeResult {
+    /** 已对齐，密钥未变。 */
+    ALIGNED_UNCHANGED,
+
+    /** 已对齐且采纳了新密钥，本地记录需重推。 */
+    ALIGNED_CHANGED,
+
+    /** 未对齐（拉取/解包/上传/落盘任一失败）。 */
+    FAILED,
+}
+
 class SessionKeyEnvelopeSync(
     private val keyStore: SessionSyncKeyStore,
     private val username: String,
@@ -639,19 +1100,26 @@ class SessionKeyEnvelopeSync(
     private val putEnvelope: (JSONObject) -> Int,
 ) {
     /**
-     * @return 采纳后密钥是否变化（变化时调用方需用新
-     * 密钥把本地记录重推一遍，旧 updatedAt 会被服务端
-     * 409 挡下不覆盖更新的会话）
+     * @return 对齐真值（见 SessionKeyEnvelopeResult）；
+     * 只有密钥真落盘+对齐标记真落盘才报已对齐。
      */
-    fun sync(password: String): Boolean {
+    fun sync(password: String): SessionKeyEnvelopeResult {
         if (username.isEmpty() || password.isEmpty()) {
-            return false
+            return SessionKeyEnvelopeResult.FAILED
         }
         repeat(2) {
-            val (status, envelope) = getEnvelope()
+            val (status, envelope) = runCatching {
+                getEnvelope()
+            }.getOrDefault(0 to null)
             when (status) {
                 200 -> {
-                    if (envelope == null) return false
+                    if (envelope == null) {
+                        DiaryStore.add(
+                            "会话同步：密钥信封拉取回包为空" +
+                                "，未对齐",
+                        )
+                        return SessionKeyEnvelopeResult.FAILED
+                    }
                     val base = envelope.optLong("updatedAt")
                     val adopted = SessionSyncCrypto
                         .unwrapKeyEnvelope(
@@ -660,8 +1128,15 @@ class SessionKeyEnvelopeSync(
                     if (adopted != null) {
                         val changed = keyStore.read()
                             ?.contentEquals(adopted) != true
-                        keyStore.storeKey(adopted)
-                        keyStore.markEnvelopeSynced(adopted)
+                        if (!keyStore.storeKey(adopted) ||
+                            !keyStore.markEnvelopeSynced(adopted)
+                        ) {
+                            DiaryStore.add(
+                                "会话同步：信封密钥落盘/" +
+                                    "对齐标记失败，不报已对齐",
+                            )
+                            return SessionKeyEnvelopeResult.FAILED
+                        }
                         DiaryStore.add(
                             if (changed) {
                                 "会话同步：已拉取密钥信封" +
@@ -671,43 +1146,77 @@ class SessionKeyEnvelopeSync(
                                     "，三端共用密钥一致"
                             },
                         )
-                        if (changed) {
-                            keyStore.markReexportPending()
+                        if (changed &&
+                            !keyStore.markReexportPending()
+                        ) {
+                            DiaryStore.add(
+                                "会话同步：换钥重推标记" +
+                                    "落盘失败",
+                            )
                         }
-                        return changed
+                        return if (changed) {
+                            SessionKeyEnvelopeResult.ALIGNED_CHANGED
+                        } else {
+                            SessionKeyEnvelopeResult.ALIGNED_UNCHANGED
+                        }
                     }
                     // 解不开 = 管理员重置过密码/信封损坏。
                     // 密码刚在服务端验过是对的：本机还有
                     // 密钥就用新密码重新包裹同一把（会话
                     // 密文继续可用），没有才生成新密钥
-                    val key = keyStore.keyOrCreate()
-                    when (upload(key, password, base)) {
-                        200 -> {
-                            keyStore.markEnvelopeSynced(key)
+                    val key = localKeyOrNull()
+                        ?: return SessionKeyEnvelopeResult.FAILED
+                    when (val code = upload(key, password, base)) {
+                        in 200..299 -> {
+                            if (!keyStore.markEnvelopeSynced(key)) {
+                                DiaryStore.add(
+                                    "会话同步：信封已重新包裹" +
+                                        "上传但对齐标记落盘" +
+                                        "失败，不报已对齐",
+                                )
+                                return SessionKeyEnvelopeResult.FAILED
+                            }
                             DiaryStore.add(
                                 "会话同步：旧密钥信封已用" +
                                     "当前密码重新包裹上传",
                             )
-                            return false
+                            return SessionKeyEnvelopeResult
+                                .ALIGNED_UNCHANGED
                         }
                         409 -> Unit // 继续下一轮拉取采纳
-                        else -> return false
+                        else -> {
+                            DiaryStore.add(
+                                "会话同步：密钥信封重新包裹" +
+                                    "上传失败（状态 $code）" +
+                                    "，未对齐",
+                            )
+                            return SessionKeyEnvelopeResult.FAILED
+                        }
                     }
                 }
                 404 -> {
                     // 无信封（或服务端还没上端点）：首台
                     // 设备上传本机密钥；端点不存在时 PUT
-                    // 同样 404，保留本机密钥不报错
-                    val key = keyStore.keyOrCreate()
-                    when (upload(key, password, 0L)) {
-                        200 -> {
-                            keyStore.markEnvelopeSynced(key)
+                    // 同样 404，保留本机密钥但如实报未对齐
+                    val key = localKeyOrNull()
+                        ?: return SessionKeyEnvelopeResult.FAILED
+                    when (val code = upload(key, password, 0L)) {
+                        in 200..299 -> {
+                            if (!keyStore.markEnvelopeSynced(key)) {
+                                DiaryStore.add(
+                                    "会话同步：信封已上传但" +
+                                        "对齐标记落盘失败，" +
+                                        "不报已对齐",
+                                )
+                                return SessionKeyEnvelopeResult.FAILED
+                            }
                             DiaryStore.add(
                                 "会话同步：已上传密钥信封" +
                                     "，其他端登录绿果账号" +
                                     "即同密钥",
                             )
-                            return false
+                            return SessionKeyEnvelopeResult
+                                .ALIGNED_UNCHANGED
                         }
                         404, 405 -> {
                             DiaryStore.add(
@@ -715,22 +1224,47 @@ class SessionKeyEnvelopeSync(
                                     "信封端点，推送暂停待" +
                                     "服务端升级",
                             )
-                            return false
+                            return SessionKeyEnvelopeResult.FAILED
                         }
                         409 -> Unit
-                        else -> return false
+                        else -> {
+                            DiaryStore.add(
+                                "会话同步：密钥信封上传失败" +
+                                    "（状态 $code），未对齐",
+                            )
+                            return SessionKeyEnvelopeResult.FAILED
+                        }
                     }
                 }
                 else -> {
                     DiaryStore.add(
                         "会话同步：密钥信封拉取失败" +
-                            "（状态 $status），保留本机密钥",
+                            "（状态 $status），保留本机密钥" +
+                            "，未对齐",
                     )
-                    return false
+                    return SessionKeyEnvelopeResult.FAILED
                 }
             }
         }
-        return false
+        DiaryStore.add(
+            "会话同步：密钥信封同步冲突重试后仍未对齐",
+        )
+        return SessionKeyEnvelopeResult.FAILED
+    }
+
+    /** 本机密钥（无则生成）；生成/落盘失败回 null。 */
+    private fun localKeyOrNull(): ByteArray? {
+        val key = runCatching { keyStore.keyOrCreate() }
+            .getOrNull()
+        if (key == null ||
+            keyStore.read()?.contentEquals(key) != true
+        ) {
+            DiaryStore.add(
+                "会话同步：本机同步密钥不可用/未落盘，未对齐",
+            )
+            return null
+        }
+        return key
     }
 
     private fun upload(

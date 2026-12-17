@@ -158,6 +158,20 @@ fun DetailScreen(
             tvPlayReturnTick++
         }
     }
+    // TV 选集为 0 先当加载中（ncat 等源详情回得慢，
+    // loading 标志已落但集数未到时直显「选集（0）/暂无
+    // 集数」误导）；无错误且空集持续 8s 才认暂无+重试
+    var tvEmptyTimedOut by remember(drama.id) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(isTv, chapters.isEmpty(), loading, errorText) {
+        if (!isTv || chapters.isNotEmpty()) {
+            tvEmptyTimedOut = false
+        } else if (!loading && errorText.isNullOrBlank()) {
+            kotlinx.coroutines.delay(8_000L)
+            tvEmptyTimedOut = true
+        }
+    }
     // 跨条目合季（3.6）：选季列表与查找标记不随切季重置，只查一次；
     // 离开详情页后组合销毁，下次进入重新查（同 iOS seasonLookupDone）
     var crossSeasons by remember { mutableStateOf<List<UiSeasonEntry>>(emptyList()) }
@@ -171,8 +185,11 @@ fun DetailScreen(
         ) {
             seasonLookupDone = true
             // 271 选季查找延后：进详情先让 detail/续播预热
-            // resolve 用池，seasons 低优先且不抢起播
-            kotlinx.coroutines.delay(if (isTv) 1_500L else 700L)
+            // resolve 用池，seasons 低优先且不抢起播。
+            // TV 延到 4s：单次查找最长占池 8s（引擎侧
+            // 低优先单飞），起播/预热先走完再借池，
+            // 选季行晚出现不堵首播（手机 700ms 不变）
+            kotlinx.coroutines.delay(if (isTv) 4_000L else 700L)
             val found = try {
                 onLookupSeasons.invoke(initialDrama)
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -784,10 +801,17 @@ fun DetailScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        if (downloadMode) {
-                            "下载选集（${chapters.size}）"
-                        } else {
-                            "选集（${chapters.size}）"
+                        when {
+                            // TV 集数未到不直显 0：加载态文案，
+                            // 超时认暂无后只显「选集」不带 0
+                            isTv && chapters.isEmpty() &&
+                                !tvEmptyTimedOut &&
+                                errorText.isNullOrBlank() ->
+                                "选集（加载中…）"
+                            isTv && chapters.isEmpty() -> "选集"
+                            downloadMode ->
+                                "下载选集（${chapters.size}）"
+                            else -> "选集（${chapters.size}）"
                         },
                         fontSize = if (isTv) 19.sp else 17.sp, fontWeight = FontWeight.Bold,
                         color = if (isTv) Color.White
@@ -948,7 +972,9 @@ fun DetailScreen(
                     Spacer(Modifier.height(6.dp))
                 }
             }
-            if (loading && chapters.isEmpty()) {
+            if ((loading || (isTv && errorText.isNullOrBlank() &&
+                    !tvEmptyTimedOut)) && chapters.isEmpty()
+            ) {
                 item {
                     Column(
                         Modifier.fillMaxWidth()
@@ -959,7 +985,12 @@ fun DetailScreen(
                         Spacer(Modifier.height(10.dp))
                         Text(
                             "加载中…", fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (isTv) {
+                                Color.White.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme
+                                    .onSurfaceVariant
+                            },
                         )
                     }
                 }
@@ -978,7 +1009,9 @@ fun DetailScreen(
                             "暂无集数",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
+                            color = if (isTv) Color.White
+                                else MaterialTheme.colorScheme
+                                    .onSurface,
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(

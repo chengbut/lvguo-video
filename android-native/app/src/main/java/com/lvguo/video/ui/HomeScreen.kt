@@ -29,6 +29,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -4111,13 +4112,18 @@ private fun ShortSheetShell(
         enter = fadeIn(tween(180)),
         exit = fadeOut(tween(200)),
     ) {
-    Box(
-        Modifier.fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.35f))
-            // 遮罩只吃触摸不抢遥控焦点，方向键归 sheet 内容
-            .focusProperties { canFocus = false }
-            .clickable { close() },
-    ) {
+    // 遮罩与 sheet 拆兄弟：旧版遮罩 canFocus=false
+    // 包住 sheet，canFocus=false 封整棵子树，评论/
+    // 关闭钮遥控焦点全死。外层只定位，不挂焦点/点击
+    Box(Modifier.fillMaxSize()) {
+        // 遮罩兄弟层（在 sheet 之下）：只吃触摸关闭，
+        // 不抢遥控焦点，方向键归 sheet 内容
+        Box(
+            Modifier.fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.35f))
+                .focusProperties { canFocus = false }
+                .clickable { close() },
+        )
         AnimatedVisibility(
             visible = visible,
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -4145,7 +4151,12 @@ private fun ShortSheetShell(
                     ),
                 )
                 .background(MaterialTheme.colorScheme.surface)
-                .clickable(enabled = false) {}
+                // 只吃点按防穿透遮罩误关：手势消费
+                // 不建焦点节点（旧 clickable(enabled=
+                // false) 不消费点按，拆兄弟后会穿透）
+                .pointerInput(Unit) {
+                    detectTapGestures {}
+                }
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {

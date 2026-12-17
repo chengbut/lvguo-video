@@ -474,15 +474,17 @@ private fun LvPageTransition(
         Animatable(
             when {
                 reduced -> 1f
-                isTv -> 0.65f // TV 不从全透明起，淡入更跟手且少全屏混合
+                // TV 去 alpha：整页半透明混合是低端盒子切页
+                // 掉帧主因，进度只驱动 4dp 上浮，画面恒不透明
+                isTv -> 0f
                 else -> 0.35f // 289防白屏:新页不从全透明起
             },
         )
     }
     val risePx = with(LocalDensity.current) {
-        (if (isTv) minOf(riseDp, 8f) else riseDp).dp.toPx()
+        (if (isTv) minOf(riseDp, 4f) else riseDp).dp.toPx()
     }
-    val scaleStart = if (isTv) maxOf(scaleFrom, 0.995f) else scaleFrom
+    val scaleStart = if (isTv) 1f else scaleFrom // TV 不缩放整页
     LaunchedEffect(transitionKey, exiting, reduced, isTv) {
         when {
             reduced -> {
@@ -490,14 +492,13 @@ private fun LvPageTransition(
                 if (exiting) onExitFinished()
             }
             exiting -> {
-                // 301 退出弹簧卡住会白屏久等:500ms超时强制收尾
-                kotlinx.coroutines.withTimeoutOrNull(500L) {
-                    if (isTv) {
-                        progress.animateTo(
-                            0f,
-                            tween(120, easing = LvMotion.exit),
-                        )
-                    } else {
+                if (isTv) {
+                    // TV 退出即时关页：不等整页动画，返回跟手，
+                    // 焦点归还与下层页同帧，不拖 120ms
+                    progress.snapTo(1f)
+                } else {
+                    // 301 退出弹簧卡住会白屏久等:500ms超时强制收尾
+                    kotlinx.coroutines.withTimeoutOrNull(500L) {
                         progress.animateTo(
                             0f,
                             spring(
@@ -515,7 +516,7 @@ private fun LvPageTransition(
                 if (isTv) {
                     progress.animateTo(
                         1f,
-                        tween(130, easing = LvMotion.enter),
+                        tween(90, easing = LvMotion.enter),
                     )
                 } else {
                     progress.animateTo(
@@ -532,7 +533,7 @@ private fun LvPageTransition(
     Box(
         Modifier.fillMaxSize().graphicsLayer {
             val p = progress.value
-            alpha = p.coerceIn(0f, 1f)
+            alpha = if (isTv) 1f else p.coerceIn(0f, 1f)
             translationY = (1f - p) * risePx
             val scale = scaleStart + (1f - scaleStart) * p
             scaleX = scale
@@ -660,6 +661,16 @@ fun LvguoApp(
         object {
             var focusedTab: Tab? = null
             var switchJob: Job? = null
+        }
+    }
+    // TV 原生播放器选集（爱优腾等网页源）：新集流只能经
+    // 网页截流，每选一集就跳网页重截。防抖合并：350ms 内
+    // 连选/同集双回调（onChapterChange+onNeedVariants）
+    // 只对最后停住的一集发一次 resolve，不逐集跳网页
+    val tvWebResolveHolder = remember {
+        object {
+            var job: Job? = null
+            var key: String = ""
         }
     }
     // 285 详情/播放器退出转场：记正退出的页 key，弹簧淡出
@@ -925,6 +936,30 @@ fun LvguoApp(
                 appState.returnToDetailWithMiniPlayer(state)
             } else {
                 appState.showMiniPlayer(state)
+            }
+        }
+        fun resolveEpisodeTvAware(d: UiDrama, index: Int) {
+            if (!isTv || !appState.isExternalOrWebSource(d)) {
+                appState.resolveForPlayer(d, index)
+                return
+            }
+            val key = d.id + "#" + index
+            if (tvWebResolveHolder.key == key &&
+                tvWebResolveHolder.job?.isActive == true
+            ) {
+                return // 同集双回调合并，不重复跳网页截流
+            }
+            tvWebResolveHolder.key = key
+            tvWebResolveHolder.job?.cancel()
+            tvWebResolveHolder.job = tvNavScope.launch {
+                delay(350)
+                // 防抖期内已退播放页/换剧：迟到 resolve 不许
+                // 把网页播放页在别的页面上弹出来
+                if (playRequest?.drama?.id == d.id &&
+                    exitingKey == null
+                ) {
+                    appState.resolveForPlayer(d, index)
+                }
             }
         }
         fun play(d: UiDrama, chapters: List<com.lvguo.video.ui.UiChapter>,
@@ -1243,6 +1278,10 @@ fun LvguoApp(
                 tvSubPageWasOpen = true
             } else if (tvSubPageWasOpen) {
                 tvSubPageWasOpen = false
+                // 单路仲裁：先关抢焦闸再递 nonce，下层页
+                // tvInitialFocus 同帧重挂也不许与顶栏归还
+                // 双路抢焦；闸在归还 effect 收尾时按需解除
+                TvNavFocusGate.suppress()
                 tvTabFocusNonce++
             }
         }
@@ -1259,22 +1298,40 @@ fun LvguoApp(
             if (tvTabFocusNonce == tvTabFocusHandledNonce) {
                 return@LaunchedEffect
             }
+            // 先认领再请求：顶栏显隐翻转/关迷你窗同刻
+            // 递增不重开第二路重试循环，归还只走这一路
+            tvTabFocusHandledNonce = tvTabFocusNonce
+            TvNavFocusGate.suppress()
             // 冷启动唯一落点：没真获焦就重试到实测
-            // 获焦（约 1.1s 上限），不以 isSuccess 假判
+            // 获焦，不以 isSuccess 假判；顶栏与下层页
+            // 同帧回组合，6 次约 0.4s 足够，旧版 11 次
+            // 1.1s 与内容初始焦点对抢太久
             tvTabGranted = false
             var attempt = 0
-            while (attempt <= 10 && !tvTabGranted) {
-                runCatching {
-                    tvTabFocusRequester.requestFocus()
+            try {
+                while (attempt <= 5 && !tvTabGranted) {
+                    runCatching {
+                        tvTabFocusRequester.requestFocus()
+                    }
+                    attempt++
+                    if (!tvTabGranted && attempt <= 5) delay(80)
                 }
-                attempt++
-                if (!tvTabGranted && attempt <= 10) delay(100)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // 中途顶栏隐藏被取消：撤销认领+解闸，
+                // 顶栏回来续请，不把这次归还烧掉
+                tvTabFocusHandledNonce = -1
+                if (tvNavFocusHolder.focusedTab == null) {
+                    TvNavFocusGate.clear()
+                }
+                throw e
             }
             if (tvTabGranted) tvTopFocusDone = true
-            // 成功或重试耗尽都记已处理：中途被顶栏隐藏
-            // 取消则不记，顶栏回来续请；耗尽不无限抢，
-            // 下次子页返回 nonce 递增再请
-            tvTabFocusHandledNonce = tvTabFocusNonce
+            // 焦点没落导航栏才解闸（落了则由失焦回调解，
+            // 同获焦切页口径）；耗尽不无限抢，下次子页
+            // 返回 nonce 递增再请
+            if (tvNavFocusHolder.focusedTab == null) {
+                TvNavFocusGate.clear()
+            }
         }
         Box(Modifier.fillMaxSize().then(if (isTv) Modifier.tvGradientBackground() else Modifier.background(scheme.background))) {
           Column(
@@ -1419,7 +1476,9 @@ fun LvguoApp(
                                                 tvNavFocusHolder
                                                     .switchJob =
                                                     tvNavScope.launch {
-                                                        delay(100)
+                                                        // 160ms 防抖：连按扫过
+                                                        // 中间 tab 不逐页挂载
+                                                        delay(160)
                                                         if (tvNavFocusHolder
                                                                 .focusedTab == t &&
                                                             tab != t &&
@@ -1530,7 +1589,11 @@ fun LvguoApp(
                     )
                     // 301 播放进出转场底衬黑:淡出不再露近白底白屏
                     .then(
-                        if (playRequest != null || exitingKey != null) {
+                        if (playRequest != null ||
+                            (exitingKey != null && !isTv)
+                        ) {
+                            // TV 详情退出不垫黑：黑矩形缩在
+                            // overscan 内会露一圈渐变蓝边
                             Modifier.background(Color.Black)
                         } else {
                             Modifier
@@ -1586,9 +1649,10 @@ fun LvguoApp(
                     // 已登录守卫命中时不开页（见上
                     // loginSlotLoggedIn），落回下层页面
                     login != null && !loginSlotLoggedIn -> Box(
-                        Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.tvGradientBackground() else Modifier,
-                        ),
+                        // TV 不在 overscan 内重绘渐变：外层整屏
+                        // 渐变透出，免内层渐变重启在安全边距
+                        // 边界形成蓝边色阶；手机保持原样
+                        Modifier.fillMaxSize(),
                     ) {
                         TvPageEnter(
                             transitionKey = "login:" +
@@ -1764,13 +1828,11 @@ fun LvguoApp(
                                         .getOrNull(it)?.title,
                                 )
                                 if (req.chapterVariants.isEmpty()) {
-                                    appState.resolveForPlayer(
-                                        req.drama, it,
-                                    )
+                                    resolveEpisodeTvAware(req.drama, it)
                                 }
                             },
                             onNeedVariants = {
-                                appState.resolveForPlayer(req.drama, it)
+                                resolveEpisodeTvAware(req.drama, it)
                             },
                             onRecoverResolve = {
                                 appState.resolveForRecovery(req.drama, it)
@@ -1821,9 +1883,10 @@ fun LvguoApp(
                         }
                     }
                     showDiagnostics -> Box(
-                        Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.tvGradientBackground() else Modifier,
-                        ),
+                        // TV 不在 overscan 内重绘渐变：外层整屏
+                        // 渐变透出，免内层渐变重启在安全边距
+                        // 边界形成蓝边色阶；手机保持原样
+                        Modifier.fillMaxSize(),
                     ) {
                         TvPageEnter(transitionKey = "diagnostics") {
                         DiagnosticsScreen(
@@ -1836,9 +1899,10 @@ fun LvguoApp(
                         }
                     }
                     showResources -> Box(
-                        Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.tvGradientBackground() else Modifier,
-                        ),
+                        // TV 不在 overscan 内重绘渐变：外层整屏
+                        // 渐变透出，免内层渐变重启在安全边距
+                        // 边界形成蓝边色阶；手机保持原样
+                        Modifier.fillMaxSize(),
                     ) {
                         TvPageEnter(transitionKey = "resources") {
                         ResourcesScreen(
@@ -1877,9 +1941,10 @@ fun LvguoApp(
                         }
                     }
                     detail != null -> Box(
-                        Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.tvGradientBackground() else Modifier,
-                        ),
+                        // TV 不在 overscan 内重绘渐变：外层整屏
+                        // 渐变透出，免内层渐变重启在安全边距
+                        // 边界形成蓝边色阶；手机保持原样
+                        Modifier.fillMaxSize(),
                     ) {
                         val last = appState.historyItems
                             .firstOrNull { it.drama.id == detail.id }
@@ -2210,9 +2275,7 @@ fun LvguoApp(
                                 when {
                                     pageMotionReduced ->
                                         tween<Float>(0)
-                                    isTv -> tween<Float>(
-                                        120, easing = LvMotion.exit,
-                                    )
+                                    isTv -> tween<Float>(0)
                                     else -> spring<Float>(
                                         dampingRatio = 0.9f,
                                         stiffness = Spring
@@ -2223,9 +2286,7 @@ fun LvguoApp(
                                 when {
                                     pageMotionReduced ->
                                         tween<IntOffset>(0)
-                                    isTv -> tween<IntOffset>(
-                                        120, easing = LvMotion.exit,
-                                    )
+                                    isTv -> tween<IntOffset>(0)
                                     else -> spring<IntOffset>(
                                         dampingRatio = 0.9f,
                                         stiffness = Spring
@@ -2238,9 +2299,7 @@ fun LvguoApp(
                                 when {
                                     pageMotionReduced ->
                                         tween<Float>(0)
-                                    isTv -> tween<Float>(
-                                        120, easing = LvMotion.exit,
-                                    )
+                                    isTv -> tween<Float>(0)
                                     else -> spring<Float>(
                                         dampingRatio = 0.9f,
                                         stiffness = Spring
@@ -2253,7 +2312,7 @@ fun LvguoApp(
                         ) {
                         Box(
                             Modifier.fillMaxSize()
-                                .then(if (isTv) Modifier.tvGradientBackground() else Modifier.background(scheme.background)),
+                                .then(if (isTv) Modifier else Modifier.background(scheme.background)),
                         ) {
                         LvPageTransition(
                             transitionKey =
@@ -2420,13 +2479,6 @@ fun LvguoApp(
                                 )
                             },
                             onSyncHistory = { appState.syncHistory(it) },
-                            onSyncPlatformHistory = { m, accountId, name ->
-                                appState.syncHistory(
-                                    m,
-                                    accountId = accountId,
-                                    accountName = name,
-                                )
-                            },
                             onLvguoSyncNow = { appState.syncLvguoNow() },
                             onRefreshAccount = {
                                 appState.refreshAccountStatusesOnMine()

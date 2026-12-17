@@ -106,7 +106,7 @@ fun mediaSourceFor(
     // 分片请求照常走网络带 headers，相对地址已在 Models
     // 补绝对、且供给时基准 URI 仍是原 URL 双保险
     val dataSourceFactory: DataSource.Factory =
-        if (variant.playlistText.contains("#EXTM3U") &&
+        if (usablePlaylistText(variant.playlistText) &&
             variant.url.isNotBlank()
         ) {
             DataSource.Factory {
@@ -313,13 +313,24 @@ private fun logMediaSourceCreated(variant: UiVariant, hasKey: Boolean) {
 }
 
 /**
+ * 内嵌清单可用性：须是真清单（有分片 EXTINF 或 master
+ * 变体声明），只有 #EXTM3U 头的空壳/贴片残片不供给
+ * 播放器，改走 URL 本身拉取。时长合格与否由上游
+ * （截流验流）判定，这里不按时长拦短剧清单。
+ */
+private fun usablePlaylistText(text: String): Boolean =
+    text.contains("#EXTM3U") &&
+        (text.contains("#EXTINF:") ||
+            text.contains("#EXT-X-STREAM-INF"))
+
+/**
  * 变体容器判定：VariantGate 探针结论优先（字节头/Content-Type
  * 实测），未探到才按 URL 路径扩展名。返回
  * HLS/DASH/MP4/TS/UNKNOWN，与探针容器名同口径。
  */
 private fun containerOf(variant: UiVariant): String {
-    // 带列表文本即 HLS（URL 可能无 .m3u8 扩展名）
-    if (variant.playlistText.contains("#EXTM3U")) return "HLS"
+    // 带可用列表文本即 HLS（URL 可能无 .m3u8 扩展名）
+    if (usablePlaylistText(variant.playlistText)) return "HLS"
     when (val probed = variant.probeContainer.uppercase()) {
         "HLS", "DASH", "MP4", "TS" -> return probed
     }

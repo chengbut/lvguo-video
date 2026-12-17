@@ -36,6 +36,7 @@ import androidx.media3.session.SessionToken
 import com.lvguo.video.BuildConfig
 import com.lvguo.video.R
 import com.lvguo.video.data.MiniPlayerState
+import com.lvguo.video.data.CapturedNativeOutcome
 import com.lvguo.video.data.DiaryStore
 import com.lvguo.video.playback.KernelPlayerFactory
 import com.lvguo.video.playback.MpvEngine
@@ -353,6 +354,23 @@ fun PlayerScreen(
         mutableIntStateOf(request.variants.indexOfFirst { it.isDefault && it.isPlayable }.let { if (it >= 0) it else request.variants.indexOfFirst { v -> v.isPlayable }.coerceAtLeast(0) })
     }
     var playing by remember { mutableStateOf(false) }
+    // 播放意图（用户/自动播放要播）：缓冲中 playing=false
+    // 但意图仍是播，暂停键/切换语义认意图不认 playing，
+    // 否则缓冲时键面变「播放」、按下去还是播放，暂停不
+    // 了；mpv playing 是 pause 属性反义、缓冲中仍 true，
+    // 双核不一致也由此统一
+    var intentPlaying by remember(request.drama.id) {
+        mutableStateOf(true)
+    }
+    // 切集延续画质：记住当前/用户选的画质档，新集变体
+    // 到达后挑同档（无同档取不高于它的最高档），不因
+    // variantIndex 归零降到默认低档
+    var preferredQuality by remember(request.drama.id) {
+        mutableIntStateOf(0)
+    }
+    var pendingQualityRestore by remember(request.drama.id) {
+        mutableStateOf(false)
+    }
     var buffering by remember { mutableStateOf(true) }
     // 266 转圈持续门槛：buffering 持续 800ms 才显示，
     // 低速（10KB/s 级）cache-pause 反复进出不闪圈
@@ -597,6 +615,7 @@ fun PlayerScreen(
             // 接管登记：load effect 据此跳过重装源；variant 未到不许消费
             var adoptedChapter: Int = -1
             var adoptedUrl: String = ""
+            var quality: Int = 0
         }
     }
     fun releaseShadow() {
@@ -607,6 +626,7 @@ fun PlayerScreen(
         }
         shadow.player = null; shadow.chapter = -1
         shadow.url = ""; shadow.ready = false; shadow.listener = null
+        shadow.quality = 0
     }
     fun prepareShadowFor(chapter: Int) {
         // 只给站源预开：本地下载切集直达不需要影子（iOS 同口径）
@@ -651,8 +671,25 @@ fun PlayerScreen(
                 .getOrDefault(emptyList())
             // 窥探期间已切集/已释放/已有更新的预开：本轮作废
             if (gen != shadow.generation) return@launch
-            val v = variants.firstOrNull { it.isDefault && it.url.isNotBlank() }
-                ?: variants.firstOrNull { it.url.isNotBlank() }
+            // 影子按延续画质挑档（同档优先、无同档取不
+            // 高于它的最高档），免接管后又因画质不符重装
+            val playable = variants.filter {
+                it.url.isNotBlank() && it.isPlayable
+            }
+            val v = if (preferredQuality > 0) {
+                playable.firstOrNull {
+                    it.quality == preferredQuality
+                } ?: playable.filter {
+                    it.quality in 1..preferredQuality
+                }.maxByOrNull { it.quality }
+                    ?: playable.filter { it.quality > 0 }
+                        .minByOrNull { it.quality }
+                    ?: playable.firstOrNull()
+            } else {
+                null
+            } ?: variants.firstOrNull {
+                it.isDefault && it.url.isNotBlank()
+            } ?: variants.firstOrNull { it.url.isNotBlank() }
                 ?: return@launch
             if (shadow.player != null && shadow.chapter == chapter &&
                 shadow.url == v.url
@@ -668,6 +705,7 @@ fun PlayerScreen(
             releaseShadow()
             val sp = KernelPlayerFactory.buildShadow(context)
             shadow.player = sp; shadow.chapter = chapter; shadow.url = v.url
+            shadow.quality = v.quality
             shadow.ready = false
             val shadowListener = object : Player.Listener {
                 override fun onPlaybackStateChanged(state: Int) {
@@ -776,15 +814,22 @@ fun PlayerScreen(
     fun curBufferedMs(): Long =
         mpvEngine?.bufferedMs() ?: player.bufferedPosition
     fun doPlay() {
+        intentPlaying = true
         val engine = mpvEngine
         if (engine != null) engine.play() else player.play()
     }
     fun doPause() {
+        intentPlaying = false
+        // 暂停即停转圈：缓冲中暂停后引擎不再推进，
+        // buffering 残留会盖着暂停画面一直转
+        buffering = false
         val engine = mpvEngine
         if (engine != null) engine.pause() else player.pause()
     }
     fun doToggle() {
-        if (playing) doPause() else doPlay()
+        // 认意图不认 playing：缓冲中 playing=false 但
+        // 意图是播，按键应暂停（双核同口径）
+        if (intentPlaying) doPause() else doPlay()
     }
     fun doSeek(ms: Long) {
         // 285 播完后 seek 回去重看：重新武装播完门闩，
@@ -799,8 +844,10 @@ fun PlayerScreen(
         positionMs = ms.coerceAtLeast(0L)
         // seek 乐观置缓冲：不等引擎回调+800ms 门槛，
         // TV 拖完立刻有转圈反馈；缓存内 seek 引擎
-        // READY/restart 回调与轮询会清掉
-        buffering = true
+        // READY/restart 回调与轮询会清掉。暂停态 seek
+        // 不置缓冲：mpv 暂停 seek 不发缓冲结束回调、
+        // 轮询 settle 又要求在播，旧版永久转圈
+        buffering = intentPlaying
         val engine = mpvEngine
         if (engine != null) {
             engine.seekTo(ms)
@@ -809,7 +856,7 @@ fun PlayerScreen(
         }
     }
     fun doSeekBy(deltaMs: Long) {
-        buffering = true
+        buffering = intentPlaying
         val engine = mpvEngine
         if (engine != null) {
             engine.seekBy(deltaMs)
@@ -826,7 +873,7 @@ fun PlayerScreen(
         } else {
             targetMs.coerceAtLeast(0L)
         }
-        val wasPlaying = playing
+        val wasPlaying = intentPlaying
         tvKeyScrubTargetMs = null
         tvKeyScrubCode = null
         tvSliderScrubbing = false
@@ -1077,8 +1124,8 @@ fun PlayerScreen(
                     action(1, R.drawable.ic_pip_previous, "上一集", "prev", chapterIndex > 0),
                     action(
                         2,
-                        if (playing) R.drawable.ic_pip_pause else R.drawable.ic_pip_play,
-                        if (playing) "暂停" else "播放",
+                        if (intentPlaying) R.drawable.ic_pip_pause else R.drawable.ic_pip_play,
+                        if (intentPlaying) "暂停" else "播放",
                         "toggle", true,
                     ),
                     action(
@@ -1174,6 +1221,43 @@ fun PlayerScreen(
     // val variant 是启动时快照，切集后日记主机记上一集；
     // 经 rememberUpdatedState 读当前变体
     val variantState = rememberUpdatedState(variant)
+    // 切集画质恢复：新集变体到达后挑延续档（同档优先、
+    // 无同档取不高于它的最高档、再无取最低已知档），
+    // 只在切集待恢复时执行一次，不干扰同集手动选档/恢复链
+    LaunchedEffect(
+        request.variants, request.variantsChapterIndex,
+        chapterIndex, pendingQualityRestore,
+    ) {
+        if (!pendingQualityRestore || preferredQuality <= 0 ||
+            request.variantsChapterIndex != chapterIndex ||
+            request.variants.isEmpty() ||
+            overrideVariant != null
+        ) {
+            return@LaunchedEffect
+        }
+        val indexed = request.variants.withIndex()
+            .filter { it.value.isPlayable }
+        val pick = indexed.firstOrNull {
+            it.value.quality == preferredQuality
+        } ?: indexed.filter {
+            it.value.quality in 1..preferredQuality
+        }.maxByOrNull { it.value.quality }
+            ?: indexed.filter { it.value.quality > 0 }
+                .minByOrNull { it.value.quality }
+        pendingQualityRestore = false
+        if (pick != null && pick.index != variantIndex) {
+            variantIndex = pick.index
+        }
+    }
+    // 截流变体真出首帧登记成功：防横跳不锁成功重进
+    LaunchedEffect(firstFrameSeen, variant?.url) {
+        val v = variant
+        if (firstFrameSeen && v != null &&
+            v.id.startsWith("captured-")
+        ) {
+            CapturedNativeOutcome.report(v.url, true)
+        }
+    }
     // 本地下载直达（chapterVariants 非空）：无重取址可用
     val isLocalSource = request.chapterVariants.isNotEmpty()
 
@@ -1198,6 +1282,22 @@ fun PlayerScreen(
 
     fun switchChapter(target: Int, startMs: Long = 0L) {
         if (target !in request.chapters.indices || target == chapterIndex) return
+        // 切集延续当前画质档（影子接管认影子档），新集
+        // 变体到达后恢复，不归零降档；新集恒自动播放
+        val curQuality = if (shadow.player != null &&
+            shadow.chapter == target
+        ) {
+            shadow.quality
+        } else {
+            variant?.quality ?: 0
+        }
+        // 已有延续档（用户选过）不被恢复链降档后的
+        // 当前档覆盖；没有才以当前档为延续档
+        if (preferredQuality <= 0 && curQuality > 0) {
+            preferredQuality = curQuality
+        }
+        pendingQualityRestore = preferredQuality > 0
+        intentPlaying = true
         // 切集作废未提交 scrub，防旧集目标落到新集/预览卡死
         tvClearScrub()
         if (recordHistory) {
@@ -1245,23 +1345,30 @@ fun PlayerScreen(
             // 先摘登记再 adopt：影子从此是主播放器，
             // trim/退页的 releaseShadow 不许误放它
             shadow.player = null; shadow.chapter = -1
-            shadow.url = ""; shadow.ready = false
+            shadow.url = ""; shadow.ready = false; shadow.quality = 0
             shadow.listener?.let {
                 runCatching { shadowPlayer.removeListener(it) }
             }
             shadow.listener = null
             player = PlaybackHolder.adopt(shadowPlayer)
-            // 影子无 surface 出不了首帧，STATE_READY 即首帧等价就绪门槛
-            firstFrameSeen = true
+            // 影子 STATE_READY 不是首帧：surface 未绑时
+            // 接管可能黑屏，旧版假认首帧+停转圈，黑屏无
+            // 圈、看门狗也不生效。不假认：真首帧回调或
+            // 轮询（在播+尺寸+位置推进）确认才撤圈，
+            // 黑屏有转圈且首帧看门狗照常进恢复链
+            firstFrameSeen = false
             loadStartedAt = System.currentTimeMillis()
             loadStartPosMs = startMs
-            buffering = false
+            buffering = true
             player.volume = if (muted) 0f else 1f
             player.setPlaybackParameters(PlaybackParameters(speed))
             if (startMs > 0) player.seekTo(startMs)
             player.playWhenReady = true
             DiaryStore.add("切集影子接管：第${target + 1}集已预开，就绪秒切")
         }
+        // 非接管分支内部 doPause 会翻意图，新集恒自动
+        // 播放，意图在此恢复为播
+        intentPlaying = true
         chapterIndex = target
         onChapterChange(target)
         if (canAdopt) {
@@ -1275,6 +1382,9 @@ fun PlayerScreen(
     }
 
     fun terminalFailure(reason: String, raw: String, is403: Boolean = false) {
+        // 截流变体终局失败登记，防横跳锁只锁这类失败
+        variant?.takeIf { it.id.startsWith("captured-") }
+            ?.let { CapturedNativeOutcome.report(it.url, false) }
         recovering = false; recoveryText = ""; recoveryInFlight = false
         buffering = false // 终局失败停转圈，只留失败提示+重试/返回
         releaseShadow() // 终局失败不再投机预开下一集
@@ -2066,12 +2176,16 @@ fun PlayerScreen(
                 // 已 READY 在播（Exo）/非等缓存在播（mpv）
                 // 即清，防转圈卡死盖画面
                 if (buffering && firstFrameSeen) {
+                    // 暂停态也算 settle（引擎已不缓冲/
+                    // READY）：旧版要求在播，mpv 暂停
+                    // seek 后转圈永不清
                     val settled = if (engine != null) {
-                        engine.isPlaying && !engine.isBuffering
+                        !engine.isBuffering &&
+                            (engine.isPlaying || !intentPlaying)
                     } else {
-                        player.isPlaying &&
-                            player.playbackState ==
-                            Player.STATE_READY
+                        player.playbackState ==
+                            Player.STATE_READY &&
+                            (player.isPlaying || !intentPlaying)
                     }
                     if (settled) buffering = false
                 }
@@ -3011,7 +3125,7 @@ fun PlayerScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        if (playing) "音频播放中 · 可息屏/后台听" else "已暂停",
+                        if (intentPlaying) "音频播放中 · 可息屏/后台听" else "已暂停",
                         color = Color.White, fontSize = 12.sp,
                         modifier = Modifier
                             .background(
@@ -3074,10 +3188,10 @@ fun PlayerScreen(
                                                     fraction in 0.3f..0.7f -> {
                                                     doToggle()
                                                     gestureText =
-                                                        if (playing) {
-                                                            "暂停"
-                                                        } else {
+                                                        if (intentPlaying) {
                                                             "播放"
+                                                        } else {
+                                                            "暂停"
                                                         }
                                                 }
                                                 fraction < 0.3f -> {
@@ -4068,17 +4182,17 @@ fun PlayerScreen(
                                     // 确认提交、返回取消（根层处理）；
                                     // 上下放行移焦（失焦取消未提交）
                                     .onFocusChanged { state ->
-                                        // 失焦提交预览而非取消：旧版
-                                        // 取消使长按拉到的位置回退
-                                        // 到起始处（真机 bug 本体）
+                                        // 失焦只取消预览不提交：
+                                        // 上下移焦离开进度条不该
+                                        // 触发 seek。提交认松手
+                                        // KeyUp/确认键（根层+此处
+                                        // 都有），长按拉到的位置
+                                        // 松手即提交，不靠失焦兜底
                                         if (!state.isFocused &&
-                                            tvSliderScrubbing &&
-                                            durationMs > 0
+                                            tvSliderScrubbing
                                         ) {
-                                            tvCommitSeek(
-                                                (scrubValue * durationMs)
-                                                    .toLong(),
-                                            )
+                                            tvClearScrub()
+                                            gestureText = ""
                                         }
                                     }
                                     .onPreviewKeyEvent { event ->
@@ -4249,7 +4363,7 @@ fun PlayerScreen(
                                             Alignment.CenterHorizontally,
                                     ) {
                                         LvIconView(
-                                            if (playing) {
+                                            if (intentPlaying) {
                                                 LvIcon.PAUSE
                                             } else {
                                                 LvIcon.PLAY
@@ -4257,7 +4371,7 @@ fun PlayerScreen(
                                             size = 16.dp, tint = Color.White,
                                         )
                                         Text(
-                                            if (playing) "暂停" else "播放",
+                                            if (intentPlaying) "暂停" else "播放",
                                             color = Color.White,
                                             fontSize = 9.sp, lineHeight = 10.sp,
                                         )
@@ -4610,6 +4724,11 @@ fun PlayerScreen(
                                     pendingStartMs = curPosMs()
                                     overrideVariant = null
                                     overrideChapter = -1
+                                    if (pick.value.quality > 0) {
+                                        preferredQuality =
+                                            pick.value.quality
+                                    }
+                                    intentPlaying = true
                                     variantIndex = pick.index
                                     loadTick++
                                     // 同档多线路连点轮换，不关弹窗
@@ -4793,6 +4912,11 @@ fun PlayerScreen(
                                 }
                                 pendingStartMs = curPosMs()
                                 overrideVariant = null; overrideChapter = -1
+                                if (pick.value.quality > 0) {
+                                    preferredQuality =
+                                        pick.value.quality
+                                }
+                                intentPlaying = true
                                 variantIndex = pick.index
                                 loadTick++
                             }

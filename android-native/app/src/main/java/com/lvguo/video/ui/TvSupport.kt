@@ -192,6 +192,17 @@ private val tvGlowRings = arrayOf(
     floatArrayOf(1.5f, 2.5f, 0.38f),
 )
 
+/**
+ * TV 焦点强调统一口径（收一档不夸张）：三套旧口径
+ * （tvFocusHighlight 默认 1.09/3.5dp、tvCoverFocus
+ * 1.07/3.5dp、调用方显式传参最高导航 1.15/5dp）
+ * 在此收口封顶——放大最高 1.05、框最宽 3dp、光晕
+ * 共用 tvGlowRings。调用方传更小放大（整宽行 1.02
+ * 防溢出被裁）原样保留，不再乘系数缩到看不见。
+ */
+private const val TV_FOCUS_MAX_SCALE = 1.05f
+private val TV_FOCUS_BORDER_WIDTH = 3.dp
+
 private fun Modifier.tvFocusGlow(shape: Shape, color: Color): Modifier {
     val contrast = if (color.luminance() > 0.5f) {
         Color.Black.copy(alpha = 0.55f)
@@ -245,15 +256,22 @@ fun Modifier.tvFocusHighlight(
     // 选中态传黑框，焦点与选中一眼分开（默认白框不变）
     focusedBorderColor: Color = Color.White,
     focusedScale: Float = 1.09f,
-    // 焦点框收一档：默认 3.5dp（原 4.5），显式传参
-    // （导航 5dp 等）统一打八折，见下方 effective
+    // 默认/显式传参只作上限意愿，TV 实际值在下方
+    // 按统一口径封顶（放大 ≤1.05、框 ≤3dp）
     focusedBorderWidth: androidx.compose.ui.unit.Dp = 3.5.dp,
 ): Modifier = composed {
     val isTv = LocalIsTv.current
-    // 放大收一档：增量打七折（1.09→1.063、导航
-    // 1.15→1.105），跟手可见但不夸张
-    val effectiveScale = 1f + (focusedScale - 1f) * 0.7f
-    val effectiveBorderWidth = focusedBorderWidth * 0.8f
+    // TV 统一封顶：默认 1.09/导航 1.15 都落 1.05，
+    // 整宽行 1.02 等小放大原样保留；手机沿旧七折
+    // 不回归（触摸本不产生焦点）
+    val effectiveScale = if (isTv) {
+        1f + (focusedScale - 1f)
+            .coerceIn(0f, TV_FOCUS_MAX_SCALE - 1f)
+    } else {
+        1f + (focusedScale - 1f) * 0.7f
+    }
+    val effectiveBorderWidth =
+        minOf(focusedBorderWidth, TV_FOCUS_BORDER_WIDTH)
     var focused by remember { mutableStateOf(false) }
     // TV 低端 GPU：焦点只做 graphicsLayer 缩放（动画值在
     // layer 块读，不逐帧重组/重排）+ 常驻 2dp 描边换色。
@@ -328,7 +346,12 @@ fun Modifier.tvCoverFocus(
     val isTv = LocalIsTv.current
     val focused = focusedState.value
     val scale = animateFloatAsState(
-        targetValue = if (isTv && focused) 1.07f else 1f,
+        // 与 tvFocusHighlight 同一封顶口径（旧 1.07）
+        targetValue = if (isTv && focused) {
+            TV_FOCUS_MAX_SCALE
+        } else {
+            1f
+        },
         animationSpec = tween(120),
         label = "tvCoverScale",
     )
@@ -359,8 +382,8 @@ fun Modifier.tvCoverFocus(
             },
         )
         .border(
-            // 3.5dp 白框 + 收档光晕：可见不夸张
-            width = 3.5.dp,
+            // 统一口径 3dp 白框 + 收档光晕：可见不夸张
+            width = TV_FOCUS_BORDER_WIDTH,
             color = if (focused) {
                 Color.White
             } else {

@@ -146,6 +146,27 @@ private data class HistoryPushOutcome(
     val sent: Int = 0,
     val result: PushHistoryResult? = null,
 )
+/** 截流切原生结果登记：首帧=成功、终局失败=失败。
+ *  防横跳锁只锁失败/秒退回网页，不锁成功后正常重进
+ *  （旧版发布即锁 3 分钟，不分成功失败）。只在内存
+ *  存地址键与结果，不落盘、不进日志。 */
+object CapturedNativeOutcome {
+    private val outcomes =
+        java.util.Collections.synchronizedMap(
+            mutableMapOf<String, Pair<Boolean, Long>>(),
+        )
+    fun report(url: String, success: Boolean) {
+        if (url.isBlank()) return
+        synchronized(outcomes) {
+            if (outcomes.size > 128) outcomes.clear()
+            outcomes[url] = success to System.currentTimeMillis()
+        }
+    }
+    /** true=成功 false=失败 null=无记录。 */
+    fun outcome(url: String): Pair<Boolean, Long>? =
+        outcomes[url]
+}
+
 class AppState(context: Context) {
     private val appContext = context.applicationContext
     /** 真 TV 设备（flavor/UiMode/leanback/无触摸屏，同 ui.isTvDevice 口径）：
@@ -374,6 +395,8 @@ class AppState(context: Context) {
 
     private val pullSessionInFlight =
         java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pullSessionPending =
+        java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** 绿果登录后/启动拉会话 import（各带会话源）。 */
     fun pullSessionSync() {
@@ -381,6 +404,8 @@ class AppState(context: Context) {
         // 单飞：刷新同步+syncLvguoNow 并发拉会重复
         // import/竞态消费重推标记
         if (!pullSessionInFlight.compareAndSet(false, true)) {
+            // 排队不丢弃：本轮完再补拉一轮
+            pullSessionPending.set(true)
             return
         }
         scope.launch(Dispatchers.IO) {
@@ -441,6 +466,9 @@ class AppState(context: Context) {
             }
           } finally {
             pullSessionInFlight.set(false)
+            if (pullSessionPending.getAndSet(false)) {
+                pullSessionSync()
+            }
           }
         }
     }
@@ -749,6 +777,12 @@ class AppState(context: Context) {
             mutableSetOf<String>(),
         )
     private var capturedForKey = ""
+    // 收集窗延长状态：首个验过候选起窗，后到更高画质
+    // 延长截止（总上限 2.5s），验流在途未完也短延等
+    // 它落池，防 800ms 窗把迟到最高画质丢在窗外
+    @Volatile private var capturedPublishStartedAt = 0L
+    @Volatile private var capturedPublishDeadlineMs = 0L
+    @Volatile private var capturedBestQuality = -1
     private val capturedPublishedAt =
         java.util.Collections.synchronizedMap(
             mutableMapOf<String, Long>(),
@@ -763,12 +797,28 @@ class AppState(context: Context) {
     ) {
         val drama = webPlayDrama ?: return
         if (webPlayRequest == null) return
-        // 同址 3 分钟内已切过原生又回来=原生播不好，
-        // 留网页兜底不循环横跳
-        val publishedAt = if (streamUrl.isEmpty()) null
-            else capturedPublishedAt[streamUrl]
+        // 防横跳只锁失败：原生终局失败后 3 分钟内同址
+        // 不再截流（留网页兜底）；成功出过首帧不锁，
+        // 用户正常重进/切回本集照常截流。无结果记录且
+        // 发布后 20 秒内秒退回网页=原生没播起来就弹回，
+        // 同样暂锁防循环横跳。内嵌清单无流地址时以
+        // Referer 为键（发布/结果登记同口径）。
+        val lockKey = streamUrl.ifEmpty {
+            headers["Referer"].orEmpty()
+        }
+        val nowMs = System.currentTimeMillis()
+        val outcome = if (lockKey.isEmpty()) null
+            else CapturedNativeOutcome.outcome(lockKey)
+        if (outcome != null && !outcome.first &&
+            nowMs - outcome.second < 180_000L
+        ) {
+            return
+        }
+        val publishedAt = if (lockKey.isEmpty()) null
+            else capturedPublishedAt[lockKey]
         if (publishedAt != null &&
-            System.currentTimeMillis() - publishedAt < 180_000L
+            outcome?.first != true &&
+            nowMs - publishedAt < 20_000L
         ) {
             return
         }
@@ -777,6 +827,9 @@ class AppState(context: Context) {
             capturedForKey = key
             capturedPublishJob?.cancel()
             capturedCandidates.clear()
+            capturedPublishStartedAt = 0L
+            capturedPublishDeadlineMs = 0L
+            capturedBestQuality = -1
             capturedWebPositionMs = 0L
             capturedWebDurationMs = 0L
         }
@@ -791,8 +844,12 @@ class AppState(context: Context) {
                 capturedWebPositionMs = webPositionMs
             }
         }
-        val inFlightKey = streamUrl.ifEmpty {
-            "playlist:" + playlistText.hashCode()
+        // 同 Referer/同流地址多档清单靠清单哈希区分，
+        // 旧版只认流地址，高清档在验流入口就被去重丢掉
+        val inFlightKey = when {
+            playlistText.contains("#EXTM3U") ->
+                streamUrl + "|pl:" + playlistText.hashCode()
+            else -> streamUrl
         }
         if (!capturedInFlight.add(inFlightKey)) return
         scope.launch(Dispatchers.IO) {
@@ -833,28 +890,60 @@ class AppState(context: Context) {
             var bandwidth = 0L
             var height = 0
             var effectiveUrl = streamUrl
-            // 421 爱奇艺内嵌清单文本：落缓存文件原生播，
-            // EXTINF 总时长验正片，分片绝对地址直连
-            if (playlistText.contains("#EXTM3U")) {
-                val extinf = Regex("#EXTINF:([0-9.]+)")
-                    .findAll(playlistText).sumOf {
-                        it.groupValues[1].toDoubleOrNull() ?: 0.0
-                    }
-                if (extinf > 100.0) {
-                    // 走 UiVariant.playlistText 内存供给，
-                    // 不落盘；url 作相对分片解析基准
-                    effectiveUrl = streamUrl.ifEmpty {
-                        headers["Referer"]
-                            ?: "https://www.iqiyi.com/"
-                    }
-                    durationSec = extinf
-                }
-            }
             val segments = lowerPath.split("/")
             val isManifestPath =
                 lowerPath.endsWith(".m3u8") ||
                     lowerPath.endsWith(".mpd") ||
                     "m3u8" in segments || "mpd" in segments
+            // 421 爱奇艺内嵌清单文本：EXTINF 总时长验正片。
+            // 只认时长合格（>100 秒）且与流地址一致的清单：
+            // 流地址非清单路径（mp4/页面）时清单与地址对不
+            // 上，弃清单只验流地址本身；清单时长不合格也
+            // 绝不塞进变体（旧版流地址时长合格就把不合格
+            // 清单一并带上，播放器供给的是贴片清单）。
+            var attachedPlaylist = ""
+            if (playlistText.contains("#EXTM3U")) {
+                val extinf = Regex("#EXTINF:([0-9.]+)")
+                    .findAll(playlistText).sumOf {
+                        it.groupValues[1].toDoubleOrNull() ?: 0.0
+                    }
+                when {
+                    extinf <= 100.0 -> DiaryStore.add(
+                        "截流内嵌清单时长不合格弃用 时长=" +
+                            extinf.toInt() + "秒",
+                    )
+                    streamUrl.isEmpty() -> {
+                        // 走 UiVariant.playlistText 内存供给，
+                        // 不落盘；Referer 作相对分片解析基准
+                        effectiveUrl = headers["Referer"]
+                            ?: "https://www.iqiyi.com/"
+                        durationSec = extinf
+                        attachedPlaylist = playlistText
+                    }
+                    isManifestPath -> {
+                        durationSec = extinf
+                        attachedPlaylist = playlistText
+                    }
+                    else -> DiaryStore.add(
+                        "截流内嵌清单与流地址不一致弃清单，" +
+                            "只验流地址",
+                    )
+                }
+                if (attachedPlaylist.isNotEmpty()) {
+                    // 清单自带分辨率/码率先认，免合格清单
+                    // 画质未知被低估
+                    height = Regex("RESOLUTION=\\d+x(\\d+)")
+                        .findAll(attachedPlaylist)
+                        .mapNotNull {
+                            it.groupValues[1].toIntOrNull()
+                        }.maxOrNull() ?: 0
+                    bandwidth = Regex("(?i)BANDWIDTH=(\\d+)")
+                        .findAll(attachedPlaylist)
+                        .mapNotNull {
+                            it.groupValues[1].toLongOrNull()
+                        }.maxOrNull() ?: 0L
+                }
+            }
             if (durationSec <= 0 && isManifestPath &&
                 streamUrl.isNotEmpty()
             ) {
@@ -878,8 +967,6 @@ class AppState(context: Context) {
                         var maxHeight = 0
                         var maxBandwidth = 0L
                         var lastVariant: String? = null
-                        var bestVariant: String? = null
-                        var pendingBandwidth = -1L
                         var dashDuration = -1.0
                         try {
                             conn.inputStream.bufferedReader()
@@ -911,31 +998,20 @@ class AppState(context: Context) {
                                                         ?: 0,
                                                 )
                                             }
-                                            pendingBandwidth =
-                                                Regex(
-                                                    "(?i)BANDWIDTH=(\\d+)",
-                                                ).find(line)
-                                                    ?.groupValues
-                                                    ?.get(1)
-                                                    ?.toLongOrNull()
-                                                    ?: 0L
-                                            maxBandwidth = maxOf(
-                                                maxBandwidth,
-                                                pendingBandwidth,
-                                            )
+                                            Regex(
+                                                "(?i)BANDWIDTH=(\\d+)",
+                                            ).find(line)?.let {
+                                                maxBandwidth = maxOf(
+                                                    maxBandwidth,
+                                                    it.groupValues[1]
+                                                        .toLongOrNull()
+                                                        ?: 0L,
+                                                )
+                                            }
                                         } else if (line.isNotEmpty() &&
                                             !line.startsWith("#")
                                         ) {
                                             lastVariant = line
-                                            // 422 下钻最高带宽变体，
-                                            // 不取末行（常是音频轨）
-                                            if (pendingBandwidth >=
-                                                maxBandwidth &&
-                                                pendingBandwidth >= 0
-                                            ) {
-                                                bestVariant = line
-                                            }
-                                            pendingBandwidth = -1L
                                         }
                                         if (dashDuration <= 0 &&
                                             line.contains(
@@ -983,7 +1059,7 @@ class AppState(context: Context) {
                         }
                         return Triple(
                             dur, maxHeight,
-                            maxBandwidth to (bestVariant ?: lastVariant),
+                            maxBandwidth to lastVariant,
                         )
                     }
                     val (dur0, height0, extra) =
@@ -1043,19 +1119,7 @@ class AppState(context: Context) {
             // 421 验流收紧：未知时长改拒（旧 fail-open
             // 广告 master 可误切）；与网页正片时长差
             // 超 20% 也拒，防截到别的视频/广告
-            // 422 短集相对阈值：网页正片时长已知时
-            // 按一半放行，60-100 秒短集不再全滤
-            val durationFloor = if (
-                capturedWebDurationMs > 0
-            ) {
-                minOf(
-                    100.0,
-                    capturedWebDurationMs / 2000.0,
-                )
-            } else {
-                100.0
-            }
-            if (durationSec <= durationFloor) {
+            if (durationSec <= 100.0) {
                 DiaryStore.add(
                     "截流滤贴片/未知 时长=" +
                         durationSec.toInt() + "秒",
@@ -1065,7 +1129,7 @@ class AppState(context: Context) {
             if (capturedWebDurationMs > 100_000L) {
                 val webSec = capturedWebDurationMs / 1000.0
                 if (kotlin.math.abs(durationSec - webSec) >
-                    maxOf(webSec * 0.2, 120.0)
+                    webSec * 0.2
                 ) {
                     DiaryStore.add(
                         "截流时长不吻合 流=" +
@@ -1087,53 +1151,112 @@ class AppState(context: Context) {
                 bandwidth >= 4_000_000 -> 1080
                 bandwidth >= 1_500_000 -> 720
                 bandwidth > 0 -> 480
-                else -> 1080
+                // 高度码率都探不到=未知画质，不许伪造
+                // 1080P 压过真实 720 档；0 档排序垫底，
+                // 只作无已知档时的兜底线路
+                else -> 0
             }
             val probe = when {
-                playlistText.contains("#EXTM3U") -> "HLS"
+                attachedPlaylist.contains("#EXTM3U") -> "HLS"
                 lowerPath.endsWith(".mpd") ||
                     "mpd" in segments -> "DASH"
                 lowerPath.endsWith(".mp4") -> "MP4"
                 else -> "HLS"
             }
             val variant = UiVariant(
-                id = "captured-" + effectiveUrl.hashCode(),
-                label = quality.toString() + "P",
+                // 同 Referer 多档清单 id 带清单哈希区分
+                id = "captured-" + effectiveUrl.hashCode() +
+                    "-" + attachedPlaylist.hashCode(),
+                label = if (quality > 0) {
+                    quality.toString() + "P"
+                } else {
+                    "未知画质"
+                },
                 url = effectiveUrl,
                 headers = hdrs,
                 quality = quality,
                 probeContainer = probe,
-                playlistText = if (durationSec > 100.0) {
-                    playlistText
-                } else {
-                    ""
-                },
+                playlistText = attachedPlaylist,
             )
             synchronized(capturedCandidates) {
-                if (capturedCandidates.none {
-                        it.url == effectiveUrl
+                // 去重认 url+清单：同 Referer 不同清单是
+                // 不同画质档全保留；同址同清单只留画质
+                // 高的那条，旧版先到低清把后到高清顶掉
+                val sameIdx = capturedCandidates
+                    .indexOfFirst {
+                        it.url == effectiveUrl &&
+                            it.playlistText ==
+                            attachedPlaylist
                     }
-                ) {
-                    capturedCandidates.add(variant)
+                when {
+                    sameIdx < 0 ->
+                        capturedCandidates.add(variant)
+                    quality >
+                        capturedCandidates[sameIdx].quality ->
+                        capturedCandidates[sameIdx] = variant
                 }
             }
             DiaryStore.add(
-                "截流主流 画质=" + quality +
+                "截流主流 画质=" +
+                    (if (quality > 0) quality.toString()
+                    else "未知") +
                     " 时长=" + durationSec.toInt(),
             )
-            // TV 慢修：首个验过的主流起 800ms 收集窗，
-            // 后到候选只进池、不重置计时。旧版每来一个
-            // 候选取消重计 2.5s，TV 上候选被验流拖得
-            // 陆续到达，发布被无限推迟、一直停在网页
-            // 转圈不出画面。
+            // 收集窗：首个验过候选起 800ms；后到更高画质
+            // 把截止延到其后 600ms、验流在途未完短延等
+            // 落池，总上限首候选后 2.5s 封顶——既不丢迟到
+            // 最高画质，也不无限推迟发布（旧版固定 800ms
+            // 窗外高清全丢、更旧版每候选重计 2.5s 无限拖）。
+            if (webPlayRequest == null) {
+                // 已切原生后迟到的候选不留池，免同集重进
+                // 网页时旧签名地址混进下一轮发布
+                synchronized(capturedCandidates) {
+                    capturedCandidates.remove(variant)
+                }
+                return@launch
+            }
             val publishJob = synchronized(
                 capturedCandidates,
             ) {
+                val nowWin = System.currentTimeMillis()
                 if (capturedPublishJob?.isActive == true) {
+                    if (quality > capturedBestQuality) {
+                        capturedBestQuality = quality
+                        capturedPublishDeadlineMs = minOf(
+                            capturedPublishStartedAt + 2_500L,
+                            maxOf(
+                                capturedPublishDeadlineMs,
+                                nowWin + 600L,
+                            ),
+                        )
+                    }
                     null
                 } else {
+                    capturedPublishStartedAt = nowWin
+                    capturedPublishDeadlineMs = nowWin + 800L
+                    capturedBestQuality = quality
                     scope.launch {
-                kotlinx.coroutines.delay(800L)
+                while (true) {
+                    val waitMs = capturedPublishDeadlineMs -
+                        System.currentTimeMillis()
+                    if (waitMs > 0) {
+                        kotlinx.coroutines.delay(waitMs)
+                        continue
+                    }
+                    // 还有候选在验流（可能是迟到高清）：
+                    // 短延等它落池，总上限 2.5s 不突破
+                    if (capturedInFlight.isNotEmpty() &&
+                        System.currentTimeMillis() -
+                        capturedPublishStartedAt < 2_500L
+                    ) {
+                        capturedPublishDeadlineMs = minOf(
+                            capturedPublishStartedAt + 2_500L,
+                            System.currentTimeMillis() + 500L,
+                        )
+                        continue
+                    }
+                    break
+                }
                 if (capturedForKey != key ||
                     webPlayRequest == null
                 ) {
@@ -1163,8 +1286,11 @@ class AppState(context: Context) {
                             path.endsWith(".mpd") ||
                             "m3u8" in segs || "mpd" in segs
                     }
+                    // 已知画质清单在场才丢 mp4（防分片）；
+                    // 只有未知画质清单时不压真实已知档
+                    // （如 720 mp4），未知档排序垫底兜底
                     val pool = if (capturedCandidates.any {
-                            isManifest(it)
+                            isManifest(it) && it.quality > 0
                         }
                     ) {
                         capturedCandidates.filter {
@@ -1210,10 +1336,16 @@ class AppState(context: Context) {
                     capturedPublishedAt[it.url] =
                         System.currentTimeMillis()
                 }
+                capturedBestQuality = -1
+                capturedPublishStartedAt = 0L
+                capturedPublishDeadlineMs = 0L
                 DiaryStore.add(
                     "截流切原生播放器 画质=" +
-                        variants.first().quality +
-                        "P 变体=" + variants.size +
+                        (variants.first().quality
+                            .takeIf { it > 0 }
+                            ?.let { it.toString() + "P" }
+                            ?: "未知") +
+                        " 变体=" + variants.size +
                         " 续播=" +
                         capturedStartPositionMs / 1000 +
                         "秒 系统核优先内置其次",
@@ -1262,26 +1394,13 @@ class AppState(context: Context) {
                 val manager =
                     android.webkit.CookieManager.getInstance()
                 val pairs = LinkedHashMap<String, String>()
-                // 422 Cookie 交叉污染根因：此前三家域名
-                // 全读再记到当前平台，腾讯页混入爱奇艺/
-                // 优酷 cookie 并同步污染三端。只读当前
-                // 平台根域，domains 也按根域过滤。
-                val root = when (accountId) {
-                    "tencent" -> "qq.com"
-                    "iqiyi" -> "iqiyi.com"
-                    "youku" -> "youku.com"
-                    else -> ""
-                }
                 val hosts = (domains + listOf(
                     "v.qq.com", "www.iqiyi.com",
                     "www.youku.com",
                 )).map {
                     it.removePrefix("*.").removePrefix(".")
                         .substringBefore("/").lowercase()
-                }.filter {
-                    it.contains(".") && root.isNotEmpty() &&
-                        (it == root || it.endsWith("." + root))
-                }.distinct()
+                }.filter { it.contains(".") }.distinct()
                 for (host in hosts) {
                     val raw = manager.getCookie(
                         "https://$host/",
@@ -9835,7 +9954,9 @@ class AppState(context: Context) {
         // 位任一缺昵称头像即不完整走 45 秒补刷
         if (profile.accounts.size > 1 &&
             profile.accounts.any {
-                it.accountName.isBlank() || it.avatarUrl.isBlank()
+                it.loggedIn &&
+                    (it.accountName.isBlank() ||
+                        it.avatarUrl.isBlank())
             }
         ) {
             return true
@@ -10330,12 +10451,7 @@ class AppState(context: Context) {
     fun syncHistory(
         module: UiModuleItem,
         successPrefix: String = "",
-        accountId: String = "",
-        accountName: String = "",
     ) {
-        // 422 三平台各自同步：按钮带槽位进来，文案/计数
-        // 按平台走；历史页整源入口 accountId 空=三平台一起
-        val displayName = accountName.ifBlank { module.name }
         // 379 登录成功后同步：成功文案作前缀保留，
         // 不被「正在同步…」覆盖（完成/失败同样带前缀）
         val prefix = if (successPrefix.isEmpty()) {
@@ -10346,18 +10462,6 @@ class AppState(context: Context) {
         if (!hasHistoryCapability(manifestFor(module.id)) ||
             historyLatched(module.id)
         ) {
-            // 422 爱优腾三平台：源未声明官方账号历史时
-            // 不再报「不支持」——历史/收藏/进度走绿果
-            // 账号三端真同步，记录 sourceId 带平台前缀
-            // （tencent:/iqiyi:/youku:）天然区分，追剧
-            // 仍合并一条。官方历史导入待源声明能力后
-            // 自动走下方官方通道（带 platform 参数）。
-            if (manifestFor(module.id)?.hasMultiAccount == true &&
-                !historyLatched(module.id)
-            ) {
-                syncOwnHistory(module, accountId, displayName, prefix)
-                return
-            }
             // 326 真同步口径：无账号历史能力如实说明，
             // 不再把数本机条数冒充已同步。
             publishHistory()
@@ -10378,10 +10482,10 @@ class AppState(context: Context) {
             return
         }
         if (!historySyncRunning.add(module.id)) {
-            message = prefix + "「$displayName」历史正在同步…"
+            message = prefix + "「${module.name}」历史正在同步…"
             return
         }
-        message = prefix + "正在同步「$displayName」历史…"
+        message = prefix + "正在同步「${module.name}」历史…"
         scope.launch {
             try {
                 val outcome = withContext(Dispatchers.IO) {
@@ -10395,12 +10499,6 @@ class AppState(context: Context) {
                     val manifest = engine.manifest
                     fun fetchHistory(): Any? {
                         val payload = JSONObject().put("limit", 1000) // 342 云端489条，100拉不全
-                        // 422 三平台各自拉官方历史：槽位随
-                        // 请求给源，源按平台返回不串台
-                        if (accountId.isNotEmpty()) {
-                            payload.put("platform", accountId)
-                            payload.put("accountId", accountId)
-                        }
                         return when {
                             manifest.hasHistorySyncEntry ->
                                 engine.account(
@@ -10438,15 +10536,12 @@ class AppState(context: Context) {
                     val hasMore = (data as? JSONObject)
                         ?.opt("hasMore")?.let { ModuleJson.bool(it) }
                         ?: false
-                    val merged = mergeSyncedHistory(
-                        data, module.id, accountId,
-                    )
+                    val merged = mergeSyncedHistory(data, module.id)
                     Triple(
                         merged,
                         pushHistoryBlocking(
                             module.id,
                             knownLoggedIn = freshLoggedIn,
-                            accountId = accountId,
                         ),
                         hasMore,
                     )
@@ -10524,89 +10619,6 @@ class AppState(context: Context) {
     }
 
     /**
-     * 422 多账号源历史同步（爱优腾三平台）：源未声明
-     * 官方历史能力时走绿果账号三端同步。推拉全量记录，
-     * 历史/收藏按 sourceId 平台前缀区分计数，追剧合并
-     * 记录同轮同步。未登录绿果账号如实提示，不假同步；
-     * 失败原样报因，本机条目保留。
-     */
-    private fun syncOwnHistory(
-        module: UiModuleItem,
-        accountId: String,
-        displayName: String,
-        prefix: String,
-    ) {
-        fun platformCount(): Int = historyStore.entries.count {
-            it.source == module.id &&
-                (accountId.isEmpty() ||
-                    it.resolvedSourceId.startsWith("$accountId:"))
-        }
-        if (!lvguoSync.isLoggedIn) {
-            publishHistory()
-            val local = platformCount()
-            DiaryStore.add(
-                "历史同步：模块 ${module.id} 平台=$accountId " +
-                    "未登录绿果账号，本机该平台历史 $local 条未同步",
-            )
-            message = prefix +
-                "「$displayName」历史走绿果账号同步，" +
-                "请先登录绿果账号；本机该平台历史 $local 条已保留"
-            return
-        }
-        if (!historySyncRunning.add(module.id)) {
-            message = prefix + "「$displayName」历史正在同步…"
-            return
-        }
-        message = prefix + "正在同步「$displayName」历史…"
-        scope.launch {
-            try {
-                val before = platformCount()
-                val result = lvguoSync.syncNow(
-                    historyStore, followStore,
-                )
-                publishHistory()
-                publishFollows()
-                val after = platformCount()
-                result.fold(
-                    { total ->
-                        DiaryStore.add(
-                            "历史同步：模块 ${module.id} " +
-                                "平台=$accountId 绿果账号同步" +
-                                "完成 total=$total " +
-                                "该平台 $before->$after 条",
-                        )
-                        message = prefix +
-                            "已同步「$displayName」历史：" +
-                            "该平台 $after 条" +
-                            "（绿果账号三端同步，" +
-                            "历史/收藏按平台区分）"
-                    },
-                    { e ->
-                        DiaryStore.add(
-                            "历史同步失败：模块 ${module.id} " +
-                                "平台=$accountId（${e.message}）" +
-                                "本机该平台 $after 条已保留",
-                        )
-                        message = prefix +
-                            "「$displayName」历史同步失败：" +
-                            (e.message ?: "未知错误") +
-                            "，本机该平台 $after 条已保留"
-                    },
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                publishHistory()
-                message = prefix +
-                    "「$displayName」历史同步失败：" +
-                    (e.message ?: "未知错误")
-            } finally {
-                historySyncRunning.remove(module.id)
-            }
-        }
-    }
-
-    /**
      * 进度回写后的防抖推送（6.6）：同一模块 5 秒内连写只推一轮；
      * 模块未声明历史能力/未实现 pushHistory 时 pushHistoryBlocking
      * 返回 null 静默结束，不打扰播放。
@@ -10641,7 +10653,6 @@ class AppState(context: Context) {
     private fun pushHistoryBlocking(
         moduleId: String,
         knownLoggedIn: Boolean? = null,
-        accountId: String = "",
     ): HistoryPushOutcome {
         val loggedIn = knownLoggedIn
             ?: accountProfiles[moduleId]?.loggedIn
@@ -10661,14 +10672,7 @@ class AppState(context: Context) {
             "historyPushWatermark:$moduleId",
         ).toLongOrNull() ?: 0L
         val changed = historyStore.entries
-            .filter {
-                it.source == moduleId && it.updatedAt > watermark &&
-                    // 422 三平台各自回推：只推本平台条目，
-                    // 不把别家历史写进这家官方账号
-                    (accountId.isEmpty() ||
-                        it.resolvedSourceId
-                            .startsWith("$accountId:"))
-            }
+            .filter { it.source == moduleId && it.updatedAt > watermark }
             .sortedByDescending { it.updatedAt }
             .take(200)
         val maxSentAt = changed.maxOfOrNull { it.updatedAt } ?: watermark
@@ -10700,10 +10704,6 @@ class AppState(context: Context) {
         // 宿主墓碑仍拦本地复活。
         for ((dramaId, deletedAt) in historyStore.tombstones) {
             if (!dramaId.startsWith("$moduleId:")) continue
-            // 422 墓碑同样按平台过滤
-            if (accountId.isNotEmpty() &&
-                !dramaId.startsWith("$moduleId:$accountId:")
-            ) continue
             if (deletedAt <= watermark) continue
             val sourceId = dramaId.substringAfter(":", dramaId)
             items.put(
@@ -10793,11 +10793,7 @@ class AppState(context: Context) {
      * 毫秒/秒数字与 ISO 字符串。远程条目字段为空/零时保留
      * 本地旧值（只收藏未看过的零进度条目不冲掉本地进度）。
      */
-    private fun mergeSyncedHistory(
-        payload: Any?,
-        moduleId: String,
-        accountId: String = "",
-    ): Int {
+    private fun mergeSyncedHistory(payload: Any?, moduleId: String): Int {
         val rows: JSONArray = when (payload) {
             is JSONArray -> payload
             is JSONObject -> payload.optJSONArray("items")
@@ -10824,15 +10820,6 @@ class AppState(context: Context) {
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("id"))
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("dramaId"))
             sourceId = sourceId.removePrefix("$moduleId:")
-            // 422 三平台区分：源按平台返回未带前缀的
-            // id 时补平台前缀，与详情 sourceId 同格式，
-            // 历史/收藏胶囊与回推过滤都认这个前缀
-            if (accountId.isNotEmpty() &&
-                sourceId.isNotEmpty() &&
-                !sourceId.startsWith("$accountId:")
-            ) {
-                sourceId = "$accountId:$sourceId"
-            }
             val rawTitle = ModuleJson.str(dict.opt("title"))
             if (sourceId.isEmpty() && rawTitle.isEmpty()) {
                 dropped++

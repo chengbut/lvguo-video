@@ -491,17 +491,49 @@ class LvguoSyncClient(context: Context) {
         }
 
     private fun saveAuth(json: JSONObject): LvguoSyncStatus {
+        val newName = json.optString("username")
+        val previousName = username
+        // 换账号隔离：没先退出就登新账号，清旧账号
+        // 同步密钥/信封标记/核验标记，不串到新账号
+        if (previousName.isNotEmpty() &&
+            previousName != newName
+        ) {
+            val previousStore = SessionSyncKeyStore(
+                appContext, previousName,
+            )
+            previousStore.clearAccount()
+            previousStore.clearAllVerifiedSlots()
+            DiaryStore.add(
+                "绿果账号切换：已清旧账号同步密钥与核验标记",
+            )
+        }
         writeToken(json.optString("token"))
         // 配对/登录分发的独立随机同步密钥采纳存入
-        // （KeyStore 加密，不进日志/服务端明文）
+        // （KeyStore 加密，不进日志/服务端明文）。
+        // 先拉服务端信封 keyId 核对：对上才标对齐，
+        // 对不上拒绝采纳不覆盖；拉不到 keyId 只存
+        // 不标对齐，待密码登录信封同步再放行推送
         json.optString("syncKey").takeIf { it.isNotEmpty() }
-            ?.let {
-                SessionSyncKeyStore(
-                    appContext, json.optString("username"),
-                ).adoptBase64(it)
+            ?.let { distributed ->
+                val (code, envelope) = sessionKeyEnvelope()
+                val expectedKeyId = if (code == 200) {
+                    envelope?.optString("keyId").orEmpty()
+                } else {
+                    ""
+                }
+                val adopted = SessionSyncKeyStore(
+                    appContext, newName,
+                ).adoptBase64(distributed, expectedKeyId)
+                if (!adopted) {
+                    DiaryStore.add(
+                        "会话同步：分发密钥未采纳（keyId " +
+                            "不一致/异钥覆盖防护/落盘失败）" +
+                            "，需密码登录对齐密钥",
+                    )
+                }
             }
         prefs.edit()
-            .putString("username", json.optString("username"))
+            .putString("username", newName)
             .putLong("since", 0L)
             .apply()
         return status()
@@ -587,7 +619,14 @@ class LvguoSyncClient(context: Context) {
     }
 
     fun logout() {
+        val name = username
         writeToken("")
+        // 退出隔离：清本账号同步密钥/信封标记/重推
+        // 标记与全部核验标记，下一个账号不串钥、不
+        // 继承已核验假登录；重新登录靠信封/分发恢复
+        val keyStore = SessionSyncKeyStore(appContext, name)
+        if (name.isNotEmpty()) keyStore.clearAccount()
+        keyStore.clearAllVerifiedSlots()
         prefs.edit().remove("username").remove("since")
             .remove("lastSyncAt").apply()
     }
@@ -967,20 +1006,36 @@ class LvguoSyncClient(context: Context) {
      * 密码登录/注册成功后同步密钥信封（重新登录自动
      * 同密钥）：拉信封解包采纳，或首台包裹上传。密码
      * 只在本机派生，绝不落盘/进日记/明文上送。失败
-     * 静默保留本机密钥不影响登录，推送门控见
+     * 保留本机密钥不影响登录本身，但如实记日记并回
+     * false，不吞失败假报已对齐；推送门控见
      * SessionSyncCoordinator。须在 IO 线程调用。
+     * @return 信封是否真已对齐。
      */
-    private fun syncKeyEnvelope(password: String) {
-        runCatching {
+    private fun syncKeyEnvelope(password: String): Boolean {
+        val result = runCatching {
             val name = username
-            if (name.isEmpty() || password.isEmpty()) return
+            if (name.isEmpty() || password.isEmpty()) {
+                return@runCatching SessionKeyEnvelopeResult.FAILED
+            }
             SessionKeyEnvelopeSync(
                 keyStore = SessionSyncKeyStore(appContext, name),
                 username = name,
                 getEnvelope = { sessionKeyEnvelope() },
                 putEnvelope = { putSessionKeyEnvelope(it) },
             ).sync(password)
+        }.onFailure {
+            DiaryStore.add(
+                "会话同步：密钥信封同步异常，未对齐" +
+                    "（${it.javaClass.simpleName}）",
+            )
+        }.getOrDefault(SessionKeyEnvelopeResult.FAILED)
+        if (result == SessionKeyEnvelopeResult.FAILED) {
+            DiaryStore.add(
+                "会话同步：密钥信封未对齐，会话推送暂停" +
+                    "待重新登录对齐",
+            )
         }
+        return result != SessionKeyEnvelopeResult.FAILED
     }
 
     companion object {

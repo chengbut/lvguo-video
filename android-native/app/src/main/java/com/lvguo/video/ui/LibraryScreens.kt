@@ -17,6 +17,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -78,6 +79,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -403,12 +405,17 @@ private fun PosterGridCell(
     onContinue: () -> Unit = onOpen,
     requestInitialFocus: Boolean = false,
     initialFocusKey: Any? = Unit,
-    // TV 焦点映射（首行上键交清空、首卡 requester）由
-    // 历史页注入；获焦回调供一次性初始焦点消费清目标
+    // TV 焦点映射（首卡 requester）由历史页注入；
+    // 获焦回调供一次性初始焦点消费清目标
     focusModifier: Modifier = Modifier,
     onFocusGained: () -> Unit = {},
 ) {
     val isTv = LocalIsTv.current
+    // 整卡焦点 State 传给海报 tvCoverFocus 只绘制（同首页
+    // DramaCard）：combinedClickable 在整卡、海报是子级，
+    // 子级 onFocusChanged 的 hasFocus 不感知父级获焦，
+    // 旧版海报挂 tvFocusHighlight 焦点框永不显示
+    val tvFocusedState = remember { mutableStateOf(false) }
     var showTvMenu by remember { mutableStateOf(false) }
     if (showTvMenu) {
         // TV 格子菜单：收藏/继续播放/删除收进弹窗，格子本身
@@ -452,9 +459,13 @@ private fun PosterGridCell(
     Column(
         Modifier.then(
             if (isTv) {
-                // 焦点框只框海报（海报 Box 自感知整卡焦点），
+                // 焦点框只框海报（tvCoverFocus 只绘制），
+                // 整卡在此感知焦点写 State 并回调获焦，
                 // 标题/状态在框外下方完整显示
-                Modifier
+                Modifier.onFocusChanged {
+                    tvFocusedState.value = it.hasFocus
+                    if (it.hasFocus) onFocusGained()
+                }
             } else {
                 Modifier.tvFocusHighlight(RoundedCornerShape(16.dp))
             },
@@ -467,15 +478,6 @@ private fun PosterGridCell(
                 },
             )
             .then(if (isTv) focusModifier else Modifier)
-            .then(
-                if (isTv) {
-                    Modifier.onFocusChanged {
-                        if (it.hasFocus) onFocusGained()
-                    }
-                } else {
-                    Modifier
-                },
-            )
             .onPreviewKeyEvent { event ->
                 if (isTv && event.type == KeyEventType.KeyDown &&
                     event.key == Key.Menu
@@ -510,11 +512,12 @@ private fun PosterGridCell(
             Modifier.fillMaxWidth().aspectRatio(2f / 3f)
                 .then(
                     if (isTv) {
-                        // 粗白框 + 光晕 + 明显放大；
-                        // 文字仍在框外下方（整卡焦点感知）
-                        Modifier.tvFocusHighlight(
+                        // 白框 + 光晕 + 放大只绘制不感知：
+                        // 焦点状态来自整卡 State（同首页
+                        // DramaCard），文字在框外下方
+                        Modifier.tvCoverFocus(
                             RoundedCornerShape(16.dp),
-                            focusedScale = 1.09f,
+                            tvFocusedState,
                         )
                     } else {
                         Modifier
@@ -627,8 +630,10 @@ fun HistoryScreen(
     // 首卡初始焦点只请求一次：获焦后消费，滚出滚回
     // （懒网格回收）不再把焦点从当前卡抢回首卡
     var firstFocusConsumed by remember { mutableStateOf(false) }
-    // 首行卡上键交清空、清空下键回首卡的显式映射
-    val clearFocusRequester = remember { FocusRequester() }
+    // 同步/清空下键回首卡的显式映射（首卡未挂载时
+    // 不映射，见标题行）；首行卡上键不再显式交清空，
+    // 免截断内容区上键回本页 tab（tvContentExitUpToTab），
+    // 清空/同步靠右侧卡上键空间搜索仍可达
     val firstCardFocusRequester = remember { FocusRequester() }
     // 空态入口（同步/清空/空态钮三选一挂载）与丢焦自愈：
     // 进页靠顶栏获焦切页时初始焦点被抢焦闸抑制、只等
@@ -769,7 +774,13 @@ fun HistoryScreen(
                                 },
                             )
                             .then(
-                                if (shown.isNotEmpty()) {
+                                // 首卡滚出回收未挂载时不映射，
+                                // 显式指向未挂载 requester 是
+                                // 死键；不映射走空间搜索落
+                                // 可见卡
+                                if (shown.isNotEmpty() &&
+                                    firstCardMounted
+                                ) {
                                     Modifier.focusProperties {
                                         down =
                                             firstCardFocusRequester
@@ -790,7 +801,9 @@ fun HistoryScreen(
                         onClick = onClearAll,
                         modifier = Modifier
                             .tvFocusHighlight(RoundedCornerShape(50))
-                            .focusRequester(clearFocusRequester)
+                            // 只挂空态入口一个 requester：
+                            // 旧版常驻+空态双 requester 叠
+                            // 同一钮，请求可能落非聚焦节点
                             .then(
                                 if (emptyFocusOnClear) {
                                     Modifier
@@ -805,9 +818,12 @@ fun HistoryScreen(
                                 },
                             )
                             .then(
-                                // 清空下键回首卡（空列表时
-                                // 首卡不存在，不映射免死键）
-                                if (shown.isNotEmpty()) {
+                                // 清空下键回首卡（空列表/首卡
+                                // 未挂载时不映射免死键，走
+                                // 空间搜索落可见卡）
+                                if (shown.isNotEmpty() &&
+                                    firstCardMounted
+                                ) {
                                     Modifier.focusProperties {
                                         down =
                                             firstCardFocusRequester
@@ -910,7 +926,7 @@ fun HistoryScreen(
         ).filter { it.second.isNotEmpty() }
         // TV 历史卡缩小加密：通用分档 +4，钳 8~10 列
         // （960dp 屏 10 列、窄屏 8 列），不再大卡占屏；
-        // 列数同时判首行（上键交清空映射）
+        // 列数只定网格密度
         val historyColumns =
             if (isTv) (gridColumns() + 4).coerceIn(8, 10)
             else gridColumns()
@@ -998,9 +1014,6 @@ fun HistoryScreen(
                             }
                         }
                     }
-                    val isFirstRow = groupTitle ==
-                        groups.first().first &&
-                        groupItems.indexOf(item) < historyColumns
                     PosterGridCell(
                         // 一次性：邻格目标优先；无目标时首卡
                         // 只在未消费前请求，获焦即清（见
@@ -1013,25 +1026,18 @@ fun HistoryScreen(
                             else -> false
                         },
                         initialFocusKey = focusTick,
-                        focusModifier = Modifier.then(
-                            if (cellKey == firstKey) {
-                                Modifier.focusRequester(
-                                    firstCardFocusRequester,
-                                )
-                            } else {
-                                Modifier
-                            },
-                        ).then(
-                            // 首行卡上键显式交清空，不靠
-                            // 空间搜索猜（分组标题行挡路）
-                            if (isFirstRow && items.isNotEmpty()) {
-                                Modifier.focusProperties {
-                                    up = clearFocusRequester
-                                }
-                            } else {
-                                Modifier
-                            },
-                        ),
+                        // 只挂首卡 requester；首行上键不
+                        // 显式交清空（旧映射截断上键回
+                        // 本页 tab），走空间搜索/内容区
+                        // exit 回 tab，右侧卡上键仍可
+                        // 落同步/清空
+                        focusModifier = if (cellKey == firstKey) {
+                            Modifier.focusRequester(
+                                firstCardFocusRequester,
+                            )
+                        } else {
+                            Modifier
+                        },
                         onFocusGained = {
                             if (cellKey == focusTargetKey) {
                                 focusTargetKey = null
@@ -2095,13 +2101,22 @@ private fun ChoiceRow(
                 usePlatformDefaultWidth = false,
             ),
         ) {
+            // 遮罩与内容拆兄弟：旧版遮罩 canFocus=false
+            // 包住内容、内容又叠一层 canFocus=false，
+            // canFocus=false 封整棵子树，选项行遥控
+            // 焦点全死（初始焦点也请求不到）。外层只
+            // 定位+haptic 观察，不挂焦点/点击
             Box(
-                Modifier.fillMaxSize().hapticTouch()
-                    // 遮罩只收触摸关闭，不抢遥控焦点
-                    .focusProperties { canFocus = false }
-                    .clickable { open = false },
+                Modifier.fillMaxSize().hapticTouch(),
                 contentAlignment = if (isTv) Alignment.Center else Alignment.BottomCenter,
             ) {
+                // 遮罩兄弟层（在内容之下）：只收触摸
+                // 关闭，不抢遥控焦点
+                Box(
+                    Modifier.fillMaxSize()
+                        .focusProperties { canFocus = false }
+                        .clickable { open = false },
+                )
                 Column(
                     Modifier.fillMaxWidth()
                         .widthIn(max = if (isTv) 640.dp else 560.dp)
@@ -2109,14 +2124,12 @@ private fun ChoiceRow(
                             horizontal = if (isTv) 32.dp else 16.dp,
                             vertical = if (isTv) 32.dp else 24.dp,
                         )
-                        .focusProperties { canFocus = false }
-                        .clickable(
-                            interactionSource = remember {
-                                androidx.compose.foundation.interaction
-                                    .MutableInteractionSource()
-                            },
-                            indication = null,
-                        ) {}
+                        // 只吃点按防穿透遮罩误关：手势
+                        // 消费不建焦点节点（旧 clickable
+                        // 容器本身可聚焦会抢/堵选项行）
+                        .pointerInput(Unit) {
+                            detectTapGestures {}
+                        }
                         .then(
                             // TV 实体底零阴影零高光，弹窗不卡
                             if (isTv) Modifier else Modifier.glassSurface(
@@ -2706,9 +2719,6 @@ fun MineScreen(
     // 332 账号块同 iOS：已登录双钮并存，「登录」走重登
     onModuleRelogin: (UiModuleItem) -> Unit = onModuleLogin,
     onSyncHistory: (UiModuleItem) -> Unit = {},
-    /** 422 三平台各自同步历史（module, accountId, name）。 */
-    onSyncPlatformHistory: (UiModuleItem, String, String) -> Unit =
-        { m, _, _ -> onSyncHistory(m) },
     onLvguoSyncNow: () -> Unit = {},
     onRefreshAccount: () -> Unit = {},
     onRefreshSync: () -> Unit = {},
@@ -3619,11 +3629,8 @@ fun MineScreen(
                             onRefreshSync()
                         }
                         Spacer(Modifier.width(6.dp))
-                        // 422 同步历史带槽位，各平台各自同步
                         AccountCapsule("同步历史", dark = false) {
-                            onSyncPlatformHistory(
-                                currentModule, slot.id, slot.name,
-                            )
+                            onSyncHistory(currentModule)
                         }
                         Spacer(Modifier.width(6.dp))
                         // 379 compact 档：手机 28dp 压行高、
