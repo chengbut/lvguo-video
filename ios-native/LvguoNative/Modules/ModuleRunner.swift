@@ -1090,7 +1090,7 @@ final class ModuleHostBridge {
         var referer = JSON.dictString(payload["referer"])
         if referer.isEmpty { referer = urlString }
         let userAgent = JSON.dictString(payload["userAgent"])
-        // 模块自带 headers 透传（三平台 httpText 的
+        // 模块自带 headers 透传（爱优腾 httpText 的
         // 桌面 UA/Referer 靠它）：旧版整包丢弃，UA
         // 变宿主默认 iPhone、与登录指纹分叉
         var extraHeaders: [String: String] = [:]
@@ -1202,7 +1202,7 @@ final class ModuleHostBridge {
                             String(describing: key)
                         ] = "\(value)"
                     }
-                    // status/headers 必须回给源：三平台
+                    // status/headers 必须回给源：爱优腾
                     // 熔断靠它判 403/429 与成功降档，旧
                     // 版只回 body，status 恒 0、熔断只升
                     // 不降、风控也不冷却照打

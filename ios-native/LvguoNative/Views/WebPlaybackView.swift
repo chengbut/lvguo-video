@@ -37,7 +37,7 @@ enum ModuleWebDataStore {
     }
 }
 
-/// 内嵌网页播放呈现目标（三平台 webPlayback）：
+/// 内嵌网页播放呈现目标（爱优腾 webPlayback）：
 /// 官方播放页地址 + 标题/平台 + 官方 App 深链
 /// （兜底按钮用，默认不跳）
 struct WebPlaybackTarget: Identifiable {
@@ -48,14 +48,14 @@ struct WebPlaybackTarget: Identifiable {
     let moduleId: String
     var appURL: URL? = nil
     /// 多账号平台 id + cookie 域名 + 需重登标记
-    /// （三平台 1.0.2）：需重登时页内提示，关页把
+    /// （爱优腾 1.0.2）：需重登时页内提示，关页把
     /// 页内新登录会话 pullSession 回传源，状态才
     /// 能从失效变已登录，不反复提示
     var accountId: String = ""
     var cookieDomains: [String] = []
     var needsRelogin: Bool = false
     var userAgent: String = ""
-    /// 原生化提示（三平台 1.0.3 nativeHints）：
+    /// 原生化提示（爱优腾 1.0.3 nativeHints）：
     /// 有则注入藏边框/最高清/全屏脚本，无则旧行为
     var nativeHints: WebNativeHints? = nil
     /// 无边框路线（1.0.4）：url 是主路线（embed/
@@ -99,7 +99,7 @@ struct WebPlaybackTarget: Identifiable {
 }
 
 
-/// nativeHints 注入脚本（三平台 1.0.3）：整包
+/// nativeHints 注入脚本（爱优腾 1.0.3）：整包
 /// hints 经 JSON 编码传参（选择器不拼进 JS 字符串，
 /// 防模块输入跳出脚本）；CSS 每条选择器独立成规则，
 /// 一条失效不拖垮整表；JS 逐个 try 容错，选不到
@@ -1003,7 +1003,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         // 直接带进播放页
         configuration.websiteDataStore =
             ModuleWebDataStore.store(for: target.moduleId)
-        // 系统原生播放器体验：有 hints 的三平台
+        // 系统原生播放器体验：有 hints 的爱优腾
         // 网页播放不走页内小窗，一播即进 iOS
         // 原生全屏播放器（原生控件/手势/进度/
         // 画中画），不再是网页控件散在黑边里；

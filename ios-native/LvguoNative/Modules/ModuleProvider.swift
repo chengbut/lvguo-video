@@ -14,7 +14,7 @@ struct ModuleAccountProfile {
     var followerCount: Int = 0
     var hasFollowingCount: Bool = false
     var hasFollowerCount: Bool = false
-    /// 多账号槽位状态（三平台）：status.accounts
+    /// 多账号槽位状态（爱优腾）：status.accounts
     /// 与 manifest 声明合并后的结果
     var accounts: [ModuleAccountSlot] = []
 
@@ -603,7 +603,7 @@ struct ModuleProvider {
               dict["message"] == nil else { return nil }
         let loggedIn = (dict["loggedIn"] as? Bool) ?? false
         let count = (dict["historyCount"] as? Int) ?? 0
-        // 三平台 1.0.7：交回 cookie 无整组证据
+        // 爱优腾 1.0.7：交回 cookie 无整组证据
         // 时源回 pending=true、loggedIn 不置真，
         // 日记明说待证据，不冒充登录成功
         let pending = (dict["pending"] as? Bool) ?? false

@@ -466,7 +466,7 @@ struct MediaVariant {
     var isPlayable: Bool { !url.isEmpty || !playlistText.isEmpty }
 }
 
-/// 网页播放原生化提示（三平台 1.0.3 webNativeHints）：
+/// 网页播放原生化提示（爱优腾 1.0.3 webNativeHints）：
 /// 源按平台给选择器，宿主在内嵌官方页注入 CSS/JS
 /// （藏导航/推荐/评论/下载横幅、自动播放、最高清、
 /// 全屏，只剩视频画面）+ preloadUrls 预连接 +
@@ -494,7 +494,7 @@ struct WebNativeHints: Equatable {
     var playerSelectors: [String] = []
     var videoSelectors: [String] = []
     var closeSelectors: [String] = []
-    /// 铺满 CSS（三平台 1.0.6 nativeHints.fillCss）：
+    /// 铺满 CSS（爱优腾 1.0.6 nativeHints.fillCss）：
     /// 源给整段样式表（播放器容器 fixed 铺满 +
     /// video 100% contain），宿主 document-start
     /// 以 style 元素注入，防视频缩角落大面积黑屏。
@@ -726,7 +726,7 @@ struct WebNativeHints: Equatable {
     }
 }
 
-/// 登录二维码提示（三平台 1.0.5 qrLoginHints）：
+/// 登录二维码提示（爱优腾 1.0.5 qrLoginHints）：
 /// loginPage.qrHints（loginQrHints 同内容别名）
 /// 给登录入口/扫码切换/二维码/刷新选择器 +
 /// 成功/失效文案与成功 cookie 候选名，宿主登录
@@ -747,7 +747,7 @@ struct LoginQrHints: Equatable {
     var enlargeQr: Bool = false
     var loginTriggerSelectors: [String] = []
     /// 入口选择器全 miss 时按文案找可点元素兜底
-    /// （三平台 1.0.8 爱奇艺 loginTriggerTexts：
+    /// （爱优腾 1.0.8 爱奇艺 loginTriggerTexts：
     /// 顶栏「立即登录/登录」，此前宿主没透传，
     /// 选择器对不上时弹窗永远打不开、二维码不出）
     var loginTriggerTexts: [String] = []
@@ -766,6 +766,13 @@ struct LoginQrHints: Equatable {
     /// 顶栏登录按钮/扫码 tab 才存在；二维码
     /// 调出后放大逻辑切回设备宽钉卡片
     var viewportWidth: Int = 0
+    /// 等登录入口出现的最长毫秒（1.0.9
+    /// qrHints.waitForTriggerMs，钳 10–60 秒）：
+    /// SPA 慢渲染时旧版点 6 次就停、入口还没
+    /// 出来二维码永远调不出；injectScript 是
+    /// 模块任意 JS，宿主不执行（登录页含密码
+    /// 输入，只认声明式选择器/文案）
+    var waitForTriggerMs: Int = 10000
     var refreshSelectors: [String] = []
     var expiredTexts: [String] = []
     var successTexts: [String] = []
@@ -773,7 +780,7 @@ struct LoginQrHints: Equatable {
     /// 且须与成功文案或二维码消失综合判，
     /// 不凭单个 cookie 存在判登录（匿名态也可能有）
     var successCookieNames: [String] = []
-    /// 登录成功关键 cookie 整组证据（三平台
+    /// 登录成功关键 cookie 整组证据（爱优腾
     /// 1.0.7 successHints.requiredCookieGroups）：
     /// 任一整组 cookie 全部在位且值为真实令牌
     /// 才算登录证据；单个关键 cookie、设备/
@@ -787,7 +794,7 @@ struct LoginQrHints: Equatable {
     /// cookie 证据永不成立，只剩手动关页，
     /// 不回落旧宽松判定防假阳性）
     var requiredCookieGroupsDeclared: Bool = false
-    /// 登录弹窗放大 CSS（三平台 1.0.6
+    /// 登录弹窗放大 CSS（爱优腾 1.0.6
     /// qrHints.loginCss）：腾讯桌面登录弹窗
     /// 整页缩小，源给样式表把弹窗居中放大、
     /// iframe 定尺寸；宿主注入 style 元素。
@@ -955,6 +962,12 @@ struct LoginQrHints: Equatable {
                     max(width, 800), 1600)
             }
         }
+        let waitMs = JSON.dictInt(
+            dict["waitForTriggerMs"])
+        if waitMs > 0 {
+            hints.waitForTriggerMs = min(
+                max(waitMs, 10000), 60000)
+        }
         hints.refreshSelectors = selectors(
             dict["refreshSelectors"])
         hints.expiredTexts = texts(dict["expiredTexts"])
@@ -1050,21 +1063,21 @@ struct ExternalPlayback: Equatable {
     /// type="web"）；未声明但给了 webURL 的外部源
     /// 宿主同样内嵌（无感优先，深链只作兜底按钮）
     var embedded: Bool = false
-    /// 多账号平台 id（三平台 webPlayback.accountId）：
+    /// 多账号平台 id（爱优腾 webPlayback.accountId）：
     /// 网页内重登后关页 pullSession 回传靠它，缺了
     /// 源会抛「缺少有效 accountId」、登录存不进去
     var accountId: String = ""
-    /// 该平台 cookie 域名（三平台 cookieDomains）：
+    /// 该平台 cookie 域名（爱优腾 cookieDomains）：
     /// 回传会话时只交本平台 cookie，不把三家混交
     var cookieDomains: [String] = []
-    /// 会话已失效/需重登（三平台 1.0.2 被动标记）：
+    /// 会话已失效/需重登（爱优腾 1.0.2 被动标记）：
     /// 页内提示 + 关页回传新会话，不后台探活
     var needsRelogin: Bool = false
     /// 官方页 UA（源 webPlayback.userAgent）：与登
     /// 录页同一 UA，cookie 指纹不分叉；源没给时宿
     /// 主用默认 UA
     var userAgent: String = ""
-    /// 原生化提示（三平台 1.0.3 nativeHints）：
+    /// 原生化提示（爱优腾 1.0.3 nativeHints）：
     /// 内嵌页藏边框/自动播放/最高清/全屏，旧源 nil
     var nativeHints: WebNativeHints? = nil
     /// 无边框路线（1.0.4 borderlessPlayback）：
@@ -1077,7 +1090,7 @@ struct ExternalPlayback: Equatable {
     var fallbackURL: URL? = nil
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
-        // 三平台源形状：顶层 type/playbackType="external"
+        // 爱优腾源形状：顶层 type/playbackType="external"
         // + pageUrl/fallbackWebUrl，externalPlayback 对象
         // 内另给一份 webUrl/platform 等。对象在时以对象
         // 为主、顶层同名字段补空（对象内 appUrl 为空串
@@ -1153,7 +1166,7 @@ struct ExternalPlayback: Equatable {
                           "deeplink", "schemeUrl", "openUrl",
                           "iosScheme"])
         if ext.appURL == nil {
-            // app 子对象（三平台 app:{iosScheme,...}）
+            // app 子对象（爱优腾 app:{iosScheme,...}）
             for source in dicts {
                 guard let app = source["app"] as? [String: Any]
                 else { continue }
@@ -1272,7 +1285,7 @@ struct MediaPlan {
     /// 锁集信息（DOUYIN_LOCKED）：有值即该集被锁，
     /// 播放路径零弹窗、只简短提示，不装载本计划
     var lockedInfo: LockedEpisodeInfo? = nil
-    /// 外部播放（三平台官方 App 路线）：源不给流，
+    /// 外部播放（爱优腾官方 App 路线）：源不给流，
     /// 给官方 App 深链 + 网页兜底，宿主跳转打开，
     /// 画质/会员权益由官方 App 决定
     var external: ExternalPlayback? = nil

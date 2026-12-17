@@ -1878,7 +1878,7 @@ enum PageDataCache {
 
     /// 源更新/卸载后失效该源全部页面缓存：旧版分类/
     /// 详情/搜索结果不许顶上新源（网飞猫旧推荐分类、
-    /// 三平台旧选集就是这么残留的），下次进页按新
+    /// 爱优腾旧选集就是这么残留的），下次进页按新
     /// 源重拉；只清内存，不打网络
     static func invalidate(moduleId: String) {
         let prefix = moduleId + "|"

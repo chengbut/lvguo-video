@@ -66,7 +66,7 @@ struct ModuleManifest: Equatable {
     var shortVideoActions: [String] = []
     /// manifest.settings 开关项（源设置，宿主渲染）
     var settingItems: [ModuleSettingItem] = []
-    /// 三平台源配套：externalPlayback（resolveMedia
+    /// 爱优腾源配套：externalPlayback（resolveMedia
     /// 回官方 App/网页跳转而非流地址）与 multiAccount
     /// （一个源多个平台账号同时登录）。manifest 可写
     /// externalPlayback:{entry} / multiAccount:{accounts:
@@ -86,7 +86,7 @@ struct ModuleManifest: Equatable {
         capabilities.contains("webPlayback")
             || !webPlaybackEntry.isEmpty
     }
-    /// 网页原生化提示（三平台 1.0.3 webNativeHints）：
+    /// 网页原生化提示（爱优腾 1.0.3 webNativeHints）：
     /// resolveMedia 的 webPlayback.nativeHints 宿主
     /// 已消费（藏边框/最高清/全屏/预连接/只注入
     /// cookie 不探活）；未声明的源回 hints 也照常
@@ -94,7 +94,7 @@ struct ModuleManifest: Equatable {
     var hasWebNativeHints: Bool {
         capabilities.contains("webNativeHints")
     }
-    /// 无边框播放路线（三平台 1.0.4
+    /// 无边框播放路线（爱优腾 1.0.4
     /// borderlessPlayback）：resolveMedia 主 url 切
     /// 官方 embed/lite，route/borderless 标明路线，
     /// fallbackUrl/originalPageUrl 留原官方播放页
@@ -105,7 +105,7 @@ struct ModuleManifest: Equatable {
     var hasBorderlessPlayback: Bool {
         capabilities.contains("borderlessPlayback")
     }
-    /// 登录二维码提示（三平台 1.0.5 qrLoginHints）：
+    /// 登录二维码提示（爱优腾 1.0.5 qrLoginHints）：
     /// loginPage.qrHints/loginQrHints 给登录入口/
     /// 扫码切换/二维码/刷新选择器，宿主登录页注入
     /// 自动调出二维码放大居中、只观察 DOM/cookie
@@ -456,14 +456,14 @@ struct ModuleSettingItem: Identifiable, Equatable {
     }
 }
 
-/// 多账号槽位（三平台：腾讯/爱奇艺/优酷各一个）：
+/// 多账号槽位（爱优腾：腾讯/爱奇艺/优酷各一个）：
 /// id 是回传源的 accountId/platform，name 只展示
 struct ModuleAccountSlot: Identifiable, Equatable {
     var id: String = ""
     var name: String = ""
     var loggedIn: Bool = false
     var accountName: String = ""
-    /// 会话失效被动标记（三平台 1.0.2）：源 status
+    /// 会话失效被动标记（爱优腾 1.0.2）：源 status
     /// 只读本地会话、不探活，cookie 在但已失效时
     /// loggedIn=false 并带这三字段；宿主据此显示
     /// 「登录已失效/重新登录」，不误报未登录、也
@@ -491,7 +491,7 @@ struct ModuleAccountSlot: Identifiable, Equatable {
             guard let dict = entry as? [String: Any] else {
                 return nil
             }
-            // 三平台 status.accounts 形状 {id, name,
+            // 爱优腾 status.accounts 形状 {id, name,
             // loggedIn, nickname}（另双写 accountId/
             // platform/accountName）：逐键取第一个非空，
             // 空串/null 不能遮蔽后面的真值（旧版 ?? 链

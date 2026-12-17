@@ -78,7 +78,7 @@ struct DramaDetailView: View {
     /// 清掉再走，不让用户对着死按钮干点
     @State private var resolvingSince: Date?
     /// 全屏呈现单值：播放页（修复轮 34 单值
-    /// 启动）与内嵌网页播放（三平台）共用一个
+    /// 启动）与内嵌网页播放（爱优腾）共用一个
     /// fullScreenCover，见 DetailLaunch 注释
     @State private var detailLaunch: DetailLaunch?
     /// 最近一次网页播放目标：关页时若源标记需重登，
@@ -2193,7 +2193,7 @@ struct DramaDetailView: View {
                    ? "" : "（\(chapter.paidBadge)）"))
         // 源不交叉：锁集只提示已锁定，不去别的源
         // 找同剧；播放路径零弹窗、不弹解锁。例外：
-        // 网页播放源（三平台）会员集同样进官方网页，
+        // 网页播放源（爱优腾）会员集同样进官方网页，
         // 权益由官方页决定，宿主不先拦死
         if !chapter.paidBadge.isEmpty,
            !provider.manifest.hasOffHostPlayback {
@@ -2204,7 +2204,7 @@ struct DramaDetailView: View {
         // 防连点：取址在途不并发第二集，后到覆盖；
         // 被拦给提示、卡死自愈（见守卫注释）
         guard resolvingGateAllowsPlay() else { return }
-        // 外部/内嵌网页播放源（三平台）：先取址判
+        // 外部/内嵌网页播放源（爱优腾）：先取址判
         // external/web，命中带官方播放页地址就全屏
         // 内嵌无感播放（与登录共用 cookie 库、已登
         // 录会员画质，官方 App 深链只作页内兜底按

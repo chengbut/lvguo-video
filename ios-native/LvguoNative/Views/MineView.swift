@@ -34,7 +34,7 @@ struct MineView: View {
     /// 示的头像 + 账号名；多个模块时取第一个已登录
     /// 的，都没登录时为 nil
     @State private var loggedInProfile: ModuleAccountProfile?
-    /// 多账号槽位（三平台）：当前源各平台登录态，
+    /// 多账号槽位（爱优腾）：当前源各平台登录态，
     /// refreshLoginProfile 从 status.accounts 填
     @State private var accountSlots: [ModuleAccountSlot] = []
     @State private var busyAccountId: String?
@@ -1017,7 +1017,7 @@ struct MineView: View {
                 // 话与 cookie 交回去
                 // 多账号：accountId 以槽位传入为准，
                 // 登录返回自带 accountId/platform 兜底；
-                // 关页 pullSession 必须带回（三平台缺
+                // 关页 pullSession 必须带回（爱优腾缺
                 // 了必抛错、登录存不进去）
                 let slotId = accountId.isEmpty
                     ? JSON.dictString(
@@ -1030,7 +1030,7 @@ struct MineView: View {
                     accountId: slotId,
                     cookieDomains: JSON.dictStringArray(
                         dict["cookieDomains"]),
-                    // 三平台 1.0.5 qrHints：能力+
+                    // 爱优腾 1.0.5 qrHints：能力+
                     // 域名+平台三重门控才注入自动
                     // 调二维码，旧源 nil 行为不变
                     qrHints: LoginQrHints.gated(

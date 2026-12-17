@@ -740,7 +740,7 @@ struct ResourcesView: View {
                scheme == "https" || scheme == "http" {
                 // 多账号：accountId 以槽位传入为准，
                 // 登录返回自带 accountId/platform 兜底；
-                // 关页 pullSession 必须带回（三平台缺
+                // 关页 pullSession 必须带回（爱优腾缺
                 // 了必抛错、登录存不进去）
                 let slotId = accountId.isEmpty
                     ? JSON.dictString(
@@ -753,7 +753,7 @@ struct ResourcesView: View {
                     accountId: slotId,
                     cookieDomains: JSON.dictStringArray(
                         dict["cookieDomains"]),
-                    // 三平台 1.0.5 qrHints：能力+
+                    // 爱优腾 1.0.5 qrHints：能力+
                     // 域名+平台三重门控才注入自动
                     // 调二维码，旧源 nil 行为不变
                     qrHints: LoginQrHints.gated(
@@ -1290,7 +1290,7 @@ final class ModuleLoginSessionBox {
     /// 所属模块 id：退出登录时按模块清 cookie 用，
     /// 各源隔离、互不清对方的
     let moduleId: String
-    /// 多账号平台 id（三平台）：关页 pullSession 必
+    /// 多账号平台 id（爱优腾）：关页 pullSession 必
     /// 须带回，缺了源抛「缺少有效 accountId」、登
     /// 录存不进去、状态永远未登录只能反复登
     var accountId: String = ""
@@ -1411,7 +1411,7 @@ final class ModuleLoginSessionBox {
             }
         }
         // cookie 不分叉：同名+同域+同路径只留最后
-        // 一条（最新值）；旧版只按名字去重，三平台
+        // 一条（最新值）；旧版只按名字去重，爱优腾
         // 同名 cookie 不同域会被误删一家
         var seen: Set<String> = []
         var deduped: [[String: Any]] = []
@@ -1450,7 +1450,7 @@ struct ModuleLoginWebTarget: Identifiable {
     let url: URL
     let title: String
     let session: ModuleLoginSessionBox
-    /// 登录二维码提示（三平台 1.0.5 qrHints）：
+    /// 登录二维码提示（爱优腾 1.0.5 qrHints）：
     /// 调用方已过能力+平台+域名三重门控才传，
     /// 登录页注入自动调出二维码放大居中；
     /// 无 hints 旧源为 nil，登录页行为不变
@@ -1559,7 +1559,7 @@ struct ModuleLoginPopupView: View {
     }
 }
 
-/// 登录二维码注入脚本（三平台 1.0.5 qrHints）：
+/// 登录二维码注入脚本（爱优腾 1.0.5 qrHints）：
 /// 整包 hints 经 JSON 编码传参（选择器不拼进 JS
 /// 字符串，防模块输入跳出脚本）；只在登录页域名/
 /// cookie 域名内生效，跳去其他域名不注入。流程：
@@ -1586,6 +1586,7 @@ enum LoginQrHintsScript {
             "qrImgSelectors": hints.qrImgSelectors,
             "qrIframeSelectors": hints.qrIframeSelectors,
             "viewportWidth": hints.viewportWidth,
+            "waitForTriggerMs": hints.waitForTriggerMs,
             "refreshSelectors": hints.refreshSelectors,
             "expiredTexts": hints.expiredTexts,
             "successTexts": hints.successTexts,
@@ -1677,27 +1678,29 @@ enum LoginQrHintsScript {
             // 同安卓 390：登录组件常只认 pointer/
             // touch 序列，裸 click 点了没反应；
             // 带真实坐标（React 组件常读 clientX）
-            ['pointerdown','mousedown','touchstart',
-             'pointerup','mouseup','touchend','click']
+            // 只发 pointer/mouse/click 一条链：
+            // 旧版 touchend+click 双触发，toggle
+            // 型扫码钮（优酷 #YT-qrbtn）被点开
+            // 又切回去，二维码不出；桌面 UA 页
+            // 本就不该有触摸序列
+            ['pointerdown','mousedown','pointerup',
+             'mouseup','click']
             .forEach(function(t){try{
               var ev;
-              if(t.indexOf('touch')===0){
-                try{
-                  var touch=new Touch({
-                    identifier:1,target:target,
-                    clientX:cx,clientY:cy});
-                  ev=new TouchEvent(t,{bubbles:true,
-                    cancelable:true,
-                    touches:t==='touchend'?[]:[touch],
-                    changedTouches:[touch]});
-                }catch(e2){
-                  ev=new Event(t,{bubbles:true,
-                    cancelable:true});
-                }
+              if(t.indexOf('pointer')===0
+                 &&window.PointerEvent){
+                ev=new PointerEvent(t,{bubbles:true,
+                  cancelable:true,view:window,
+                  clientX:cx,clientY:cy,button:0,
+                  buttons:t==='pointerdown'?1:0,
+                  pointerId:1,pointerType:'mouse',
+                  isPrimary:true});
               }else{
                 ev=new MouseEvent(t,{bubbles:true,
                   cancelable:true,view:window,
-                  clientX:cx,clientY:cy,button:0});
+                  clientX:cx,clientY:cy,button:0,
+                  buttons:t==='mousedown'?1:0,
+                  detail:1});
               }
               target.dispatchEvent(ev);
             }catch(e){}});
@@ -1891,7 +1894,7 @@ enum LoginQrHintsScript {
         var overlayDropped=false;
         function ensureOverlay(){
           if(overlayDropped)return null;
-          // 只显示登录界面（用户定，三平台都
+          // 只显示登录界面（用户定，爱优腾都
           // 这样）：整页盖不透明深色遮罩，登录
           // 卡片钉到遮罩之上居中放大，首页/广告/
           // 推荐等其他内容一律不露。遮罩挡点按
@@ -1918,6 +1921,18 @@ enum LoginQrHintsScript {
             }
             return ov;
           }catch(e){return null;}
+        }
+        function passOverlay(){
+          // 遮罩只做视觉：登录框出现后绝不挡
+          // 命中——选项 tab/切换钮常在钉住的
+          // 卡片之外（portal 兄弟节点），旧版
+          // 遮罩 z 顶满全屏吞掉所有点按，用户
+          // 选不了登录方式、点不动扫码 tab
+          try{
+            var ov=document.getElementById(
+              'lvguo-login-only');
+            if(ov)ov.style.pointerEvents='none';
+          }catch(e){}
         }
         function dropOverlay(){
           overlayDropped=true;
@@ -1968,7 +1983,7 @@ enum LoginQrHintsScript {
           // （含扫码/短信/密码 tab 的最小容器），
           // 钉到遮罩上只露登录界面；文案太长
           // 的是整页容器不认
-          var best=null,bestArea=Infinity;
+          var best=null,bestArea=0;
           try{
             document.querySelectorAll(
               'div,section,form')
@@ -1983,8 +1998,12 @@ enum LoginQrHintsScript {
               if(!/扫码登录|短信登录|密码登录|微信扫码|QQ扫码|扫码/.test(txt))
                 return;
               if(txt.indexOf('登录')<0)return;
+              // 取最外层合格容器：最小容器常只
+              // 含二维码区，短信/密码/微信/QQ
+              // 选项在它外面被遮罩盖住选不了；
+              // 整页容器已被文案长度/宽度排除
               var a=r.width*r.height;
-              if(a<bestArea){bestArea=a;best=el;}
+              if(a>bestArea){bestArea=a;best=el;}
             });
           }catch(e){}
           return best;
@@ -2009,14 +2028,7 @@ enum LoginQrHintsScript {
               meta.setAttribute('content',want);
           }catch(e){}
         }
-        function enlarge(el){
-          // 同安卓 390 呈现：桌面站整页缩小、
-          // 登录框缩角落——viewport 拉回设备宽、
-          // 登录卡片钉屏中央铺满可用宽度、二维
-          // 码放大居中；每轮幂等重钉（页面重排
-          // 后不丢），不再 transform scale 一次
-          // 就闩死（祖先 overflow 会裁掉）
-          if(!H.enlargeQr||!el)return;
+        function setDeviceViewport(){
           try{
             var meta=document.querySelector(
               'meta[name="viewport"]');
@@ -2031,6 +2043,16 @@ enum LoginQrHintsScript {
               'width=device-width,initial-scale=1,'
               +'maximum-scale=1');
           }catch(e){}
+        }
+        function enlarge(el){
+          // 同安卓 390 呈现：桌面站整页缩小、
+          // 登录框缩角落——viewport 拉回设备宽、
+          // 登录卡片钉屏中央铺满可用宽度、二维
+          // 码放大居中；每轮幂等重钉（页面重排
+          // 后不丢），不再 transform scale 一次
+          // 就闩死（祖先 overflow 会裁掉）
+          if(!H.enlargeQr||!el)return;
+          setDeviceViewport();
           closeBanners();
           hideAds(el);
           try{
@@ -2103,11 +2125,76 @@ enum LoginQrHintsScript {
         var successReported=false;
         var tickCount=0,baselineSuccess=false;
         var startedAt=Date.now();
+        var userInteracted=false,diagReported=false;
+        var agreeAttempts=0;
+        // 用户真点过（isTrusted）就停自动点按：
+        // 旧版每 2.5 秒自动切回扫码，用户选
+        // 短信/密码/微信/QQ 立刻被抢回去，
+        // 登录方式根本选不了；合成事件
+        // isTrusted=false 不误判
+        ['pointerdown','touchstart','click']
+        .forEach(function(t){
+          document.addEventListener(t,function(e){
+            if(e&&e.isTrusted&&e.target
+               &&e.target.id!=='lvguo-login-only')
+              userInteracted=true;
+          },true);
+        });
+        function ensureAgreement(){
+          // 同意勾选默认勾上（用户定）：未勾
+          // 同意协议时扫码/登录常被拦或点不动；
+          // 只勾文案含同意+协议/隐私/条款的
+          // 勾选框，用户手动取消后不再抢勾
+          if(userInteracted||agreeAttempts>=6)
+            return;
+          try{
+            var boxes=document.querySelectorAll(
+              'input[type="checkbox"],'
+              +'[role="checkbox"]');
+            for(var i=0;i<boxes.length;i++){
+              var box=boxes[i];
+              var checked=box.checked===true
+                ||box.getAttribute('aria-checked')
+                  ==='true';
+              if(checked)continue;
+              var node=box,label='';
+              for(var d=0;d<5&&node;d++){
+                node=node.parentElement;
+                if(node)label=node.innerText||'';
+                if(label.length>0
+                   &&label.length<=200)break;
+              }
+              if(!/同意/.test(label))continue;
+              if(!/协议|隐私|条款|服务/.test(label))
+                continue;
+              agreeAttempts++;
+              if(clickEl(box)){
+                report({event:'agreeChecked',
+                  qrVisible:false});
+              }
+              return;
+            }
+          }catch(e){}
+        }
+        function reportDiag(qrVisible,card){
+          if(diagReported)return;
+          diagReported=true;
+          report({event:'diag',
+            qrVisible:!!qrVisible,
+            dialogFound:!!card,
+            triggerAttempts:triggerAttempts,
+            methodAttempts:methodAttempts,
+            innerWidth:innerWidth,
+            finalHost:host,
+            finalPath:location.pathname||'',
+            desktopUa:/Windows NT|Macintosh/
+              .test(navigator.userAgent||'')});
+        }
         function tick(){
           tickCount++;
           applyLoginCss();
           ensureOverlay();
-          if(!qrSeen)applyViewport();
+          ensureAgreement();
           var now=Date.now();
           var qr=findFirst(H.qrSelectors,true)
             ||findFirst(H.qrImgSelectors,true)
@@ -2124,6 +2211,7 @@ enum LoginQrHintsScript {
           }
           if(qrVisible){
             qrSeen=true;qrAbsent=0;
+            passOverlay();
             enlarge(qr);
             if(lastQrState!==true){
               lastQrState=true;
@@ -2146,7 +2234,7 @@ enum LoginQrHintsScript {
               qrVisible:qrVisible});
             return;
           }
-          if(qrSeen&&refreshAttempts<5
+          if(qrSeen&&!userInteracted&&refreshAttempts<5
              &&bodyHas(H.expiredTexts)
              &&now-lastRefreshAt>5000){
             var refresh=findFirst(
@@ -2160,17 +2248,34 @@ enum LoginQrHintsScript {
             }
           }
           if(qrVisible)return;
-          // 二维码未出但登录框已开：先把登录框
-          // 钉到遮罩上（只露登录界面）；15 秒
-          // 两样都没有撤遮罩回落手动，不黑屏
           var card=findLoginCard();
-          if(card)pinCard(card);
-          else if(!qrSeen
-                  &&now-startedAt>15000)dropOverlay();
-          // 切扫码优先于点入口：弹窗已开时再点
-          // 入口可能把弹窗关掉；二维码已可见时
-          // 上面已 return，toggle 钮不会被切回去
-          if(methodAttempts<8
+          var elapsed=now-startedAt;
+          var waitMs=H.waitForTriggerMs||10000;
+          if(card){
+            // 登录框已开：切设备宽 1:1 呈现
+            // （1280 视口下钉卡只有约 1/3 大，
+            // tab 小到点不中、二维码缩成小图），
+            // 遮罩放行命中，选项全可点
+            setDeviceViewport();
+            passOverlay();
+            pinCard(card);
+          }else{
+            if(!qrSeen)applyViewport();
+            if(elapsed>8000)passOverlay();
+            if(!qrSeen&&elapsed>15000)
+              dropOverlay();
+          }
+          if(elapsed>waitMs)reportDiag(false,card);
+          if(userInteracted)return;
+          var hasTrigger=
+            (H.loginTriggerSelectors||[]).length
+            +(H.loginTriggerTexts||[]).length>0;
+          // 弹窗已开（或直达登录页无入口）才
+          // 切扫码：旧版弹窗没开就点 method，
+          // 宽选择器点到首页元素把次数烧完，
+          // 弹窗真开时已不再切，二维码不出
+          if((card||!hasTrigger)
+             &&methodAttempts<12
              &&now-lastMethodAt>2500){
             var method=findFirst(
               H.loginMethodSelectors,false);
@@ -2181,11 +2286,19 @@ enum LoginQrHintsScript {
                 qrVisible:false});
               return;
             }
+            if(clickByText(H.loginMethodTexts)){
+              methodAttempts++;
+              lastMethodAt=now;
+              report({event:'methodClick',
+                qrVisible:false});
+              return;
+            }
           }
-          if(triggerAttempts<6
-             &&now-lastTriggerAt>4000){
-            // 选择器点了两次弹窗还没开，改走
-            // 文案兜底（选择器可能点到假入口）
+          // 弹窗已开绝不再点入口（会把弹窗
+          // 关掉）；入口重试到 waitForTriggerMs
+          // 为止（SPA 慢渲染），不再 6 次停
+          if(!card&&elapsed<waitMs+15000
+             &&now-lastTriggerAt>3000){
             if(triggerAttempts>=2
                &&clickTriggerByText(
                    H.loginTriggerTexts)){
@@ -2204,8 +2317,6 @@ enum LoginQrHintsScript {
                 qrVisible:false});
               return;
             }
-            // 入口选择器全 miss：文案兜底
-            // （爱奇艺顶栏「立即登录/登录」）
             if(clickTriggerByText(
                  H.loginTriggerTexts)){
               triggerAttempts++;
@@ -2214,12 +2325,6 @@ enum LoginQrHintsScript {
                 qrVisible:false});
               return;
             }
-          }
-          if(methodAttempts<8
-             &&now-lastMethodAt>2500
-             &&clickByText(H.loginMethodTexts)){
-            methodAttempts++;
-            lastMethodAt=now;
           }
         }
         tick();
@@ -2606,6 +2711,14 @@ struct ModuleLoginWebView: UIViewRepresentable {
                 || event == "methodClick" {
                 DiaryStore.shared.add(
                     "登录自动点按：\(event)（\(host)）")
+            }
+            if event == "agreeChecked" {
+                DiaryStore.shared.add(
+                    "登录同意勾选已默认勾上：\(host)")
+            }
+            if event == "diag" {
+                DiaryStore.shared.add(
+                    "登录二维码诊断：平台域名 \(body["finalHost"] as? String ?? host)\(body["finalPath"] as? String ?? "")，登录框 \(body["dialogFound"] as? Bool ?? false)，二维码 \(qrVisible)，入口点按 \(body["triggerAttempts"] as? Int ?? -1)，扫码点按 \(body["methodAttempts"] as? Int ?? -1)，视口宽 \(body["innerWidth"] as? Int ?? -1)，桌面UA \(body["desktopUa"] as? Bool ?? false)")
             }
             if event == "expired", !loggedExpired {
                 loggedExpired = true
