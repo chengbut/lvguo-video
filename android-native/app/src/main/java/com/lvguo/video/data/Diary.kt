@@ -1184,17 +1184,29 @@ class DiaryUploader(
                     .put("firstSeen", first)
                     .put("lastSeen", now)
                     .put("account", boundAccount)
+                val commentBody =
+                    "<!--lvguo-device:$info-->\n" +
+                        "${deviceModel()} · ${deviceForm()} · " +
+                        "绿果 $versionName($versionCode) · " +
+                        if (boundAccount.isEmpty()) {
+                            "未登录绿果账号"
+                        } else {
+                            "绿果账号 $boundAccount"
+                        }
                 withDeviceIssue(parts, token, registryBucket) { number ->
-                    addComment(
-                        parts, token, number,
-                        "<!--lvguo-device:$info-->\n" +
-                            "${deviceModel()} · ${deviceForm()} · " +
-                            "绿果 $versionName($versionCode) · " +
-                            if (boundAccount.isEmpty()) {
-                                "未登录绿果账号"
-                            } else {
-                                "绿果账号 $boundAccount"
-                            },
+                    addComment(parts, token, number, commentBody)
+                }
+                // 384 双写共用注册表（无后缀旧条）：空间后台
+                // 只读这条同步，382 分条后带账号记录进不了
+                // 空间（魅族已登录却不在空间）；app 列表仍
+                // 只拉同账号分条，不拉共用条。
+                runCatching {
+                    withDeviceIssue(parts, token, "") { number ->
+                        addComment(parts, token, number, commentBody)
+                    }
+                }.onFailure { e ->
+                    DiaryStore.add(
+                        "我的设备：共用注册表上报失败（${e.message}）",
                     )
                 }
                 prefs.edit()
@@ -1218,9 +1230,18 @@ class DiaryUploader(
      * 未登录（[account] 空）不拉；未绑定/其他账号/旧无
      * account 字段记录一律过滤，只留同账号。
      */
-    suspend fun loadDevices(account: String): List<DeviceInfo> {
+    suspend fun loadDevices(
+        account: String, modulesText: String = "",
+    ): List<DeviceInfo> {
         val boundAccount = account.trim()
         if (boundAccount.isEmpty()) return emptyList()
+        // 384 自愈：拉列表前先登记本机（节流在
+        // reportDevice 内，版本变/账号变/隔6小时才真发；
+        // 此前登记失败或只报过旧共用条时这里补上，
+        // 防已登录本机不在自己列表里）
+        if (modulesText.isNotEmpty()) {
+            reportDevice(modulesText, boundAccount)
+        }
         val parts = repoParts
             ?: throw DiaryUploadException(
                 transportReason = "仓库格式不对",
@@ -1310,7 +1331,8 @@ class DiaryUploader(
     // 设备登记在「未登录」条供空间后台显示，app 列表
     // 不拉那条。
     private fun deviceIssueTitle(account: String): String =
-        "$DEVICE_ISSUE_TITLE · $account"
+        if (account.isEmpty()) DEVICE_ISSUE_TITLE
+        else "$DEVICE_ISSUE_TITLE · $account"
 
     private suspend fun <T> withDeviceIssue(
         parts: Pair<String, String>, token: String,
@@ -1331,11 +1353,18 @@ class DiaryUploader(
 
     // 缓存绑仓库存「owner/repo#号」：换上报仓库后旧号绝不
     // 误用到新仓（旧版裸号缓存一律忽略，首次重新查找）。
+    // 384 缓存按分条键分开存：双写共用条+账号条、
+    // 登录/退出交替时单槽缓存互相覆盖，每次都要重新
+    // 搜索定位，搜索延迟/失败就会漏登记。
+    private fun deviceIssueCacheKey(account: String): String =
+        DEVICE_ISSUE_KEY + "#" + account.hashCode().toString(16)
+
     private fun cachedDeviceIssue(
         parts: Pair<String, String>, account: String,
     ): Int {
-        val raw = prefs.getString(DEVICE_ISSUE_KEY, null)
-            ?: return 0
+        val raw = prefs.getString(
+            deviceIssueCacheKey(account), null,
+        ) ?: return 0
         val prefix = "${parts.first}/${parts.second}#$account#"
         if (!raw.startsWith(prefix)) return 0
         return raw.removePrefix(prefix).toIntOrNull()
@@ -1347,7 +1376,7 @@ class DiaryUploader(
         number: Int,
     ) {
         prefs.edit().putString(
-            DEVICE_ISSUE_KEY,
+            deviceIssueCacheKey(account),
             "${parts.first}/${parts.second}#$account#$number",
         ).apply()
     }
@@ -1355,13 +1384,14 @@ class DiaryUploader(
     private fun clearDeviceIssueCache(
         parts: Pair<String, String>, account: String,
     ) {
-        val raw = prefs.getString(DEVICE_ISSUE_KEY, null)
+        val key = deviceIssueCacheKey(account)
+        val raw = prefs.getString(key, null)
         if (raw != null &&
             raw.startsWith(
                 "${parts.first}/${parts.second}#$account#",
             )
         ) {
-            prefs.edit().remove(DEVICE_ISSUE_KEY).apply()
+            prefs.edit().remove(key).apply()
         }
     }
 

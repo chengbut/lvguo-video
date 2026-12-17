@@ -9909,7 +9909,12 @@ class AppState(context: Context) {
         devicesError = ""
         scope.launch {
             val result = runCatching {
-                diaryUploader.loadDevices(account)
+                diaryUploader.loadDevices(
+                    account,
+                    modules.joinToString("、") {
+                        "${it.name} ${it.version}"
+                    },
+                )
             }
             devicesLoading = false
             // 382 换号竞态：拉取在飞时退出/换号，旧账号
