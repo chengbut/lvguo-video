@@ -3863,6 +3863,41 @@ fun MineScreen(
                     }
                 }
             } else {
+                // 配对登录无密码不触密钥信封，爱优腾等
+                // 会话同步密钥永不对齐（TV 0/3 根因）：
+                // 已登录态给密码对齐入口，同账号密码
+                // 重登拉信封采纳三端共用密钥后自动免登
+                OutlinedTextField(
+                    passDraft, { passDraft = it },
+                    label = { Text("绿果账号密码（对齐同步密钥）") },
+                    singleLine = true,
+                    visualTransformation =
+                        androidx.compose.ui.text.input
+                            .PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = glassFieldColors(),
+                )
+                ValueRow(
+                    "对齐账号同步密钥",
+                    "爱优腾等三平台未同步时输入密码点此对齐",
+                ) {
+                    if (!syncBusy && passDraft.isNotEmpty() &&
+                        accountName.isNotBlank()
+                    ) {
+                        syncBusy = true
+                        mineScope.launch {
+                            afterAuth(
+                                syncClient.login(
+                                    accountName, passDraft,
+                                ),
+                                "密钥已对齐，正在同步免登",
+                            )
+                            passDraft = ""
+                        }
+                    }
+                }
                 ValueRow("立即同步", "推拉历史/收藏/进度") {
                     onLvguoSyncNow()
                     syncNotice = "同步中…"

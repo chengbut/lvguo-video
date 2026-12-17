@@ -228,7 +228,16 @@ class AppState(context: Context) {
                 }
                 map
             },
-            onImported = { injectImportedCookies(moduleId) },
+            onImported = {
+                // 导入采纳即证据：TV 纯靠 import 免登、
+                // 从不在本机扫码核验，不写核验记录会被
+                // 证据门把三家降级未登录 0/3 自锁
+                manifestFor(moduleId)?.accountSlots
+                    ?.forEach { markSlotVerified(moduleId, it.id) }
+                accountRefreshAt.remove(moduleId)
+                injectImportedCookies(moduleId)
+                refreshAccountStatus(moduleId)
+            },
         )
 
     /** import 采纳后把源会话 cookie 注入 WebView 免登。
@@ -363,10 +372,19 @@ class AppState(context: Context) {
         }
     }
 
+    private val pullSessionInFlight =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** 绿果登录后/启动拉会话 import（各带会话源）。 */
     fun pullSessionSync() {
         if (!lvguoSync.isLoggedIn) return
+        // 单飞：刷新同步+syncLvguoNow 并发拉会重复
+        // import/竞态消费重推标记
+        if (!pullSessionInFlight.compareAndSet(false, true)) {
+            return
+        }
         scope.launch(Dispatchers.IO) {
+          try {
             var keyMismatch = false
             for (module in modules) {
                 if (!hasAccountCapability(manifestFor(module.id))) {
@@ -387,9 +405,9 @@ class AppState(context: Context) {
             // 不再静默装没同步：明说去已登录端重新登录
             // 绿果账号对齐密钥，之后本机自动免登
             if (keyMismatch) {
-                message = "账号同步密钥未对齐：请在已登录" +
-                    "爱优腾的安卓端重新登录一次绿果账号，" +
-                    "本机将自动同步免登"
+                message = "账号同步密钥未对齐：请在本机" +
+                    "「我的」绿果账号区输入密码对齐密钥，" +
+                    "对齐后自动同步免登"
             }
             // 密钥信封采纳换了密钥（重新登录自动同密
             // 钥）：本机旧密钥推过的会话密文其他端解不
@@ -403,7 +421,11 @@ class AppState(context: Context) {
             )
             // 406 会话 import 后真刷新账号状态显示
             refreshAccountStatuses()
-            if (keyStore.consumeReexportPending()) {
+            // 模块还没 publish 时空转不消费重推标记，
+            // 否则换钥重推永久丢失
+            if (modules.isNotEmpty() &&
+                keyStore.consumeReexportPending()
+            ) {
                 for (module in modules) {
                     if (!hasAccountCapability(
                             manifestFor(module.id),
@@ -417,6 +439,9 @@ class AppState(context: Context) {
                     }
                 }
             }
+          } finally {
+            pullSessionInFlight.set(false)
+          }
         }
     }
     private var lvguoSyncJob: Job? = null
@@ -9767,6 +9792,16 @@ class AppState(context: Context) {
      *  或可疑（截断坏头像），补拉触发与节流共用。 */
     private fun profileIncomplete(profile: AccountProfile?): Boolean {
         if (profile == null) return true
+        // 被证据门降级后整体 loggedIn=false 判完整会
+        // 自锁：昵称永不补拉、进我的等 5 分钟。多槽
+        // 位任一缺昵称头像即不完整走 45 秒补刷
+        if (profile.accounts.size > 1 &&
+            profile.accounts.any {
+                it.accountName.isBlank() || it.avatarUrl.isBlank()
+            }
+        ) {
+            return true
+        }
         if (!profile.loggedIn) return false
         // 多账号（爱优腾三平台各自头像昵称）：任一已
         // 登录槽位缺昵称/头像即不完整，进我的 45 秒
@@ -9995,6 +10030,7 @@ class AppState(context: Context) {
         return slots.map { slot ->
             if (slot.loggedIn &&
                 slot.accountName.isBlank() &&
+                slot.avatarUrl.isBlank() &&
                 "$moduleId:${slot.id}" !in verified
             ) {
                 slot.copy(
@@ -10023,6 +10059,9 @@ class AppState(context: Context) {
     /** 330 进「我的」时补刷：头像/昵称缺失或资料过期才查，
      *  不反复打账号接口。 */
     fun refreshAccountStatusesOnMine() {
+        // 进我的页先拉会话 import（对齐 iOS 进账号页
+        // pullAll），否则别端刚登录本机仍显未登录
+        pullSessionSync()
         val now = System.currentTimeMillis()
         modules.filter { it.hasLogin }.forEach { module ->
             val profile = accountProfiles[module.id]

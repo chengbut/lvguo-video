@@ -126,6 +126,10 @@ class SessionSyncKeyStore(
         }.getOrNull() ?: return false
         if (key.size != 32) return false
         storeKey(key)
+        // 配对分发采纳即视为信封对齐，否则 envelopeReady
+        // 恒假、无存量记录时推送被永久挡
+        markEnvelopeSynced(key)
+        markReexportPending()
         return true
     }
 
@@ -538,7 +542,21 @@ class SessionSyncCoordinator(
         if (!isLvguoLoggedIn()) return false
         lastKeyMismatch = false
         val metadata = getMetadata() ?: return false
-        val key = keyStore.read() ?: return false
+        val key = keyStore.read()
+        if (key == null) {
+            // 配对登录无密码不触信封、本机从未有密钥：
+            // 服务端有会话却静默返回，用户只见 0/3。
+            // 标记未对齐，界面提示在本机密码登录对齐
+            if (metadata.length() > 0) {
+                lastKeyMismatch = true
+                DiaryStore.add(
+                    "会话同步拉取：$moduleId 本机无同步" +
+                        "密钥（配对登录未分发），需在本机" +
+                        "用账号密码登录绿果账号对齐密钥",
+                )
+            }
+            return false
+        }
         val local = localVersions()
         val toImport = JSONArray()
         var undecryptable = 0
@@ -568,18 +586,27 @@ class SessionSyncCoordinator(
                 envelope.optString("nonce"),
             )
             if (record == null) {
-                // 异钥密文不再静默吞：落日记并标记，界
-                // 面提示去已登录端重新登录绿果账号对齐
                 undecryptable++
-                lastKeyMismatch = true
+                // 指纹相同却解不开 = 跨模块 AAD 试解
+                // （红果/抖音协调器解爱优腾密文）或记录
+                // 损坏，不是异钥，不弹对齐提示误报；
+                // 指纹不同才是真异钥需密码对齐
+                val remoteAlg = envelope.optString("alg")
+                val mineAlg = SessionSyncCrypto.alg(key)
+                if (remoteAlg != mineAlg) {
+                    lastKeyMismatch = true
+                }
                 DiaryStore.add(
-                    "会话同步拉取：$platform 记录本机" +
-                        "密钥解不开（服务端 " +
-                        envelope.optString("alg") +
-                        "，本机 " +
-                        SessionSyncCrypto.alg(key) +
-                        "），需在已登录端重新登录" +
-                        "绿果账号对齐密钥后自动免登",
+                    "会话同步拉取：$moduleId/$platform " +
+                        "记录解不开（服务端 " + remoteAlg +
+                        "，本机 " + mineAlg + "）" +
+                        if (remoteAlg != mineAlg) {
+                            "，需在本机用账号密码登录" +
+                                "绿果账号对齐密钥"
+                        } else {
+                            "，指纹一致属跨模块试解/损坏" +
+                                "，不报密钥未对齐"
+                        },
                 )
                 continue
             }
