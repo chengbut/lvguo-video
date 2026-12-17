@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 406 // 406 设备三端显示 登录刷新同步
-        versionName = "2.9.9"
+        versionCode = 407 // 407 登录证据门遮罩 cookie注入
+        versionName = "2.9.10"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

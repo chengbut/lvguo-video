@@ -245,10 +245,26 @@ class AppState(context: Context) {
                 val r = records.optJSONObject(i) ?: continue
                 val cookie = r.optString("cookie")
                 if (cookie.isEmpty()) continue
+                if (r.optBoolean("deleted") ||
+                    r.optString("state") == "deleted" ||
+                    r.optString("state") == "expired"
+                ) continue
                 val platform = r.optString("platform")
-                val hosts = manifestFor(moduleId)?.accountSlots
+                val slotHosts = manifestFor(moduleId)?.accountSlots
                     ?.firstOrNull { it.id == platform }?.hosts
-                    ?: manifestFor(moduleId)?.hosts ?: continue
+                    .orEmpty()
+                val allHosts = manifestFor(moduleId)?.hosts.orEmpty()
+                val token = when (platform) {
+                    "tencent" -> "qq.com"
+                    "iqiyi" -> "iqiyi.com"
+                    "youku" -> "youku.com"
+                    else -> platform
+                }
+                val hosts = slotHosts.ifEmpty {
+                    allHosts.filter { it.contains(token) }
+                }.map { it.removePrefix("*.").removePrefix(".") }
+                    .filter { it.contains(".") }.distinct()
+                if (hosts.isEmpty()) continue
                 for (host in hosts) {
                     for (pair in cookie.split(";")) {
                         val kv = pair.trim()
@@ -7726,6 +7742,9 @@ class AppState(context: Context) {
                         }
                     } finally {
                         loginConfirmingModules.remove(target.id)
+                    }
+                    if (verified && accountId.isNotEmpty()) {
+                        markSlotVerified(target.id, accountId)
                     }
                     message = if (verified) {
                         "「$who」已登录（已核验）"

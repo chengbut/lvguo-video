@@ -624,25 +624,18 @@ if(!meta){meta=document.createElement('meta');
 meta.name='viewport';
 (document.head||document.documentElement).appendChild(meta);}
 meta.setAttribute('content',
-'width='+((H&&H.viewportWidth)||'device-width')+
+'width=device-width'+
 ',initial-scale=1,maximum-scale=1');
 }catch(e){}
 closeBanners();
-// 403 只显登录界面：遮罩不挡点击，卡内选项全可点
-if(!document.getElementById('lvguo-login-mask')){
-var mask=document.createElement('div');
-mask.id='lvguo-login-mask';
-mask.style.cssText='position:fixed;inset:0;background:#111;'+
-'z-index:2147483646;pointer-events:none;';
-(document.body||document.documentElement).appendChild(mask);}
+// 407 出码前不加遮罩，方式选择/协议全可见可点
 // 403 协议默认勾同意
 try{document.querySelectorAll(
 'input[type=checkbox]').forEach(function(c){
 var s=(c.id+' '+c.className+' '+
 ((c.parentElement||{}).innerText||''));
 if(/agree|protocol|privacy|同意|协议|隐私/i.test(s)&&!c.checked){
-c.checked=true;c.dispatchEvent(new Event('change',{bubbles:true}));
-c.dispatchEvent(new Event('click',{bubbles:true}));}});}catch(e){}
+c.checked=true;c.dispatchEvent(new Event('change',{bubbles:true}));}});}catch(e){}
 var qr=findQr();
 hideAds(qr);
 if(!qr)return 'noqr';
