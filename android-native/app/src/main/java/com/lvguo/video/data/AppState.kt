@@ -186,8 +186,9 @@ class AppState(context: Context) {
 
     /** 立即同步一轮（登录后/手动/启动），自有账号优先合并。 */
     fun syncLvguoNow() {
-        // 382 登录/注册/配对/退出后都走这里：已登录立即
-        // 登记本机，退出清列表且不补报
+        // 382/383 登录/注册/配对/退出后都走这里：立即
+        // 登记本机（未登录也登记供空间后台显示），
+        // 退出清 App 列表
         reportDeviceBinding()
         if (!lvguoSync.isLoggedIn) {
             lvguoSyncStatus = lvguoSync.status()
@@ -207,10 +208,10 @@ class AppState(context: Context) {
     }
 
     /**
-     * 382 设备只认绿果账号登录设备（用户定规）：未登录
-     * 不登记、列表清空；已登录立即登记本机（账号变化
-     * 绕节流在 DiaryUploader 内）。退出走这里只清列表，
-     * 未登录期间不补报。
+     * 383 设备口径（用户纠正）：未登录也登记上报供
+     * 空间后台显示未登录设备，App 列表只认同账号
+     * 已登录设备、未登录清空。账号变化绕节流在
+     * DiaryUploader 内。
      */
     private fun reportDeviceBinding() {
         val account =
@@ -221,7 +222,6 @@ class AppState(context: Context) {
             devicesError = ""
         }
         lvguoAccountName = account
-        if (account.isBlank()) return
         val modulesText = modules
             .joinToString("、") { "${it.name} ${it.version}" }
         if (modulesText.isEmpty()) return
@@ -1010,12 +1010,18 @@ class AppState(context: Context) {
                 delay(15_000)
                 waitedMs += 15_000L
             }
-            // 382 未登录不登记（定规），只等登录后登记
-            if (modules.isNotEmpty() && lvguoSync.isLoggedIn) {
+            // 383 未登录也登记（供空间后台显示未登录
+            // 设备）；App 列表仍只拉同账号已登录设备
+            if (modules.isNotEmpty()) {
                 val modulesText = modules
                     .joinToString("、") { "${it.name} ${it.version}" }
                 diaryUploader.reportDevice(
-                    modulesText, lvguoSync.username,
+                    modulesText,
+                    if (lvguoSync.isLoggedIn) {
+                        lvguoSync.username
+                    } else {
+                        ""
+                    },
                 )
             }
         }

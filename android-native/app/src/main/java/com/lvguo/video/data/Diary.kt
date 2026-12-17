@@ -1138,12 +1138,13 @@ class DiaryUploader(
 
     /**
      * 启动节流上报本机（后台调用，失败只记日记）。
-     * 设备真挂绿果账号：[account] 为空（未登录）不报，
-     * 记录带 account 字段供列表按账号过滤。
+     * 383 用户纠正口径：未登录也照常登记上报
+     * （[account] 为空、落未绑定注册表），供「绿果
+     * 管理」空间后台显示未登录设备；App「我的设备」
+     * 列表仍只拉同账号已登录设备（loadDevices 过滤）。
      */
     suspend fun reportDevice(modulesText: String, account: String) {
         val boundAccount = account.trim()
-        if (boundAccount.isEmpty()) return
         if (sendBlockers().isNotEmpty()) return
         val now = System.currentTimeMillis()
         val lastAt = prefs.getLong(DEVICE_REPORT_AT_KEY, 0L)
@@ -1296,11 +1297,13 @@ class DiaryUploader(
      * 一号（多半是无权访问而非失效）则不重试、原样抛错，
      * 免得重复发评论。
      */
-    // 定规：不拉全注册表。注册表按绿果账号分条
-    // （标题带账号），只找/只拉本账号那条；未登录
-    // 上层已挡，不登记、不拉取。
+    // 定规：App 不拉全注册表。已登录注册表按绿果
+    // 账号分条（标题带账号），只找/只拉本账号那条；
+    // 未登录登记落无后缀的未绑定注册表（旧共用条，
+    // 空间后台读这条显示未登录设备），App 列表不拉它。
     private fun deviceIssueTitle(account: String): String =
-        "$DEVICE_ISSUE_TITLE · $account"
+        if (account.isEmpty()) DEVICE_ISSUE_TITLE
+        else "$DEVICE_ISSUE_TITLE · $account"
 
     private suspend fun <T> withDeviceIssue(
         parts: Pair<String, String>, token: String,
@@ -1367,9 +1370,16 @@ class DiaryUploader(
         }
         val number = createIssue(
             parts, token, deviceIssueTitle(account),
-            "绿果账号设备注册表：同账号各端登录后节流" +
-                "上报一条，app 内「我的设备」只拉本账号" +
-                "这条、按编号去重展示。\n\n" +
+            (if (account.isEmpty()) {
+                "绿果未登录设备注册表：未登录绿果账号的" +
+                    "各端节流上报一条，供管理空间后台" +
+                    "显示未登录设备；app 内「我的设备」" +
+                    "不拉这条。\n\n"
+            } else {
+                "绿果账号设备注册表：同账号各端登录后节流" +
+                    "上报一条，app 内「我的设备」只拉本账号" +
+                    "这条、按编号去重展示。\n\n"
+            }) +
                 DEVICE_REPORT_DISCLOSURE,
         )
         cacheDeviceIssue(parts, account, number)
@@ -1512,12 +1522,14 @@ class DiaryUploader(
          * 设备信息」。
          */
         const val DEVICE_REPORT_DISCLOSURE =
-            "设备只和绿果账号挂钩：未登录绿果账号不登记、" +
-                "不显示任何设备；登录后本机才把设备信息节流" +
-                "登记到同一仓库按账号分条的「设备注册表」" +
-                "（版本变化或间隔 6 小时才报一条），「我的" +
-                "设备」只拉同一绿果账号登录的设备，未绑定或" +
-                "其他账号的设备不显示、不计数。登记字段：" +
+            "设备登记上报：未登录绿果账号也节流登记到" +
+                "同一仓库的未绑定「设备注册表」，供管理" +
+                "空间后台显示未登录设备；登录后登记到按" +
+                "账号分条的注册表（版本变化或间隔 6 小时" +
+                "才报一条）。app 内「我的设备」只拉同一" +
+                "绿果账号登录的设备，未登录时不显示任何" +
+                "设备，未绑定或其他账号的设备不显示、" +
+                "不计数。登记字段：" +
                 "本机随机生成的设备编号、设备别名/机型、端" +
                 "（手机/平板/电视）、系统版本、绿果版本、" +
                 "已装模块与版本、首次/最近在线时间、本机" +
