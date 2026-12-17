@@ -16,7 +16,7 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "162",
+          "buildVersion": "167",
           "date": "2026-12-17",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned.ipa",
           "localizedDescription": "2.7.0(154)：搜索误报未登录修复、关注/粉丝真值、绿果账号大卡（注册/登录）与源账号分区、我的设备",
