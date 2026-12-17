@@ -3137,6 +3137,9 @@ fun WebPlaybackScreen(
         mutableStateOf(System.currentTimeMillis())
     }
     var playingLogged by remember { mutableStateOf(false) }
+    // 419 embed 路线放贴片广告信号：分享播放器不认
+    // VIP 免广告时切原播放页（主站会话/VIP 生效处）
+    var adSeen by remember(url) { mutableStateOf(false) }
     // TV 原生底栏：进度/播停/快进退/画质/选集/全屏，
     // 官方控件遥控够不着，宿主补齐正常播放控件
     var showEpisodes by remember { mutableStateOf(false) }
@@ -3245,6 +3248,9 @@ fun WebPlaybackScreen(
                     "网页播放诊断 平台=" + platform + " " +
                         kind.removePrefix("diag:"),
                 )
+                if (kind.contains("贴片广告中")) {
+                    adSeen = true
+                }
             }
         }
     }
@@ -3304,6 +3310,23 @@ fun WebPlaybackScreen(
         stalled = false
         stallNonce++
         webVideoJs(reinjectJs)
+    }
+    // 419 广告回退原页：embed 分享播放器放贴片广告
+    // （VIP 会话未被认免广告）时不等广告播完，立即
+    // 切原播放页主站路线；原页再放广告只切一次，
+    // 广告期静音铺满等结束，不循环切换
+    LaunchedEffect(adSeen) {
+        if (adSeen && !fellBack &&
+            fallbackUrl.isNotEmpty() &&
+            fallbackUrl != currentUrl
+        ) {
+            DiaryStore.add(
+                "网页播放广告回退原页 平台=" + platform +
+                    " route=" +
+                    route.ifEmpty { hints?.route ?: "" },
+            )
+            switchToFallback("广告")
+        }
     }
     BackHandler {
         if (showEpisodes) {
@@ -4032,13 +4055,35 @@ fun WebPlaybackScreen(
                                 val c = CookieManager
                                     .getInstance()
                                     .getCookie(currentUrl)
+                                // 419 关键登录 cookie 名是否
+                                // 齐全（只记名不记值）：条数多
+                                // 但关键名缺=会话没进播放域，
+                                // VIP 不认必放广告，据此定位
+                                val names = c.orEmpty()
+                                    .split(";")
+                                    .map {
+                                        it.trim()
+                                            .substringBefore("=")
+                                    }.toSet()
+                                val keyNames = listOf(
+                                    "main_login",
+                                    "vqq_vuserid",
+                                    "vqq_access_token",
+                                    "vqq_vusession",
+                                    "P00001", "P00003",
+                                    "YKSSO", "cna",
+                                ).filter { it in names }
                                 DiaryStore.add(
                                     "网页播放打开 平台=" +
                                         platform + " cookie条数=" +
                                         (c?.split(";")
                                             ?.count {
                                                 it.contains("=")
-                                            } ?: 0),
+                                            } ?: 0) +
+                                        " 关键名=" +
+                                        keyNames.joinToString(
+                                            ",",
+                                        ).ifEmpty { "无" },
                                 )
                             }
                             loadUrl(currentUrl)
@@ -4637,7 +4682,7 @@ var state={played:false,notified:false,playClicks:0,
   qualityTimer:null,fsTried:false,ticks:0,stable:0,
   deadline:Date.now()+30000,poll:null,observer:null,
   lastObs:0,obsTimer:null,container:null,video:null,
-  adSince:0,adMuted:false,diagDone:false,adDiagDone:false,iframeDiagDone:false,srcDiagDone:false};
+  adSince:0,adMuted:false,adActive:false,diagDone:false,adDiagDone:false,iframeDiagDone:false,srcDiagDone:false};
 function injectCss(){
   try{
     var css='';
@@ -4931,6 +4976,14 @@ function bindVideo(v){
   try{
     v.setAttribute('playsinline','');
     v.addEventListener('playing',function(){
+      // 419 广告 playing 不算正片：此前广告一播宿主就
+      // 判定播放成功、卡死兜底停摆，embed 放广告也
+      // 永不回退原页。广告期只报诊断，正片才 playing
+      if(state.adActive){
+        notify('diag:广告playing dur='+
+          Math.floor(isFinite(v.duration)?v.duration:0));
+        return;
+      }
       state.played=true;notify('playing');
     });
     v.addEventListener('canplay',function(){
@@ -5184,12 +5237,28 @@ function tick(){
     if(ai.ad&&state.adSince&&
       Date.now()-state.adSince>20000)ai.ad=false;
     if(ai.ad){
+      state.adActive=true;
       if(!state.adSince)state.adSince=Date.now();
       if(!state.adMuted){state.adMuted=true;muteAll(true);}
+      // 419 广告期也要出画面铺满：此前广告分支直接
+      // return，fillPlayer 从没跑，广告视频缩在页面
+      // 布局里只剩黑屏+进度。先铺满再等跳过/结束
+      fillPlayer(v);
+      if(v.paused){
+        try{
+          var ap=v.play();
+          if(ap&&ap.catch)ap.catch(function(){});
+        }catch(e){}
+      }
       if(!state.adDiagDone){
         state.adDiagDone=true;
+        var avr=v.getBoundingClientRect();
         notify('diag:贴片广告中 已静音等待跳过 skip='+
-          (ai.skip?'有':'无'));
+          (ai.skip?'有':'无')+
+          ' dur='+Math.floor(isFinite(v.duration)?v.duration:0)+
+          ' rect='+Math.round(avr.width)+'x'+
+          Math.round(avr.height)+
+          ' video='+v.videoWidth+'x'+v.videoHeight);
       }
       if(ai.skip)clickEl(ai.skip);
       if(Date.now()>state.deadline){
@@ -5197,6 +5266,7 @@ function tick(){
       }
       return;
     }
+    state.adActive=false;
     if(state.adMuted){
       state.adMuted=false;state.adSince=0;muteAll(false);
       notify('diag:广告结束 已恢复声音播正片');
@@ -5262,8 +5332,12 @@ function start(){
   }
   if(!window.__lvguoTapBound){
     window.__lvguoTapBound=true;
-    document.addEventListener('click',function(){
-      notify('tap');
+    document.addEventListener('click',function(e){
+      // 419 只认真人点击：tick 每400ms 的跳过广告/
+      // 关横幅/播放/画质合成点击 isTrusted=false，
+      // 此前无条件 notify tap 把顶栏反复唤回，
+      // 4秒自动隐藏形同虚设（顶栏一直存在根因）
+      if(e.isTrusted)notify('tap');
     },true);
   }
   if(!state.observer&&window.MutationObserver&&

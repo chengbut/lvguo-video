@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 418 // 418 网页播放藏底栏沉浸 收藏黑屏去重
-        versionName = "2.9.21"
+        versionCode = 419 // 419 爱优腾广告底层修 VIP会话不覆盖 顶栏不复现 广告期出画面
+        versionName = "2.9.22"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

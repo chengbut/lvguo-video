@@ -231,10 +231,16 @@ class AppState(context: Context) {
             onImported = { injectImportedCookies(moduleId) },
         )
 
-    /** import 采纳后把源会话 cookie 注入 WebView 免登。 */
+    /** import 采纳后把源会话 cookie 注入 WebView 免登。
+     *  overwrite=false（播放前补注入）：WebView 已有同名
+     *  cookie 不覆盖——官方在播放/登录时轮换过的新令牌
+     *  比源存储里的旧串新，每次播放拿旧串盖回去会把
+     *  VIP 登录态盖失效、官方按未登录放贴片广告（419
+     *  底层修）。只补缺失名，import 采纳新会话时才覆盖。 */
     private fun injectImportedCookies(
         moduleId: String,
         extraDomains: List<String> = emptyList(),
+        overwrite: Boolean = true,
     ) {
         runCatching {
             val engine = moduleStore.engineFor(moduleId) ?: return
@@ -291,9 +297,35 @@ class AppState(context: Context) {
                         (it == root || it.endsWith("." + root))
                 }
                 val targets = (hosts + root + extra).distinct()
+                // 不覆盖模式：先读 WebView 现有 cookie 名
+                // （只记名不记值），已有同名跳过不盖新令牌
+                val existingNames = HashSet<String>()
+                if (!overwrite) {
+                    for (host in targets) {
+                        val raw = manager.getCookie(
+                            "https://$host/",
+                        ).orEmpty()
+                        for (part in raw.split(";")) {
+                            val kv = part.trim()
+                            val eq = kv.indexOf('=')
+                            if (eq > 0 &&
+                                kv.substring(eq + 1)
+                                    .isNotBlank()
+                            ) {
+                                existingNames.add(
+                                    kv.substring(0, eq),
+                                )
+                            }
+                        }
+                    }
+                }
                 for (host in targets) {
                     for (pair in cookie.split(";")) {
                         val kv = pair.trim()
+                        if (!overwrite &&
+                            kv.substringBefore("=")
+                                .trim() in existingNames
+                        ) continue
                         if (kv.contains("=") &&
                             !kv.startsWith("Domain=", true) &&
                             !kv.startsWith("Path=", true) &&
@@ -316,7 +348,10 @@ class AppState(context: Context) {
                 }
             }
             manager.flush()
-            DiaryStore.add("会话同步注入 cookie：$moduleId 条数=$count")
+            DiaryStore.add(
+                "会话同步注入 cookie：$moduleId 条数=$count" +
+                    if (overwrite) "" else " 补缺失不覆盖",
+            )
         }
     }
 
@@ -763,6 +798,9 @@ class AppState(context: Context) {
                 withContext(Dispatchers.IO) {
                     injectImportedCookies(
                         moduleId, variant.webCookieDomains,
+                        // 419 播放前只补缺失，不拿源存储
+                        // 旧串覆盖 WebView 已轮换的新令牌
+                        overwrite = false,
                     )
                 }
                 if (playDramaId == drama.id) {
