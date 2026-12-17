@@ -18,6 +18,9 @@ import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 import kotlin.random.Random
@@ -74,16 +77,21 @@ object UpdateDownloader {
     private const val BUFFER_BYTES = 256 * 1024
     private const val MAX_RETRIES_PER_ROUTE = 2
     private const val RETRY_AFTER_CAP_MS = 30_000L
-    private const val PROBE_TIMEOUT_MS = 4_000L
-    private const val PARALLEL_WORKERS = 8
+    private const val PROBE_TIMEOUT_MS = 2_500L
+    // 427 用户网速不慢、慢在链路：探活只读 128KiB
+    // 估吞吐（旧 512KiB×6 线白下 3MiB 还抢带宽），
+    // 12 连接破镜像单连接限速。
+    private const val PROBE_BYTES = 128L * 1024
+    private const val PARALLEL_WORKERS = 12
     private const val PARALLEL_MIN_BYTES = 8L * 1024 * 1024
-    // 281 尾部优化：8 等分大段时 80% 后只剩最慢一段在
-    // 拖（其余连接已闲置），改 1MiB 小块队列，8 worker
-    // 谁空闲谁领下一块，尾部最慢只拖 1MiB；慢连接窗口
-    // 吞吐过低立即断开换线路续传（抢占），不干等读超时。
-    private const val PARALLEL_CHUNK_BYTES = 1024L * 1024
+    // 281 尾部优化：小块队列谁空闲谁领下一块，尾部
+    // 最慢只拖一块。427 块放大到 2MiB：旧 1MiB×40 块
+    // 每块重走镜像跳转+TLS 建连且 disconnect 不复用，
+    // 建连开销吃掉大半时间；2MiB 减半建连、尾部仍小，
+    // 慢连接窗口吞吐过低立即断开换线路续传（抢占）。
+    private const val PARALLEL_CHUNK_BYTES = 2L * 1024 * 1024
     private const val SEG_STALL_WINDOW_MS = 4_000L
-    private const val SEG_STALL_MIN_BYTES = 128L * 1024
+    private const val SEG_STALL_MIN_BYTES = 256L * 1024
     // 卡顿窗口：10 秒内新到字节不足此数即换线路
     private const val STALL_WINDOW_MS = 10_000L
     private const val STALL_MIN_BYTES = 192L * 1024
@@ -93,6 +101,12 @@ object UpdateDownloader {
 
     /** 一条下载线路：prefix 为空是直连，否则是镜像前缀。 */
     private data class Route(val prefix: String, val label: String)
+
+    /** 探活排序结果：routes 已按估时升序，scores 为估时毫秒。 */
+    private data class RankedRoutes(
+        val routes: List<Route>,
+        val scores: Map<Route, Long>,
+    )
 
     // 可用镜像优先、直连垫底兜底：用户网络直连 GitHub
     // 常超时，探活全失败走串行兜底时不该先在直连上
@@ -549,16 +563,18 @@ object UpdateDownloader {
             if (part.isFile) part.length() else 0L, asset.size,
         )
 
-        val routes = orderRoutes(context, asset, isCancelled)
+        val ranked = orderRoutes(context, asset, isCancelled)
+        val routes = ranked.routes
         if (isCancelled()) return DownloadResult.Cancelled
-        // 281 分片并行：8 连接跨最快 3 线路 1MiB 小块队列下，
-        // 破单连接限速；失败保留分段续传并回落单线串行。
+        // 427 分片并行：12 连接按探活估时加权分到最快
+        // 线路、动态领块，破单连接限速且慢线少领块；
+        // 失败保留分段续传并回落单线串行。
         if (asset.size - (if (part.isFile) part.length() else 0L) >=
             PARALLEL_MIN_BYTES
         ) {
             val parallel = runCatching {
                 downloadParallel(
-                    context, update, asset, routes, part,
+                    context, update, asset, ranked, part,
                     isCancelled, onProgress,
                 )
             }.getOrNull()
@@ -704,22 +720,28 @@ object UpdateDownloader {
         context: Context,
         asset: UpdateChecker.Asset,
         isCancelled: () -> Boolean,
-    ): List<Route> {
+    ): RankedRoutes {
         val routes = allRoutes()
         val lastPrefix = lastRoutePrefix(context)
         val fallbackOrder = routes.sortedByDescending {
             it.prefix == lastPrefix
         }
-        if (isCancelled()) return fallbackOrder
+        if (isCancelled()) return RankedRoutes(fallbackOrder, emptyMap())
         val executor = Executors.newFixedThreadPool(routes.size)
+        // 427 未探完的连接必须真断开：旧版只 cancel
+        // Future，socket 读不响应中断，慢探活继续下
+        // 512KiB 与正式下载抢带宽。
+        val probeConns = Collections.newSetFromMap(
+            java.util.concurrent.ConcurrentHashMap<HttpURLConnection, Boolean>(),
+        )
         try {
             val futures = routes.map { route ->
                 route to executor.submit(
-                    Callable { probeRoute(asset, route) },
+                    Callable { probeRoute(asset, route, probeConns) },
                 )
             }
             // 等全部探完或超时；已有有效线路后只再等
-            // 800ms 宽限，不被一条挂死的线路拖住下载
+            // 400ms 宽限，不被一条挂死的线路拖住下载
             var deadline = System.currentTimeMillis() +
                 PROBE_TIMEOUT_MS
             val latencies = mutableMapOf<Route, Long>()
@@ -739,7 +761,7 @@ object UpdateDownloader {
                         if (latencies.isEmpty()) {
                             deadline = minOf(
                                 deadline,
-                                System.currentTimeMillis() + 800,
+                                System.currentTimeMillis() + 400,
                             )
                         }
                         latencies[route] = latency
@@ -750,7 +772,10 @@ object UpdateDownloader {
                 }
             }
             futures.forEach { it.second.cancel(true) }
-            if (latencies.isEmpty()) return fallbackOrder
+            probeConns.forEach { runCatching { it.disconnect() } }
+            if (latencies.isEmpty()) {
+                return RankedRoutes(fallbackOrder, emptyMap())
+            }
             val valid = latencies.entries
                 .sortedBy { it.value }
                 .map { it.key }
@@ -762,7 +787,7 @@ object UpdateDownloader {
                 if (route.prefix == lastPrefix) score * 9 / 10 else score
             }
             val invalid = fallbackOrder.filter { it !in latencies }
-            return valid + invalid
+            return RankedRoutes(valid + invalid, latencies.toMap())
         } finally {
             executor.shutdownNow()
         }
@@ -772,27 +797,30 @@ object UpdateDownloader {
     private fun probeRoute(
         asset: UpdateChecker.Asset,
         route: Route,
+        probeConns: MutableSet<HttpURLConnection>,
     ): Long? {
         val started = System.currentTimeMillis()
         var conn: HttpURLConnection? = null
+        var consumed = false
         return try {
             val (opened, code) = openFollowingRedirects(
                 route.prefix + asset.downloadUrl,
                 route,
                 rangeFrom = 0L,
-                rangeEnd = 524_287L,
+                rangeEnd = PROBE_BYTES - 1,
                 ifRange = null,
-                connectTimeoutMs = 4_000,
-                readTimeoutMs = 4_000,
+                connectTimeoutMs = 3_000,
+                readTimeoutMs = 3_000,
             )
             conn = opened
+            probeConns.add(opened)
             val valid = when (code) {
                 HttpURLConnection.HTTP_PARTIAL -> {
                     val range = parseContentRange(
                         opened.getHeaderField("Content-Range"),
                     )
                     range != null && range.first == 0L &&
-                        range.second == minOf(524_287L, asset.size - 1) &&
+                        range.second == minOf(PROBE_BYTES - 1, asset.size - 1) &&
                         range.third == asset.size
                 }
                 HttpURLConnection.HTTP_OK ->
@@ -802,18 +830,23 @@ object UpdateDownloader {
             if (!valid) {
                 null
             } else {
-                // 实读至多 128KiB 测吞吐，估整包耗时排序；
+                // 实读探活区间测吞吐，估整包耗时排序；
                 // 不支持 Range 的线路续传要重下，排序吃点亏。
+                // 读满区间不 disconnect，连接回池给正式
+                // 下载复用，省一次跳转+TLS 建连。
                 var got = 0L
                 runCatching {
                     opened.inputStream.use { input ->
                         val buf = ByteArray(32 * 1024)
-                        while (got < 524_288L) {
+                        while (got < PROBE_BYTES) {
                             val n = input.read(buf)
                             if (n < 0) break
                             got += n
                         }
                     }
+                    consumed = code ==
+                        HttpURLConnection.HTTP_PARTIAL &&
+                        got >= minOf(PROBE_BYTES, asset.size)
                 }
                 val elapsed = maxOf(
                     System.currentTimeMillis() - started, 1L,
@@ -830,7 +863,8 @@ object UpdateDownloader {
         } catch (e: Exception) {
             null
         } finally {
-            runCatching { conn?.disconnect() }
+            conn?.let { probeConns.remove(it) }
+            if (!consumed) runCatching { conn?.disconnect() }
         }
     }
 
@@ -841,7 +875,7 @@ object UpdateDownloader {
         context: Context,
         update: UpdateChecker.Update,
         asset: UpdateChecker.Asset,
-        routes: List<Route>,
+        ranked: RankedRoutes,
         part: File,
         isCancelled: () -> Boolean,
         onProgress: (Long, Long) -> Unit,
@@ -905,23 +939,59 @@ object UpdateDownloader {
             onProgress(done.coerceAtMost(asset.size), asset.size)
         }
         report()
-        // 8 worker 领小块队列：先做完的先领下一块，
-        // 尾部不再有连接闲置等最慢大段。
-        val executor = Executors.newFixedThreadPool(
-            minOf(PARALLEL_WORKERS, bounds.size),
+        // 427 连接按探活估时加权分配、worker 动态领块：
+        // 旧版块预先均摊最快 3 线，慢线固定拖走 1/3 块，
+        // 快线闲置；现在慢线 worker 忙得久自然少领块，
+        // 估时差 4 倍以上的线不进并行池只作重试兜底。
+        val routes = ranked.routes
+        val slotRoutes = allocateSlots(ranked)
+        val workerCount = minOf(
+            PARALLEL_WORKERS, bounds.size,
+        ).coerceAtLeast(1)
+        DiaryStore.add(
+            "更新下载并行：${workerCount}连接 块" +
+                "${PARALLEL_CHUNK_BYTES / 1048576}MiB 线路=" +
+                slotRoutes.groupingBy { it.label }
+                    .eachCount().entries.joinToString(",") {
+                        "${it.key}×${it.value}"
+                    } + " 估时=" + routes.take(3).joinToString(",") {
+                        "${it.label}:${ranked.scores[it] ?: -1}ms"
+                    },
         )
+        val startedAt = System.currentTimeMillis()
+        val nextChunk = AtomicInteger(0)
+        val anyFailed = AtomicBoolean(false)
+        val executor = Executors.newFixedThreadPool(workerCount)
         try {
-            val futures = bounds.mapIndexed { i, (from, to) ->
+            val futures = (0 until workerCount).map { slot ->
                 executor.submit(Callable {
-                    downloadSegment(
-                        asset, routes, part, i, from, to,
-                        counters[i], isCancelled, ::report,
-                    )
+                    val preferred = slotRoutes[
+                        slot % slotRoutes.size
+                    ]
+                    while (!isCancelled()) {
+                        val i = nextChunk.getAndIncrement()
+                        if (i >= bounds.size) break
+                        val (from, to) = bounds[i]
+                        val done = downloadSegment(
+                            asset, routes, preferred, part,
+                            i, from, to, counters[i],
+                            isCancelled, ::report,
+                        )
+                        if (!done) anyFailed.set(true)
+                    }
+                    !anyFailed.get()
                 })
             }
             val ok = futures.map {
                 runCatching { it.get() }.getOrDefault(false)
-            }.all { it }
+            }.all { it } && !anyFailed.get()
+            val elapsedMs = maxOf(
+                System.currentTimeMillis() - startedAt, 1L,
+            )
+            DiaryStore.add(
+                "更新下载并行结束：ok=$ok 耗时${elapsedMs}ms " +
+                    "均速${remaining * 1000 / elapsedMs / 1048576}MiB/s",
+            )
             if (!ok || isCancelled()) return false
         } finally {
             executor.shutdownNow()
@@ -973,9 +1043,66 @@ object UpdateDownloader {
         return true
     }
 
+    /**
+     * 12 个连接槽按探活估时倒数加权分给最快线路：
+     * 估时差 4 倍以上的线排除（只作重试兜底），单线
+     * 最多 8 槽防镜像限流；无探活数据时最快 3 线均分。
+     */
+    private fun allocateSlots(ranked: RankedRoutes): List<Route> {
+        val scored = ranked.routes.filter {
+            (ranked.scores[it] ?: Long.MAX_VALUE) > 0 &&
+                ranked.scores[it] != Long.MAX_VALUE
+        }
+        if (scored.isEmpty()) {
+            return ranked.routes.take(3).ifEmpty {
+                listOf(Route("", "直连 GitHub"))
+            }
+        }
+        val best = scored.minOf { ranked.scores[it] ?: Long.MAX_VALUE }
+        val pool = scored.filter {
+            (ranked.scores[it] ?: Long.MAX_VALUE) <= best * 4
+        }.take(3)
+        if (pool.size == 1) return List(PARALLEL_WORKERS) { pool[0] }
+        val weights = pool.map {
+            1.0 / (ranked.scores[it] ?: best).toDouble()
+        }
+        val totalWeight = weights.sum()
+        val exacts = pool.indices.map { i ->
+            PARALLEL_WORKERS * weights[i] / totalWeight
+        }
+        val slots = IntArray(pool.size) { i ->
+            exacts[i].toInt().coerceIn(1, 8)
+        }
+        var left = PARALLEL_WORKERS - slots.sum()
+        val remainders = pool.indices.map { i ->
+            i to (exacts[i] - exacts[i].toInt())
+        }.sortedByDescending { it.second }
+        while (left < 0) {
+            val i = pool.indices
+                .filter { slots[it] > 1 }
+                .minByOrNull { weights[it] } ?: break
+            slots[i]--
+            left++
+        }
+        var cursor = 0
+        while (left > 0) {
+            val i = remainders[cursor % remainders.size].first
+            if (slots[i] < 8) {
+                slots[i]++
+                left--
+            }
+            cursor++
+            if (cursor > PARALLEL_WORKERS * 4) break
+        }
+        return pool.flatMapIndexed { i, route ->
+            List(slots[i]) { route }
+        }.ifEmpty { listOf(pool.first()) }
+    }
+
     private fun downloadSegment(
         asset: UpdateChecker.Asset,
         routes: List<Route>,
+        preferred: Route,
         part: File,
         index: Int,
         from: Long,
@@ -993,19 +1120,21 @@ object UpdateDownloader {
             val have = if (seg.isFile) seg.length() else 0L
             counter.set(have)
             if (have == segLen) return true
-            val topRoutes = routes.take(3)
-            val route = if (attempt < 3) {
-                topRoutes[(index + attempt) % topRoutes.size]
+            // 首试用本 worker 的加权线路，失败再轮换其余
+            // 线路（含直连兜底），不预先把块钉死在慢线。
+            val route = if (attempt == 0) {
+                preferred
             } else {
                 routes[(index + attempt) % routes.size]
             }
             var conn: HttpURLConnection? = null
+            var consumed = false
             try {
                 val (opened, code) = openFollowingRedirects(
                     route.prefix + asset.downloadUrl, route,
                     rangeFrom = from + have, rangeEnd = to,
                     ifRange = null,
-                    connectTimeoutMs = 5_000, readTimeoutMs = 6_000,
+                    connectTimeoutMs = 4_000, readTimeoutMs = 6_000,
                 )
                 conn = opened
                 if (code != HttpURLConnection.HTTP_PARTIAL) {
@@ -1060,6 +1189,9 @@ object UpdateDownloader {
                     }
                     output.flush()
                 }
+                // 读满整块（流已到尾）不 disconnect，连接
+                // 回池给下一块复用，省跳转+TLS 建连。
+                consumed = !stalled && seg.length() == segLen
                 if (seg.length() == segLen) return true
                 attempt++
                 if (stalled) continue
@@ -1068,7 +1200,9 @@ object UpdateDownloader {
                 attempt++
                 runCatching { Thread.sleep(300L * attempt) }
             } finally {
-                runCatching { conn?.disconnect() }
+                if (!consumed) {
+                    runCatching { conn?.disconnect() }
+                }
             }
         }
         return seg.isFile && seg.length() == segLen
@@ -1424,7 +1558,21 @@ object UpdateDownloader {
                 return conn to code
             }
             val location = conn.getHeaderField("Location")
-            runCatching { conn.disconnect() }
+            // 跳转体读尽后关流不 disconnect，镜像连接回池
+            // 给下一块复用；读不尽/出错才断开。
+            val drained = runCatching {
+                conn.inputStream.use { input ->
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (total <= 65_536) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                    }
+                    total <= 65_536
+                }
+            }.getOrDefault(false)
+            if (!drained) runCatching { conn.disconnect() }
             if (location.isNullOrBlank()) {
                 throw DownloadException(
                     ErrorKind.REJECTED,
