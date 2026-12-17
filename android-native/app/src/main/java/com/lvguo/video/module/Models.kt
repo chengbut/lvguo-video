@@ -968,6 +968,9 @@ data class QrLoginHints(
     val platformName: String = "",
     val scanApp: String = "",
     val loginTriggerSelectors: List<String> = emptyList(),
+    /** 1.0.8 登录入口文案兜底（爱奇艺「立即登录/登录」）：
+     *  选择器全 miss 时宿主按文案点入口，旧版解析直接丢弃。 */
+    val loginTriggerTexts: List<String> = emptyList(),
     val loginMethodSelectors: List<String> = emptyList(),
     val loginMethodTexts: List<String> = emptyList(),
     val qrSelectors: List<String> = emptyList(),
@@ -1081,6 +1084,8 @@ data class QrLoginHints(
                 ),
                 loginTriggerSelectors =
                     list(obj, "loginTriggerSelectors"),
+                loginTriggerTexts =
+                    list(obj, "loginTriggerTexts"),
                 loginMethodSelectors =
                     list(obj, "loginMethodSelectors"),
                 loginMethodTexts =
@@ -1104,6 +1109,7 @@ data class QrLoginHints(
             )
             val any = listOf(
                 hints.loginTriggerSelectors,
+                hints.loginTriggerTexts,
                 hints.loginMethodSelectors,
                 hints.loginMethodTexts, hints.qrSelectors,
                 hints.refreshSelectors, hints.expiredTexts,

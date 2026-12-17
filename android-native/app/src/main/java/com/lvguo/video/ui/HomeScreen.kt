@@ -73,7 +73,6 @@ import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -795,149 +794,6 @@ private object HomeGridStateCache {
 
 /** 首页：源名+搜索+分类+推荐流(竖滑一屏一条)/网格，对齐 iOS 2.4.1。 */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
-
-/** 394 大海报轮播（参考布局）：现有数据前5条，标题/信息胶囊/
- *  简介两行压渐变，指示点，点按进详情。字体控件功能不变。 */
-@Composable
-private fun HeroCarousel(
-    items: List<UiDrama>,
-    sourceName: String,
-    onOpen: (UiDrama, Int) -> Unit,
-) {
-    val heroes = items.take(5)
-    if (heroes.isEmpty()) return
-    val pager = rememberPagerState(pageCount = { heroes.size })
-    Column {
-        HorizontalPager(
-            state = pager,
-            modifier = Modifier.fillMaxWidth().height(300.dp),
-        ) { page ->
-            val drama = heroes[page]
-            Box(
-                Modifier.fillMaxSize()
-                    .clip(RoundedCornerShape(20.dp))
-                    .clickable { onOpen(drama, page) },
-            ) {
-                CoverImage(
-                    drama.coverUrl, drama.title,
-                    Modifier.fillMaxSize(), maxPixelSize = 720,
-                    alignment = Alignment.TopCenter,
-                )
-                Box(
-                    Modifier.fillMaxSize().background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color.Black.copy(alpha = 0.78f),
-                            ),
-                            startY = 120f,
-                        ),
-                    ),
-                )
-                if (sourceName.isNotBlank()) {
-                    Text(
-                        sourceName, fontSize = 12.sp,
-                        color = Color.White,
-                        modifier = Modifier.align(Alignment.TopEnd)
-                            .padding(12.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.Black.copy(alpha = 0.35f))
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
-                }
-                Column(
-                    Modifier.align(Alignment.BottomStart)
-                        .padding(16.dp),
-                ) {
-                    Text(
-                        drama.title, fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White, maxLines = 1,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val chips = listOf(
-                            drama.year,
-                            drama.tags.firstOrNull() ?: "",
-                            if (drama.totalEpisodes > 0) {
-                                "共${drama.totalEpisodes}集"
-                            } else "",
-                            if (drama.score.isNotBlank()) {
-                                "★ ${drama.score}"
-                            } else "",
-                        ).filter { it.isNotBlank() }
-                        chips.forEach { chip ->
-                            Text(
-                                chip, fontSize = 12.sp,
-                                color = Color.White,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(
-                                        Color.White.copy(alpha = 0.22f),
-                                    )
-                                    .padding(
-                                        horizontal = 8.dp,
-                                        vertical = 3.dp,
-                                    ),
-                            )
-                        }
-                    }
-                    if (drama.desc.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            drama.desc, fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.88f),
-                            maxLines = 2,
-                        )
-                    }
-                }
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            heroes.indices.forEach { i ->
-                Box(
-                    Modifier.padding(horizontal = 3.dp)
-                        .size(
-                            width = if (i == pager.currentPage) {
-                                18.dp
-                            } else 6.dp,
-                            height = 6.dp,
-                        )
-                        .clip(RoundedCornerShape(50))
-                        .background(
-                            if (i == pager.currentPage) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                                    .copy(alpha = 0.25f)
-                            },
-                        ),
-                )
-            }
-        }
-        Spacer(Modifier.height(4.dp))
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "推荐", fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                "查看全部", fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     sourceName: String,
@@ -2908,13 +2764,6 @@ fun HomeScreen(
                     if (isTv) 12.dp else 14.dp,
                 ),
             ) {
-                if (!isTv && items.isNotEmpty()) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        HeroCarousel(items, sourceName) { d, i ->
-                            openCard(d, i)
-                        }
-                    }
-                }
                 itemsIndexed(
                     items, key = { _, it -> it.id },
                     contentType = { _, _ -> "drama" },

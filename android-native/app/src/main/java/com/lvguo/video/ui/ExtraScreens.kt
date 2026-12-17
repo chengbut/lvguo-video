@@ -221,10 +221,11 @@ if(m3&&m3[1])return norm(m3[1]);
 }catch(e3){}
 return '';}
 function hintQr(){
-if(!H||!H.qrSelectors)return '';
-for(var i=0;i<H.qrSelectors.length;i++){
+if(!H)return '';
+var allSels=(H.qrImgSelectors||[]).concat(H.qrSelectors||[]);
+for(var i=0;i<allSels.length;i++){
 var els;
-try{els=document.querySelectorAll(H.qrSelectors[i]);}
+try{els=document.querySelectorAll(allSels[i]);}
 catch(selErr){continue;}
 for(var j=0;j<els.length;j++){
 var r=els[j].getBoundingClientRect();
@@ -233,6 +234,11 @@ if(!shown(window,els[j]))continue;
 var got=extractEl(els[j]);
 if(got){out.hint='hint-qr';return got;}}}
 return '';}
+function clickEl(el){try{
+['pointerdown','mousedown','pointerup','mouseup','click']
+.forEach(function(t){try{el.dispatchEvent(
+new MouseEvent(t,{bubbles:true,cancelable:true}));}catch(e){}});
+}catch(e){try{el.click();}catch(e2){}}}
 function clickSelectors(sels,key,maxClicks){
 if(!sels||!sels.length)return false;
 var nowC=Date.now();
@@ -248,7 +254,7 @@ if(r.width<10||r.height<10)continue;
 if(!shown(window,els[j]))continue;
 window[key+'At']=nowC;
 window[key+'Clicks']=(window[key+'Clicks']||0)+1;
-els[j].click();return true;}}
+clickEl(els[j]);return true;}}
 return false;}
 function clickTexts(texts,key,maxClicks){
 if(!texts||!texts.length)return false;
@@ -265,7 +271,7 @@ continue;
 if(!shown(window,els[i]))continue;
 window[key+'At']=nowT;
 window[key+'Clicks']=(window[key+'Clicks']||0)+1;
-els[i].click();return true;}
+clickEl(els[i]);return true;}
 return false;}
 out.qr=hintQr()||scanDoc(document);
 if(!out.qr){
@@ -319,10 +325,18 @@ return JSON.stringify(out);}
 if(out.qr){out.state='qr';return JSON.stringify(out);}
 // hints 点选顺序：先登录入口开弹窗，再切扫码（二维码
 // 已可见时上面已返回，不会 toggle 切回去）；全 miss
-// 落回下面通用文案点选
-if(H&&clickSelectors(H.loginTriggerSelectors,
+// 落回下面通用文案点选。弹窗已开（tab 文案在页）时
+// 绝不再点登录入口：爱奇艺顶栏按钮弹窗开着仍在 DOM，
+// 旧版每 4 秒重点击入口把弹窗 toggle 关掉，且入口
+// 点击成功即 return，扫码 tab 永远轮不到点
+var modalOpenHint=/扫码登录|短信登录|验证码登录|密码登录|微信登录|QQ登录/.test(text);
+if(H&&!modalOpenHint&&clickSelectors(H.loginTriggerSelectors,
 '__lvguoHintTrigger',5)){
 out.hint='clicked-hint-trigger';
+return JSON.stringify(out);}
+if(H&&!modalOpenHint&&clickTexts(H.loginTriggerTexts,
+'__lvguoHintTriggerText',5)){
+out.hint='clicked-hint-trigger-text';
 return JSON.stringify(out);}
 if(H&&clickSelectors(H.loginMethodSelectors,
 '__lvguoHintMethod',6)){
@@ -333,7 +347,7 @@ if(H&&clickTexts(H.loginMethodTexts,
 out.hint='clicked-hint-method-text';
 return JSON.stringify(out);}
 var now2=Date.now();
-var modalOpen=/扫码登录|验证码登录|手机号登录|密码登录|微信登录|QQ登录|请使用.*扫码|打开.*扫一扫/.test(text);
+var modalOpen=modalOpenHint||/手机号登录|请使用.*扫码|打开.*扫一扫/.test(text);
 if(!modalOpen&&(window.__lvguoLoginBtnClicks||0)<5&&
 now2-(window.__lvguoLoginBtnAt||0)>5000){
 var cands2=document.querySelectorAll('button,a,div,span');
@@ -853,6 +867,8 @@ fun LoginWebViewScreen(
     // sso页有meta视口:wide viewport认meta按屏宽排,
     // 不走桌面页关wide+钉缩放+模态JS那套
     val desktopModalPage = desktopLoginPage && !ssoLoginPage
+    // 源 qrHints.viewport.width（腾讯/爱奇艺 1280 桌面宽）
+    val qrViewportWidth = qrHints?.viewportWidth ?: 0
     // TV 扫码模式状态：二维码位图/状态/等待秒数/是否
     // 显示网页兜底/是否已关页（防轮询与点击双关）
     var tvQrBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
@@ -886,9 +902,14 @@ fun LoginWebViewScreen(
                     arr(h.loginTriggerSelectors),
                 )
                 .put(
+                    "loginTriggerTexts",
+                    arr(h.loginTriggerTexts),
+                )
+                .put(
                     "loginMethodSelectors",
                     arr(h.loginMethodSelectors),
                 )
+                .put("viewportWidth", h.viewportWidth)
                 .put(
                     "loginMethodTexts",
                     arr(h.loginMethodTexts),
@@ -1492,21 +1513,33 @@ fun LoginWebViewScreen(
                     // （真机截图）。关掉后布局视口=WebView
                     // dp 宽，同 iOS WKWebView 窄视口排版，
                     // 模态按屏宽居中。移动页有 meta，保持开。
-                    settings.useWideViewPort = !desktopModalPage
+                    // 源 qrHints.viewport.width（腾讯/爱奇艺
+                    // 1280）：旧版解析了 viewportWidth 却从不
+                    // 使用，TV 窄布局视口下爱奇艺按移动/窄屏
+                    // 排版、扫码 tab 可被藏（移动+深色
+                    // hideQrTab）。源明确给桌面宽时开 wide
+                    // viewport+overview 按该宽排版再整页适配
+                    // 屏宽，二维码 DOM 提取不受缩放影响
+                    settings.useWideViewPort =
+                        qrViewportWidth >= 800 ||
+                        !desktopModalPage
                     // 332 桌面页不用 overview 整页缩(与官方
                     // fixed 模态打架、顶部被裁):同 iOS
                     // WKWebView 默认排版+双指缩放+页面滚动；
                     // 340 模态比视口高时靠注入 JS 顶部对齐+
                     // 限高滚动救回被裁的手机号行。移动登录
                     // 页同样不 overview、不缩放，防输入框错位。
-                    settings.loadWithOverviewMode = false
+                    settings.loadWithOverviewMode =
+                        qrViewportWidth >= 800
                     settings.setSupportZoom(desktopLoginPage)
                     settings.builtInZoomControls = desktopLoginPage
                     settings.displayZoomControls = false
                     settings.textZoom = 100
                     // 347 初始缩放钉100:双指缩放残留会让
                     // 视口翻倍(日记720x1376),模态定位全错
-                    if (desktopModalPage) setInitialScale(100)
+                    if (desktopModalPage &&
+                        qrViewportWidth < 800
+                    ) setInitialScale(100)
                     settings.layoutAlgorithm =
                         WebSettings.LayoutAlgorithm.NORMAL
                     isFocusable = true
@@ -1684,6 +1717,7 @@ fun LoginWebViewScreen(
                         val script = """
                             (function(){try{
                             var lvguoTv=${if (isTv) 1 else 0};
+                            var lvguoQrHints=${if (qrHints != null) 1 else 0};
                             var fix=function(){
                             var vw=window.innerWidth||0;
                             var vh=window.innerHeight||0;
@@ -1831,7 +1865,11 @@ fun LoginWebViewScreen(
                             // 没模态就自动点右上登录钮开模态,
                             // 最多点3次,点完observer会再修
                             var clicked=0;
-                            if(loginInputs.length===0&&dlg===0){
+                            // qrHints 页点击归轮询 JS 独占：
+                            // 两处同点登录钮会把爱奇艺弹窗
+                            // toggle 关掉（开弹窗后 dlg 判
+                            // 不到时尤其）
+                            if(loginInputs.length===0&&dlg===0&&!lvguoQrHints){
                             window.__lvguoLoginClicks=
                             window.__lvguoLoginClicks||0;
                             if(window.__lvguoLoginClicks<3){
@@ -2317,8 +2355,10 @@ fun LoginWebViewScreen(
                     // 不沿用上一页的 UA/overview/缩放
                     view.settings.userAgentString = effectiveUa
                     view.settings.useWideViewPort =
+                        qrViewportWidth >= 800 ||
                         !desktopModalPage
-                    view.settings.loadWithOverviewMode = false
+                    view.settings.loadWithOverviewMode =
+                        qrViewportWidth >= 800
                     view.settings.setSupportZoom(desktopLoginPage)
                     view.settings.builtInZoomControls =
                         desktopLoginPage

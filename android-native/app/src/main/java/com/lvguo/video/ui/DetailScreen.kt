@@ -1,11 +1,6 @@
 package com.lvguo.video.ui
 
 import androidx.compose.foundation.background
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.HazeTint
-import dev.chrisbanes.haze.hazeEffect
-import dev.chrisbanes.haze.hazeSource
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -297,7 +292,6 @@ fun DetailScreen(
         else -> "播放"
     }
     Box(Modifier.fillMaxSize()) {
-      val detailHaze = remember { HazeState() }
       BoxWithConstraints(Modifier.fillMaxSize()) {
         // iOS LazyVGrid adaptive(minimum: 76) spacing 10：列数按
         // 可用宽算（TV 最小宽 108）。选集按行进 LazyColumn，
@@ -352,29 +346,11 @@ fun DetailScreen(
             maxWidth >= 600.dp -> 640.dp
             else -> maxWidth
         }
-        // 394 整页背景封面模糊染色（手机，TV保持原底保焦点）
-        if (!isTv && drama.coverUrl.isNotBlank()) {
-            CoverImage(
-                drama.coverUrl, drama.title,
-                Modifier.fillMaxSize(), blur = true,
-                maxPixelSize = 256,
-            )
-            Box(
-                Modifier.fillMaxSize().background(
-                    MaterialTheme.colorScheme.background
-                        .copy(alpha = 0.82f),
-                ),
-            )
-        }
         LazyColumn(
             // 272 widthIn 顺序：先限宽再 fill，旧序 fillMaxSize
             // 先占满整屏、widthIn 在后不起作用，宽屏内容拉满
             Modifier.align(Alignment.TopCenter)
                 .widthIn(max = contentMax).fillMaxSize()
-                .then(
-                    if (isTv) Modifier
-                    else Modifier.hazeSource(detailHaze),
-                )
         ) {
             item {
                 if (isTv) {
@@ -953,45 +929,17 @@ fun DetailScreen(
                 }
             }
             if (loading && chapters.isEmpty()) {
-                // 390 选集骨架：同格几何静态占位（无动画
-                // 不抢帧），选集到货原位替换不跳版；旧版
-                // 大转圈占高、到货整页重排显卡顿
-                item(key = "episodes-skeleton") {
+                item {
                     Column(
                         Modifier.fillMaxWidth()
-                            .padding(horizontal = pagePad),
-                        verticalArrangement =
-                            Arrangement.spacedBy(8.dp),
+                            .padding(horizontal = pagePad, vertical = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        repeat(3) {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement =
-                                    Arrangement.spacedBy(8.dp),
-                            ) {
-                                repeat(episodeColumns) {
-                                    Box(
-                                        Modifier.weight(1f)
-                                            .height(38.dp)
-                                            .clip(
-                                                RoundedCornerShape(
-                                                    12.dp,
-                                                ),
-                                            )
-                                            .background(
-                                                MaterialTheme
-                                                    .colorScheme
-                                                    .surfaceVariant
-                                                    .copy(alpha = 0.55f),
-                                            ),
-                                    )
-                                }
-                            }
-                        }
+                        CircularProgressIndicator()
+                        Spacer(Modifier.height(10.dp))
                         Text(
-                            "选集加载中…", fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
+                            "加载中…", fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -1106,36 +1054,6 @@ fun DetailScreen(
         // 进 semantics，无障碍读全；点击逻辑不变（源不可用/
         // 续播集/失败重试三路照旧）
         // TV 播放钮在信息区，不再悬浮压选集（真机反馈）
-        // 394 底部悬浮玻璃信息条：来源/集数/评分/年份
-        if (!isTv) Row(
-            Modifier.align(Alignment.BottomCenter)
-                .padding(horizontal = 16.dp, vertical = 72.dp)
-                .clip(RoundedCornerShape(50))
-                .hazeEffect(
-                    state = detailHaze,
-                    style = HazeStyle(
-                        backgroundColor =
-                            MaterialTheme.colorScheme.background,
-                        tint = HazeTint(
-                            Color.White.copy(alpha = 0.28f),
-                        ),
-                        blurRadius = 18.dp,
-                        noiseFactor = 0.02f,
-                    ),
-                )
-                .padding(horizontal = 14.dp, vertical = 7.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            val infos = listOf(
-                sourceName,
-                if (chapters.isNotEmpty()) "共${chapters.size}集" else "",
-                if (drama.score.isNotBlank()) "★ ${drama.score}" else "",
-                drama.year,
-            ).filter { it.isNotBlank() }
-            infos.forEach { info ->
-                Text(info, fontSize = 12.sp, maxLines = 1)
-            }
-        }
         if (!isTv) Row(
             // 266 宽屏与内容同宽居中，不拉满整屏
             Modifier.align(Alignment.BottomCenter).lvEntrance()
