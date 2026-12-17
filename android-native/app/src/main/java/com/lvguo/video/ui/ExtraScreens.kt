@@ -3144,6 +3144,7 @@ fun WebPlaybackScreen(
     var durSec by remember { mutableIntStateOf(0) }
     var pausedUi by remember { mutableStateOf(false) }
     val controlScroll = rememberScrollState()
+    val episodeScroll = rememberScrollState()
     // 1.0.4 无边框主路线（embed/lite）失败/超时回退原页一次
     var currentUrl by remember(url) { mutableStateOf(url) }
     var fellBack by remember(url) { mutableStateOf(false) }
@@ -3179,7 +3180,7 @@ fun WebPlaybackScreen(
             "JSON.stringify(window.__triplePlayDiag||null)",
         ) { result ->
             val diag = result?.trim()?.trim('"')
-                ?.replace("\\\"", "\"").orEmpty()
+                ?.replace("\\"", "\"").orEmpty()
             if (diag.isNotEmpty() && diag != "null") {
                 DiaryStore.add(
                     "网页播放出画面诊断 平台=" + platform +
@@ -4159,7 +4160,7 @@ fun WebPlaybackScreen(
                         Row(
                             Modifier.fillMaxWidth()
                                 .horizontalScroll(
-                                    rememberScrollState(),
+                                    episodeScroll,
                                 )
                                 .padding(bottom = 8.dp),
                             horizontalArrangement =
