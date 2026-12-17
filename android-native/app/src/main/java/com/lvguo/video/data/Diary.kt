@@ -551,7 +551,7 @@ class DiaryUploader(
     private fun sendBlockers(): List<String> {
         val (enabled, _) = settingsProvider()
         val blockers = ArrayList<String>()
-        if (!enabled) blockers.add("开关未开")
+        if (!enabled && BuiltinDiaryToken.token().isEmpty()) blockers.add("开关未开")
         if (BuiltinDiaryToken.effectiveToken(appContext).isEmpty()) {
             blockers.add("令牌为空")
         }
@@ -1163,8 +1163,8 @@ class DiaryUploader(
         try {
             runCatching {
                 val parts = repoParts ?: return
-                val token = DiaryUploadTokenStore
-                    .readToken(appContext)
+                val token = BuiltinDiaryToken
+                    .effectiveToken(appContext)
                 if (token.isEmpty()) return
                 val first = prefs.getLong(DEVICE_FIRST_KEY, now)
                     .takeIf { it > 0 } ?: now
@@ -1216,7 +1216,7 @@ class DiaryUploader(
             ?: throw DiaryUploadException(
                 transportReason = "仓库格式不对",
             )
-        val token = DiaryUploadTokenStore.readToken(appContext)
+        val token = BuiltinDiaryToken.effectiveToken(appContext)
         if (token.isEmpty()) {
             throw DiaryUploadException(
                 transportReason = "令牌为空，先在日记设置里填令牌",
@@ -1512,14 +1512,17 @@ class DiaryUploader(
          * 设备信息」。
          */
         const val DEVICE_REPORT_DISCLOSURE =
-            "开启日记自动上报后，本机还会把设备信息节流上报到" +
-                "同一仓库的「设备注册表」（版本变化或间隔 6 小时" +
-                "才报一条）：本机随机生成的设备编号、设备别名/机型、" +
-                "端（手机/平板/电视）、系统版本、绿果版本、" +
-                "已装模块与版本、首次/最近在线时间；" +
-                "另带当前绿果账号名用于按账号展示设备，未登录不报；" +
-                "不取串号、IMEI 与位置。" +
-                "令牌只存本机加密存储；留空则不发送。"
+            "设备只和绿果账号挂钩：未登录绿果账号不登记、" +
+                "不显示任何设备；登录后本机才把设备信息节流" +
+                "登记到同一仓库按账号分条的「设备注册表」" +
+                "（版本变化或间隔 6 小时才报一条），「我的" +
+                "设备」只拉同一绿果账号登录的设备，未绑定或" +
+                "其他账号的设备不显示、不计数。登记字段：" +
+                "本机随机生成的设备编号、设备别名/机型、端" +
+                "（手机/平板/电视）、系统版本、绿果版本、" +
+                "已装模块与版本、首次/最近在线时间、本机" +
+                "绿果账号名；不取串号、IMEI 与位置。" +
+                "令牌只存本机加密存储。"
         private const val CHUNK_LIMIT = 60_000
         private const val MAX_RETRY = 4
 
