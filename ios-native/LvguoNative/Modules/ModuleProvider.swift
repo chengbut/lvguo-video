@@ -632,9 +632,17 @@ struct ModuleProvider {
     /// 声明的命令经 account 通道交给模块，模块按自己
     /// 的账号体系返回观看历史数组，宿主只合并、不解
     /// 读账号凭据。未声明命令时直接返回 nil
-    func syncHistory() async throws -> Any? {
+    func syncHistory(
+        accountId: String = ""
+    ) async throws -> Any? {
         guard manifest.hasHistorySyncEntry else { return nil }
-        return try await account(command: manifest.historySyncEntry, payload: nil)
+        // 多账号源按平台同步：accountId/platform
+        // 双写，源只回该平台历史
+        let payload: [String: Any]? = accountId.isEmpty
+            ? nil
+            : ["accountId": accountId, "platform": accountId]
+        return try await account(
+            command: manifest.historySyncEntry, payload: payload)
     }
 
     /// 单入口账号通道（修复轮 37）：模块在其文档里定
@@ -691,15 +699,25 @@ struct ModuleProvider {
     /// history 的，走单入口 accountEntry("history")，
     /// 解开 {ok, data:{items}}（或 data 直接是数组）
     /// 后把条目数组交给调用方走既有解析合并
-    func syncHistoryFlexible() async throws -> Any? {
+    func syncHistoryFlexible(
+        accountId: String = ""
+    ) async throws -> Any? {
         let raw: Any?
         if manifest.hasHistorySyncEntry {
-            raw = try await syncHistory()
+            raw = try await syncHistory(accountId: accountId)
         } else {
-            guard manifest.hasHistoryCapability else {
+            // 多账号按平台同步不认整源 history 能力
+            // 门控：源逐平台实现 history 即可
+            guard manifest.hasHistoryCapability
+                    || !accountId.isEmpty else {
                 return nil
             }
-            raw = await accountEntry(action: "history")
+            raw = await accountEntry(
+                action: "history",
+                payload: accountId.isEmpty
+                    ? nil
+                    : ["accountId": accountId,
+                       "platform": accountId])
         }
         // 双通道统一解信封（日记 294 抖音口径）：抖音
         // 声明 historySyncEntry 走 account 通道，返回

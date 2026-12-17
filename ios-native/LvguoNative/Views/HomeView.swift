@@ -380,7 +380,12 @@ struct HomeView: View {
         // 源声明只网格（continuousFeed=false，网飞猫）：
         // 无推荐 tab/推荐流，盖过用户展示设置与短视频
         // 开关——内容归源，源不给推荐流宿主不合成
-        if store.currentModule?.manifest?.gridOnlyHome == true {
+        if store.currentModule?.manifest?.gridOnlyHome == true
+            || store.currentModule?.manifest?
+                .hasOffHostPlayback == true {
+            // 网页播放源（爱优腾）无流可沉浸播，
+            // 强制网格，点条目进详情走官方网页，
+            // 不进推荐流原生引擎报无地址
             stationMode = .grid
             return
         }

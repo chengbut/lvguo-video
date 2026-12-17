@@ -463,6 +463,9 @@ struct ModuleAccountSlot: Identifiable, Equatable {
     var name: String = ""
     var loggedIn: Bool = false
     var accountName: String = ""
+    /// 平台账号头像（status.accounts avatar）：
+    /// 每平台行显示头像+昵称，源给才显示
+    var avatarURL: URL?
     /// 会话失效被动标记（爱优腾 1.0.2）：源 status
     /// 只读本地会话、不探活，cookie 在但已失效时
     /// loggedIn=false 并带这三字段；宿主据此显示
@@ -516,6 +519,13 @@ struct ModuleAccountSlot: Identifiable, Equatable {
                 || JSON.dictBool(dict["isLoggedIn"])
             slot.accountName = firstText(
                 ["accountName", "nickname", "userName"])
+            let avatarText = firstText(
+                ["avatar", "avatarUrl", "avatar_url",
+                 "headImg", "headimgurl"])
+            if let url = URL(string: avatarText),
+               url.scheme == "https" || url.scheme == "http" {
+                slot.avatarURL = url
+            }
             slot.sessionExpired = JSON.dictBool(
                 dict["sessionExpired"])
             slot.sessionStale = JSON.dictBool(

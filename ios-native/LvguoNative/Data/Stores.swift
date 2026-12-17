@@ -432,6 +432,10 @@ struct StationHistoryEntry: Identifiable {
     var dramaId: String = ""       // "source:sourceId"
     var source: String = ""        // 模块 id
     var sourceId: String = ""
+    /// 多账号平台（爱优腾 tencent/iqiyi/youku）：
+    /// 历史/收藏按源+平台区分，同剧不同平台
+    /// 各记各的；追剧仍按标题合并（不隔离）
+    var platform: String = ""
     var title: String = ""
     var coverURL: String = ""
     var totalEpisodes: Int = 0
@@ -480,6 +484,7 @@ struct StationHistoryEntry: Identifiable {
             "dramaId": dramaId,
             "source": source,
             "sourceId": sourceId,
+            "platform": platform,
             "title": title,
             "coverURL": coverURL,
             "totalEpisodes": totalEpisodes,
@@ -531,6 +536,8 @@ struct StationHistoryEntry: Identifiable {
             "durationSeconds": duration,
             "updatedAt": AppData.isoString(updatedAt),
             "favorite": favorite,
+            "platform": platform,
+            "accountId": platform,
             "awemeId": videoId,
             "videoId": videoId,
         ]
@@ -542,6 +549,7 @@ struct StationHistoryEntry: Identifiable {
         guard !entry.dramaId.isEmpty else { return nil }
         entry.source = JSON.dictString(dict["source"])
         entry.sourceId = JSON.dictString(dict["sourceId"])
+        entry.platform = JSON.dictString(dict["platform"])
         entry.title = JSON.dictString(dict["title"])
         entry.coverURL = JSON.dictString(dict["coverURL"])
         entry.totalEpisodes = JSON.dictInt(dict["totalEpisodes"])
@@ -586,6 +594,20 @@ struct StationHistoryEntry: Identifiable {
         }
     }
 
+    /// 平台派生：播放/收藏建记录时没显式带
+    /// platform，从源内 id 前缀认（爱优腾
+    /// tencent:/iqiyi:/youku:），历史收藏按
+    /// 源+平台区分不靠调用方逐处传
+    mutating func normalizePlatform() {
+        guard platform.isEmpty else { return }
+        let sid = resolvedSourceId
+        for known in ["tencent", "iqiyi", "youku"]
+        where sid.hasPrefix(known + ":") {
+            platform = known
+            return
+        }
+    }
+
     var dramaItem: DramaItem {
         DramaItem(
             id: dramaId,
@@ -612,7 +634,8 @@ struct StationHistoryEntry: Identifiable {
 /// 单条解析不出只跳过该条，不整批失败
 enum ModuleHistorySync {
     static func entries(
-        from payload: Any?, moduleId: String
+        from payload: Any?, moduleId: String,
+        accountId: String = ""
     ) -> [StationHistoryEntry] {
         // 信封形 {items:[...]} / {history:[...]} 与
         // 裸数组同认（与安卓 mergeSyncedHistory 同口径）
@@ -652,6 +675,20 @@ enum ModuleHistorySync {
             // 保留，合并时用本机旧标题补（安卓同口径）
             if sourceId.isEmpty && title.isEmpty { continue }
             if sourceId.isEmpty { sourceId = "title:" + title }
+            // 按源+平台区分：平台取条目声明或本次
+            // 同步的平台；源内 id 没带平台前缀时补
+            // 上（爱优腾口径 tencent:<rawId>），同剧
+            // 不同平台不串历史/收藏
+            let platform = [
+                JSON.dictString(dict["platform"]),
+                JSON.dictString(dict["accountId"]),
+                accountId,
+            ].first { !$0.isEmpty } ?? ""
+            entry.platform = platform
+            if !platform.isEmpty,
+               !sourceId.hasPrefix(platform + ":") {
+                sourceId = platform + ":" + sourceId
+            }
             entry.sourceId = sourceId
             entry.dramaId = "\(moduleId):\(sourceId)"
             let cover = JSON.dictString(dict["cover"])
@@ -830,6 +867,7 @@ final class HistoryStore: ObservableObject {
         // hasPlaybackRecord 与只收藏空壳区分
         guard !entry.dramaId.isEmpty else { return }
         var entry = entry
+        entry.normalizePlatform()
         entry.hasPlaybackRecord = true
         let old = entries.first { $0.dramaId == entry.dramaId }
         if let old {
@@ -952,6 +990,7 @@ final class HistoryStore: ObservableObject {
         for var entry in synced {
             guard !entry.dramaId.isEmpty else { continue }
             entry.normalizeSourceId()
+            entry.normalizePlatform()
             if fromOwnAccount { entry.ownSynced = true }
             let old = oldById[entry.dramaId]
             // 本地更新的进度不被旧同步覆盖（进度取
@@ -1317,14 +1356,21 @@ enum HistorySyncRunner {
         module: InstalledModule,
         provider: ModuleProvider?,
         historyStore: HistoryStore,
-        manual: Bool = false
+        manual: Bool = false,
+        accountId: String = "",
+        accountName: String = ""
     ) async -> String {
-        if inFlight.contains(module.id) {
+        // 多账号按平台单飞/退避：三平台互不挡
+        let runKey = accountId.isEmpty
+            ? module.id : module.id + "/" + accountId
+        let displayName = accountName.isEmpty
+            ? module.name : accountName
+        if inFlight.contains(runKey) {
             return "「\(module.name)」历史同步进行中，请稍候。"
         }
         if !manual,
-           let last = lastFailureAt[module.id] {
-            let count = failureCount[module.id] ?? 1
+           let last = lastFailureAt[runKey] {
+            let count = failureCount[runKey] ?? 1
             let delay = min(
                 600.0, 30.0 * pow(2.0, Double(count - 1)))
             if Date().timeIntervalSince(last) < delay {
@@ -1333,19 +1379,27 @@ enum HistorySyncRunner {
                 return "上次同步失败，稍后再试。"
             }
         }
-        inFlight.insert(module.id)
-        defer { inFlight.remove(module.id) }
+        inFlight.insert(runKey)
+        defer { inFlight.remove(runKey) }
         let localCount = historyStore.entries
-            .filter { $0.source == module.id }.count
+            .filter {
+                $0.source == module.id
+                    && (accountId.isEmpty
+                        || $0.platform == accountId
+                        || $0.sourceId.hasPrefix(
+                            accountId + ":"))
+            }.count
         func localFallback(_ reason: String) -> String {
             DiaryStore.shared.add(
                 "历史同步回落本机：模块 \(module.id)"
                     + "（\(reason)）本机该源历史 \(localCount) 条"
             )
-            return "已同步本机「\(module.name)」历史 "
+            return "已同步本机「\(displayName)」历史 "
                 + "\(localCount) 条（\(reason)）"
         }
-        guard module.manifest?.hasHistoryCapability == true else {
+        // 多账号逐平台同步不认整源 history 门控
+        guard module.manifest?.hasHistoryCapability == true
+                || !accountId.isEmpty else {
             return localFallback("该源无账号历史")
         }
         guard let provider else {
@@ -1359,16 +1413,22 @@ enum HistorySyncRunner {
             let profile = await provider.accountProfile(
                 force: true)
             if profile?.loggedIn != true {
-                _ = await provider.pullSession()
+                _ = await provider.pullSession(
+                    payload: accountId.isEmpty
+                        ? nil
+                        : ["accountId": accountId,
+                           "platform": accountId])
             }
         }
         do {
-            let payload = try await provider.syncHistoryFlexible()
+            let payload = try await provider
+                .syncHistoryFlexible(accountId: accountId)
             let parsed = ModuleHistorySync.entries(
-                from: payload, moduleId: module.id
+                from: payload, moduleId: module.id,
+                accountId: accountId
             )
             let (merged, favorites) = historyStore.mergeSynced(parsed)
-            noteSuccess(module.id)
+            noteSuccess(runKey)
             DiaryStore.shared.add(
                 "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条（其中收藏 \(favorites) 条）"
             )
@@ -1386,7 +1446,13 @@ enum HistorySyncRunner {
             // 逐条写回必超时报废。每次只推最近30条，
             // 已推的下次进云端名单自然轮到更旧的
             let pushCandidates = historyStore.entries
-                .filter { $0.source == module.id }
+                .filter {
+                    $0.source == module.id
+                        && (accountId.isEmpty
+                            || $0.platform == accountId
+                            || $0.sourceId.hasPrefix(
+                                accountId + ":"))
+                }
                 .filter { entry in
                     guard let cloudAt = cloudById[entry.dramaId]
                     else { return true }
@@ -1416,7 +1482,7 @@ enum HistorySyncRunner {
                 }
             }
             if pushFailed {
-                noteFailure(module.id)
+                noteFailure(runKey)
                 return "已同步 \(merged) 条观看历史，"
                     + "回推失败（下次同步重试）"
             }
@@ -1432,7 +1498,7 @@ enum HistorySyncRunner {
             return "没有新的观看历史"
         } catch {
             let message = "\(error)"
-            noteFailure(module.id)
+            noteFailure(runKey)
             DiaryStore.shared.add(
                 "历史同步失败：模块 \(module.id)（\(message)）"
             )

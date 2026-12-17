@@ -549,8 +549,11 @@ struct ResourcesView: View {
                 // 同步历史只认 history 能力（用户定：只
                 // 有绿果/抖音带账号同步，其他源不显示
                 // 同步按钮）；抖音补声明 history 后显示
+                // 多账号源不在资源页摆整源同步行，
+                // 逐平台刷新同步在「我的」页槽位行
                 if module.enabled,
-                   module.manifest?.hasHistoryCapability == true {
+                   module.manifest?.hasHistoryCapability == true,
+                   module.manifest?.hasMultiAccount != true {
                     Button {
                         Task { await invokeSyncHistory(module) }
                     } label: {

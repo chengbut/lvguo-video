@@ -71,6 +71,55 @@ struct WebPlaybackTarget: Identifiable {
     /// 生效 hints：平台与账号槽位对不上时整段不认
     /// （防串平台选择器），对得上/未声明平台才注入。
     /// 注入、顶栏自动隐藏、横屏请求共用这一口径
+    /// external 计划 → 网页播放目标（详情/历史续播
+    /// 共用同一门控：hints/无边框能力未声明不认，
+    /// preload 只认清单域名，embed 不藏控件）
+    static func make(
+        provider: ModuleProvider, ext: ExternalPlayback,
+        title: String
+    ) -> WebPlaybackTarget? {
+        guard let web = ext.webURL,
+              let scheme = web.scheme?.lowercased(),
+              scheme == "https" || scheme == "http"
+        else { return nil }
+        let borderlessRoute =
+            provider.manifest.hasBorderlessPlayback
+            ? ext.route : ""
+        let borderless =
+            provider.manifest.hasBorderlessPlayback
+            && ext.borderless
+        var gatedHints: WebNativeHints?
+        if provider.manifest.hasWebNativeHints,
+           var hints = ext.nativeHints {
+            if borderless || hints.borderless {
+                hints.hideSelectors = []
+                hints.hideChrome = false
+                hints.closeSelectors = []
+            }
+            hints.preloadUrls = hints.preloadUrls.filter {
+                URL(string: $0)?.host.map {
+                    provider.manifest.allowsHost($0)
+                } ?? false
+            }
+            gatedHints = hints
+        }
+        return WebPlaybackTarget(
+            url: web, title: title,
+            platform: ext.platform,
+            moduleId: provider.manifest.id,
+            appURL: ext.appURL,
+            accountId: ext.accountId,
+            cookieDomains: ext.cookieDomains,
+            needsRelogin: ext.needsRelogin,
+            userAgent: ext.userAgent,
+            nativeHints: gatedHints,
+            fallbackURL: provider.manifest
+                .hasBorderlessPlayback
+                ? ext.fallbackURL : nil,
+            route: borderlessRoute,
+            borderless: borderless)
+    }
+
     var effectiveHints: WebNativeHints? {
         guard var hints = nativeHints else { return nil }
         // platform/accountId 任一非空就要求相等：

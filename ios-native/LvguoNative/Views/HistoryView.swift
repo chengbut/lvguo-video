@@ -19,6 +19,7 @@ struct HistoryView: View {
     @State private var pendingResumeResolve: (() async -> PlaybackRequest?)?
     @State private var resumingStationId: String?
     @State private var showPlayer = false
+    @State private var webTarget: WebPlaybackTarget?
     @State private var query = ""
     /// 收藏锁定模式（2.2.21）：true = 收藏页签，只显
     /// 示收藏；false = 历史页签，显示全部。默认 false，
@@ -131,6 +132,9 @@ struct HistoryView: View {
                         Button("关闭") { showPlayer = false }
                     }
                 }
+            }
+            .fullScreenCover(item: $webTarget) { target in
+                WebPlaybackView(target: target)
             }
         }
     }
@@ -426,6 +430,38 @@ struct HistoryView: View {
             let start = StationPlaybackFactory.resumeStart(
                 chapters: chapters, index: index, entry: entry
             )
+            // 网页播放源（爱优腾）续播走官方网页，
+            // 不进原生播放页取流报「没有可播放的地
+            // 址」（170 真机日记 #430）
+            if provider.manifest.hasOffHostPlayback {
+                do {
+                    let plan = try await provider.resolveMedia(
+                        drama: drama, chapter: chapters[index],
+                        index: index, total: chapters.count)
+                    if plan.lockedInfo != nil {
+                        showNotice("该集已锁定")
+                        return
+                    }
+                    guard let ext = plan.external,
+                          let target = WebPlaybackTarget.make(
+                            provider: provider, ext: ext,
+                            title: "\(drama.title) · "
+                                + chapters[index].episodeLabel)
+                    else {
+                        showNotice(
+                            "源没有返回可打开的播放地址")
+                        return
+                    }
+                    DiaryStore.shared.add(
+                        "历史续播内嵌网页播放：《\(drama.title)》"
+                        + "第 \(chapters[index].episodeLabel) 集")
+                    notice = nil
+                    webTarget = target
+                } catch {
+                    showNotice(error.localizedDescription)
+                }
+                return
+            }
             let session = StationPlaybackFactory.makeSession(
                 provider: provider, drama: drama, chapters: chapters,
                 startIndex: index, historyStore: historyStore,

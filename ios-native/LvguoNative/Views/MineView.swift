@@ -38,6 +38,8 @@ struct MineView: View {
     /// refreshLoginProfile 从 status.accounts 填
     @State private var accountSlots: [ModuleAccountSlot] = []
     @State private var busyAccountId: String?
+    /// 正在刷新同步的平台槽位 id（爱优腾逐平台）
+    @State private var syncingAccountId: String?
     /// 账号资料刷新单飞：onAppear/切源/源更新/登录
     /// 关页可并发触发，status 只发一轮；在途时新请
     /// 求记 pending，当前轮完再补一轮不丢刷新
@@ -273,6 +275,7 @@ struct MineView: View {
             || statusModuleId != nil
             || loggingOutModuleId != nil
             || busyAccountId != nil
+            || syncingAccountId != nil
             || postLoginBusy
     }
 
@@ -765,7 +768,10 @@ struct MineView: View {
             // 同步历史只认 history 能力（用户定：只有
             // 绿果/抖音带账号同步，其他源不显示）；
             // 抖音补声明 history 后显示
-            if module.manifest?.hasHistoryCapability == true {
+            // 多账号源（爱优腾）不摆整源刷新同步行：
+            // 刷新同步+同步历史分到三平台各自统一
+            if module.manifest?.hasHistoryCapability == true,
+               module.manifest?.hasMultiAccount != true {
                 Button {
                     Task { await invokeSyncHistory(module) }
                 } label: {
@@ -831,21 +837,60 @@ struct MineView: View {
         _ module: InstalledModule, _ slot: ModuleAccountSlot
     ) -> some View {
         HStack(spacing: 8) {
-            Text(slot.name)
-                .font(.subheadline.weight(.medium))
-            Text((accountSlotsStale ? "状态待确认 · " : "")
-                 + (slot.sessionExpired
-                 ? "登录已失效"
-                 : (slot.sessionStale
-                    ? "登录可能已失效"
-                    : (slot.loggedIn
-                       ? (slot.accountName.isEmpty
-                          ? "已登录" : slot.accountName)
-                       : "未登录"))))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            // 每平台头像+昵称：源给头像才显示，
+            // 没给回落通用图标，不编造
+            if let avatarURL = slot.avatarURL {
+                AsyncImage(url: avatarURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        Image(systemName: "person.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .clipShape(Circle())
+            } else {
+                Image(systemName: "person.circle.fill")
+                    .font(.system(size: 28))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(slot.name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Text((accountSlotsStale ? "状态待确认 · " : "")
+                     + (slot.sessionExpired
+                     ? "登录已失效"
+                     : (slot.sessionStale
+                        ? "登录可能已失效"
+                        : (slot.loggedIn
+                           ? (slot.accountName.isEmpty
+                              ? "已登录" : slot.accountName)
+                           : "未登录"))))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             Spacer(minLength: 8)
+            // 刷新同步+同步历史逐平台统一一个按钮：
+            // 刷新该平台资料（头像昵称）+同步该平台
+            // 历史/收藏，不再摆整源行
+            if slot.loggedIn {
+                Button {
+                    Task { await invokeSlotSync(module, slot) }
+                } label: {
+                    capsuleLabel(
+                        "刷新同步",
+                        busy: syncingAccountId == slot.id,
+                        busyTitle: "同步中…")
+                }
+                .buttonStyle(.plain)
+                .disabled(accountBusy)
+            }
             // needsRelogin 只出一个「重新登录」：
             // 已登录时与「退出」并排，未登录时它
             // 就是登录按钮本身，不再双份
@@ -887,6 +932,25 @@ struct MineView: View {
                 .disabled(accountBusy)
             }
         }
+    }
+
+    /// 逐平台刷新同步：先刷新账号资料（头像/
+    /// 昵称/登录态），再同步该平台历史/收藏
+    /// （按源+平台区分），结果一条文案说清
+    private func invokeSlotSync(
+        _ module: InstalledModule, _ slot: ModuleAccountSlot
+    ) async {
+        syncingAccountId = slot.id
+        defer { syncingAccountId = nil }
+        await refreshLoginProfile(force: true)
+        let text = await HistorySyncRunner.run(
+            module: module,
+            provider: moduleStore.provider(for: module.id),
+            historyStore: historyStore,
+            manual: true,
+            accountId: slot.id,
+            accountName: slot.name)
+        presentLoginNotice(text)
     }
 
     private func invokeSlotLogin(

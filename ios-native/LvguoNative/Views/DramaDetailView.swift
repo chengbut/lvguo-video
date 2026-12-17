@@ -2258,6 +2258,18 @@ struct DramaDetailView: View {
                         return
                     }
                     guard let ext = plan.external else {
+                        // 网页播放源没回 external 又没
+                        // 流地址：不进原生播放页报「没
+                        // 有可播放的地址」，原地提示
+                        if plan.url.isEmpty,
+                           plan.playlistText.isEmpty {
+                            showMessage(
+                                "源没有返回可打开的播放地址")
+                            DiaryStore.shared.add(
+                                "网页播放源取址无 external "
+                                + "无流地址，已拦下不进原生页")
+                            return
+                        }
                         playInHost(chapter: chapter, index: index,
                                    startPosition: startPosition)
                         return
@@ -2283,66 +2295,10 @@ struct DramaDetailView: View {
                                ? "" : " \(ext.qualityLabel)")
                             + (ext.route.isEmpty
                                ? "" : " 路线\(ext.route)"))
-                    if let web = ext.webURL,
-                       let scheme = web.scheme?.lowercased(),
-                       scheme == "https" || scheme == "http" {
-                        // nativeHints 三重门控：能力已
-                        // 声明 + hints 在 + 网页 http(s)
-                        // （此处已判 scheme）；未声明能力
-                        // 的源 payload 带 hints 也不注入。
-                        // preload 只认清单声明域名
-                        // 无边框路线门控同 hints：能力
-                        // 已声明才认 route/borderless/
-                        // 原页回退，未声明只打开主 url
-                        let borderlessRoute =
-                            provider.manifest
-                                .hasBorderlessPlayback
-                            ? ext.route : ""
-                        let borderless =
-                            provider.manifest
-                                .hasBorderlessPlayback
-                            && ext.borderless
-                        var gatedHints: WebNativeHints?
-                        if provider.manifest
-                            .hasWebNativeHints,
-                           var hints = ext.nativeHints {
-                            // embed 官方播放器本身无边框：
-                            // 源已置空 hideSelectors，宿主
-                            // 再兜底清一遍，防源 bug 误藏
-                            // 播放器控件成黑屏
-                            if borderless
-                                || hints.borderless {
-                                hints.hideSelectors = []
-                                hints.hideChrome = false
-                                hints.closeSelectors = []
-                            }
-                            hints.preloadUrls =
-                                hints.preloadUrls.filter {
-                                    URL(string: $0)?.host
-                                        .map {
-                                            provider.manifest
-                                                .allowsHost($0)
-                                        } ?? false
-                                }
-                            gatedHints = hints
-                        }
-                        let target = WebPlaybackTarget(
-                            url: web,
-                            title: "\(displayDrama.title)"
-                                + " · \(chapter.episodeLabel)",
-                            platform: ext.platform,
-                            moduleId: provider.manifest.id,
-                            appURL: ext.appURL,
-                            accountId: ext.accountId,
-                            cookieDomains: ext.cookieDomains,
-                            needsRelogin: ext.needsRelogin,
-                            userAgent: ext.userAgent,
-                            nativeHints: gatedHints,
-                            fallbackURL: provider.manifest
-                                .hasBorderlessPlayback
-                                ? ext.fallbackURL : nil,
-                            route: borderlessRoute,
-                            borderless: borderless)
+                    if let target = WebPlaybackTarget.make(
+                        provider: provider, ext: ext,
+                        title: "\(displayDrama.title)"
+                            + " · \(chapter.episodeLabel)") {
                         lastWebTarget = target
                         detailLaunch = .web(target)
                     } else if let app = ext.appURL {
