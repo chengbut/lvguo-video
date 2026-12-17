@@ -3169,15 +3169,22 @@ fun WebPlaybackScreen(
     }
     // hints 经 org.json 编码嵌入 JS（防选择器注入）；重注入脚本
     // 优先调已装 JS 的 kick(true) 复位重试，不整页重载
-    val injectJs = remember(hints, effectiveBorderless) {
+    val injectJs = remember(
+        hints, effectiveBorderless, fellBack,
+    ) {
         WEB_STREAM_HOOK_JS + "\n;" + buildWebNativeInjectJs(
-            if (effectiveBorderless && hints != null) {
-                hints.copy(
-                    hideSelectors = emptyList(),
-                    hideChrome = false,
-                )
-            } else {
-                hints
+            when {
+                effectiveBorderless && hints != null ->
+                    hints.copy(
+                        hideSelectors = emptyList(),
+                        hideChrome = false,
+                    )
+                // 428 原页路线启用通用藏边框：embed
+                // hints hideChrome=false 套原页不藏
+                // 导航/推荐，网页残留
+                fellBack && hints != null ->
+                    hints.copy(hideChrome = true)
+                else -> hints
             },
         ) + "\n;" + (hints?.injectScript ?: "")
     }
@@ -3199,9 +3206,13 @@ fun WebPlaybackScreen(
             }
         }
     }
-    val reinjectJs = remember(injectJs) {
-        "if(window.__lvguoKick){window.__lvguoKick(true);}" +
-            "else{" + injectJs + "}"
+    val reinjectJs = remember(injectJs, hints) {
+        // 428 重注入复活源脚本：清一次性守卫再执行
+        // injectScript，SPA 换 video/轮询过期可恢复
+        "if(window.__lvguoKick){window.__lvguoKick(true);" +
+            "window.__triplePlayInject=0;" +
+            (hints?.injectScript ?: "") +
+            "}else{" + injectJs + "}"
     }
     // JS bridge 事件汇：bridge 只弱引用 sink，销毁时移除接口防泄漏
     androidx.compose.runtime.DisposableEffect(Unit) {
@@ -5599,7 +5610,7 @@ function tick(){
       }catch(e){}
       if(!state.srcDiagDone&&window.__triplePlayDiag){
         state.srcDiagDone=true;
-        try{notify('diag:源1.1.4 '+
+        try{notify('diag:源hints '+
           JSON.stringify(window.__triplePlayDiag));}catch(e){}
       }
       if(!state.diagDone){

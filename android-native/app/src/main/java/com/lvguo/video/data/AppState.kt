@@ -1273,6 +1273,9 @@ class AppState(context: Context) {
             // 426 VIP集试看过滤（425 口径恢复）：VIP集
             // <10分钟且与网页正片时长不吻合一律拒，
             // 章节 vip 标记缺失时靠发布前短流确认兜底
+            // 428 VIP 集 <10 分钟一律拒，不再认网页
+            // 时长吻合例外（试看页时长与试看流吻合
+            // 正是 426 卡死根因）
             if (isVipChapter(drama.id, webPlayChapter) &&
                 durationSec < 600.0 &&
                 !(webVipRecognized() &&
@@ -1631,6 +1634,10 @@ class AppState(context: Context) {
                         it == readRoot ||
                         it.endsWith("." + readRoot))
                 }.distinct()
+                    .ifEmpty {
+                        if (readRoot.isEmpty()) emptyList()
+                        else listOf(readRoot)
+                    }
                 for (host in hosts) {
                     val raw = manager.getCookie(
                         "https://$host/",
@@ -5995,7 +6002,12 @@ class AppState(context: Context) {
             DiaryStore.add(
                 "网页播放：《${drama.title}》第${chapterIndex + 1}集" +
                     " 平台=${web.platformName.ifEmpty { web.platform }}" +
-                    " cookie域=${web.cookieDomains.size}",
+                    " cookie域=${web.cookieDomains.size}" +
+                    " hints=${web.nativeHints != null}" +
+                    " fillCss=${web.nativeHints?.fillCss?.length ?: 0}" +
+                    " inject=${web.nativeHints?.injectScript?.length ?: 0}" +
+                    " route=${web.route}" +
+                    " hide=${web.nativeHints?.hideSelectors?.size ?: 0}",
             )
             return listOf(
                 UiVariant(

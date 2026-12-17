@@ -605,6 +605,9 @@ class SessionSyncCoordinator(
     var lastKeyMismatch = false
         private set
 
+    // 428 冲突冷却共享状态见 companion：协调器每
+    // 次新建，实例字段永远 0 冷却形同虚设
+
     /**
      * shouldExport 后：export→逐平台加密→PUT（含墓碑）。
      * @param freshTimestamp 换钥重推时信封 updatedAt
@@ -614,6 +617,13 @@ class SessionSyncCoordinator(
      */
     fun pushExported(freshTimestamp: Boolean = false): Boolean {
         if (!isLvguoLoggedIn()) return false
+        if (!freshTimestamp &&
+            System.currentTimeMillis() -
+            (lastConflictAtByModule[moduleId] ?: 0L) <
+            300_000L
+        ) {
+            return false
+        }
         // 密钥信封没对齐（旧版升级后还没密码重新登录
         // 绿果账号/配对登录无密码）时先自愈核验：服务
         // 端已有记录的 alg 密钥指纹与本机一致，证明本
@@ -678,7 +688,11 @@ class SessionSyncCoordinator(
                 if (conflict) " 有冲突改拉取" else "",
         )
         // 409 = 服务端已有更新，改走拉取 import 不强推
-        if (conflict) pullAndImport()
+        if (conflict) {
+            lastConflictAtByModule[moduleId] =
+                System.currentTimeMillis()
+            pullAndImport()
+        }
         return pushed > 0
     }
 
@@ -1054,6 +1068,9 @@ class SessionSyncCoordinator(
     }
 
     companion object {
+        // 428 409 冲突冷却按模块共享，防空转
+        private val lastConflictAtByModule =
+            java.util.concurrent.ConcurrentHashMap<String, Long>()
         private val pullQueue =
             ConcurrentLinkedQueue<PullRequest>()
         private val pullRunning = AtomicBoolean(false)
