@@ -1714,6 +1714,13 @@ fun LvguoApp(
                             },
                             currentEpisode =
                                 appState.webPlayChapter,
+                            episodes =
+                                appState.webPlayEpisodes(),
+                            resumeSec =
+                                appState.webResumeSec(),
+                            onSelectEpisode = { idx ->
+                                appState.selectWebEpisode(idx)
+                            },
                             onStreamCaptured = { u, h, pos, dur, pl ->
                                 appState.onWebStreamCaptured(
                                     u, h, pos, dur, pl,

@@ -874,6 +874,25 @@ class AppState(context: Context) {
         )
     }
 
+    /** 432 影院续播：同集历史位置秒，异集不串。 */
+    fun webResumeSec(): Int {
+        val drama = webPlayDrama ?: return 0
+        val old = historyStore.entryFor(drama.id)
+            ?: return 0
+        return if (old.episodeIndex == webPlayChapter) {
+            old.position.toInt()
+        } else {
+            0
+        }
+    }
+
+    /** 432 影院选集：走 beginPlay 正常取源切集。 */
+    fun selectWebEpisode(index: Int) {
+        val drama = webPlayDrama ?: return
+        if (index == webPlayChapter) return
+        beginPlay(drama, index)
+    }
+
     /** 截流进原生播放器：官方页主流上报后验时长滤贴片
      *  广告（<100 秒拒），收集画质变体后切系统/内置
      *  播放器（暂停/拖进度/倍速/画质/选集全可用），
@@ -1802,8 +1821,27 @@ class AppState(context: Context) {
         if (variant.webRoute in setOf("embed", "lite")) {
             return variant
         }
-        val platform = variant.webPlatform
-            .ifEmpty { variant.webAccountId }
+        // 432 根因：webPlatform 是中文名（腾讯视频），
+        // 431 只认 tencent 致 embed 反推永不触发；
+        // accountId 优先+中文名+域名三重归一
+        val pageHost = runCatching {
+            android.net.Uri.parse(
+                variant.webFallbackUrl
+                    .ifEmpty { variant.webPlayUrl },
+            ).host.orEmpty().lowercase()
+        }.getOrNull().orEmpty()
+        val platform = when {
+            variant.webAccountId in setOf(
+                "tencent", "iqiyi", "youku",
+            ) -> variant.webAccountId
+            "腾讯" in variant.webPlatform ||
+                pageHost.endsWith("qq.com") -> "tencent"
+            "爱奇艺" in variant.webPlatform ||
+                pageHost.endsWith("iqiyi.com") -> "iqiyi"
+            "优酷" in variant.webPlatform ||
+                pageHost.endsWith("youku.com") -> "youku"
+            else -> variant.webPlatform
+        }
         val pageUrl = variant.webFallbackUrl
             .ifEmpty { variant.webPlayUrl }
         val embed = when (platform) {

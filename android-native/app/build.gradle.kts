@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 431 // 431 embed嵌入播放页先保证能播截流只增强广告遮罩静音
-        versionName = "2.9.34"
+        versionCode = 432 // 432 embed平台归一真正走上影院自绘控件
+        versionName = "2.9.35"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

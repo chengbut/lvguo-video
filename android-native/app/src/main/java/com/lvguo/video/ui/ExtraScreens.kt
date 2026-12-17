@@ -50,6 +50,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Slider
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -3110,6 +3112,9 @@ fun WebPlaybackScreen(
     onOpenOfficialApp: () -> Unit,
     onSessionRefreshed: () -> Unit = {},
     currentEpisode: Int = -1,
+    episodes: List<UiChapter> = emptyList(),
+    resumeSec: Int = 0,
+    onSelectEpisode: (Int) -> Unit = {},
     onStreamCaptured: (
         String, Map<String, String>, Long, Long, String,
     ) -> Unit = { _, _, _, _, _ -> },
@@ -3144,6 +3149,16 @@ fun WebPlaybackScreen(
     // 官方控件遥控够不着，宿主补齐正常播放控件
     var posSec by remember { mutableIntStateOf(0) }
     var durSec by remember { mutableIntStateOf(0) }
+    // 432 影院模式自绘控件状态
+    var paused by remember { mutableStateOf(false) }
+    var rateIdx by remember { mutableIntStateOf(1) }
+    var showEpisodes by remember { mutableStateOf(false) }
+    var seekDrag by remember {
+        mutableStateOf<Float?>(null)
+    }
+    var resumeApplied by remember(url) {
+        mutableStateOf(false)
+    }
     // 431 嵌入播放页先保证能播：embed/lite 是主路线
     // 直接开（TV 1.0.38 实证出画面），不再对调原页；
     // 原页只作失败/超时兜底切一次。embed 铺满藏边框
@@ -3224,6 +3239,7 @@ fun WebPlaybackScreen(
             val parts = kind.split(":")
             posSec = parts.getOrNull(1)?.toIntOrNull() ?: posSec
             durSec = parts.getOrNull(2)?.toIntOrNull() ?: durSec
+            paused = parts.getOrNull(3) == "1"
         }
         if (kind.startsWith("stream:")) {
             // 421 JS hook 从 API JSON 抽出的主流/内嵌清单
@@ -3278,7 +3294,21 @@ fun WebPlaybackScreen(
                 // 播放成立即官方已认会话：flush+同步最新
                 onSessionRefreshed()
                 playing = true
+                paused = false
                 stalled = false
+                // 432 影院续播：正片首播跳历史位置一次
+                if (!resumeApplied && resumeSec > 10 &&
+                    durSec > resumeSec + 10
+                ) {
+                    resumeApplied = true
+                    webViewRef?.evaluateJavascript(
+                        webSeekToJs(resumeSec), null,
+                    )
+                    DiaryStore.add(
+                        "影院续播 平台=" + platform +
+                            " 跳到=" + resumeSec + "秒",
+                    )
+                }
                 // 390 播放开始即藏顶栏，只剩视频画面
                 topBarVisible = false
                 if (!playingLogged) {
@@ -4406,6 +4436,186 @@ fun WebPlaybackScreen(
                     Text("官方App", color = Color.White)
                 }
             }
+            // 432 影院模式底栏：藏官方控件后自绘
+            // 进度拖拽/播停/快进退/倍速/选集/上下集，
+            // JS 驱动 video，不等截正片地址
+            if (showTopBar && (playing || paused)) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Color.Black.copy(alpha = 0.55f),
+                        )
+                        .padding(horizontal = 8.dp),
+                ) {
+                    if (showEpisodes &&
+                        episodes.isNotEmpty()
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .heightIn(max = 180.dp)
+                                .verticalScroll(
+                                    rememberScrollState(),
+                                ),
+                        ) {
+                            episodes.chunked(6)
+                                .forEach { rowEps ->
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                    ) {
+                                        rowEps.forEach { ep ->
+                                            val idx = episodes
+                                                .indexOf(ep)
+                                            TextButton(
+                                                onClick = {
+                                                    showEpisodes =
+                                                        false
+                                                    onSelectEpisode(
+                                                        idx,
+                                                    )
+                                                },
+                                                modifier =
+                                                    Modifier
+                                                        .weight(1f),
+                                            ) {
+                                                Text(
+                                                    ep.episodeLabel
+                                                        .ifEmpty {
+                                                            "${idx + 1}"
+                                                        },
+                                                    color = if (
+                                                        idx ==
+                                                        currentEpisode
+                                                    ) {
+                                                        Color.Yellow
+                                                    } else {
+                                                        Color.White
+                                                    },
+                                                    fontSize = 13.sp,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                        }
+                    }
+                    Row(
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "${posSec / 60}:" +
+                                "%02d".format(posSec % 60),
+                            color = Color.White,
+                            fontSize = 12.sp,
+                        )
+                        Slider(
+                            value = seekDrag ?: if (
+                                durSec > 0
+                            ) {
+                                posSec.toFloat() / durSec
+                            } else {
+                                0f
+                            },
+                            onValueChange = {
+                                seekDrag = it
+                            },
+                            onValueChangeFinished = {
+                                val f = seekDrag
+                                seekDrag = null
+                                if (f != null &&
+                                    durSec > 0
+                                ) {
+                                    webVideoJs(
+                                        webSeekToJs(
+                                            (f * durSec)
+                                                .toInt(),
+                                        ),
+                                    )
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "${durSec / 60}:" +
+                                "%02d".format(durSec % 60),
+                            color = Color.White,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement =
+                            Arrangement.SpaceEvenly,
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = {
+                            if (currentEpisode > 0) {
+                                onSelectEpisode(
+                                    currentEpisode - 1,
+                                )
+                            }
+                        }) {
+                            Text("上集", color = Color.White)
+                        }
+                        TextButton(onClick = {
+                            webVideoJs(webSeekJs(-10))
+                        }) {
+                            Text("-10", color = Color.White)
+                        }
+                        TextButton(onClick = {
+                            webVideoJs(WEB_TOGGLE_JS)
+                        }) {
+                            Text(
+                                if (paused) "播放" else "暂停",
+                                color = Color.White,
+                            )
+                        }
+                        TextButton(onClick = {
+                            webVideoJs(webSeekJs(10))
+                        }) {
+                            Text("+10", color = Color.White)
+                        }
+                        TextButton(onClick = {
+                            if (currentEpisode >= 0 &&
+                                currentEpisode + 1 <
+                                episodes.size
+                            ) {
+                                onSelectEpisode(
+                                    currentEpisode + 1,
+                                )
+                            }
+                        }) {
+                            Text("下集", color = Color.White)
+                        }
+                        TextButton(onClick = {
+                            val rates = listOf(
+                                0.75f, 1f, 1.25f,
+                                1.5f, 2f,
+                            )
+                            rateIdx = (rateIdx + 1) %
+                                rates.size
+                            webVideoJs(
+                                webRateJs(rates[rateIdx]),
+                            )
+                        }) {
+                            Text(
+                                listOf(
+                                    "0.75x", "1x",
+                                    "1.25x", "1.5x", "2x",
+                                )[rateIdx],
+                                color = Color.White,
+                            )
+                        }
+                        TextButton(onClick = {
+                            showEpisodes = !showEpisodes
+                        }) {
+                            Text("选集", color = Color.White)
+                        }
+                    }
+                }
+            }
             val cv = customView
             if (cv != null) {
                 AndroidView(
@@ -4599,6 +4809,17 @@ private fun webVolumeJs(steps: Int): String =
         "if(v){var d=(" + steps + ")*0.1;" +
         "var nv=v.volume+d;if(nv<0)nv=0;if(nv>1)nv=1;" +
         "v.volume=nv;if(d>0)v.muted=false;}" +
+        "}catch(e){}})()"
+
+/** 432 影院 seek 到绝对秒/倍速（JS 驱动 video）。 */
+private fun webSeekToJs(seconds: Int): String =
+    "(function(){try{" + WEB_VIDEO_PICK_JS +
+        "if(v)v.currentTime=" + seconds + ";" +
+        "}catch(e){}})()"
+
+private fun webRateJs(rate: Float): String =
+    "(function(){try{" + WEB_VIDEO_PICK_JS +
+        "if(v)v.playbackRate=" + rate + ";" +
         "}catch(e){}})()"
 
 private fun webPercentJs(percent: Int): String =
