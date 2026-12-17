@@ -2376,8 +2376,11 @@ fun LvguoApp(
                             devices = appState.devices,
                             devicesLoading = appState.devicesLoading,
                             devicesError = appState.devicesError,
-                            lvguoAccount = appState.lvguoAccountName,
                             onLoadDevices = { appState.loadDevices() },
+                            devicesAccountLoggedIn =
+                                appState.lvguoSyncStatus.state ==
+                                    com.lvguo.video.data
+                                        .LvguoSyncState.PAIRED,
                         )
                         }
                         }

@@ -2070,12 +2070,13 @@ fun MineScreen(
     onRelationAction: (
         UiModuleItem, String, String, (String) -> Unit,
     ) -> Unit = { _, _, _, cb -> cb("") },
-    // 382 我的设备只认绿果账号登录设备（用户定规）
+    // 378 我的设备（三端同口径）
     devices: List<com.lvguo.video.data.DeviceInfo> = emptyList(),
     devicesLoading: Boolean = false,
     devicesError: String = "",
-    lvguoAccount: String = "",
     onLoadDevices: () -> Unit = {},
+    /** 设备挂绿果账号：未登录不显示入口。 */
+    devicesAccountLoggedIn: Boolean = false,
 ) {
     val isTv = LocalIsTv.current
     // 真 TV 设备判定（不受界面模式手动档影响）：界面模式
@@ -2571,7 +2572,7 @@ fun MineScreen(
         // TV 我的页登录分区：绿果自有账号在上管三端
         // 同步（优先级最高），源账号在下只管当前源
         // 内登录/同步，最终汇入绿果账号。手机布局不变。
-        run {
+        if (isTv) {
             Text(
                 "绿果账号 · 管同步",
                 fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
@@ -2585,7 +2586,7 @@ fun MineScreen(
         // 所有源历史/收藏/进度，不走各源官方登录。
         // 契约由安卓线牵头，未定版前只摆入口与配对
         // 方式，如实报准备中，不假配对/假同步
-        MineEntryCard(
+        if (isTv) MineEntryCard(
             kind = "sync", title = "绿果账号",
             subtitle = "三端同步历史/收藏/进度 · 冲突以绿果账号为准",
             expanded = expandedSection == "绿果账号",
@@ -2597,7 +2598,7 @@ fun MineScreen(
                         "绿果账号"
                     }
             },
-            initialFocus = isTv,
+            initialFocus = true,
         ) {
             val syncClient = remember(mineContext) {
                 com.lvguo.video.data.LvguoSyncClient(mineContext)
@@ -2738,8 +2739,6 @@ fun MineScreen(
                     syncClient.logout()
                     syncTick++
                     syncNotice = "已退出登录"
-                    // 382 退出后设备列表清空、不再登记补报
-                    onLvguoSyncNow()
                 }
             }
             ValueRow(
@@ -3100,17 +3099,15 @@ fun MineScreen(
             onToggle = onOpenResources,
             initialFocus = !isTv,
         ) {}
-        // 382 我的设备只认绿果账号登录设备（用户定规：
-        // 不允许拉全表，只允许从账号登录设备拉）：未登录
-        // 不显示任何设备只提示先登录，已登录只显示同
-        // 账号、计数只数同账号。TV 不显示入口（用户要求），
-        // 后台登记同样只在登录后。
-        if (!isTv) MineEntryCard(
+        // 378 我的设备：只显示同绿果账号设备（端/机型/
+        // 版本/最近在线/模块版本），展开时拉取。
+        // 未登录绿果账号不报、不显示入口。
+        if (devicesAccountLoggedIn) MineEntryCard(
             kind = "devices", title = "我的设备",
-            subtitle = when {
-                lvguoAccount.isBlank() -> "登录绿果账号后查看"
-                devices.isEmpty() -> "只显示本账号登录的设备"
-                else -> "共 ${devices.size} 台设备"
+            subtitle = if (devices.isEmpty()) {
+                "查看同绿果账号的设备"
+            } else {
+                "共 ${devices.size} 台设备"
             },
             expanded = expandedSection == "我的设备",
             onToggle = {
@@ -3123,12 +3120,6 @@ fun MineScreen(
             },
         ) {
             when {
-                lvguoAccount.isBlank() -> ValueRow(
-                    "请先登录绿果账号",
-                    "设备只和绿果账号挂钩，登录后只显示" +
-                        "同一账号登录的设备",
-                    showChevron = false,
-                ) {}
                 devicesLoading -> ValueRow(
                     "正在拉取设备列表…", "",
                     showChevron = false,
@@ -3137,9 +3128,9 @@ fun MineScreen(
                     "拉取失败", devicesError,
                 ) { onLoadDevices() }
                 devices.isEmpty() -> ValueRow(
-                    "还没有本账号的设备记录",
-                    "本机登录后会自动登记，稍后点刷新；" +
-                        "其他设备登录同一绿果账号后出现",
+                    "还没有设备记录",
+                    "同账号各端登录绿果账号后会自动上报；" +
+                        "未绑定/旧记录不显示",
                     showChevron = false,
                 ) {}
                 else -> devices.forEach { device ->
@@ -3164,8 +3155,7 @@ fun MineScreen(
                             if (device.isSelf) "（本机）" else "",
                         "$formLabel · ${device.os} · " +
                             "绿果 ${device.versionName}" +
-                            "(${device.versionCode}) · $agoText\n" +
-                            "绿果账号：${device.account}" +
+                            "(${device.versionCode}) · $agoText" +
                             if (device.modules.isNotBlank()) {
                                 "\n" + device.modules
                             } else {
@@ -3175,9 +3165,7 @@ fun MineScreen(
                     ) {}
                 }
             }
-            if (lvguoAccount.isNotBlank()) {
-                ValueRow("刷新设备列表", "") { onLoadDevices() }
-            }
+            ValueRow("刷新设备列表", "") { onLoadDevices() }
         }
         // TV 恒深色，但外观入口保留（首页布局等在此调整）
         MineEntryCard(

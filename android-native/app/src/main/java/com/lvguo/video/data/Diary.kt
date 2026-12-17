@@ -379,12 +379,11 @@ data class DeviceInfo(
     val versionName: String = "",
     val versionCode: Int = 0,
     val modules: String = "",
-    // 381 设备与绿果账号挂钩：上报时本机绿果账号名，
-    // 空 = 未登录/未绑定（旧记录无此字段同样为空）
-    val account: String = "",
     val firstSeen: Long = 0L,
     val lastSeen: Long = 0L,
     val isSelf: Boolean = false,
+    /** 绿果自有账号（绑定口径）：空=未绑定/旧记录，不展示。 */
+    val account: String = "",
 )
 
 class DiaryUploader(
@@ -552,7 +551,7 @@ class DiaryUploader(
     private fun sendBlockers(): List<String> {
         val (enabled, _) = settingsProvider()
         val blockers = ArrayList<String>()
-        if (!enabled && BuiltinDiaryToken.token().isEmpty()) blockers.add("开关未开")
+        if (!enabled) blockers.add("开关未开")
         if (BuiltinDiaryToken.effectiveToken(appContext).isEmpty()) {
             blockers.add("令牌为空")
         }
@@ -1090,16 +1089,8 @@ class DiaryUploader(
     // MARK: - 我的设备（378，三端同口径）
     // 复用日记令牌+私有仓：注册表 issue 一条，每台设备
     // 节流上报一条评论（机器标记+人读行），列表按设备
-    // 编号去重取最近一次。不取串号/IMEI/位置，
+    // 编号去重取最近一次。不取串号/IMEI/位置/账号名，
     // 编号本机随机生成；不心跳，版本变或隔 6 小时才报。
-    // 382 用户定规（2026-12-17）：以后不允许拉全表，
-    // 只允许从账号登录设备拉。设备只和绿果账号挂钩：
-    // 未登录绝不登记上报、不进可拉范围；已登录只登记
-    // 本机到当前账号、只拉同账号设备，未绑定/其他账号/
-    // 旧无字段记录一律不返回、不展示、不计数。注册表
-    // 仍是共用 issue（按账号隔离存储待同步服务设备表，
-    // 本轮未做，不假装已隔离），故拉取端在返回前按
-    // account 严格过滤，其他记录不进上层。
     // 注意：设备登记目前蹭日记上报开关（sendBlockers 含
     // 开关检查），是否拆独立开关默认关待用户拍板，未擅改
     // 开关语义；上报字段如实披露见 DEVICE_REPORT_DISCLOSURE，
@@ -1145,24 +1136,23 @@ class DiaryUploader(
             .joinToString(" ").trim()
             .ifEmpty { "Android 设备" }
 
-    /** 启动节流上报本机（后台调用，失败只记日记）。 */
-    suspend fun reportDevice(
-        modulesText: String,
-        account: String = "",
-    ) {
-        // 382 未登录绿果账号绝不登记（定规：只允许
-        // 账号登录设备进可拉范围），不写节流、不补报
-        if (account.isBlank()) return
+    /**
+     * 启动节流上报本机（后台调用，失败只记日记）。
+     * 设备真挂绿果账号：[account] 为空（未登录）不报，
+     * 记录带 account 字段供列表按账号过滤。
+     */
+    suspend fun reportDevice(modulesText: String, account: String) {
+        val boundAccount = account.trim()
+        if (boundAccount.isEmpty()) return
         if (sendBlockers().isNotEmpty()) return
         val now = System.currentTimeMillis()
         val lastAt = prefs.getLong(DEVICE_REPORT_AT_KEY, 0L)
         val lastVer = prefs.getInt(DEVICE_REPORT_VER_KEY, 0)
-        // 382 账号变化（登录/注册/配对/换号）不等节流，
-        // 立即登记本机到当前账号；退出不重报（上方拦截）
-        val accountChanged = prefs.getString(
-            DEVICE_REPORT_ACCOUNT_KEY, null,
-        ) != account
-        if (!accountChanged && lastVer == versionCode &&
+        val lastAccount = prefs.getString(
+            DEVICE_REPORT_ACCOUNT_KEY, "",
+        ) ?: ""
+        if (lastAccount == boundAccount &&
+            lastVer == versionCode &&
             now - lastAt < 6 * 60 * 60 * 1000L
         ) {
             return
@@ -1173,8 +1163,8 @@ class DiaryUploader(
         try {
             runCatching {
                 val parts = repoParts ?: return
-                val token = BuiltinDiaryToken
-                    .effectiveToken(appContext)
+                val token = DiaryUploadTokenStore
+                    .readToken(appContext)
                 if (token.isEmpty()) return
                 val first = prefs.getLong(DEVICE_FIRST_KEY, now)
                     .takeIf { it > 0 } ?: now
@@ -1187,22 +1177,23 @@ class DiaryUploader(
                     .put("versionName", versionName)
                     .put("versionCode", versionCode)
                     .put("modules", modulesText)
-                    .put("account", account)
                     .put("firstSeen", first)
                     .put("lastSeen", now)
-                withDeviceIssue(parts, token) { number ->
+                    .put("account", boundAccount)
+                withDeviceIssue(parts, token, boundAccount) { number ->
                     addComment(
                         parts, token, number,
                         "<!--lvguo-device:$info-->\n" +
                             "${deviceModel()} · ${deviceForm()} · " +
-                            "绿果 $versionName($versionCode)" +
-                            " · 绿果账号 $account",
+                            "绿果 $versionName($versionCode)",
                     )
                 }
                 prefs.edit()
                     .putLong(DEVICE_REPORT_AT_KEY, now)
                     .putInt(DEVICE_REPORT_VER_KEY, versionCode)
-                    .putString(DEVICE_REPORT_ACCOUNT_KEY, account)
+                    .putString(
+                        DEVICE_REPORT_ACCOUNT_KEY, boundAccount,
+                    )
                     .apply()
                 DiaryStore.add("我的设备：本机已上报（$versionName/$versionCode）")
             }.onFailure { e ->
@@ -1214,25 +1205,24 @@ class DiaryUploader(
     }
 
     /**
-     * 382 只拉当前绿果账号的登录设备（用户定规：不允许
-     * 拉全注册表再展示过滤）。未登录直接回空、不发请求；
-     * 已登录按编号取最新记录后只返回 account 与当前账号
-     * 一致的，未绑定/其他账号/旧无字段记录不返回上层，
-     * 故不展示、不计数。
+     * 拉同绿果账号设备（按编号去重、最近在线在前）。
+     * 未登录（[account] 空）不拉；未绑定/其他账号/旧无
+     * account 字段记录一律过滤，只留同账号。
      */
     suspend fun loadDevices(account: String): List<DeviceInfo> {
-        if (account.isBlank()) return emptyList()
+        val boundAccount = account.trim()
+        if (boundAccount.isEmpty()) return emptyList()
         val parts = repoParts
             ?: throw DiaryUploadException(
                 transportReason = "仓库格式不对",
             )
-        val token = BuiltinDiaryToken.effectiveToken(appContext)
+        val token = DiaryUploadTokenStore.readToken(appContext)
         if (token.isEmpty()) {
             throw DiaryUploadException(
                 transportReason = "令牌为空，先在日记设置里填令牌",
             )
         }
-        return withDeviceIssue(parts, token) { number ->
+        return withDeviceIssue(parts, token, boundAccount) { number ->
             val byId = LinkedHashMap<String, DeviceInfo>()
             // 接口 per_page 上限 100，只能靠翻页：最新在前
             // 翻 20 页共 2000 条（旧版 5 页/500 条，评论涨
@@ -1267,7 +1257,7 @@ class DiaryUploader(
                 page++
             }
             byId.values
-                .filter { it.account == account }
+                .filter { it.account == boundAccount }
                 .sortedByDescending { it.lastSeen }
         }
     }
@@ -1292,10 +1282,10 @@ class DiaryUploader(
             versionName = obj.optString("versionName"),
             versionCode = obj.optInt("versionCode"),
             modules = obj.optString("modules"),
-            account = obj.optString("account"),
             firstSeen = obj.optLong("firstSeen"),
             lastSeen = obj.optLong("lastSeen"),
             isSelf = id == selfDeviceId,
+            account = obj.optString("account").trim(),
         )
     }
 
@@ -1306,17 +1296,24 @@ class DiaryUploader(
      * 一号（多半是无权访问而非失效）则不重试、原样抛错，
      * 免得重复发评论。
      */
+    // 定规：不拉全注册表。注册表按绿果账号分条
+    // （标题带账号），只找/只拉本账号那条；未登录
+    // 上层已挡，不登记、不拉取。
+    private fun deviceIssueTitle(account: String): String =
+        "$DEVICE_ISSUE_TITLE · $account"
+
     private suspend fun <T> withDeviceIssue(
         parts: Pair<String, String>, token: String,
+        account: String,
         block: suspend (Int) -> T,
     ): T {
-        val number = ensureDeviceIssue(parts, token)
+        val number = ensureDeviceIssue(parts, token, account)
         try {
             return block(number)
         } catch (e: DiaryUploadException) {
             if (e.status != 404) throw e
-            clearDeviceIssueCache(parts)
-            val retry = ensureDeviceIssue(parts, token)
+            clearDeviceIssueCache(parts, account)
+            val retry = ensureDeviceIssue(parts, token, account)
             if (retry == number) throw e
             return block(retry)
         }
@@ -1325,31 +1322,34 @@ class DiaryUploader(
     // 缓存绑仓库存「owner/repo#号」：换上报仓库后旧号绝不
     // 误用到新仓（旧版裸号缓存一律忽略，首次重新查找）。
     private fun cachedDeviceIssue(
-        parts: Pair<String, String>,
+        parts: Pair<String, String>, account: String,
     ): Int {
         val raw = prefs.getString(DEVICE_ISSUE_KEY, null)
             ?: return 0
-        val prefix = "${parts.first}/${parts.second}#"
+        val prefix = "${parts.first}/${parts.second}#$account#"
         if (!raw.startsWith(prefix)) return 0
         return raw.removePrefix(prefix).toIntOrNull()
             ?.takeIf { it > 0 } ?: 0
     }
 
     private fun cacheDeviceIssue(
-        parts: Pair<String, String>, number: Int,
+        parts: Pair<String, String>, account: String,
+        number: Int,
     ) {
         prefs.edit().putString(
             DEVICE_ISSUE_KEY,
-            "${parts.first}/${parts.second}#$number",
+            "${parts.first}/${parts.second}#$account#$number",
         ).apply()
     }
 
     private fun clearDeviceIssueCache(
-        parts: Pair<String, String>,
+        parts: Pair<String, String>, account: String,
     ) {
         val raw = prefs.getString(DEVICE_ISSUE_KEY, null)
         if (raw != null &&
-            raw.startsWith("${parts.first}/${parts.second}#")
+            raw.startsWith(
+                "${parts.first}/${parts.second}#$account#",
+            )
         ) {
             prefs.edit().remove(DEVICE_ISSUE_KEY).apply()
         }
@@ -1357,20 +1357,22 @@ class DiaryUploader(
 
     private suspend fun ensureDeviceIssue(
         parts: Pair<String, String>, token: String,
+        account: String,
     ): Int = deviceIssueMutex.withLock {
-        val cached = cachedDeviceIssue(parts)
+        val cached = cachedDeviceIssue(parts, account)
         if (cached > 0) return@withLock cached
-        findDeviceIssue(parts, token)?.let { found ->
-            cacheDeviceIssue(parts, found)
+        findDeviceIssue(parts, token, account)?.let { found ->
+            cacheDeviceIssue(parts, account, found)
             return@withLock found
         }
         val number = createIssue(
-            parts, token, DEVICE_ISSUE_TITLE,
-            "绿果各端设备注册表：每台装机节流上报一条，" +
-                "app 内「我的设备」按编号去重展示。\n\n" +
+            parts, token, deviceIssueTitle(account),
+            "绿果账号设备注册表：同账号各端登录后节流" +
+                "上报一条，app 内「我的设备」只拉本账号" +
+                "这条、按编号去重展示。\n\n" +
                 DEVICE_REPORT_DISCLOSURE,
         )
-        cacheDeviceIssue(parts, number)
+        cacheDeviceIssue(parts, account, number)
         number
     }
 
@@ -1384,7 +1386,9 @@ class DiaryUploader(
      */
     private suspend fun findDeviceIssue(
         parts: Pair<String, String>, token: String,
+        account: String,
     ): Int? {
+        val title = deviceIssueTitle(account)
         val query = URLEncoder.encode(
             "repo:${parts.first}/${parts.second} " +
                 "in:title \"$DEVICE_ISSUE_MARKER\"",
@@ -1402,9 +1406,7 @@ class DiaryUploader(
             for (i in 0 until searched.length()) {
                 val issue = searched.optJSONObject(i) ?: continue
                 if (issue.has("pull_request")) continue
-                if (!issue.optString("title")
-                        .startsWith(DEVICE_ISSUE_TITLE)
-                ) {
+                if (issue.optString("title") != title) {
                     continue
                 }
                 val number = issue.optInt("number")
@@ -1428,9 +1430,7 @@ class DiaryUploader(
             for (i in 0 until issues.length()) {
                 val issue = issues.optJSONObject(i) ?: continue
                 if (issue.has("pull_request")) continue
-                if (issue.optString("title")
-                        .startsWith(DEVICE_ISSUE_TITLE)
-                ) {
+                if (issue.optString("title") == title) {
                     val number = issue.optInt("number")
                     if (number > 0) return number
                 }
@@ -1512,16 +1512,14 @@ class DiaryUploader(
          * 设备信息」。
          */
         const val DEVICE_REPORT_DISCLOSURE =
-            "设备只和绿果账号挂钩：未登录绿果账号不登记、" +
-                "不显示任何设备；登录后本机才把设备信息节流" +
-                "登记到同一仓库的「设备注册表」（版本变化或" +
-                "间隔 6 小时才报一条），「我的设备」只拉同一" +
-                "绿果账号登录的设备，未绑定或其他账号的设备" +
-                "不显示、不计数。登记字段：本机随机生成的" +
-                "设备编号、设备别名/机型、端（手机/平板/电视）、" +
-                "系统版本、绿果版本、已装模块与版本、首次/" +
-                "最近在线时间、本机绿果账号名；不取串号、" +
-                "IMEI 与位置。令牌只存本机加密存储。"
+            "开启日记自动上报后，本机还会把设备信息节流上报到" +
+                "同一仓库的「设备注册表」（版本变化或间隔 6 小时" +
+                "才报一条）：本机随机生成的设备编号、设备别名/机型、" +
+                "端（手机/平板/电视）、系统版本、绿果版本、" +
+                "已装模块与版本、首次/最近在线时间；" +
+                "另带当前绿果账号名用于按账号展示设备，未登录不报；" +
+                "不取串号、IMEI 与位置。" +
+                "令牌只存本机加密存储；留空则不发送。"
         private const val CHUNK_LIMIT = 60_000
         private const val MAX_RETRY = 4
 
