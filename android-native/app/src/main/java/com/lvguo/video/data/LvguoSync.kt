@@ -1,6 +1,10 @@
 package com.lvguo.video.data
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
+import android.os.Build
+import com.lvguo.video.BuildConfig
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -194,50 +198,60 @@ object LvguoSyncMerge {
         remote: List<SyncHistoryRecord>,
     ): List<SyncHistoryRecord> {
         val byKey = LinkedHashMap<String, SyncHistoryRecord>()
-        for (record in local) {
-            if (record.key.isNotEmpty()) byKey[record.key] = record
-        }
-        for (record in remote) {
-            if (record.key.isEmpty()) continue
+        fun put(record: SyncHistoryRecord) {
+            if (record.key.isEmpty()) return
             val current = byKey[record.key]
-            if (current == null ||
-                record.updatedAt >= current.updatedAt
-            ) {
-                // 390 进度不回退：同集取位置大者，集号
-                // 取大者（别端旧进度不顶掉本机新进度）；
-                // 墓碑仍按时间新者胜
-                byKey[record.key] = if (current != null &&
-                    !record.deleted && !current.deleted
-                ) {
-                    val episode = maxOf(
-                        record.episodeIndex,
-                        current.episodeIndex,
-                    )
-                    record.copy(
-                        episodeIndex = episode,
-                        position = if (
-                            record.episodeIndex ==
-                            current.episodeIndex
-                        ) {
-                            maxOf(
-                                record.position,
-                                current.position,
-                            )
-                        } else if (
-                            episode == current.episodeIndex
-                        ) {
-                            current.position
-                        } else {
-                            record.position
-                        },
-                        favorite = record.favorite ||
-                            current.favorite,
-                    )
-                } else {
-                    record
-                }
+            if (current == null) {
+                byKey[record.key] = record
+                return
             }
+            // 新者为准（元数据/收藏/墓碑），但进度只前进：
+            // 旧记录集号/位置更远也不许被新记录顶回去；
+            // 墓碑只在比活记录新时才删，活记录更新则复活
+            val winner = if (record.updatedAt >= current.updatedAt) {
+                record
+            } else {
+                current
+            }
+            val loser = if (winner === record) current else record
+            if (winner.deleted) {
+                byKey[record.key] = winner
+                return
+            }
+            val episode = maxOf(
+                winner.episodeIndex, loser.episodeIndex,
+            )
+            byKey[record.key] = winner.copy(
+                title = winner.title.ifEmpty { loser.title },
+                coverURL = winner.coverURL.ifEmpty { loser.coverURL },
+                totalEpisodes = maxOf(
+                    winner.totalEpisodes, loser.totalEpisodes,
+                ),
+                episodeIndex = episode,
+                episodeLabel = when {
+                    episode == winner.episodeIndex &&
+                        winner.episodeLabel.isNotEmpty() ->
+                        winner.episodeLabel
+                    episode == loser.episodeIndex &&
+                        loser.episodeLabel.isNotEmpty() ->
+                        loser.episodeLabel
+                    else -> (episode + 1).toString()
+                },
+                position = when {
+                    winner.episodeIndex == loser.episodeIndex ->
+                        maxOf(winner.position, loser.position)
+                    episode == winner.episodeIndex ->
+                        winner.position
+                    else -> loser.position
+                },
+                duration = maxOf(winner.duration, loser.duration),
+                updatedAt = maxOf(
+                    winner.updatedAt, loser.updatedAt,
+                ),
+            )
         }
+        local.forEach(::put)
+        remote.forEach(::put)
         return byKey.values.sortedByDescending { it.updatedAt }
     }
 
@@ -425,6 +439,57 @@ class LvguoSyncClient(context: Context) {
     val username: String get() = prefs.getString("username", "") ?: ""
     val lastSyncAt: Long get() = prefs.getLong("lastSyncAt", 0L)
 
+    /** 离线队列标记：本地变更/同步失败落盘，进程被杀
+     *  或断网后下次启动/联网补推，不丢本地账本变更。 */
+    val hasPendingSync: Boolean
+        get() = prefs.getBoolean("pendingSync", false)
+
+    fun markPendingSync() {
+        if (!hasPendingSync) {
+            prefs.edit().putBoolean("pendingSync", true).apply()
+        }
+    }
+
+    private fun clearPendingSync() {
+        prefs.edit().putBoolean("pendingSync", false).apply()
+    }
+
+    /** 服务端 v7 登录/注册带 device：稳定 key 本机生成
+     *  落盘（换账号同机同 key，服务端按 key 去重），
+     *  只带白名单字段，不带任何凭据。 */
+    private fun devicePayload(): JSONObject {
+        var key = prefs.getString("deviceKey", "") ?: ""
+        if (key.isEmpty()) {
+            key = java.util.UUID.randomUUID().toString()
+            prefs.edit().putString("deviceKey", key).apply()
+        }
+        val uiMode = (appContext.getSystemService(
+            Context.UI_MODE_SERVICE,
+        ) as? UiModeManager)?.currentModeType
+        val form = when {
+            uiMode == Configuration.UI_MODE_TYPE_TELEVISION -> "tv"
+            appContext.resources.configuration
+                .smallestScreenWidthDp >= 600 -> "pad"
+            else -> "phone"
+        }
+        val model = listOf(Build.MANUFACTURER, Build.MODEL)
+            .filter { it.isNotBlank() }.joinToString(" ").trim()
+            .ifEmpty { "Android 设备" }
+        return JSONObject()
+            .put("key", key)
+            .put("model", model.take(128))
+            .put("os", "Android ${Build.VERSION.RELEASE}".take(64))
+            .put("form", form)
+            .put("versionName", BuildConfig.VERSION_NAME.take(32))
+            .put("versionCode", BuildConfig.VERSION_CODE)
+    }
+
+    /** 换号隔离基线：切到另一绿果账号时记时刻，基线前
+     *  的本地旧账本不推入新账号（只推换号后新变更+
+     *  新账号拉下来的记录）；首登无基线全量汇入。 */
+    private fun pushBaseline(): Long =
+        prefs.getLong("pushBaseline:$username", 0L)
+
     fun status(): LvguoSyncStatus =
         if (isLoggedIn) {
             LvguoSyncStatus(
@@ -506,6 +571,12 @@ class LvguoSyncClient(context: Context) {
             DiaryStore.add(
                 "绿果账号切换：已清旧账号同步密钥与核验标记",
             )
+            if (newName.isNotEmpty()) {
+                prefs.edit().putLong(
+                    "pushBaseline:$newName",
+                    System.currentTimeMillis(),
+                ).apply()
+            }
         }
         writeToken(json.optString("token"))
         // 配对/登录分发的独立随机同步密钥采纳存入
@@ -548,7 +619,8 @@ class LvguoSyncClient(context: Context) {
                 "POST", "/auth/login",
                 JSONObject()
                     .put("username", username.trim())
-                    .put("password", password),
+                    .put("password", password)
+                    .put("device", devicePayload()),
             )
             if (r.code != 200) {
                 error(errorOf(r, "登录失败"))
@@ -572,7 +644,8 @@ class LvguoSyncClient(context: Context) {
                 JSONObject()
                     .put("username", username.trim())
                     .put("password", password)
-                    .put("inviteCode", inviteCode.trim()),
+                    .put("inviteCode", inviteCode.trim())
+                    .put("device", devicePayload()),
             )
             if (r.code != 200) {
                 error(errorOf(r, "注册失败"))
@@ -587,7 +660,10 @@ class LvguoSyncClient(context: Context) {
     suspend fun requestPairingCode(): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val r = http("POST", "/pair/start", JSONObject())
+                val r = http(
+                    "POST", "/pair/start",
+                    JSONObject().put("device", devicePayload()),
+                )
                 if (r.code != 200) {
                     error(errorOf(r, "配对服务暂不可用"))
                 }
@@ -637,8 +713,10 @@ class LvguoSyncClient(context: Context) {
         followStore: FollowStore? = null,
     ): List<JSONObject> {
         val out = ArrayList<JSONObject>()
+        val baseline = pushBaseline()
         for (e in store.entries) {
             if (e.source.isEmpty()) continue
+            if (e.updatedAt <= baseline) continue
             out.add(
                 JSONObject()
                     .put("kind", "history")
@@ -671,11 +749,30 @@ class LvguoSyncClient(context: Context) {
             )
         }
         for ((dramaId, deletedAt) in store.tombstones) {
+            if (deletedAt <= baseline) continue
             val colon = dramaId.indexOf(':')
             if (colon <= 0) continue
             out.add(
                 JSONObject()
                     .put("kind", "history")
+                    .put("source", dramaId.substring(0, colon))
+                    .put("dramaId", dramaId.substring(colon + 1))
+                    .put("chapterId", "")
+                    .put("deleted", true)
+                    .put("updatedAt", deletedAt),
+            )
+        }
+        // 收藏墓碑逐条推（无历史条目的取消收藏也要到
+        // 服务端，别端才不会把收藏推回来）
+        val entryIds = store.entries.map { it.dramaId }.toSet()
+        for ((dramaId, deletedAt) in store.favoriteTombstones) {
+            if (deletedAt <= baseline) continue
+            if (dramaId in entryIds) continue
+            val colon = dramaId.indexOf(':')
+            if (colon <= 0) continue
+            out.add(
+                JSONObject()
+                    .put("kind", "favorite")
                     .put("source", dramaId.substring(0, colon))
                     .put("dramaId", dramaId.substring(colon + 1))
                     .put("chapterId", "")
@@ -691,6 +788,9 @@ class LvguoSyncClient(context: Context) {
         if (followStore != null) {
             for (e in followStore.entries) {
                 if (e.source.isEmpty()) continue
+                if (maxOf(e.followedAt, e.lastCheckedAt) <=
+                    baseline
+                ) continue
                 out.add(
                     JSONObject()
                         .put("kind", "follow")
@@ -715,6 +815,7 @@ class LvguoSyncClient(context: Context) {
                 )
             }
             for ((key, deletedAt) in followStore.tombstones()) {
+                if (deletedAt <= baseline) continue
                 out.add(
                     JSONObject()
                         .put("kind", "follow")
@@ -739,7 +840,8 @@ class LvguoSyncClient(context: Context) {
         store: HistoryStore,
         followStore: FollowStore? = null,
     ): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
+        markPendingSync()
+        val result = runCatching {
             if (!isLoggedIn) error("未登录绿果账号")
             val since = prefs.getLong("since", 0L)
             val pull = http(
@@ -859,15 +961,37 @@ class LvguoSyncClient(context: Context) {
             }
             val remoteList = remoteByKey.values.map { rec ->
                 val fav = remoteFav[rec.key]
+                if (fav != null) {
+                    rec.copy(
+                        favorite = fav.first,
+                        updatedAt = maxOf(rec.updatedAt, fav.second),
+                    )
+                } else {
+                    rec
+                }
+            }
+            // 远端墓碑先并入本地总账本再合并，官方同步
+            // 之后也拦得住复活（绿果总账本最高）
+            store.applyRemoteTombstones(
+                history = remoteByKey.values
+                    .filter { it.deleted }
+                    .associate { it.key to it.updatedAt },
+                favorite = remoteFav.entries
+                    .filter { !it.value.first }
+                    .associate { it.key to it.value.second },
+            )
+            val merged = LvguoSyncMerge.mergeHistory(
+                local, remoteList,
+            ).map { rec ->
+                // 收藏新者为准：收藏/取消时刻不早于条目
+                // 时刻才覆盖，旧收藏状态不顶新进度条目
+                val fav = remoteFav[rec.key]
                 if (fav != null && fav.second >= rec.updatedAt) {
                     rec.copy(favorite = fav.first)
                 } else {
                     rec
                 }
             }
-            val merged = LvguoSyncMerge.mergeHistory(
-                local, remoteList,
-            )
             // 收藏远端单独到达（无 history 同批）也要落
             val mergedKeys = merged.map { it.key }.toSet()
             val favOnly = remoteFav.entries
@@ -915,6 +1039,10 @@ class LvguoSyncClient(context: Context) {
                             deleted = true,
                         )
                     }
+                followStore.applyRemoteTombstones(
+                    remoteFollows.filter { it.deleted }
+                        .associate { it.key to it.updatedAt },
+                )
                 val mergedFollows = LvguoSyncMerge
                     .mergeFollows(localFollows, remoteFollows)
                 followStore.replaceAll(
@@ -970,6 +1098,8 @@ class LvguoSyncClient(context: Context) {
                 .apply()
             alive.size
         }
+        if (result.isSuccess) clearPendingSync()
+        result
     }
 
     // ---- 会话密文信封通道（源契约 1.1.0）：只传不透明

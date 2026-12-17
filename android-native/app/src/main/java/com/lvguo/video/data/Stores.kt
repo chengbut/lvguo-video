@@ -144,6 +144,12 @@ class HistoryStore(context: Context) {
     @Volatile var tombstones: Map<String, Long> = loadTombstones()
         private set
 
+    /** 收藏墓碑 dramaId -> 取消收藏时刻：取消收藏也要
+     *  逐条同步，否则别端/官方旧收藏会把标记推回来。 */
+    @Volatile var favoriteTombstones: Map<String, Long> =
+        loadFavoriteTombstones()
+        private set
+
     val favorites: List<HistoryEntry> get() = entries.filter { it.favorite }
 
     fun entryFor(dramaId: String): HistoryEntry? =
@@ -167,7 +173,31 @@ class HistoryStore(context: Context) {
     }
 
     @Synchronized
-    fun setFavorite(dramaId: String, favorite: Boolean, touch: Boolean = false) {
+    fun setFavorite(
+        dramaId: String, favorite: Boolean,
+        touch: Boolean = false, at: Long = 0L,
+    ) {
+        val stamp = when {
+            at > 0 -> at
+            touch -> System.currentTimeMillis()
+            else -> 0L
+        }
+        // 收藏墓碑逐条记：取消记时刻、重新收藏清墓碑；
+        // 无条目（只收藏过又取消）也要记，防同步复活
+        if (favorite) {
+            val tomb = favoriteTombstones[dramaId]
+            if (tomb != null && stamp >= tomb) {
+                favoriteTombstones = favoriteTombstones - dramaId
+                saveFavoriteTombstones()
+            }
+        } else if (stamp > 0) {
+            val tomb = favoriteTombstones[dramaId] ?: 0L
+            if (stamp > tomb) {
+                favoriteTombstones =
+                    favoriteTombstones + (dramaId to stamp)
+                saveFavoriteTombstones()
+            }
+        }
         val index = entries.indexOfFirst { it.dramaId == dramaId }
         if (index < 0) return
         val next = entries.toMutableList()
@@ -176,7 +206,7 @@ class HistoryStore(context: Context) {
         next[index] = next[index].copy(
             favorite = favorite,
             updatedAt = if (touch) {
-                System.currentTimeMillis()
+                maxOf(stamp, next[index].updatedAt)
             } else {
                 next[index].updatedAt
             },
@@ -185,9 +215,23 @@ class HistoryStore(context: Context) {
         save()
     }
 
+    /** 多选取消收藏：逐条摘标记+逐条墓碑，不一键清空。 */
+    @Synchronized
+    fun unfavoriteMany(dramaIds: Collection<String>) {
+        val base = System.currentTimeMillis()
+        dramaIds.distinct().forEachIndexed { i, id ->
+            setFavorite(id, false, touch = true, at = base + i)
+        }
+    }
+
     /** 收藏一条尚不在历史里的剧（详情页收藏）：建条目并置收藏。 */
     @Synchronized
     fun favoriteEntry(entry: HistoryEntry) {
+        if (favoriteTombstones.containsKey(entry.dramaId)) {
+            favoriteTombstones =
+                favoriteTombstones - entry.dramaId
+            saveFavoriteTombstones()
+        }
         if (tombstones.containsKey(entry.dramaId)) {
             tombstones = tombstones - entry.dramaId
             saveTombstones()
@@ -207,37 +251,84 @@ class HistoryStore(context: Context) {
     fun replaceAll(next: List<HistoryEntry>) {
         entries = capped(
             next.map { it.normalized() }.distinctBy { it.dramaId }
+                .filter { entry ->
+                    (tombstones[entry.dramaId] ?: 0L) <
+                        entry.updatedAt
+                }
+                .map { entry ->
+                    val favTomb =
+                        favoriteTombstones[entry.dramaId] ?: 0L
+                    if (entry.favorite && favTomb >= entry.updatedAt) {
+                        entry.copy(favorite = false)
+                    } else {
+                        entry
+                    }
+                }
         )
         save()
     }
 
+    /** 远端墓碑并入本地总账本（取新者），并清掉被
+     *  墓碑盖住的本地条目/收藏标记，防官方同步复活。 */
     @Synchronized
-    fun remove(dramaId: String) {
-        entries = entries.filter { it.dramaId != dramaId }
-        tombstones = tombstones +
-            (dramaId to System.currentTimeMillis())
-        save()
-        saveTombstones()
+    fun applyRemoteTombstones(
+        history: Map<String, Long>,
+        favorite: Map<String, Long>,
+    ) {
+        var changed = false
+        val nextTombs = tombstones.toMutableMap()
+        for ((id, at) in history) {
+            if (at > (nextTombs[id] ?: 0L)) {
+                nextTombs[id] = at
+                changed = true
+            }
+        }
+        if (changed) {
+            tombstones = nextTombs
+            saveTombstones()
+        }
+        changed = false
+        val nextFavTombs = favoriteTombstones.toMutableMap()
+        for ((id, at) in favorite) {
+            if (at > (nextFavTombs[id] ?: 0L)) {
+                nextFavTombs[id] = at
+                changed = true
+            }
+        }
+        if (changed) {
+            favoriteTombstones = nextFavTombs
+            saveFavoriteTombstones()
+        }
+        val next = entries.filter { entry ->
+            (tombstones[entry.dramaId] ?: 0L) < entry.updatedAt
+        }.map { entry ->
+            val favTomb = favoriteTombstones[entry.dramaId] ?: 0L
+            if (entry.favorite && favTomb >= entry.updatedAt) {
+                entry.copy(favorite = false)
+            } else {
+                entry
+            }
+        }
+        if (next != entries) {
+            entries = next
+            save()
+        }
     }
 
     @Synchronized
-    fun clear() {
-        val now = System.currentTimeMillis()
-        tombstones = tombstones +
-            entries.associate { it.dramaId to now }
-        entries = emptyList()
-        save()
-        saveTombstones()
-    }
+    fun remove(dramaId: String) = removeMany(listOf(dramaId))
 
-    /** 只清某个模块的历史（收藏条目也一并清，与 iOS clear(source:) 同口径）。 */
+    /** 多选删除：逐条删+逐条墓碑（时刻递增保序），
+     *  历史/收藏不要一键清空，只单个/多选勾选删。 */
     @Synchronized
-    fun clear(source: String) {
-        val now = System.currentTimeMillis()
-        tombstones = tombstones + entries
-            .filter { it.source == source }
-            .associate { it.dramaId to now }
-        entries = entries.filter { it.source != source }
+    fun removeMany(dramaIds: Collection<String>) {
+        val ids = dramaIds.distinct().filter { it.isNotEmpty() }
+        if (ids.isEmpty()) return
+        val base = System.currentTimeMillis()
+        entries = entries.filter { it.dramaId !in ids }
+        tombstones = tombstones + ids.mapIndexed { i, id ->
+            id to (base + i)
+        }
         save()
         saveTombstones()
     }
@@ -275,6 +366,8 @@ class HistoryStore(context: Context) {
     }
     @Volatile private var pendingEntries: List<HistoryEntry>? = null
     @Volatile private var pendingTombstones: Map<String, Long>? = null
+    @Volatile private var pendingFavoriteTombstones:
+        Map<String, Long>? = null
     private val saveScheduled = AtomicBoolean(false)
 
     private fun scheduleSave() {
@@ -286,7 +379,11 @@ class HistoryStore(context: Context) {
                     pendingEntries = null
                     val tombs = pendingTombstones
                     pendingTombstones = null
-                    if (snapshot == null && tombs == null) break
+                    val favTombs = pendingFavoriteTombstones
+                    pendingFavoriteTombstones = null
+                    if (snapshot == null && tombs == null &&
+                        favTombs == null
+                    ) break
                     if (snapshot != null) {
                         val array = JSONArray()
                         for (entry in snapshot) array.put(entry.toJSON())
@@ -304,11 +401,25 @@ class HistoryStore(context: Context) {
                             .putString(KEY_TOMBSTONES, dict.toString())
                             .apply()
                     }
+                    if (favTombs != null) {
+                        val dict = JSONObject()
+                        favTombs.entries
+                            .sortedByDescending { it.value }
+                            .take(500)
+                            .forEach { dict.put(it.key, it.value) }
+                        prefs.edit()
+                            .putString(
+                                KEY_FAVORITE_TOMBSTONES,
+                                dict.toString(),
+                            )
+                            .apply()
+                    }
                 }
             } finally {
                 saveScheduled.set(false)
                 if (pendingEntries != null ||
-                    pendingTombstones != null
+                    pendingTombstones != null ||
+                    pendingFavoriteTombstones != null
                 ) {
                     scheduleSave()
                 }
@@ -325,6 +436,7 @@ class HistoryStore(context: Context) {
     fun cancelPendingSaves() {
         pendingEntries = null
         pendingTombstones = null
+        pendingFavoriteTombstones = null
     }
 
     private fun loadTombstones(): Map<String, Long> {
@@ -348,10 +460,33 @@ class HistoryStore(context: Context) {
         scheduleSave()
     }
 
+    private fun loadFavoriteTombstones(): Map<String, Long> {
+        val text = prefs.getString(KEY_FAVORITE_TOMBSTONES, null)
+            ?: return emptyMap()
+        val dict = try { JSONObject(text) } catch (e: Exception) {
+            return emptyMap()
+        }
+        val out = LinkedHashMap<String, Long>()
+        val keys = dict.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val value = dict.optLong(key, 0L)
+            if (value > 0) out[key] = value
+        }
+        return out
+    }
+
+    private fun saveFavoriteTombstones() {
+        pendingFavoriteTombstones = favoriteTombstones
+        scheduleSave()
+    }
+
     companion object {
         private const val PREFS_NAME = "lvguo_data"
         private const val KEY_HISTORY = "history"
         private const val KEY_TOMBSTONES = "history_tombstones"
+        private const val KEY_FAVORITE_TOMBSTONES =
+            "favorite_tombstones"
         const val LIMIT = 1000
     }
 }

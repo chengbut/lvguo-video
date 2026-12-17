@@ -505,6 +505,12 @@ class AppState(context: Context) {
                 publishHistory()
                 publishFollows()
                 lvguoSyncRetryCount = 0
+                // 官方双向对账：绿果总账本合并结果回推
+                // 各源官方（限速/能力门控在推送内），
+                // 源隔离逐源推，爱优腾平台在 sourceId 内
+                historyStore.entries.map { it.source }
+                    .filter { it.isNotEmpty() }.distinct()
+                    .forEach { scheduleHistoryPush(it) }
             } else if (lvguoSync.isLoggedIn &&
                 lvguoSyncRetryCount < 5
             ) {
@@ -552,6 +558,9 @@ class AppState(context: Context) {
      *  节流不取消重排，播放中持续变更也能周期推出，
      *  切端接续不依赖退出。源官方同步另行限速。 */
     fun scheduleLvguoSync() {
+        // 本地缓存先落离线队列：未登录/断网变更不丢，
+        // 登录后/下次启动补推绿果总账本
+        lvguoSync.markPendingSync()
         if (!lvguoSync.isLoggedIn) return
         if (lvguoSyncJob?.isActive == true) return
         lvguoSyncJob = scope.launch {
@@ -2089,6 +2098,13 @@ class AppState(context: Context) {
             "应用启动：绿果视频 $APP_VERSION(${BuildConfig.VERSION_CODE})（Android）",
         )
         diaryUploader.bootstrap()
+        // 离线队列补推：上次未同步完的本地变更启动补一轮
+        if (lvguoSync.isLoggedIn && lvguoSync.hasPendingSync) {
+            scope.launch {
+                delay(12_000)
+                syncLvguoNow()
+            }
+        }
         // 378 我的设备：启动后延迟上报本机（节流在
         // DiaryUploader 内，版本变或隔 6 小时才真发）
         // 379 启动 8 秒模块列表可能还没发布（publishModules
@@ -6838,35 +6854,33 @@ class AppState(context: Context) {
 
     fun isFavorite(dramaId: String): Boolean = historyStore.isFavorite(dramaId)
 
-    fun deleteHistory(item: UiHistoryItem) {
-        historyStore.remove(item.drama.id)
+    fun deleteHistory(item: UiHistoryItem) =
+        deleteHistoryItems(listOf(item))
+
+    /** 多选删除历史：逐条删+逐条墓碑，逐源官方回推+
+     *  绿果总账本同步；不要一键清空。 */
+    fun deleteHistoryItems(items: List<UiHistoryItem>) {
+        if (items.isEmpty()) return
+        historyStore.removeMany(items.map { it.drama.id })
         publishHistory()
-        scheduleHistoryPush(
-            item.source.ifEmpty { moduleStore.currentSourceId },
-        )
+        items.map { it.source.ifEmpty { moduleStore.currentSourceId } }
+            .filter { it.isNotEmpty() }.distinct()
+            .forEach { scheduleHistoryPush(it) }
         scheduleLvguoSync()
+        message = "已删除 ${items.size} 条历史"
     }
 
-    /** 只清当前源历史（同 iOS 清空当前源历史）。 */
-    fun clearHistory() {
-        val source = moduleStore.currentSourceId
-        if (source.isEmpty()) {
-            historyStore.clear()
-        } else {
-            historyStore.clear(source)
-        }
+    /** 多选取消收藏：逐条摘标记+逐条收藏墓碑，
+     *  不删观看进度、不要一键清空。 */
+    fun unfavoriteHistoryItems(items: List<UiHistoryItem>) {
+        if (items.isEmpty()) return
+        historyStore.unfavoriteMany(items.map { it.drama.id })
         publishHistory()
-        if (source.isNotEmpty()) scheduleHistoryPush(source)
-    }
-
-    /** 清空当前源收藏只摘收藏标记，不删观看进度。 */
-    fun clearFavorites() {
-        val source = moduleStore.currentSourceId
-        historyStore.favorites
-            .filter { source.isEmpty() || it.source == source }
-            .forEach { historyStore.setFavorite(it.dramaId, false, touch = true) }
-        publishHistory()
-        if (source.isNotEmpty()) scheduleHistoryPush(source)
+        items.map { it.source.ifEmpty { moduleStore.currentSourceId } }
+            .filter { it.isNotEmpty() }.distinct()
+            .forEach { scheduleHistoryPush(it) }
+        scheduleLvguoSync()
+        message = "已取消收藏 ${items.size} 条"
     }
 
     private fun publishHistory() {
@@ -7460,6 +7474,23 @@ class AppState(context: Context) {
         }
         publishFollows()
         scheduleLvguoSync()
+    }
+
+    /** 多选取消追剧：逐条删+逐条墓碑+逐条官方回推。 */
+    fun unfollowMany(dramaIds: List<String>) {
+        if (dramaIds.isEmpty()) return
+        val entries = dramaIds.mapNotNull {
+            followStore.entryFor(it)
+        }
+        val removed = followStore.unfollowMany(dramaIds)
+        entries.forEach {
+            syncFollowToSource(it.source, it.sourceId, "unfollow")
+        }
+        if (removed > 0) {
+            publishFollows()
+            scheduleLvguoSync()
+            message = "已取消追剧 $removed 部"
+        }
     }
 
     fun unfollow(dramaId: String) {
@@ -9218,6 +9249,9 @@ class AppState(context: Context) {
                     publishModules()
                 }
                 refreshAccountStatus(module.id)
+                // 官方双向对账：官方合并结果汇入绿果
+                // 总账本（最高），再由总账本分发其他端
+                scheduleLvguoSync()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -10583,6 +10617,9 @@ class AppState(context: Context) {
                 }) + pushText +
                     if (hasMore) "（仅最近一批，未全量）" else ""
                 refreshAccountStatus(module.id)
+                // 官方双向对账：官方合并结果汇入绿果
+                // 总账本（最高），再由总账本分发其他端
+                scheduleLvguoSync()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -10867,19 +10904,20 @@ class AppState(context: Context) {
                 dict.opt("favoriteOnly"),
             ) || (dict.has("episode") &&
                 ModuleJson.int(dict.opt("episode")) == 0)
-            val finalEpisodeIndex = if (favoriteOnly &&
-                existing != null
-            ) {
-                existing.episodeIndex
+            // 进度只前进：官方旧集号不顶本地更远进度
+            val finalEpisodeIndex = if (existing != null) {
+                maxOf(existing.episodeIndex, episodeIndex)
             } else {
                 episodeIndex
             }
-            val finalEpisodeLabel = if (favoriteOnly &&
-                existing != null
-            ) {
-                existing.episodeLabel
-            } else {
-                episodeLabel
+            val finalEpisodeLabel = when {
+                favoriteOnly && existing != null ->
+                    existing.episodeLabel
+                existing != null &&
+                    finalEpisodeIndex == existing.episodeIndex &&
+                    existing.episodeLabel.isNotEmpty() ->
+                    existing.episodeLabel
+                else -> episodeLabel
             }
             val updatedAt = syncedTimeMillis(dict)
             val tombstone = historyStore.tombstones[dramaId]
@@ -10942,11 +10980,12 @@ class AppState(context: Context) {
                 dict.has(it) && dict.opt(it) !== JSONObject.NULL
             }
             val effectivePosition = when {
-                position > 0 -> position
-                hasPosition && existing != null &&
-                    finalEpisodeIndex != existing.episodeIndex -> 0.0
-                favoriteOnly -> existing?.position ?: 0.0
-                else -> existing?.position ?: 0.0
+                existing == null -> position
+                finalEpisodeIndex > existing.episodeIndex ->
+                    position
+                finalEpisodeIndex == existing.episodeIndex ->
+                    maxOf(existing.position, position)
+                else -> existing.position
             }
             val effectiveDuration = if (duration > 0) {
                 duration
@@ -11002,7 +11041,9 @@ class AppState(context: Context) {
             )
             // record 保留旧收藏标记；模块明确给了收藏状态时以模块为准
             if (dict.has("favorite") || dict.has("isFavorite")) {
-                historyStore.setFavorite(dramaId, favoriteValue)
+                historyStore.setFavorite(
+                    dramaId, favoriteValue, at = updatedAt,
+                )
             }
             merged++
         }

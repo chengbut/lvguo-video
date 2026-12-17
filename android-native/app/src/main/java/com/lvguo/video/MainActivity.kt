@@ -2331,7 +2331,9 @@ fun LvguoApp(
                             onOpen = { openDrama(it.drama) },
                             onContinue = { playHistory(it) },
                             onDelete = { appState.deleteHistory(it) },
-                            onClearAll = { appState.clearHistory() },
+                            onDeleteSelected = {
+                                appState.deleteHistoryItems(it)
+                            },
                             onSyncHistory = appState.modules
                                 .firstOrNull {
                                     it.isCurrent && it.hasLogin
@@ -2352,7 +2354,9 @@ fun LvguoApp(
                                 onOpen = { openDrama(it.drama) },
                                 onContinue = { playHistory(it) },
                                 onDelete = { appState.deleteHistory(it) },
-                                onClearAll = { appState.clearFavorites() },
+                                onDeleteSelected = {
+                                    appState.unfavoriteHistoryItems(it)
+                                },
                                 favoritesOnly = true,
                                 currentSourceId = appState.modules
                                     .firstOrNull { it.isCurrent }?.id ?: "",
@@ -2374,11 +2378,11 @@ fun LvguoApp(
                                 onOpen = { openDrama(it.drama) },
                                 onContinue = { playHistory(it) },
                                 onDelete = { appState.deleteHistory(it) },
-                                onClearHistory = {
-                                    appState.clearHistory()
+                                onDeleteSelected = {
+                                    appState.deleteHistoryItems(it)
                                 },
-                                onClearFavorites = {
-                                    appState.clearFavorites()
+                                onUnfavoriteSelected = {
+                                    appState.unfavoriteHistoryItems(it)
                                 },
                                 onSyncHistory = appState.modules
                                     .firstOrNull {
@@ -2401,6 +2405,9 @@ fun LvguoApp(
                                 appState.checkFollowUpdates(force = true)
                             },
                             onUnfollow = { appState.unfollow(it) },
+                            onUnfollowMany = {
+                                appState.unfollowMany(it)
+                            },
                             onOpenFollow = { entry ->
                                 openDrama(
                                     UiDrama(

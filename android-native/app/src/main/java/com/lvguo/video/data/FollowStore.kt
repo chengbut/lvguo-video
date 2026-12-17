@@ -234,7 +234,34 @@ class FollowStore(context: Context) {
         true
     }
 
-    fun clear() = synchronized(lock) { saveLocked(emptyList()) }
+    /** 多选取消追剧：逐条删+逐条标题墓碑，不一键清空。 */
+    fun unfollowMany(dramaIds: Collection<String>): Int {
+        var removed = 0
+        for (id in dramaIds.distinct()) {
+            if (unfollow(id)) removed++
+        }
+        return removed
+    }
+
+    /** 远端追剧墓碑并入本地（取新者），清被盖住条目。 */
+    fun applyRemoteTombstones(remote: Map<String, Long>) =
+        synchronized(lock) {
+            if (remote.isEmpty()) return@synchronized
+            val tombs = tombstoneMap().toMutableMap()
+            var changed = false
+            for ((key, at) in remote) {
+                if (at > (tombs[key] ?: 0L)) {
+                    tombs[key] = at
+                    changed = true
+                }
+            }
+            if (changed) saveTombstones(tombs)
+            val list = loadLocked().filter { entry ->
+                val at = tombs[titleKey(entry.title)] ?: 0L
+                at <= maxOf(entry.followedAt, entry.lastCheckedAt)
+            }
+            if (list.size != loadLocked().size) saveLocked(list)
+        }
 
     /** 自有同步合并后整表写回（墓碑单独保留不清）。 */
     fun replaceAll(next: List<FollowEntry>) =

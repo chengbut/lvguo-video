@@ -409,6 +409,10 @@ private fun PosterGridCell(
     // 获焦回调供一次性初始焦点消费清目标
     focusModifier: Modifier = Modifier,
     onFocusGained: () -> Unit = {},
+    // 多选删除：遥控确认键勾选/取消，勾选态海报角标
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
 ) {
     val isTv = LocalIsTv.current
     // 整卡焦点 State 传给海报 tvCoverFocus 只绘制（同首页
@@ -417,7 +421,7 @@ private fun PosterGridCell(
     // 旧版海报挂 tvFocusHighlight 焦点框永不显示
     val tvFocusedState = remember { mutableStateOf(false) }
     var showTvMenu by remember { mutableStateOf(false) }
-    if (showTvMenu) {
+    if (showTvMenu && !selectionMode) {
         // TV 格子菜单：收藏/继续播放/删除收进弹窗，格子本身
         // 只打开详情，遥控焦点不钻 28dp 角标
         GlassAlertDialog(
@@ -479,7 +483,8 @@ private fun PosterGridCell(
             )
             .then(if (isTv) focusModifier else Modifier)
             .onPreviewKeyEvent { event ->
-                if (isTv && event.type == KeyEventType.KeyDown &&
+                if (isTv && !selectionMode &&
+                    event.type == KeyEventType.KeyDown &&
                     event.key == Key.Menu
                 ) {
                     showTvMenu = true
@@ -499,11 +504,29 @@ private fun PosterGridCell(
             .then(
                 if (isTv) {
                     Modifier.combinedClickable(
-                        onClick = { onOpen() },
-                        onLongClick = { showTvMenu = true },
+                        onClick = {
+                            if (selectionMode) {
+                                onToggleSelect()
+                            } else {
+                                onOpen()
+                            }
+                        },
+                        onLongClick = {
+                            if (selectionMode) {
+                                onToggleSelect()
+                            } else {
+                                showTvMenu = true
+                            }
+                        },
                     )
                 } else {
-                    Modifier.clickable { onOpen() }
+                    Modifier.clickable {
+                        if (selectionMode) {
+                            onToggleSelect()
+                        } else {
+                            onOpen()
+                        }
+                    }
                 },
             ),
         verticalArrangement = Arrangement.spacedBy(if (isTv) 3.dp else 5.dp),
@@ -571,6 +594,31 @@ private fun PosterGridCell(
                         .padding(end = 6.dp, bottom = 6.dp),
                 ) { ContinueCapsule(onContinue) }
             }
+            if (selectionMode) {
+                Box(
+                    Modifier.align(Alignment.TopEnd)
+                        .padding(end = 6.dp, top = 6.dp)
+                        .size(28.dp).clip(CircleShape)
+                        .background(
+                            if (selected) {
+                                Color(0xFFE5484D)
+                            } else {
+                                Color.Black.copy(alpha = 0.45f)
+                            },
+                        )
+                        .border(
+                            2.dp, Color.White, CircleShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selected) {
+                        LvIconView(
+                            LvIcon.CHECK, size = 15.dp,
+                            tint = Color.White,
+                        )
+                    }
+                }
+            }
             if (progress != null && progress > 0f) {
                 LinearProgressIndicator(
                     progress = { progress.coerceIn(0f, 1f) },
@@ -614,7 +662,9 @@ fun HistoryScreen(
     onOpen: (UiHistoryItem) -> Unit = {},
     onContinue: (UiHistoryItem) -> Unit = onOpen,
     onDelete: (UiHistoryItem) -> Unit = {},
-    onClearAll: () -> Unit = {},
+    // 多选删除已勾选条目（逐条墓碑在 AppState）；
+    // 历史/收藏不要一键清空，只单个/多选勾选删
+    onDeleteSelected: (List<UiHistoryItem>) -> Unit = {},
     onSyncHistory: (() -> Unit)? = null,
     favoritesOnly: Boolean = false,
     currentSourceId: String = "",
@@ -622,6 +672,10 @@ fun HistoryScreen(
 ) {
     var query by remember { mutableStateOf("") }
     val isTv = LocalIsTv.current
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedKeys by remember {
+        mutableStateOf<Set<String>>(emptySet())
+    }
     // 删除/取消收藏后焦点交相邻格：记目标格 key + tick，
     // 数据更新后邻格以新 key 请求初始焦点，不归零；
     // 邻格获焦即消费清目标，懒网格回收重组不抢焦
@@ -671,8 +725,7 @@ fun HistoryScreen(
     // 空列表焦点落点：同步优先，其次清空，都没有才
     // 落空态可聚焦钮（清空后清空钮消失，同此口径交接）
     val emptyFocusOnSync = shown.isEmpty() && onSyncHistory != null
-    val emptyFocusOnClear = shown.isEmpty() &&
-        onSyncHistory == null && items.isNotEmpty()
+    val emptyFocusOnClear = false
     // 丢焦自愈：获焦格被删/清空/过滤掉后焦点落空，
     // shown 变化触发；只在丢焦发生在最近 1.5s 内才
     // 拉回（用户已移去顶栏久坐时同步刷新不抢焦），
@@ -796,53 +849,92 @@ fun HistoryScreen(
                         )
                     }
                 }
-                if (items.isNotEmpty()) {
-                    TextButton(
-                        onClick = onClearAll,
-                        modifier = Modifier
-                            .tvFocusHighlight(RoundedCornerShape(50))
-                            // 只挂空态入口一个 requester：
-                            // 旧版常驻+空态双 requester 叠
-                            // 同一钮，请求可能落非聚焦节点
-                            .then(
-                                if (emptyFocusOnClear) {
-                                    Modifier
-                                        .focusRequester(
-                                            emptyEntryFocusRequester,
-                                        )
-                                        .tvInitialFocus(
-                                            shown.isEmpty(),
-                                        )
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .then(
-                                // 清空下键回首卡（空列表/首卡
-                                // 未挂载时不映射免死键，走
-                                // 空间搜索落可见卡）
-                                if (shown.isNotEmpty() &&
-                                    firstCardMounted
-                                ) {
-                                    Modifier.focusProperties {
-                                        down =
-                                            firstCardFocusRequester
-                                    }
-                                } else {
-                                    Modifier
-                                },
+                if (shown.isNotEmpty()) {
+                    if (selectionMode) {
+                        TextButton(
+                            onClick = {
+                                val chosen = shown.filter {
+                                    (it.source + "|" + it.drama.id) in
+                                        selectedKeys
+                                }
+                                selectionMode = false
+                                selectedKeys = emptySet()
+                                if (chosen.isNotEmpty()) {
+                                    onDeleteSelected(chosen)
+                                }
+                            },
+                            modifier = Modifier.tvFocusHighlight(
+                                RoundedCornerShape(50),
                             ),
-                    ) {
-                        Text(
-                            "清空", fontSize = 13.sp,
-                            color = tvSubColor(),
-                        )
+                        ) {
+                            Text(
+                                if (favoritesOnly) {
+                                    "取消收藏已选" +
+                                        "(${selectedKeys.size})"
+                                } else {
+                                    "删除已选(${selectedKeys.size})"
+                                },
+                                fontSize = 13.sp,
+                                color = Color(0xFFFF8A8A),
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                selectionMode = false
+                                selectedKeys = emptySet()
+                            },
+                            modifier = Modifier.tvFocusHighlight(
+                                RoundedCornerShape(50),
+                            ),
+                        ) {
+                            Text(
+                                "取消多选", fontSize = 13.sp,
+                                color = tvSubColor(),
+                            )
+                        }
+                    } else {
+                        TextButton(
+                            onClick = { selectionMode = true },
+                            modifier = Modifier.tvFocusHighlight(
+                                RoundedCornerShape(50),
+                            ),
+                        ) {
+                            Text(
+                                "多选删除", fontSize = 13.sp,
+                                color = tvSubColor(),
+                            )
+                        }
                     }
                 }
             }
         } else {
-            PageHeader(title, if (items.isNotEmpty()) "清空" else null) {
-                onClearAll()
+            PageHeader(
+                title,
+                when {
+                    shown.isEmpty() -> null
+                    selectionMode ->
+                        "删除已选(${selectedKeys.size})"
+                    else -> "多选删除"
+                },
+            ) {
+                if (selectionMode) {
+                    val chosen = shown.filter {
+                        (it.source + "|" + it.drama.id) in selectedKeys
+                    }
+                    selectionMode = false
+                    selectedKeys = emptySet()
+                    if (chosen.isNotEmpty()) {
+                        onDeleteSelected(chosen)
+                    }
+                } else {
+                    selectionMode = true
+                }
+            }
+            if (selectionMode) {
+                TextButton(onClick = {
+                    selectionMode = false
+                    selectedKeys = emptySet()
+                }) { Text("取消多选") }
             }
             SearchCapsule(query) { query = it }
         }
@@ -1069,6 +1161,18 @@ fun HistoryScreen(
                             focusNeighborAfterRemoval()
                             onDelete(item)
                         },
+                        selectionMode = selectionMode,
+                        selected = (item.source + "|" +
+                            item.drama.id) in selectedKeys,
+                        onToggleSelect = {
+                            val key = item.source + "|" +
+                                item.drama.id
+                            selectedKeys = if (key in selectedKeys) {
+                                selectedKeys - key
+                            } else {
+                                selectedKeys + key
+                            }
+                        },
                     )
                 }
             }
@@ -1182,8 +1286,8 @@ fun LibraryScreen(
     onOpen: (UiHistoryItem) -> Unit = {},
     onContinue: (UiHistoryItem) -> Unit = onOpen,
     onDelete: (UiHistoryItem) -> Unit = {},
-    onClearHistory: () -> Unit = {},
-    onClearFavorites: () -> Unit = {},
+    onDeleteSelected: (List<UiHistoryItem>) -> Unit = {},
+    onUnfavoriteSelected: (List<UiHistoryItem>) -> Unit = {},
     onSyncHistory: (() -> Unit)? = null,
     currentSourceId: String = "",
     onToggleFavorite: (UiHistoryItem) -> Unit = {},
@@ -1204,10 +1308,10 @@ fun LibraryScreen(
                 onOpen = onOpen,
                 onContinue = onContinue,
                 onDelete = onDelete,
-                onClearAll = if (favorites) {
-                    onClearFavorites
+                onDeleteSelected = if (favorites) {
+                    onUnfavoriteSelected
                 } else {
-                    onClearHistory
+                    onDeleteSelected
                 },
                 onSyncHistory = if (favorites) null else onSyncHistory,
                 favoritesOnly = favorites,
@@ -1228,11 +1332,16 @@ private fun FollowPosterCell(
     entry: com.lvguo.video.data.FollowEntry,
     onUnfollow: () -> Unit,
     onOpen: () -> Unit,
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
 ) {
     val hasUpdate = entry.latestEpisodes > entry.knownEpisodes
     Column(
         Modifier.clip(RoundedCornerShape(16.dp))
-            .clickable { onOpen() }
+            .clickable {
+                if (selectionMode) onToggleSelect() else onOpen()
+            }
             .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -1271,11 +1380,35 @@ private fun FollowPosterCell(
                     )
                 }
             }
-            PosterBadge(
-                LvIcon.CLOSE, Color.White,
-                Modifier.align(Alignment.TopEnd)
-                    .padding(end = 6.dp, top = 6.dp),
-            ) { onUnfollow() }
+            if (selectionMode) {
+                Box(
+                    Modifier.align(Alignment.TopEnd)
+                        .padding(end = 6.dp, top = 6.dp)
+                        .size(28.dp).clip(CircleShape)
+                        .background(
+                            if (selected) {
+                                Color(0xFFE5484D)
+                            } else {
+                                Color.Black.copy(alpha = 0.45f)
+                            },
+                        )
+                        .border(2.dp, Color.White, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selected) {
+                        LvIconView(
+                            LvIcon.CHECK, size = 15.dp,
+                            tint = Color.White,
+                        )
+                    }
+                }
+            } else {
+                PosterBadge(
+                    LvIcon.CLOSE, Color.White,
+                    Modifier.align(Alignment.TopEnd)
+                        .padding(end = 6.dp, top = 6.dp),
+                ) { onUnfollow() }
+            }
             // 集数胶囊右下（同收藏继续播放位）
             if (entry.latestEpisodes > 0) {
                 Box(
@@ -1325,10 +1458,71 @@ private fun FollowListContent(
     onCheckFollows: () -> Unit,
     onUnfollow: (String) -> Unit,
     onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit,
+    // 多选取消追剧逐条墓碑；缺省逐条走单删同口径
+    onUnfollowMany: (List<String>) -> Unit = { ids ->
+        ids.forEach { onUnfollow(it) }
+    },
 ) {
     val isTv = LocalIsTv.current
     var followFocusTarget by remember { mutableStateOf<String?>(null) }
     var followFocusTick by remember { mutableStateOf(0) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedIds by remember {
+        mutableStateOf<Set<String>>(emptySet())
+    }
+    fun toggleSelect(id: String) {
+        selectedIds = if (id in selectedIds) {
+            selectedIds - id
+        } else {
+            selectedIds + id
+        }
+    }
+    if (follows.isNotEmpty()) {
+        Row(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            if (selectionMode) {
+                TextButton(
+                    onClick = {
+                        val chosen = follows
+                            .filter { it.dramaId in selectedIds }
+                            .map { it.dramaId }
+                        selectionMode = false
+                        selectedIds = emptySet()
+                        if (chosen.isNotEmpty()) {
+                            onUnfollowMany(chosen)
+                        }
+                    },
+                    modifier = Modifier.tvFocusHighlight(
+                        RoundedCornerShape(50),
+                    ),
+                ) {
+                    Text(
+                        "取消追剧已选(${selectedIds.size})",
+                        color = Color(0xFFFF8A8A),
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        selectionMode = false
+                        selectedIds = emptySet()
+                    },
+                    modifier = Modifier.tvFocusHighlight(
+                        RoundedCornerShape(50),
+                    ),
+                ) { Text("取消多选", color = tvSubColor()) }
+            } else {
+                TextButton(
+                    onClick = { selectionMode = true },
+                    modifier = Modifier.tvFocusHighlight(
+                        RoundedCornerShape(50),
+                    ),
+                ) { Text("多选删除", color = tvSubColor()) }
+            }
+        }
+    }
     if (!isTv) {
         // 手机海报流：列数按屏宽动态（Adaptive 按最小格宽
         // 自动算列，小屏 3 列、大屏/平板更多），不写死
@@ -1371,6 +1565,11 @@ private fun FollowListContent(
                         entry = entry,
                         onUnfollow = { onUnfollow(entry.dramaId) },
                         onOpen = { onOpenFollow(entry) },
+                        selectionMode = selectionMode,
+                        selected = entry.dramaId in selectedIds,
+                        onToggleSelect = {
+                            toggleSelect(entry.dramaId)
+                        },
                     )
                 }
             }
@@ -1390,8 +1589,17 @@ private fun FollowListContent(
         follows.forEach { entry ->
             val hasUpdate = entry.latestEpisodes > entry.knownEpisodes
             ValueRow(
-                (if (hasUpdate) "● 新集 · " else "") +
-                    entry.title.ifBlank { "未命名" },
+                (if (selectionMode) {
+                    if (entry.dramaId in selectedIds) {
+                        "☑ "
+                    } else {
+                        "☐ "
+                    }
+                } else if (hasUpdate) {
+                    "● 新集 · "
+                } else {
+                    ""
+                }) + entry.title.ifBlank { "未命名" },
                 when {
                     hasUpdate ->
                         "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
@@ -1406,8 +1614,16 @@ private fun FollowListContent(
                 } else {
                     Modifier
                 },
-            ) { onOpenFollow(entry) }
-            ValueRow("取消追剧「${entry.title}」", "") {
+            ) {
+                if (selectionMode) {
+                    toggleSelect(entry.dramaId)
+                } else {
+                    onOpenFollow(entry)
+                }
+            }
+            if (!selectionMode) ValueRow(
+                "取消追剧「${entry.title}」", "",
+            ) {
                 val idx = follows.indexOf(entry)
                 val neighbor = follows.getOrNull(idx + 1)
                     ?: follows.getOrNull(idx - 1)
@@ -1437,6 +1653,9 @@ fun FollowsScreen(
     onCheckFollows: () -> Unit = {},
     onUnfollow: (String) -> Unit = {},
     onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit = {},
+    onUnfollowMany: (List<String>) -> Unit = { ids ->
+        ids.forEach { onUnfollow(it) }
+    },
 ) {
     val updated = follows.count { it.latestEpisodes > it.knownEpisodes }
     Column(Modifier.fillMaxSize()) {
@@ -1460,6 +1679,7 @@ fun FollowsScreen(
         ) {
             FollowListContent(
                 follows, onCheckFollows, onUnfollow, onOpenFollow,
+                onUnfollowMany,
             )
         }
     }
