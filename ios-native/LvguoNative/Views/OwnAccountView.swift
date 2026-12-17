@@ -7,6 +7,8 @@ import SwiftUI
 struct OwnAccountView: View {
     @EnvironmentObject private var historyStore: HistoryStore
     @ObservedObject private var account = OwnAccountStore.shared
+    @ObservedObject private var sessionSync =
+        SessionSyncCoordinator.shared
 
     /// 源登录块（我的页传入，挪进账号详情）
     var sourceSection: AnyView? = nil
@@ -29,6 +31,7 @@ struct OwnAccountView: View {
     @State private var noticeIsError = false
     @State private var confirmLogout = false
     @State private var confirmUnbind = false
+    @State private var alignPassword = ""
 
     private var busy: Bool {
         account.busyAction != nil
@@ -43,6 +46,9 @@ struct OwnAccountView: View {
                     color: noticeIsError ? .red : .green)
             }
             if account.isLoggedIn {
+                if sessionSync.needsKeyAlignment {
+                    keyAlignCard
+                }
                 syncCard
                 phoneCard
                 logoutCard
@@ -62,6 +68,11 @@ struct OwnAccountView: View {
         }
         .onAppear {
             account.reload()
+            // 进账号页强制拉一次会话：密钥未对齐时
+            // needsKeyAlignment 置真、对齐卡立刻出现
+            if account.isLoggedIn {
+                SessionSyncCoordinator.shared.pullAll(force: true)
+            }
             if username.isEmpty {
                 username = account.state.username
             }
@@ -222,6 +233,56 @@ struct OwnAccountView: View {
     }
 
     // MARK: 同步 / 手机号 / 退出
+
+    /// 会话同步密钥对齐：旧版已登录绿果账号时
+    /// 本机密钥没与三端信封对齐，安卓已登录的爱
+    /// 优腾会话密文解不开、不能免登。输入绿果密
+    /// 码重新登录一次即自动对齐并拉会话，之后免登
+    private var keyAlignCard: some View {
+        GlassSettingsCard {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("爱优腾跨端免登待对齐")
+                    .font(.body.weight(.semibold))
+                Text("其他设备已登录的爱优腾会话还没同步到本机。输入绿果账号密码对齐一次，即可自动免登，之后不用再输。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                SecureField("绿果账号密码", text: $alignPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textContentType(.password)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(
+                        Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 12))
+                primaryButton(
+                    "对齐并免登", busyTitle: "对齐中…",
+                    isBusy: busy
+                ) {
+                    Task { await alignKey() }
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func alignKey() async {
+        notice = nil
+        do {
+            // 先经服务端验密码再对齐信封，防错密码
+            // 把信封用本机密钥重包裹覆盖三端密钥
+            try await account.login(
+                usernameOrPhone: account.state.username,
+                password: alignPassword)
+            alignPassword = ""
+            Haptics.success()
+            showNotice(
+                "已对齐，爱优腾会话同步中，稍后打开即免登",
+                isError: false)
+        } catch {
+            showNotice(error.localizedDescription, isError: true)
+        }
+    }
 
     private var syncCard: some View {
         GlassSettingsCard {

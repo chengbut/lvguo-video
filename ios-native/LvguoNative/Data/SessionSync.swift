@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CommonCrypto
 import CryptoKit
 import Security
@@ -34,7 +35,11 @@ import WebKit
 /// 账号时不推不拉。同步失败保留本地会话，不清登
 /// 录、不重试轰炸，下次启动/回前台再拉。
 @MainActor
-final class SessionSyncCoordinator {
+final class SessionSyncCoordinator: ObservableObject {
+    /// 远端已有会话密文但本机密钥未与信封对齐
+    /// （旧版已登录绿果账号、没用密码重新登录过）：
+    /// UI 据此提示输入绿果密码对齐一次，之后自动免登
+    @Published private(set) var needsKeyAlignment = false
     static let shared = SessionSyncCoordinator()
     private init() {}
 
@@ -154,7 +159,7 @@ final class SessionSyncCoordinator {
             if status == 200 {
                 pushed += 1
                 var seen = seenUpdatedAt
-                seen[username + ":" + manifest.id
+                seen["v2:" + username + ":" + manifest.id
                     + ":" + platform] =
                     JSON.dictInt64(record["updatedAt"])
                 seenUpdatedAt = seen
@@ -217,7 +222,7 @@ final class SessionSyncCoordinator {
                 == "active" {
                 let platform = JSON.dictString(
                     record["platform"])
-                let domains = cookieDomains(
+                let domains = await cookieDomains(
                     provider: provider, platform: platform)
                 guard !platform.isEmpty,
                       !domains.isEmpty,
@@ -279,13 +284,22 @@ final class SessionSyncCoordinator {
         guard let list = await get(path: "sessions"),
               let metas = list["sessions"] as? [[String: Any]],
               !metas.isEmpty else { return }
+        if !envelopeReady() {
+            // 日记证据（170 真机）：本机新生成密钥、
+            // 从未走密码登录对齐信封，三家密文全解
+            // 不开。明说并让 UI 提示输密码对齐一次，
+            // 不再静默反复拉取失败
+            needsKeyAlignment = true
+            DiaryStore.shared.add(
+                "会话同步拉取：密钥信封未对齐（需在绿果账号页输入密码对齐一次），远端会话暂不能免登")
+        }
         var appliedTotal = 0
         for meta in metas {
             let platform = JSON.dictString(meta["platform"])
             let updatedAt = JSON.dictInt64(meta["updatedAt"])
             guard !platform.isEmpty else { continue }
             for provider in providers {
-                let seenKey = OwnAccountStore.shared
+                let seenKey = "v2:" + OwnAccountStore.shared
                     .state.username + ":"
                     + provider.manifest.id + ":" + platform
                 if updatedAt > 0,
@@ -300,19 +314,22 @@ final class SessionSyncCoordinator {
                         platform: platform) else {
                     // 解密失败（密钥未配对/信封损坏）：
                     // 保留本地会话，不记账、不清登录
+                    needsKeyAlignment = true
                     DiaryStore.shared.add(
-                        "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 密文解不开，已保留本地会话")
+                        "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 密文解不开（密钥未对齐），已保留本地会话")
                     continue
                 }
-                let applied = await importRecord(
+                let handled = await importRecord(
                     record, provider: provider,
                     platform: platform)
-                if applied { appliedTotal += 1 }
-                var seen = seenUpdatedAt
-                seen[seenKey] = max(
-                    updatedAt,
-                    JSON.dictInt64(record["updatedAt"]))
-                seenUpdatedAt = seen
+                if handled {
+                    appliedTotal += 1
+                    var seen = seenUpdatedAt
+                    seen[seenKey] = max(
+                        updatedAt,
+                        JSON.dictInt64(record["updatedAt"]))
+                    seenUpdatedAt = seen
+                }
             }
         }
         if appliedTotal > 0 {
@@ -345,7 +362,7 @@ final class SessionSyncCoordinator {
             // 档还在）：仍注入恢复免登，不重复登录；
             // 网页库有 cookie 则尊重裁决不动
             let state = JSON.dictString(record["state"])
-            let domains = cookieDomains(
+            let domains = await cookieDomains(
                 provider: provider, platform: platform)
             if state == "active", !domains.isEmpty,
                !(await hasCookies(
@@ -357,17 +374,29 @@ final class SessionSyncCoordinator {
                     expiresMs: JSON.dictInt64(
                         record["cookieExpiresAt"]),
                     moduleId: manifest.id)
+                ModuleProvider.invalidateAccountProfileCache(
+                    moduleId: manifest.id)
                 DiaryStore.shared.add(
                     "会话同步导入：模块 \(manifest.id) 平台 \(platform) 未采纳但网页库为空，已注入恢复")
+                return true
             }
-            return false
+            // 未采纳且没注入（域名拿不到等）：不记账，
+            // 下次拉取重试，不把免登机会一次烧掉；
+            // 本地已有更新会话时源裁决不采纳属正常，
+            // 网页库有 cookie 也算已处理
+            return state != "active" || !domains.isEmpty
         }
         ModuleProvider.invalidateAccountProfileCache(
             moduleId: manifest.id)
         let state = JSON.dictString(record["state"])
-        let domains = cookieDomains(
+        let domains = await cookieDomains(
             provider: provider, platform: platform)
         if state == "active" {
+            guard !domains.isEmpty else {
+                DiaryStore.shared.add(
+                    "会话同步导入：模块 \(manifest.id) 平台 \(platform) 已采纳但拿不到 cookie 域名，未注入、不记账待重试")
+                return false
+            }
             await injectCookies(
                 header: JSON.dictString(record["cookie"]),
                 domains: domains,
@@ -383,15 +412,58 @@ final class SessionSyncCoordinator {
         return true
     }
 
-    /// 平台 cookie 域名只认源声明（manifest 槽位）；
-    /// 宿主不写平台域名表。没声明就不注入/不清，
-    /// 日记明说，不借别的路探
+    /// 平台 cookie 域名只认源声明：manifest 槽位
+    /// 优先；爱优腾 manifest/status 都没带
+    /// cookieDomains（只有 loginPage 带），旧版据
+    /// 此永远拿不到域名、采纳了也不注入网页库，
+    /// 免登打开官方页仍是未登录。槽位没给时调源
+    /// loginPage 取其声明并缓存（零平台请求，源
+    /// 本地返回），宿主不写平台域名表
     private func cookieDomains(
         provider: ModuleProvider, platform: String
-    ) -> [String] {
-        provider.manifest.accountSlots
+    ) async -> [String] {
+        func normalized(_ raw: [String]) -> [String] {
+            var seen = Set<String>()
+            return raw.map {
+                $0.lowercased().trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                    .trimmingCharacters(
+                        in: CharacterSet(charactersIn: "."))
+            }.filter {
+                !$0.isEmpty && seen.insert($0).inserted
+            }.sorted {
+                // 父域优先（注入挂 .父域 全站可用），
+                // www./account. 等子域排后面
+                ($0.filter { $0 == "." }.count, $0.count)
+                    < ($1.filter { $0 == "." }.count, $1.count)
+            }
+        }
+        let slot = normalized(provider.manifest.accountSlots
             .first(where: { $0.id == platform })?
-            .cookieDomains ?? []
+            .cookieDomains ?? [])
+        if !slot.isEmpty { return slot }
+        let cacheKey = provider.manifest.id + ":" + platform
+        var cache = (UserDefaults.standard
+            .dictionary(forKey: "sessionSyncCookieDomains")
+            ?? [:]).compactMapValues { $0 as? [String] }
+        if let cached = cache[cacheKey], !cached.isEmpty {
+            return normalized(cached)
+        }
+        guard provider.manifest.hasLoginEntry,
+              let raw = try? await provider.login(
+                  accountId: platform),
+              let dict = Self.unwrap(raw)
+        else { return [] }
+        let domains = normalized(
+            JSON.dictStringArray(dict["cookieDomains"]))
+        if !domains.isEmpty {
+            cache[cacheKey] = domains
+            UserDefaults.standard.set(
+                cache, forKey: "sessionSyncCookieDomains")
+            DiaryStore.shared.add(
+                "会话同步：模块 \(provider.manifest.id) 平台 \(platform) cookie 域名已从源 loginPage 声明取得并缓存")
+        }
+        return domains
     }
 
     private func injectCookies(
@@ -640,6 +712,7 @@ final class SessionSyncCoordinator {
         all[username] = Self.keyFingerprint(data: keyData)
         UserDefaults.standard.set(
             all, forKey: "sessionSyncKeyEnvelope")
+        needsKeyAlignment = false
     }
 
     // 信封格式（三端统一，安卓/TV 同口径实现）：
