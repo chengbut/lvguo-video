@@ -862,6 +862,82 @@ private fun TvQrLoginOverlay(
  * 为「完成」。关页后由数据层 importCookie/pullSession/
  * verifyStatus 核验，核验通过才报登录成功。
  */
+/**
+ * 434 账号页资料观察JS（源1.2.0回传契约）：只读当前
+ * 官方账号/会员页DOM的昵称/头像/VIP文案+到期日，
+ * 字段名与源reportSession契约一致
+ * {nickname,avatar,vipInfo:{isVip,memberType,expiresAt}}。
+ * 保守判定：VIP只认会员档位文案+到期日同现（开通
+ * upsell不认），昵称/头像选不到回空不猜。
+ */
+private const val ACCOUNT_PROFILE_JS = """
+(function(){
+try{
+function vis(el){
+  try{
+    if(!el||!el.getClientRects().length)return false;
+    var cs=window.getComputedStyle(el);
+    return cs.display!=='none'&&cs.visibility!=='hidden';
+  }catch(e){return false;}
+}
+var nickname='';
+var nickSels=['[class*="nickname"]','[class*="nick-name"]',
+  '[class*="user-name"]','[class*="username"]',
+  '[class*="account-name"]','[class*="userName"]'];
+for(var i=0;i<nickSels.length&&!nickname;i++){
+  var els=document.querySelectorAll(nickSels[i]);
+  for(var j=0;j<els.length;j++){
+    var t=(els[j].innerText||els[j].textContent||'')
+      .trim();
+    if(vis(els[j])&&t.length>=1&&t.length<=30&&
+      !/登录|注册|会员|VIP|开通|账号|设置|退出/i.test(t)){
+      nickname=t;break;
+    }
+  }
+}
+var avatar='';
+var avSels=['img[class*="avatar"]','[class*="avatar"] img',
+  'img[class*="head"]','[class*="user"] img'];
+for(var a=0;a<avSels.length&&!avatar;a++){
+  var imgs=document.querySelectorAll(avSels[a]);
+  for(var b=0;b<imgs.length;b++){
+    var src=imgs[b].currentSrc||imgs[b].src||'';
+    if(vis(imgs[b])&&src.indexOf('https://')===0&&
+      !/logo|icon|default|placeholder/i.test(src)){
+      avatar=src;break;
+    }
+  }
+}
+var text=((document.body&&document.body.innerText)||'')
+  .slice(0,20000);
+var memberType='';
+var types=['超级会员','SVIP','黄金会员','白金会员',
+  '钻石会员','酷喵会员','88VIP','优酷VIP','VIP会员'];
+for(var k=0;k<types.length;k++){
+  if(text.indexOf(types[k])>=0){memberType=types[k];break;}
+}
+var expiresAt=0;
+var m=text.match(
+  /(?:到期|有效期至|至)\s*(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})/);
+if(!m){
+  m=text.match(
+    /(?:到期|有效期至|至)\s*(\d{4})年(\d{1,2})月(\d{1,2})日/);
+}
+if(m){
+  var d=new Date(parseInt(m[1],10),
+    parseInt(m[2],10)-1,parseInt(m[3],10));
+  if(!isNaN(d.getTime()))expiresAt=d.getTime();
+}
+var out={nickname:nickname,avatar:avatar};
+if(memberType&&expiresAt>0){
+  out.vipInfo={isVip:true,memberType:memberType,
+    expiresAt:expiresAt};
+}
+return JSON.stringify(out);
+}catch(e){return '{}';}
+})()
+"""
+
 @Composable
 fun LoginWebViewScreen(
     moduleName: String,
@@ -873,7 +949,10 @@ fun LoginWebViewScreen(
     // 爱优腾扫码提示（loginPage.qrHints）：TV 轮询 JS
     // 按选择器点登录/切扫码/提取二维码，无 hints 走通用
     qrHints: com.lvguo.video.module.QrLoginHints? = null,
-    onClose: (String, String) -> Unit = { _, _ -> },
+    // 434 第三参=账号页观察资料JSON（nickname/avatar/
+    // vipInfo，源1.2.0回传契约字段名），无观察为空
+    onClose: (String, String, String) -> Unit =
+        { _, _, _ -> },
     // TV 取消：直接关页不核验、不标记登录（宿主接
     // dismissLoginRequest）；手机不走此路
     onCancel: () -> Unit = {},
@@ -1063,13 +1142,45 @@ fun LoginWebViewScreen(
             group.all { it in names }
         }
     }
+    var loginWebViewRef by remember {
+        mutableStateOf<WebView?>(null)
+    }
     fun closeWithCookies() {
         if (tvClosed) return
         tvClosed = true
-        if (cookieHosts.isEmpty()) {
-            onClose("", effectiveUa)
+        // 434 关页前观察账号页资料（昵称/头像/VIP）：
+        // 用户主动打开的官方账号/会员页DOM只读观察，
+        // 不打接口不探活；提取不到/超时照常关页核验，
+        // 资料经onClose第三参交数据层reportSession
+        var finished = false
+        fun finish(profileJson: String) {
+            if (finished) return
+            finished = true
+            if (cookieHosts.isEmpty()) {
+                onClose("", effectiveUa, profileJson)
+                return
+            }
+            exportCookiesAndClose(profileJson)
+        }
+        val wv = loginWebViewRef
+        if (wv == null) {
+            finish("")
             return
         }
+        android.os.Handler(
+            android.os.Looper.getMainLooper(),
+        ).postDelayed({ finish("") }, 1500L)
+        wv.evaluateJavascript(
+            ACCOUNT_PROFILE_JS,
+        ) { result ->
+            val json = result?.trim()?.trim('"')
+                ?.replace("\\\"", "\"").orEmpty()
+            finish(
+                if (json.startsWith("{")) json else "",
+            )
+        }
+    }
+    fun exportCookiesAndClose(profileJson: String) {
         // 全量导出声明域 Cookie（通配域展开 www/裸域），
         // 按名去重后拼 header 交数据层转模块 importCookie；
         // 值不进日记、不落盘
@@ -1095,7 +1206,7 @@ fun LoginWebViewScreen(
         val cookieHeader = merged.entries.joinToString("; ") {
             it.key + "=" + it.value
         }
-        onClose(cookieHeader, effectiveUa)
+        onClose(cookieHeader, effectiveUa, profileJson)
     }
     // TV 取消：不导出 cookie、不走核验、不标记登录，
     // 直接关页（点了就算登录是 bug，成功只认核验）
@@ -1116,8 +1227,7 @@ fun LoginWebViewScreen(
     // TV 重新加载点击后错误行整行移除、焦点元素消失：
     // tick 变化把焦点交回「完成」（tvInitialFocus 仅 TV 请求）
     var doneFocusTick by remember { mutableIntStateOf(0) }
-    var loginWebViewRef by remember { mutableStateOf<WebView?>(null) }
-    var autoRetryCount by remember { mutableStateOf(0) }
+    var autoRetryCount by remember { mutableIntStateOf(0) }
     // 主框架出错后紧跟的 onPageFinished 不许把错误文案清掉
     var httpErrorPending by remember { mutableStateOf(false) }
     // TV 扫码轮询：JS 提取二维码+检测已扫码/过期/已登录；
@@ -3114,6 +3224,10 @@ fun WebPlaybackScreen(
     currentEpisode: Int = -1,
     episodes: List<UiChapter> = emptyList(),
     resumeSec: Int = 0,
+    // 434 源1.2.0播放契约：referer原样/桌面UA/1280视口
+    referer: String = "",
+    userAgent: String = "",
+    viewportWidth: Int = 0,
     onSelectEpisode: (Int) -> Unit = {},
     onStreamCaptured: (
         String, Map<String, String>, Long, Long, String,
@@ -3200,7 +3314,7 @@ fun WebPlaybackScreen(
     // hints 经 org.json 编码嵌入 JS（防选择器注入）；重注入脚本
     // 优先调已装 JS 的 kick(true) 复位重试，不整页重载
     val injectJs = remember(
-        hints, effectiveBorderless, fellBack,
+        hints, effectiveBorderless, fellBack, viewportWidth,
     ) {
         WEB_STREAM_HOOK_JS + "\n;" + buildWebNativeInjectJs(
             when {
@@ -3217,25 +3331,8 @@ fun WebPlaybackScreen(
                     )
                 else -> hints
             },
+            viewportWidth,
         ) + "\n;" + (hints?.injectScript ?: "")
-    }
-    // 1.1.4 播放诊断回报：8 秒后读源 __triplePlayDiag
-    // 进日记（videoWidth>0 且 rect=0=CSS 遮挡；=0=官方
-    // 未出画面/权益，走 fallback 原页），只观察不探活
-    androidx.compose.runtime.LaunchedEffect(currentUrl) {
-        kotlinx.coroutines.delay(8_000L)
-        webViewRef?.evaluateJavascript(
-            "JSON.stringify(window.__triplePlayDiag||null)",
-        ) { result ->
-            val diag = result?.trim()?.trim('"')
-                ?.replace("\\\"", "\"").orEmpty()
-            if (diag.isNotEmpty() && diag != "null") {
-                DiaryStore.add(
-                    "网页播放出画面诊断 平台=" + platform +
-                        " " + diag.take(300),
-                )
-            }
-        }
     }
     val reinjectJs = remember(injectJs, hints) {
         // 428 重注入复活源脚本：清一次性守卫再执行
@@ -3439,6 +3536,20 @@ fun WebPlaybackScreen(
         capturedStreams.clear()
     }
     var lastReloadAt by remember { mutableStateOf(0L) }
+    // 434 顶层加载embed不套iframe + referer原样：
+    // WebView直接loadUrl主url（第三方cookie不被拦），
+    // Referer头原样带源给的originalPageUrl；
+    // 回退原页时referer即自身不重复带
+    fun loadTopLevel(target: String) {
+        val wv = webViewRef ?: return
+        if (referer.isNotEmpty() && referer != target) {
+            wv.loadUrl(
+                target, mapOf("Referer" to referer),
+            )
+        } else {
+            wv.loadUrl(target)
+        }
+    }
     fun reloadPage() {
         // 防风控：刷新 3 秒冷却，连按不刷官方页
         val now = System.currentTimeMillis()
@@ -3453,7 +3564,7 @@ fun WebPlaybackScreen(
             webViewRef = null
             webViewEpoch++
         } else {
-            webViewRef?.loadUrl(currentUrl)
+            loadTopLevel(currentUrl)
         }
     }
     /** 主路线切原页：只切一次，成功返回 true。
@@ -3480,7 +3591,7 @@ fun WebPlaybackScreen(
             webViewRef = null
             webViewEpoch++
         } else {
-            webViewRef?.loadUrl(fallbackUrl)
+            loadTopLevel(fallbackUrl)
         }
         return true
     }
@@ -3488,6 +3599,52 @@ fun WebPlaybackScreen(
         stalled = false
         stallNonce++
         webVideoJs(reinjectJs)
+    }
+    // 434 播放诊断+trial回退只一次：8秒/18秒读源
+    // __triplePlayDiag进日记；trial=true且非广告期
+    // （adPlaying=false，源1.2.0广告期不判trial）
+    // 且正片从未playing时回退原页一次（fellBack+
+    // everPlayed双守卫，绝不循环回退/打断正片），
+    // 只观察页面诊断不探活
+    androidx.compose.runtime.LaunchedEffect(currentUrl) {
+        for (waitMs in listOf(8_000L, 10_000L)) {
+            kotlinx.coroutines.delay(waitMs)
+            if (everPlayed || fellBack) break
+            webViewRef?.evaluateJavascript(
+                "JSON.stringify(" +
+                    "window.__triplePlayDiag||null)",
+            ) { result ->
+                val diag = result?.trim()?.trim('"')
+                    ?.replace("\\\"", "\"").orEmpty()
+                if (diag.isNotEmpty() && diag != "null") {
+                    DiaryStore.add(
+                        "网页播放出画面诊断 平台=" +
+                            platform + " " +
+                            diag.take(300),
+                    )
+                    val obj = runCatching {
+                        org.json.JSONObject(diag)
+                    }.getOrNull()
+                    val trial = obj?.optBoolean(
+                        "trial",
+                    ) == true
+                    val adPlaying = obj?.optBoolean(
+                        "adPlaying",
+                    ) == true
+                    if (trial && !adPlaying &&
+                        !everPlayed && !fellBack &&
+                        route in setOf("embed", "lite")
+                    ) {
+                        DiaryStore.add(
+                            "网页播放trial回退原页一次" +
+                                " 平台=" + platform +
+                                " route=" + route,
+                        )
+                        switchToFallback("试看")
+                    }
+                }
+            }
+        }
     }
     // 431 广告期不切原页：embed 广告由原生遮罩盖住
     // +JS 静音等正片（playing 只认正片，遮罩广告期
@@ -3848,8 +4005,13 @@ fun WebPlaybackScreen(
                             settings.mixedContentMode =
                                 WebSettings
                                     .MIXED_CONTENT_COMPATIBILITY_MODE
-                            settings.useWideViewPort = false
-                            settings.loadWithOverviewMode = false
+                            // 434 契约1280视口：源给桌面宽
+                            // 开wide+overview按1280排版
+                            // 整页适配屏宽（桌面UA同口径）
+                            settings.useWideViewPort =
+                                viewportWidth >= 800
+                            settings.loadWithOverviewMode =
+                                viewportWidth >= 800
                             settings.setSupportZoom(true)
                             settings.builtInZoomControls = true
                             settings.displayZoomControls = false
@@ -3870,13 +4032,20 @@ fun WebPlaybackScreen(
                             setBackgroundColor(
                                 android.graphics.Color.BLACK,
                             )
-                            // 与爱优腾登录同桌面 UA：会话/设备
-                            // 口径一致，不因 UA 跳变被风控
+                            // 434 桌面UA原样用源契约给的
+                            // （与登录同串，会话/设备口径
+                            // 一致不因UA跳变被风控）；源
+                            // 没给才宿主桌面UA兜底
                             settings.userAgentString =
-                                "Mozilla/5.0 (Windows NT 10.0; " +
-                                "Win64; x64) AppleWebKit/537.36 " +
-                                "(KHTML, like Gecko) " +
-                                "Chrome/120.0.0.0 Safari/537.36"
+                                userAgent.ifEmpty {
+                                    "Mozilla/5.0 " +
+                                        "(Windows NT 10.0; " +
+                                        "Win64; x64) " +
+                                        "AppleWebKit/537.36 " +
+                                        "(KHTML, like Gecko) " +
+                                        "Chrome/120.0.0.0 " +
+                                        "Safari/537.36"
+                                }
                             val wv = this
                             var lastProgressInject = -1
                             // JS bridge：video playing/ready 回报
@@ -4443,7 +4612,21 @@ fun WebPlaybackScreen(
                                         )
                                 }
                             }
-                            loadUrl(currentUrl)
+                            // 434 顶层加载不套iframe +
+                            // referer原样（cookie已在
+                            // 发布前注入，见AppState）
+                            if (referer.isNotEmpty() &&
+                                referer != currentUrl
+                            ) {
+                                loadUrl(
+                                    currentUrl,
+                                    mapOf(
+                                        "Referer" to referer,
+                                    ),
+                                )
+                            } else {
+                                loadUrl(currentUrl)
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxSize(),
@@ -4971,6 +5154,7 @@ private fun webPercentJs(percent: Int): String =
  */
 private fun buildWebNativeInjectJs(
     hints: com.lvguo.video.module.WebNativeHints?,
+    viewportWidth: Int = 0,
 ): String {
     fun arr(values: List<String>): org.json.JSONArray {
         val out = org.json.JSONArray()
@@ -4997,6 +5181,7 @@ private fun buildWebNativeInjectJs(
         .put("fillCss", hints?.fillCss ?: "")
         .put("hideChrome", hints?.hideChrome ?: true)
         .put("lockScroll", hints?.lockScroll ?: true)
+        .put("viewportWidth", viewportWidth)
         .put(
             "preconnect",
             arr(
@@ -5287,7 +5472,11 @@ try{
 var vm=document.querySelector('meta[name="viewport"]');
 if(!vm){vm=document.createElement('meta');vm.name='viewport';
 (document.head||document.documentElement).appendChild(vm);}
+// 434 源1.2.0契约1280视口：源给桌面宽就按该宽
+// 排版（桌面UA同口径），没给才device-width
 vm.setAttribute('content',
+H.viewportWidth>=800?
+'width='+H.viewportWidth+',initial-scale=1':
 'width=device-width,initial-scale=1,maximum-scale=1');
 }catch(e){}
 // 390 源 fillCss document-start 注入（腾讯 txp 铺满，

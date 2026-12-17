@@ -1668,8 +1668,10 @@ fun LvguoApp(
                         userAgent = login.userAgent,
                         cookieHosts = login.cookieHosts,
                         qrHints = login.qrHints,
-                        onClose = { cookie, ua ->
-                            appState.onLoginClosed(cookie, ua)
+                        onClose = { cookie, ua, profile ->
+                            appState.onLoginClosed(
+                                cookie, ua, profile,
+                            )
                         },
                         // TV 取消：直接关请求不核验、不标记
                         // 登录（成功只认 onLoginClosed 核验）
@@ -1718,6 +1720,10 @@ fun LvguoApp(
                                 appState.webPlayEpisodes(),
                             resumeSec =
                                 appState.webResumeSec(),
+                            referer = web.webReferer,
+                            userAgent = web.webUserAgent,
+                            viewportWidth =
+                                web.webViewportWidth,
                             onSelectEpisode = { idx ->
                                 appState.selectWebEpisode(idx)
                             },

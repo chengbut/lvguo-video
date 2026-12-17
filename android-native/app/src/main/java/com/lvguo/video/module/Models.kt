@@ -1222,6 +1222,15 @@ data class WebPlayback(
     val requiresVip: Boolean = false,
     val adMayPlay: Boolean = false,
     val trialNote: String = "",
+    /** 434 源1.2.0 embed权益契约：顶层加载不套iframe、
+     *  load前注入cookie、桌面UA/1280视口、referer原样
+     *  （originalPageUrl）。宿主按契约加载不自创口径。 */
+    val loadMode: String = "",
+    val iframeAllowed: Boolean = true,
+    val injectCookiesBeforeLoad: Boolean = false,
+    val referer: String = "",
+    val userAgent: String = "",
+    val viewportWidth: Int = 0,
 ) {
     companion object {
         fun parse(media: JSONObject): WebPlayback? {
@@ -1349,6 +1358,33 @@ data class WebPlayback(
                 trialNote = ModuleJson.str(
                     d.optJSONObject("trialInfo")?.opt("note"),
                 ).trim().take(200),
+                loadMode = first(listOf("loadMode"))
+                    .lowercase().takeIf {
+                        it in setOf("top-level", "iframe")
+                    } ?: "",
+                iframeAllowed = if (d.has("iframeAllowed")) {
+                    ModuleJson.bool(d.opt("iframeAllowed"))
+                } else {
+                    true
+                },
+                injectCookiesBeforeLoad = ModuleJson.bool(
+                    d.opt("injectCookiesBeforeLoad"),
+                ),
+                referer = first(listOf("referer", "referrer"))
+                    .takeIf {
+                        it.startsWith("https://") ||
+                            it.startsWith("http://")
+                    } ?: "",
+                userAgent = first(listOf("userAgent"))
+                    .takeIf {
+                        it.length in 10..300 &&
+                            it.none { c -> c.isISOControl() }
+                    } ?: "",
+                viewportWidth = (
+                    d.optJSONObject("viewport")
+                        ?.optInt("width", 0)
+                        ?: d.optInt("viewportWidth", 0)
+                    ).coerceIn(0, 4096),
             )
         }
     }

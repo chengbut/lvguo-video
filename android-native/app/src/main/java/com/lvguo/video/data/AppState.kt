@@ -1977,6 +1977,12 @@ class AppState(context: Context) {
             webFallbackUrl = pageUrl,
             webRoute = route,
             webBorderless = route == "embed",
+            // 434 契约referer原样：源没给时原页地址
+            // 即referer（embed顶层加载带原页Referer）
+            webReferer = normalized.webReferer
+                .ifEmpty { pageUrl },
+            webLoadMode = normalized.webLoadMode
+                .ifEmpty { "top-level" },
         )
     }
 
@@ -2023,6 +2029,9 @@ class AppState(context: Context) {
             // 过期/为空时截流门控误判未认或漏放试看
             refreshAccountStatus(moduleId)
             scope.launch {
+                // 434 源1.2.0契约：load前注入cookie完成
+                // 才发布播放请求（WebView顶层加载embed
+                // 不套iframe，cookie先行不匿名试看）
                 withContext(Dispatchers.IO) {
                     injectImportedCookies(
                         moduleId, effective.webCookieDomains,
@@ -2032,6 +2041,21 @@ class AppState(context: Context) {
                         overwrite = false,
                     )
                 }
+                DiaryStore.add(
+                    "网页播放契约 平台=" +
+                        effective.webAccountId +
+                        " loadMode=" +
+                        effective.webLoadMode
+                            .ifEmpty { "top-level" } +
+                        " route=" + effective.webRoute +
+                        " viewport=" +
+                        effective.webViewportWidth +
+                        " referer原样=" +
+                        effective.webReferer.isNotEmpty() +
+                        " UA桌面=" +
+                        effective.webUserAgent
+                            .contains("Windows NT"),
+                )
                 if (playDramaId == drama.id) {
                     webPlayModuleId = moduleId
                     webPlayAccountId = effective.webAccountId
@@ -6333,6 +6357,10 @@ class AppState(context: Context) {
                     webMayShowTrial = web.mayShowTrial,
                     webRequiresVip = web.requiresVip,
                     webAdMayPlay = web.adMayPlay,
+                    webReferer = web.referer,
+                    webUserAgent = web.userAgent,
+                    webViewportWidth = web.viewportWidth,
+                    webLoadMode = web.loadMode,
                     // 兜底拉起信息一并带上（网页失败改官方App）
                     externalAppUrl = plan.external?.appUrl ?: "",
                     externalWebUrl = plan.external?.webUrl ?: "",
@@ -10019,9 +10047,85 @@ class AppState(context: Context) {
      * 验明 loggedIn 才算登录成功并同步历史；没取回就把模块
      * 给的真实原因摆出来，不假报、不拿同步的模糊文案糊弄。
      */
+    /** 434 账号页资料回传（后台线程）：只回传观察到
+     *  的真字段，字段名与源1.2.0契约一致；cookie一并
+     *  带cookiesByPlatform供源首次report建会话。
+     *  昵称/头像值不进日记，只记有无与会员档位。 */
+    private fun reportAccountProfileBlocking(
+        moduleId: String,
+        rawAccountId: String,
+        profileJson: String,
+        cookieHeader: String,
+    ) {
+        runCatching {
+            val accountId = normalizeWebPlatform(
+                rawAccountId,
+            )
+            if (accountId.isEmpty()) return
+            val profile = JSONObject(profileJson)
+            val nickname = profile.optString("nickname")
+                .trim().take(60)
+            val avatar = profile.optString("avatar")
+                .trim().takeIf {
+                    it.startsWith("https://") &&
+                        it.length < 1024
+                } ?: ""
+            val vip = profile.optJSONObject("vipInfo")
+            val isVip = vip?.optBoolean("isVip") == true
+            val memberType = vip?.optString("memberType")
+                ?.trim()?.take(30) ?: ""
+            val expiresAt = vip?.optLong("expiresAt", 0L)
+                ?: 0L
+            if (nickname.isEmpty() && avatar.isEmpty() &&
+                !isVip
+            ) {
+                return
+            }
+            val payload = JSONObject()
+                .put("accountId", accountId)
+                .put("platform", accountId)
+            if (nickname.isNotEmpty()) {
+                payload.put("nickname", nickname)
+            }
+            if (avatar.isNotEmpty()) {
+                payload.put("avatar", avatar)
+            }
+            if (isVip) {
+                payload.put(
+                    "vipInfo",
+                    JSONObject()
+                        .put("isVip", true)
+                        .put("memberType", memberType)
+                        .put("expiresAt", expiresAt),
+                )
+            }
+            if (cookieHeader.isNotBlank()) {
+                payload.put(
+                    "cookiesByPlatform",
+                    JSONObject().put(
+                        accountId, cookieHeader,
+                    ),
+                )
+            }
+            val engine = moduleStore.engineFor(moduleId)
+            engine?.accountEntry("reportSession", payload)
+            DiaryStore.add(
+                "账号页资料回传 平台=" + accountId +
+                    " 昵称=" + nickname.isNotEmpty() +
+                    " 头像=" + avatar.isNotEmpty() +
+                    " isVip=" + isVip +
+                    " memberType=" +
+                    memberType.ifEmpty { "无" },
+            )
+        }
+    }
+
     fun onLoginClosed(
         cookieHeader: String = "",
         cookieUserAgent: String = "",
+        // 434 账号页观察资料JSON（nickname/avatar/
+        // vipInfo），源1.2.0 reportSession契约字段名
+        profileJson: String = "",
     ) {
         val request = loginRequest ?: return
         loginRequest = null
@@ -10123,6 +10227,23 @@ class AppState(context: Context) {
                     imported = outcome.loggedIn
                 }
                 if (!imported) outcome = pullWithinBudget()
+                // 434 账号页资料/VIP回传：会话已导入/取回
+                // 后按源契约字段名reportSession
+                // {accountId,nickname,avatar,
+                // vipInfo:{isVip,memberType,expiresAt}}，
+                // 优酷/爱奇艺无明文真信号靠此回填；
+                // 无观察资料不回传、不猜不探活
+                if (outcome.loggedIn &&
+                    profileJson.isNotBlank()
+                ) {
+                    withContext(Dispatchers.IO) {
+                        reportAccountProfileBlocking(
+                            request.moduleId,
+                            request.accountId,
+                            profileJson, cookieHeader,
+                        )
+                    }
+                }
                 // 有界退避（日记 #216/#223：登录页主框架
                 // 502 后会话迟迟不到，旧版只对 no-session
                 // 隔 2s/5s 重试、502 类 error 一次就停，

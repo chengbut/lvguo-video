@@ -259,6 +259,11 @@ data class UiVariant(
     val webMayShowTrial: Boolean = false,
     val webRequiresVip: Boolean = false,
     val webAdMayPlay: Boolean = false,
+    /** 434 源1.2.0播放契约透传播放屏。 */
+    val webReferer: String = "",
+    val webUserAgent: String = "",
+    val webViewportWidth: Int = 0,
+    val webLoadMode: String = "",
 ) {
     val isExternal: Boolean
         get() = externalAppUrl.isNotEmpty() ||
