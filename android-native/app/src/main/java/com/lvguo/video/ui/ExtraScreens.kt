@@ -4108,38 +4108,17 @@ fun WebPlaybackScreen(
                         .clickable { topBarVisible = true },
                 )
             }
-            // 单圈加载小卡（左下角，页面可见可操作；bridge
-            // 回报 playing/ready 即撤）
+            // 加载中只留小转圈，不显示「正在打开…官方
+            // 网页」文字提示（用户定：别让人觉得在开网页）
             if (loading && !playing) {
-                Row(
-                    Modifier.align(Alignment.BottomStart)
-                        .padding(16.dp)
-                        .background(
-                            Color.Black.copy(alpha = 0.55f),
-                            RoundedCornerShape(50),
-                        )
-                        .padding(
-                            horizontal = 14.dp, vertical = 8.dp,
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    androidx.compose.material3
-                        .CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            color = Color.White,
-                        )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        "正在打开${platform}官方网页…" +
-                            if (loadProgress > 0) {
-                                " $loadProgress%"
-                            } else {
-                                ""
-                            },
-                        fontSize = 13.sp,
+                androidx.compose.material3
+                    .CircularProgressIndicator(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(16.dp)
+                            .size(22.dp),
                         color = Color.White,
                     )
-                }
             }
             // 原生底栏控件（手机+TV，与顶栏同显隐）：进度+
             // 播停/快退/快进/画质/选集/全屏；官方网页控件
