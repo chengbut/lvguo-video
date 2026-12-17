@@ -32,6 +32,7 @@ struct OwnAccountView: View {
     @State private var confirmLogout = false
     @State private var confirmUnbind = false
     @State private var alignPassword = ""
+    @State private var aligning = false
 
     private var busy: Bool {
         account.busyAction != nil
@@ -289,7 +290,7 @@ struct OwnAccountView: View {
                         in: RoundedRectangle(cornerRadius: 12))
                 primaryButton(
                     "对齐并免登", busyTitle: "对齐中…",
-                    isBusy: busy
+                    isBusy: busy || aligning
                 ) {
                     Task { await alignKey() }
                 }
@@ -298,6 +299,9 @@ struct OwnAccountView: View {
     }
 
     private func alignKey() async {
+        guard !aligning else { return }
+        aligning = true
+        defer { aligning = false }
         notice = nil
         do {
             // 先经服务端验密码再对齐信封，防错密码
@@ -305,11 +309,22 @@ struct OwnAccountView: View {
             try await account.login(
                 usernameOrPhone: account.state.username,
                 password: alignPassword)
+            // 等信封对齐 + 会话拉取真完成再报结果：
+            // 旧版登录成功就报已对齐，后台对齐/拉取
+            // 被竞态丢弃时卡还在、免登没生效
+            let aligned = await SessionSyncCoordinator.shared
+                .alignAndPull(password: alignPassword)
             alignPassword = ""
-            Haptics.success()
-            showNotice(
-                "已对齐，爱优腾会话同步中，稍后打开即免登",
-                isError: false)
+            if aligned {
+                Haptics.success()
+                showNotice(
+                    "已对齐，爱优腾会话已同步，打开即免登",
+                    isError: false)
+            } else {
+                showNotice(
+                    "对齐未完成，爱优腾会话还没同步到本机，请重试",
+                    isError: true)
+            }
         } catch {
             showNotice(error.localizedDescription, isError: true)
         }
@@ -503,7 +518,7 @@ struct OwnAccountView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .disabled(busy)
+        .disabled(busy || aligning)
         .opacity(busy && !isBusy ? 0.5 : 1)
     }
 

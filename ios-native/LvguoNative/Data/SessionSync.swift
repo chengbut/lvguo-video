@@ -47,6 +47,16 @@ final class SessionSyncCoordinator: ObservableObject {
     /// 时找声明了 sessionSync 能力的已装模块
     private nonisolated(unsafe) weak var moduleStore: ModuleStore?
     private var inFlight = false
+    /// 拉取进行中又来强制拉取（对齐完成/推送撞
+    /// 409）：排队在本轮结束后立刻重拉，不丢弃。
+    /// 旧版直接丢弃：对齐前启动的那轮拉取用旧密
+    /// 钥解不开并置待对齐，对齐后排的拉取被
+    /// inFlight 挡掉，卡不消失、会话不导入
+    private var pullQueued = false
+    /// 密钥信封同步单飞：登录自动对齐与账号页手
+    /// 动对齐共用同一轮，不并发拉/传信封
+    private var envelopeTask: Task<Bool, Never>?
+    private var envelopeGeneration = 0
     private var lastPullAt: Date = .distantPast
     private var lastRestoreAt: Date = .distantPast
     /// 已处理过的远端信封 updatedAt（模块:平台）：
@@ -263,8 +273,22 @@ final class SessionSyncCoordinator: ObservableObject {
     }
 
     private func pullNow(force: Bool) async {
-        guard OwnAccountStore.shared.isLoggedIn,
-              !inFlight else { return }
+        if inFlight {
+            if force { pullQueued = true }
+            return
+        }
+        inFlight = true
+        defer { inFlight = false }
+        var nextForce = force
+        repeat {
+            pullQueued = false
+            await pullOnce(force: nextForce)
+            nextForce = true
+        } while pullQueued
+    }
+
+    private func pullOnce(force: Bool) async {
+        guard OwnAccountStore.shared.isLoggedIn else { return }
         if !force,
            Date().timeIntervalSince(lastPullAt) < 60 {
             return
@@ -278,13 +302,18 @@ final class SessionSyncCoordinator: ObservableObject {
             return moduleStore.provider(for: module.id)
         }
         guard !providers.isEmpty else { return }
-        inFlight = true
         lastPullAt = Date()
-        defer { inFlight = false }
         guard let list = await get(path: "sessions"),
               let metas = list["sessions"] as? [[String: Any]],
-              !metas.isEmpty else { return }
-        if !envelopeReady() {
+              !metas.isEmpty else {
+            if envelopeReady() { needsKeyAlignment = false }
+            return
+        }
+        let readyAtStart = envelopeReady()
+        var decryptFailures = 0
+        var serverKeyChecked = false
+        var keyMismatch = false
+        if !readyAtStart {
             // 日记证据（170 真机）：本机新生成密钥、
             // 从未走密码登录对齐信封，三家密文全解
             // 不开。明说并让 UI 提示输密码对齐一次，
@@ -312,11 +341,33 @@ final class SessionSyncCoordinator: ObservableObject {
                         blob: blob,
                         moduleId: provider.manifest.id,
                         platform: platform) else {
-                    // 解密失败（密钥未配对/信封损坏）：
-                    // 保留本地会话，不记账、不清登录
-                    needsKeyAlignment = true
-                    DiaryStore.shared.add(
-                        "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 密文解不开（密钥未对齐），已保留本地会话")
+                    // 解密失败：保留本地会话，不记账、
+                    // 不清登录。待对齐卡只在真没对齐
+                    // 时出现，对齐了还解不开不拿卡糊弄
+                    decryptFailures += 1
+                    if !envelopeReady() {
+                        needsKeyAlignment = true
+                        DiaryStore.shared.add(
+                            "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 密文解不开（密钥未对齐），已保留本地会话")
+                    } else if !readyAtStart {
+                        // 本轮拉取途中刚对齐：这条是旧
+                        // 密钥解的，排队用新密钥重拉
+                        pullQueued = true
+                        DiaryStore.shared.add(
+                            "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 拉取途中密钥已对齐，排队重拉")
+                    } else {
+                        DiaryStore.shared.add(
+                            "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 密文解不开（信封已对齐，疑其他端旧密钥密文），已保留本地会话")
+                        if !serverKeyChecked {
+                            serverKeyChecked = true
+                            if await serverKeyMismatch() {
+                                keyMismatch = true
+                                needsKeyAlignment = true
+                                DiaryStore.shared.add(
+                                    "会话同步拉取：服务端密钥信封与本机密钥不一致，需重新对齐")
+                            }
+                        }
+                    }
                     continue
                 }
                 let handled = await importRecord(
@@ -336,6 +387,28 @@ final class SessionSyncCoordinator: ObservableObject {
             DiaryStore.shared.add(
                 "会话同步拉取：采纳 \(appliedTotal) 条")
         }
+        // 信封已对齐且服务端信封密钥与本机一致：
+        // 待对齐卡必须消失（采纳/已导入跳过都算
+        // 同步到位），不再出现「已对齐绿字 + 待对
+        // 齐卡还在」
+        if envelopeReady(), !keyMismatch {
+            needsKeyAlignment = false
+        }
+        _ = decryptFailures
+    }
+
+    /// 服务端信封 keyId 与本机同步密钥指纹是否不
+    /// 一致（其他端重置密码换了密钥等）：不一致才
+    /// 是真需要重新对齐
+    private func serverKeyMismatch() async -> Bool {
+        let fetched = await request(
+            path: "session-key", method: "GET", body: nil)
+        guard fetched.status == 200 else { return false }
+        let serverKeyId = JSON.dictString(fetched.dict["keyId"])
+        guard !serverKeyId.isEmpty,
+              let keyData = localKeyData(create: false)
+        else { return false }
+        return Self.keyFingerprint(data: keyData) != serverKeyId
     }
 
     /// 解密后原样交源 importSession，裁决全在源；
@@ -368,12 +441,17 @@ final class SessionSyncCoordinator: ObservableObject {
                !(await hasCookies(
                    domains: domains,
                    moduleId: manifest.id)) {
-                await injectCookies(
+                let injected = await injectCookies(
                     header: JSON.dictString(record["cookie"]),
                     domains: domains,
                     expiresMs: JSON.dictInt64(
                         record["cookieExpiresAt"]),
                     moduleId: manifest.id)
+                guard injected > 0 else {
+                    DiaryStore.shared.add(
+                        "会话同步导入：模块 \(manifest.id) 平台 \(platform) 未采纳且 cookie 未注入，未记账待重试")
+                    return false
+                }
                 ModuleProvider.invalidateAccountProfileCache(
                     moduleId: manifest.id)
                 DiaryStore.shared.add(
@@ -397,12 +475,23 @@ final class SessionSyncCoordinator: ObservableObject {
                     "会话同步导入：模块 \(manifest.id) 平台 \(platform) 已采纳但拿不到 cookie 域名，未注入、不记账待重试")
                 return false
             }
-            await injectCookies(
+            let injected = await injectCookies(
                 header: JSON.dictString(record["cookie"]),
                 domains: domains,
                 expiresMs: JSON.dictInt64(
                     record["cookieExpiresAt"]),
                 moduleId: manifest.id)
+            guard injected > 0,
+                  await hasCookies(
+                      domains: domains,
+                      moduleId: manifest.id)
+            else {
+                // 采纳了但 cookie 没真进网页库：不记
+                // 账，下次拉取重试，不把免登一次烧掉
+                DiaryStore.shared.add(
+                    "会话同步导入：模块 \(manifest.id) 平台 \(platform) 已采纳但 cookie 未注入网页库，未记账待重试")
+                return false
+            }
         } else {
             await clearCookies(
                 domains: domains, moduleId: manifest.id)
@@ -466,15 +555,16 @@ final class SessionSyncCoordinator: ObservableObject {
         return domains
     }
 
+    @discardableResult
     private func injectCookies(
         header: String, domains: [String],
         expiresMs: Int64, moduleId: String
-    ) async {
+    ) async -> Int {
         guard !header.isEmpty, let domain = domains.first
         else {
             DiaryStore.shared.add(
                 "会话同步注入：模块 \(moduleId) 无 cookie 或未声明域名，未注入网页库")
-            return
+            return 0
         }
         let store = ModuleWebDataStore.store(
             for: moduleId).httpCookieStore
@@ -541,6 +631,7 @@ final class SessionSyncCoordinator: ObservableObject {
         }
         DiaryStore.shared.add(
             "会话同步注入：模块 \(moduleId) 已注入 cookie \(count) 条到网页库")
+        return count
     }
 
     private func clearCookies(
@@ -576,15 +667,41 @@ final class SessionSyncCoordinator: ObservableObject {
     /// （见 exportAndPushNow 门控），不影响登录
     nonisolated func syncKeyEnvelopeAndPull(password: String) {
         Task { @MainActor in
-            await self.syncKeyEnvelope(password: password)
-            await self.pullNow(force: true)
+            _ = await self.alignAndPull(password: password)
         }
     }
 
-    private func syncKeyEnvelope(password: String) async {
+    /// 对齐信封并拉会话，返回真结果（账号页据此
+    /// 报已对齐/未完成，不再登录成功就先报已对
+    /// 齐）。与登录自动对齐共用单飞信封任务；拉
+    /// 取排队不丢弃，对齐后必有一次新密钥拉取
+    func alignAndPull(password: String) async -> Bool {
+        if let existing = envelopeTask {
+            _ = await existing.value
+        }
+        if !envelopeReady() {
+            envelopeGeneration += 1
+            let generation = envelopeGeneration
+            let task = Task { @MainActor in
+                await self.syncKeyEnvelope(password: password)
+            }
+            envelopeTask = task
+            let ok = await task.value
+            if envelopeGeneration == generation {
+                envelopeTask = nil
+            }
+            if !ok { return false }
+        }
+        await pullNow(force: true)
+        return envelopeReady() && !needsKeyAlignment
+    }
+
+    private func syncKeyEnvelope(password: String) async -> Bool {
         let username = OwnAccountStore.shared.state.username
         guard OwnAccountStore.shared.isLoggedIn,
-              !username.isEmpty, !password.isEmpty else { return }
+              !username.isEmpty, !password.isEmpty else {
+            return false
+        }
         // 最多两轮：PUT 撞 409（另一端刚上传）就
         // 重新拉取采纳，不强覆盖
         for _ in 0..<2 {
@@ -601,7 +718,7 @@ final class SessionSyncCoordinator: ObservableObject {
                     guard KeychainData.write(
                         adopted,
                         account: "sync-key-v1:\(username)")
-                    else { return }
+                    else { return false }
                     markEnvelopeSynced(
                         username: username, keyData: adopted)
                     DiaryStore.shared.add(changed
@@ -614,14 +731,14 @@ final class SessionSyncCoordinator: ObservableObject {
                         // 409 挡下，不覆盖更新的会话）
                         await reexportAll()
                     }
-                    return
+                    return true
                 }
                 // 解不开 = 管理员重置过密码/信封损坏。
                 // 密码刚在服务端验过是对的：本机还有
                 // 密钥就用新密码重新包裹同一把（会话
                 // 密文继续可用），没有才生成新密钥
                 guard let keyData = localKeyData(create: true)
-                else { return }
+                else { return false }
                 let status = await uploadKeyEnvelope(
                     keyData: keyData, password: password,
                     username: username, baseUpdatedAt: base)
@@ -630,9 +747,9 @@ final class SessionSyncCoordinator: ObservableObject {
                         username: username, keyData: keyData)
                     DiaryStore.shared.add(
                         "会话同步：旧密钥信封已用当前密码重新包裹上传")
-                    return
+                    return true
                 }
-                if status != 409 { return }
+                if status != 409 { return false }
                 continue
             }
             if fetched.status == 404 {
@@ -640,7 +757,7 @@ final class SessionSyncCoordinator: ObservableObject {
                 // 设备上传本机密钥；端点不存在时 PUT
                 // 同样 404，保留本机密钥不报错
                 guard let keyData = localKeyData(create: true)
-                else { return }
+                else { return false }
                 let status = await uploadKeyEnvelope(
                     keyData: keyData, password: password,
                     username: username, baseUpdatedAt: 0)
@@ -649,20 +766,21 @@ final class SessionSyncCoordinator: ObservableObject {
                         username: username, keyData: keyData)
                     DiaryStore.shared.add(
                         "会话同步：已上传密钥信封，其他端登录绿果账号即同密钥")
-                    return
+                    return true
                 }
                 if status == 404 || status == 405 {
                     DiaryStore.shared.add(
                         "会话同步：服务端尚无密钥信封端点，推送暂停待服务端升级")
-                    return
+                    return false
                 }
-                if status != 409 { return }
+                if status != 409 { return false }
                 continue
             }
             DiaryStore.shared.add(
                 "会话同步：密钥信封拉取失败（状态 \(fetched.status)），保留本机密钥")
-            return
+            return false
         }
+        return false
     }
 
     private func reexportAll() async {
