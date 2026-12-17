@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10035
-            versionName = "1.0.34"
+            versionCode = 10036
+            versionName = "1.0.35"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

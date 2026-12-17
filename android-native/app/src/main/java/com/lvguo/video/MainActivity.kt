@@ -474,15 +474,15 @@ private fun LvPageTransition(
         Animatable(
             when {
                 reduced -> 1f
-                isTv -> 0.45f // TV 不从全透明起，淡入更跟手
+                isTv -> 0.65f // TV 不从全透明起，淡入更跟手且少全屏混合
                 else -> 0.35f // 289防白屏:新页不从全透明起
             },
         )
     }
     val risePx = with(LocalDensity.current) {
-        (if (isTv) minOf(riseDp, 14f) else riseDp).dp.toPx()
+        (if (isTv) minOf(riseDp, 8f) else riseDp).dp.toPx()
     }
-    val scaleStart = if (isTv) maxOf(scaleFrom, 0.99f) else scaleFrom
+    val scaleStart = if (isTv) maxOf(scaleFrom, 0.995f) else scaleFrom
     LaunchedEffect(transitionKey, exiting, reduced, isTv) {
         when {
             reduced -> {
@@ -495,7 +495,7 @@ private fun LvPageTransition(
                     if (isTv) {
                         progress.animateTo(
                             0f,
-                            tween(150, easing = LvMotion.exit),
+                            tween(120, easing = LvMotion.exit),
                         )
                     } else {
                         progress.animateTo(
@@ -515,7 +515,7 @@ private fun LvPageTransition(
                 if (isTv) {
                     progress.animateTo(
                         1f,
-                        tween(190, easing = LvMotion.enter),
+                        tween(130, easing = LvMotion.enter),
                     )
                 } else {
                     progress.animateTo(
@@ -2184,7 +2184,7 @@ fun LvguoApp(
                                     pageMotionReduced ->
                                         tween<Float>(0)
                                     isTv -> tween<Float>(
-                                        150, easing = LvMotion.exit,
+                                        120, easing = LvMotion.exit,
                                     )
                                     else -> spring<Float>(
                                         dampingRatio = 0.9f,
@@ -2197,7 +2197,7 @@ fun LvguoApp(
                                     pageMotionReduced ->
                                         tween<IntOffset>(0)
                                     isTv -> tween<IntOffset>(
-                                        150, easing = LvMotion.exit,
+                                        120, easing = LvMotion.exit,
                                     )
                                     else -> spring<IntOffset>(
                                         dampingRatio = 0.9f,
@@ -2212,7 +2212,7 @@ fun LvguoApp(
                                     pageMotionReduced ->
                                         tween<Float>(0)
                                     isTv -> tween<Float>(
-                                        150, easing = LvMotion.exit,
+                                        120, easing = LvMotion.exit,
                                     )
                                     else -> spring<Float>(
                                         dampingRatio = 0.9f,

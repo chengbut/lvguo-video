@@ -130,6 +130,9 @@ fun Modifier.lvEntrance(): Modifier {
     LaunchedEffect(reduced) {
         if (!reduced) progress.animateTo(1f, LvMotion.springSoft)
     }
+    // TV/减动效不挂常驻 graphicsLayer（alpha=1/scale=1 的
+    // 空层也占合成，详情底栏等未门控调用点白占一层）
+    if (reduced) return this
     return this.graphicsLayer {
         val p = progress.value
         alpha = (0.3f + 0.7f * p).coerceIn(0f, 1f)
@@ -446,11 +449,19 @@ fun GlassChip(
         label = "chipPress",
     )
     Box(
-        modifier.graphicsLayer {
-            // State.value 在 layer 块读，绘制相位
-            scaleX = pressScaleState.value
-            scaleY = pressScaleState.value
-        }
+        modifier.then(
+            // TV 按压缩放恒 1：不挂常驻层，分类行一排胶囊
+            // 少一排离屏层，焦点连移合成更轻（手机不变）
+            if (isTv) {
+                Modifier
+            } else {
+                Modifier.graphicsLayer {
+                    // State.value 在 layer 块读，绘制相位
+                    scaleX = pressScaleState.value
+                    scaleY = pressScaleState.value
+                }
+            },
+        )
             .glassSurface(shape, elevation = 2.dp, dense = dense)
             // face 在 drawBehind 读：颜色动画不逐帧
             // 重组胶囊（glassSurface 已 clip 到 shape）

@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -181,21 +182,25 @@ fun Modifier.tvContentExitUpToTab(
  * 几何。白框配黑外环、黑框配白外环，亮海报/白胶囊/
  * 深蓝底上都一眼可见（三米外强可见，用户真机反馈）。
  */
-private fun Modifier.tvFocusGlow(shape: Shape, color: Color): Modifier =
-    drawBehind {
-        val contrast = if (color.luminance() > 0.5f) {
-            Color.Black
-        } else {
-            Color.White
-        }
-        // (外扩 dp, 描边 dp, 颜色)：由外向内渐强
-        val rings = listOf(
-            Triple(7f, 7f, color.copy(alpha = 0.16f)),
-            Triple(4.5f, 5f, color.copy(alpha = 0.30f)),
-            Triple(2f, 3.5f, color.copy(alpha = 0.55f)),
-            Triple(0.5f, 2f, contrast.copy(alpha = 0.80f)),
-        )
-        for ((expandDp, strokeDp, ringColor) in rings) {
+// (外扩 dp, 描边 dp, alpha)：由外向内渐强。静态数组，
+// draw 阶段零分配（旧版每帧建 list/Triple 并算 luminance）
+private val tvGlowRings = arrayOf(
+    floatArrayOf(7f, 7f, 0.16f),
+    floatArrayOf(4.5f, 5f, 0.30f),
+    floatArrayOf(2f, 3.5f, 0.55f),
+)
+
+private fun Modifier.tvFocusGlow(shape: Shape, color: Color): Modifier {
+    val contrast = if (color.luminance() > 0.5f) {
+        Color.Black.copy(alpha = 0.80f)
+    } else {
+        Color.White.copy(alpha = 0.80f)
+    }
+    return drawBehind {
+        for (ring in tvGlowRings) {
+            val expandDp = ring[0]
+            val strokeDp = ring[1]
+            val ringColor = color.copy(alpha = ring[2])
             val expand = expandDp.dp.toPx()
             val outline = shape.createOutline(
                 Size(size.width + expand * 2, size.height + expand * 2),
@@ -209,7 +214,21 @@ private fun Modifier.tvFocusGlow(shape: Shape, color: Color): Modifier =
                 is Outline.Generic -> translate(-expand, -expand) { drawPath(outline.path, ringColor, style = stroke) }
             }
         }
+        // 对比外环（0.5dp 外扩/2dp 描边）
+        val expand = 0.5f.dp.toPx()
+        val outline = shape.createOutline(
+            Size(size.width + expand * 2, size.height + expand * 2),
+            layoutDirection,
+            this,
+        )
+        val stroke = Stroke(width = 2f.dp.toPx())
+        when (outline) {
+            is Outline.Rectangle -> drawRect(contrast, Offset(-expand, -expand), outline.rect.size, style = stroke)
+            is Outline.Rounded -> drawRoundRect(contrast, Offset(-expand, -expand), outline.roundRect.run { Size(width, height) }, CornerRadius(outline.roundRect.topLeftCornerRadius.x, outline.roundRect.topLeftCornerRadius.y), style = stroke)
+            is Outline.Generic -> translate(-expand, -expand) { drawPath(outline.path, contrast, style = stroke) }
+        }
     }
+}
 
 /**
  * 遥控焦点高亮（11.4）：获焦时主色边框 + 轻微放大，失焦还原。
@@ -240,12 +259,17 @@ fun Modifier.tvFocusHighlight(
         // 130ms 明显放大动画（用户要求看得清放大过程）；
         // 只走 graphicsLayer 不重组/重排，连按时新动画
         // 直接接管当前值，不叠帧
-        animationSpec = tween(130),
+        animationSpec = tween(120),
         label = "tvFocusScale",
     )
     // 只在获焦/动画中挂 graphicsLayer：一屏几十个常驻
     // 离屏层是低端盒子合成硬成本，scale 回 1 即摘层
-    val layerActive = focused || scale.value != 1f
+    // derivedStateOf 只在布尔翻转时通知：旧版组合期直读
+    // scale.value，130ms 动画每帧重组失焦+获焦两项的
+    // modifier 链并失效其绘制层，是焦点转移卡顿主因
+    val layerActive by remember {
+        derivedStateOf { focused || scale.value != 1f }
+    }
     this
         .onFocusChanged { focused = it.hasFocus }
         .then(
@@ -299,7 +323,7 @@ fun Modifier.tvCoverFocus(
     val focused = focusedState.value
     val scale = animateFloatAsState(
         targetValue = if (isTv && focused) 1.10f else 1f,
-        animationSpec = tween(130),
+        animationSpec = tween(120),
         label = "tvCoverScale",
     )
     if (!isTv) {
@@ -307,7 +331,9 @@ fun Modifier.tvCoverFocus(
     } else {
         // 删 10dp 焦点阴影；graphicsLayer 只在获焦/动画
         // 中挂，网格 24 张卡不再常驻 24 个离屏层
-        val layerActive = focused || scale.value != 1f
+        val layerActive by remember {
+            derivedStateOf { focusedState.value || scale.value != 1f }
+        }
         this
         .then(
             if (layerActive) {

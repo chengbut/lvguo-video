@@ -99,18 +99,37 @@ ensure_release() {
 UPLOAD_ACTION=""
 upload_if_new_version() {
   local tag="$1" file="$2" label="$3"
-  local assets
+  local assets remote_digest local_digest
   if ! assets=$(gh release view "$tag" --repo "$REPO" \
-      --json assets --jq '.assets[].name'); then
+      --json assets --jq '.assets[] | .name + " " + (.digest // "")'); then
     echo "::error::$label 查 Release $tag 现有资产失败，拒绝盲传覆盖"
     exit 1
   fi
-  if printf '%s\n' "$assets" | grep -Fxq "$file"; then
-    echo "$label 同版本资产 $file 已在 $tag，跳过上传"
+  remote_digest=$(printf '%s\n' "$assets" | awk -v f="$file" '$1 == f {print $2; exit}')
+  if printf '%s\n' "$assets" | awk '{print $1}' | grep -Fxq "$file"; then
+    # 同名资产已存在但内容不同：双端共仓，另一端推送
+    # 重编本端包 digest 必变，不能直接红（会误伤正常
+    # 推送）；但若本意是发新版却没升 versionName，跳过
+    # 上传就是假绿（CI 绿、用户拿不到新包）。强警告 +
+    # summary 标明未上传，汇报时不许只看绿/看 tag。
+    local_digest="sha256:$(sha256sum "$file" | awk '{print $1}')"
+    if [ "$remote_digest" != "$local_digest" ]; then
+      echo "::warning::$label 同版本资产 $file 已在 $tag 但内容不同，本次新包未上传（要发新版升 versionName）"
+      UPLOAD_ACTION="跳过（同版本已发布，内容已变未上传）"
+      return 0
+    fi
+    echo "$label 同版本资产 $file 已在 $tag 且 digest 一致，跳过上传"
     UPLOAD_ACTION="跳过（同版本已发布）"
     return 0
   fi
   gh release upload "$tag" "$file" --clobber --repo "$REPO"
+  # 上传后回查资产在册：upload 返回 0 不等于资产可见
+  # （并发取消/竞态下曾出现 tag 在、资产不在的假绿）
+  if ! gh release view "$tag" --repo "$REPO" --json assets \
+      --jq '.assets[].name' | grep -Fxq "$file"; then
+    echo "::error::$label 上传后回查不到资产 $file（$tag），拒绝假绿"
+    exit 1
+  fi
   echo "$label 新版本资产 $file 已上传到 $tag"
   UPLOAD_ACTION="已上传"
 }
@@ -131,7 +150,18 @@ if echo "$PHONE_BADGING" | grep -q "leanback-launchable-activity"; then
   echo "::error::手机包含 leanback 入口，疑似拷反"
   exit 1
 fi
-echo "包内容核验通过：TV leanback+双 ABI，手机无 leanback"
+# APK 内版本必须与 gradle 解析一致：sed 升版没命中/
+# 拷错包时 CI 照样绿、资产名与包内版本对不上是假绿
+check_badging_version() {
+  local badging="$1" ver="$2" code="$3" label="$4"
+  echo "$badging" | grep -q "versionCode='$code'" || {
+    echo "::error::$label 包内 versionCode 与 gradle $code 不一致"; exit 1; }
+  echo "$badging" | grep -q "versionName='$ver'" || {
+    echo "::error::$label 包内 versionName 与 gradle $ver 不一致"; exit 1; }
+}
+check_badging_version "$PHONE_BADGING" "$VERSION" "$CODE" "手机"
+check_badging_version "$TV_BADGING" "$TV_VERSION" "$TV_CODE" "TV"
+echo "包内容核验通过：TV leanback+双 ABI，手机无 leanback，双端包内版本与 gradle 一致"
 
 ensure_release "$TAG" "绿果 $VERSION" \
   "安卓手机 $VERSION ($CODE) 自动构建。TV 版独立发布见 $TV_TAG。"
@@ -150,7 +180,16 @@ TV_ACTION="$UPLOAD_ACTION"
 # 放脚本末尾统一标回（TV Release 新建/手机 Release 被
 # iOS 线先建都可能让 latest 落错）；失败告警并红，
 # 不许吞掉——latest 落在 TV tag 上手机更新会误读。
-if ! gh release edit "$TAG" --latest --repo "$REPO"; then
+# 并发竞态：本 run 构建期间已有更新的手机版发布时，
+# 把 latest 标回本 run 的旧 tag 会让手机更新倒退。
+# 先比当前 latest 手机版本，本版更旧就跳过标记。
+CURRENT_LATEST=$(gh api "repos/$REPO/releases/latest" --jq '.tag_name' 2>/dev/null || echo "")
+CURRENT_VER="${CURRENT_LATEST#v}"
+if [ -n "$CURRENT_VER" ] && [ "$CURRENT_VER" != "$VERSION" ] && \
+   [ "$(printf '%s\n%s\n' "$CURRENT_VER" "$VERSION" | sort -V | tail -1)" = "$CURRENT_VER" ] && \
+   ! printf '%s' "$CURRENT_LATEST" | grep -q '^tv-'; then
+  echo "当前 latest $CURRENT_LATEST 比本版 $TAG 新，跳过 latest 标记防倒退"
+elif ! gh release edit "$TAG" --latest --repo "$REPO"; then
   echo "::error::把 latest 标回手机 tag $TAG 失败，手机更新可能误读 TV 版本，请手动修正"
   exit 1
 fi
