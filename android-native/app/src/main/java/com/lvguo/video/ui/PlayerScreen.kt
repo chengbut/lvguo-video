@@ -526,7 +526,7 @@ fun PlayerScreen(
     // 系统内核 ExoPlayer 停住让位；控件经下方 do* 助手分发，
     // 状态（playing/buffering/首帧/进度）由引擎回调+轮询同步
     var mpvEngine by remember { mutableStateOf<MpvEngine?>(null) }
-    // TV 播放器优先级（用户定）：优先系统内核 Exo、其次
+    // 播放器优先级（用户定，手机/TV 同口径）：优先系统内核 Exo、其次
     // 内置 libmpv，谁好播用谁。系统核失败/起播超时/停滞
     // 时同址自动切内置核试播（记入此集防来回横跳）；
     // 内置核也失败则走恢复链换线，新线仍系统核优先。
@@ -1347,7 +1347,7 @@ fun PlayerScreen(
         // 已派发同址切内置核、mpv 尚未建起时系统核的迟到
         // 重复报错是旧代残留，吞掉免误进恢复链换线；
         // mpv 创建失败本身（raw 含内核创建失败）放行
-        if (isTv && mpvEngine == null &&
+        if (mpvEngine == null &&
             variant?.let { it.url in mpvFallbackUrls } == true &&
             "内核创建失败" !in raw
         ) {
@@ -1383,7 +1383,7 @@ fun PlayerScreen(
         // 只取它恢复重装会从 0 重播；轮询 positionMs 是
         // 卸载前最后位置（切集/重装时已同步重置，不串集）
         val keepPos = maxOf(curPosMs(), positionMs, highWaterPosMs)
-        if (isLocalSource && !(isTv && mpvEngine == null &&
+        if (isLocalSource && !(mpvEngine == null &&
                 reason != "early_completion" &&
                 variant?.let {
                     it.isPlayable && !usesMpvKernel(it) &&
@@ -1391,7 +1391,7 @@ fun PlayerScreen(
                 } == true)
         ) {
             // 本地下载无重取址可用，直接落失败页（Flutter 口径）；
-            // TV 系统核失败先同址切内置核（见下方双核切换）
+            // 系统核失败先同址切内置核（见下方双核切换）
             terminalFailure(reason, raw)
             return
         }
@@ -1400,20 +1400,20 @@ fun PlayerScreen(
                 it is androidx.media3.datasource.HttpDataSource
                     .InvalidResponseCodeException && it.responseCode == 403
             }
-        // TV 双核自动切换：系统核播不好（报错/起播超时/
+        // 双核自动切换（420 手机/TV 同口径）：系统核播不好（报错/起播超时/
         // 停滞）先同址切内置 libmpv 试播，不先换线重取址；
         // 403 是节点拒绝、换核同址无用，直接走恢复链换线；
         // 提前结束同理。内置核失败后 url 已在此集，不再
         // 切回，落恢复链换线（新线系统核优先）。
         val failedNow = variant
-        if (isTv && mpvEngine == null && failedNow != null &&
+        if (mpvEngine == null && failedNow != null &&
             failedNow.isPlayable && !usesMpvKernel(failedNow) &&
             failedNow.url !in mpvFallbackUrls && !is403 &&
             reason != "early_completion"
         ) {
             mpvFallbackUrls = mpvFallbackUrls + failedNow.url
             DiaryStore.add(
-                "TV播放器自动切换：系统内核播不好（$reason），" +
+                "播放器自动切换：系统内核播不好（$reason），" +
                     "同址切内置libmpv试播 主机 ${hostOf(failedNow.url)}",
             )
             buffering = true
@@ -1887,7 +1887,7 @@ fun PlayerScreen(
         // 重试路径都会在重装前重设 pendingStartMs）
         pendingStartMs = 0L
         loadStartPosMs = start
-        // 双核优先级（TV 用户定）：优先系统内核、其次内置
+        // 双核优先级（用户定）：优先系统内核、其次内置
         // libmpv，谁好播用谁自动切换。带密钥 MP4 系统核
         // 解不了恒走 libmpv；其余先系统核，失败同址切
         // libmpv（mpvFallbackUrls，见 startRecovery）。

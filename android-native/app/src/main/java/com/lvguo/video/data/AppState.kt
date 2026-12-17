@@ -701,6 +701,12 @@ class AppState(context: Context) {
      *  会员主流免广告；验不过留网页兜底不黑屏。 */
     var capturedStreamNonce by mutableStateOf(0)
         private set
+    /** 420 截流切原生时的续播点：网页正片进度优先，
+     *  无则同集历史进度；广告短进度不进这里。 */
+    var capturedStartPositionMs by mutableStateOf(0L)
+        private set
+    private var capturedWebPositionMs = 0L
+    private var capturedWebDurationMs = 0L
     private val capturedCandidates =
         java.util.Collections.synchronizedList(
             mutableListOf<UiVariant>(),
@@ -716,6 +722,8 @@ class AppState(context: Context) {
     fun onWebStreamCaptured(
         streamUrl: String,
         headers: Map<String, String>,
+        webPositionMs: Long = 0L,
+        webDurationMs: Long = 0L,
     ) {
         val drama = webPlayDrama ?: return
         if (webPlayRequest == null) return
@@ -731,9 +739,27 @@ class AppState(context: Context) {
         if (capturedForKey != key) {
             capturedForKey = key
             capturedCandidates.clear()
+            capturedWebPositionMs = 0L
+            capturedWebDurationMs = 0L
+        }
+        // 只认正片时长下的网页进度，贴片广告 21 秒
+        // 之类短进度不污染原生续播点
+        if (webDurationMs > 100_000L &&
+            webPositionMs > capturedWebPositionMs
+        ) {
+            capturedWebPositionMs = webPositionMs
+            capturedWebDurationMs = webDurationMs
         }
         scope.launch(Dispatchers.IO) {
-            val hdrs = headers.toMutableMap()
+            // 连接层自管头不透传：Range 会让清单只回
+            // 一段、播放器定位读错位（同 sanitize 口径）
+            val hdrs = headers.filterKeys { name ->
+                name.lowercase() !in setOf(
+                    "host", "range", "content-length",
+                    "accept-encoding", "connection",
+                    "transfer-encoding",
+                )
+            }.toMutableMap()
             runCatching {
                 val cookie = android.webkit.CookieManager
                     .getInstance().getCookie(streamUrl)
@@ -746,11 +772,21 @@ class AppState(context: Context) {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
                     "AppleWebKit/537.36 Chrome/120 Safari/537.36",
             )
-            // m3u8 验总时长滤贴片；mp4 无法预验直接收
-            // （广告 mp4 已在截流侧按域名/路径排除）
+            // 420 验总时长滤贴片/分片：HLS 清单 EXTINF
+            // 求和（master 无 EXTINF 认主流）、DASH
+            // mediaPresentationDuration、MP4 元数据
+            // 时长+高度。验出 <=100 秒一律拒，不把广告
+            // 或单个分片当整集切进原生播放器。
+            val lowerPath = runCatching {
+                java.net.URI(streamUrl).path
+                    ?.lowercase().orEmpty()
+            }.getOrDefault("")
             var durationSec = -1.0
             var bandwidth = 0L
-            if (".m3u8" in streamUrl.lowercase()) {
+            var height = 0
+            if (lowerPath.endsWith(".m3u8") ||
+                lowerPath.endsWith(".mpd")
+            ) {
                 runCatching {
                     val conn = java.net.URL(streamUrl)
                         .openConnection()
@@ -761,29 +797,108 @@ class AppState(context: Context) {
                         conn.setRequestProperty(k, v)
                     }
                     val text = conn.inputStream
-                        .bufferedReader().readText()
-                        .take(2_000_000)
-                    durationSec = Regex(
-                        "#EXTINF:([0-9.]+)",
-                    ).findAll(text).sumOf {
-                        it.groupValues[1].toDoubleOrNull()
-                            ?: 0.0
+                        .bufferedReader().use { reader ->
+                            val buf = CharArray(2_000_000)
+                            var total = 0
+                            while (total < buf.size) {
+                                val n = reader.read(
+                                    buf, total,
+                                    buf.size - total,
+                                )
+                                if (n < 0) break
+                                total += n
+                            }
+                            String(buf, 0, total)
+                        }
+                    if (lowerPath.endsWith(".m3u8")) {
+                        val extinf = Regex(
+                            "#EXTINF:([0-9.]+)",
+                        ).findAll(text).sumOf {
+                            it.groupValues[1]
+                                .toDoubleOrNull() ?: 0.0
+                        }
+                        // master 清单只有变体无分片时长，
+                        // durationSec 留 -1 认主流不误滤
+                        if (extinf > 0) durationSec = extinf
+                        height = Regex(
+                            "RESOLUTION=\\d+x(\\d+)",
+                        ).findAll(text).maxOfOrNull {
+                            it.groupValues[1]
+                                .toIntOrNull() ?: 0
+                        } ?: 0
+                    } else {
+                        val dur = Regex(
+                            "mediaPresentationDuration=" +
+                                "\"PT(?:(\\d+)H)?" +
+                                "(?:(\\d+)M)?" +
+                                "([0-9.]+)S\"",
+                        ).find(text)
+                        if (dur != null) {
+                            durationSec =
+                                (dur.groupValues[1]
+                                    .toDoubleOrNull()
+                                    ?: 0.0) * 3600 +
+                                    (dur.groupValues[2]
+                                        .toDoubleOrNull()
+                                        ?: 0.0) * 60 +
+                                    (dur.groupValues[3]
+                                        .toDoubleOrNull()
+                                        ?: 0.0)
+                        }
+                        height = Regex(
+                            "height=\"(\\d+)\"",
+                        ).findAll(text).maxOfOrNull {
+                            it.groupValues[1]
+                                .toIntOrNull() ?: 0
+                        } ?: 0
                     }
                     bandwidth = Regex(
-                        "BANDWIDTH=(\\d+)",
+                        "(?i)bandwidth=\"?(\\d+)",
                     ).findAll(text).maxOfOrNull {
                         it.groupValues[1].toLongOrNull() ?: 0L
                     } ?: 0L
                 }
-                if (durationSec in 0.0..100.0) {
-                    DiaryStore.add(
-                        "截流滤贴片 时长=" +
-                            durationSec.toInt() + "秒",
-                    )
-                    return@launch
+            } else if (lowerPath.endsWith(".mp4")) {
+                runCatching {
+                    val retriever =
+                        android.media.MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(
+                            streamUrl, hdrs,
+                        )
+                        val durMs = retriever
+                            .extractMetadata(
+                                android.media
+                                    .MediaMetadataRetriever
+                                    .METADATA_KEY_DURATION,
+                            )?.toLongOrNull() ?: -1L
+                        if (durMs >= 0) {
+                            durationSec = durMs / 1000.0
+                        }
+                        height = retriever.extractMetadata(
+                            android.media
+                                .MediaMetadataRetriever
+                                .METADATA_KEY_VIDEO_HEIGHT,
+                        )?.toIntOrNull() ?: 0
+                    } finally {
+                        retriever.release()
+                    }
                 }
             }
+            if (durationSec in 0.0..100.0) {
+                DiaryStore.add(
+                    "截流滤贴片/分片 时长=" +
+                        durationSec.toInt() + "秒",
+                )
+                return@launch
+            }
             val quality = when {
+                height >= 1800 -> 2160
+                height >= 1260 -> 1440
+                height >= 900 -> 1080
+                height >= 600 -> 720
+                height >= 420 -> 480
+                height > 0 -> 360
                 bandwidth >= 8_000_000 -> 2160
                 bandwidth >= 4_000_000 -> 1080
                 bandwidth >= 1_500_000 -> 720
@@ -822,13 +937,22 @@ class AppState(context: Context) {
                 val variants = synchronized(
                     capturedCandidates,
                 ) {
-                    // 有 m3u8 主流时丢 mp4（可能是分片）
+                    // 有 HLS/DASH 清单主流时丢 mp4
+                    // （可能是分片）；默认最高画质排首
+                    fun isManifest(v: UiVariant): Boolean {
+                        val path = runCatching {
+                            java.net.URI(v.url).path
+                                ?.lowercase().orEmpty()
+                        }.getOrDefault("")
+                        return path.endsWith(".m3u8") ||
+                            path.endsWith(".mpd")
+                    }
                     val pool = if (capturedCandidates.any {
-                            ".m3u8" in it.url.lowercase()
+                            isManifest(it)
                         }
                     ) {
                         capturedCandidates.filter {
-                            ".m3u8" in it.url.lowercase()
+                            isManifest(it)
                         }
                     } else {
                         capturedCandidates.toList()
@@ -837,16 +961,47 @@ class AppState(context: Context) {
                         it.quality
                     }.mapIndexed { i, v ->
                         v.copy(isDefault = i == 0)
+                    }.also {
+                        // 发布即清池：旧签名地址不串
+                        // 到下一轮截流
+                        capturedCandidates.clear()
                     }
                 }
                 if (variants.isEmpty()) return@launch
+                // 续播点：网页正片进度优先，无则同集
+                // 历史进度（未看完才续）
+                capturedStartPositionMs = when {
+                    capturedWebDurationMs > 100_000L &&
+                        capturedWebPositionMs > 1_000L &&
+                        capturedWebPositionMs <
+                        capturedWebDurationMs - 5_000L ->
+                        capturedWebPositionMs
+                    else -> historyItems.firstOrNull {
+                        it.drama.id == drama.id &&
+                            it.chapterIndex ==
+                            webPlayChapter &&
+                            !it.finished
+                    }?.positionMs ?: 0L
+                }
                 playVariants = variants
                 playVariantsChapter =
                     webPlayChapter.coerceAtLeast(0)
+                // 截流变体进同集缓存：原生播放器恢复/
+                // 切回本集先用它，不立刻弹回网页
+                variantCache[key] =
+                    variants to System.currentTimeMillis()
                 variants.forEach {
                     capturedPublishedAt[it.url] =
                         System.currentTimeMillis()
                 }
+                DiaryStore.add(
+                    "截流切原生播放器 画质=" +
+                        variants.first().quality +
+                        "P 变体=" + variants.size +
+                        " 续播=" +
+                        capturedStartPositionMs / 1000 +
+                        "秒 系统核优先内置其次",
+                )
                 webPlayRequest = null
                 capturedStreamNonce++
                 onWebPlaybackSessionRefreshed()

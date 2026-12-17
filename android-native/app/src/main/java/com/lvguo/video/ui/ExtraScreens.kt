@@ -3113,7 +3113,9 @@ fun WebPlaybackScreen(
     episodes: List<UiChapter> = emptyList(),
     currentEpisode: Int = -1,
     onSelectEpisode: (Int) -> Unit = {},
-    onStreamCaptured: (String, Map<String, String>) -> Unit = { _, _ -> },
+    onStreamCaptured: (
+        String, Map<String, String>, Long, Long,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     // TV 遥控口径：初始焦点给顶栏「关闭」；顶栏可见时方向键
     // 在顶栏按钮间移动、确认=点击；顶栏隐藏（4 秒无操作自动
@@ -3906,24 +3908,39 @@ fun WebPlaybackScreen(
                                             ?.host?.lowercase()
                                             ?: return null
                                         // 截流进原生播放器：官方页
-                                        // 请求的 m3u8/mp4 主流上报
-                                        // 宿主（广告域名/路径排除，
-                                        // 时长在宿主侧再验滤贴片）
+                                        // 请求的 m3u8/mpd/mp4 主流
+                                        // 上报宿主（广告域名/路径
+                                        // 排除，时长在宿主侧再验
+                                        // 滤贴片/分片）。420 按
+                                        // path 扩展名判定，不认
+                                        // query 里偶然出现的扩展名；
+                                        // 去重用完整地址哈希，签名
+                                        // query 不同的画质变体不
+                                        // 被同 path 吞掉。
                                         val reqUrl = request.url
                                             .toString()
                                         val lowerUrl =
                                             reqUrl.lowercase()
+                                        val lowerPath = request.url
+                                            ?.path?.lowercase()
+                                            .orEmpty()
                                         val isStream =
-                                            (".m3u8" in lowerUrl ||
-                                                ".mp4" in lowerUrl) &&
+                                            (lowerPath.endsWith(
+                                                ".m3u8",
+                                            ) || lowerPath.endsWith(
+                                                ".mpd",
+                                            ) || lowerPath.endsWith(
+                                                ".mp4",
+                                            )) &&
                                                 !isWebAdHost(host) &&
                                                 "/ad/" !in lowerUrl &&
                                                 "advert" !in lowerUrl &&
                                                 "/ads/" !in lowerUrl
                                         if (isStream &&
+                                            capturedStreams.size < 32 &&
                                             capturedStreams.add(
-                                                reqUrl.substringBefore("?")
-                                                    .takeLast(120),
+                                                reqUrl.hashCode()
+                                                    .toString(),
                                             )
                                         ) {
                                             val hdrs =
@@ -3933,12 +3950,30 @@ fun WebPlaybackScreen(
                                             hdrs.putIfAbsent(
                                                 "Referer", currentUrl,
                                             )
+                                            // 网页当前进度一并带
+                                            // 进原生播放器续播；
+                                            // 广告期短时长在宿主
+                                            // 侧丢弃不污染正片点
+                                            val webPosMs =
+                                                posSec * 1000L
+                                            val webDurMs =
+                                                durSec * 1000L
+                                            DiaryStore.add(
+                                                "截流候选 主机=" +
+                                                    host + " 类型=" +
+                                                    lowerPath
+                                                        .substringAfterLast(
+                                                            ".",
+                                                        ),
+                                            )
                                             android.os.Handler(
                                                 android.os.Looper
                                                     .getMainLooper(),
                                             ).post {
                                                 onStreamCaptured(
                                                     reqUrl, hdrs,
+                                                    webPosMs,
+                                                    webDurMs,
                                                 )
                                             }
                                         }

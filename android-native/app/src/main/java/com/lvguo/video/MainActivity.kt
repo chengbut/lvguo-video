@@ -609,6 +609,8 @@ fun LvguoApp(
                     variants = appState.playVariants,
                     variantsChapterIndex =
                         appState.playVariantsChapter,
+                    startPositionMs =
+                        appState.capturedStartPositionMs,
                 )
             }
         }
@@ -1645,8 +1647,10 @@ fun LvguoApp(
                             onSelectEpisode = { idx ->
                                 appState.selectWebEpisode(idx)
                             },
-                            onStreamCaptured = { u, h ->
-                                appState.onWebStreamCaptured(u, h)
+                            onStreamCaptured = { u, h, pos, dur ->
+                                appState.onWebStreamCaptured(
+                                    u, h, pos, dur,
+                                )
                             },
                         )
                     }

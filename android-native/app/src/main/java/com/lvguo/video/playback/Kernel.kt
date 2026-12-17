@@ -141,7 +141,7 @@ object KernelPlayerFactory {
      */
     private fun trackSelector(
         context: Context,
-    ): DefaultTrackSelector? {
+    ): DefaultTrackSelector {
         val appContext = context.applicationContext
         val uiMode = appContext
             .getSystemService(Context.UI_MODE_SERVICE)
@@ -152,17 +152,23 @@ object KernelPlayerFactory {
             Configuration.UI_MODE_TYPE_TELEVISION ||
             pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
             !pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
-        if (!tvForm && !LowEndTier.isLowEnd(appContext)) {
-            return null
-        }
-        val longEdge = panelLongEdge(appContext)
+        val lowEnd = LowEndTier.isLowEnd(appContext)
         return DefaultTrackSelector(appContext).apply {
-            parameters = buildUponParameters()
-                .setMaxVideoSize(longEdge, longEdge)
-                // 无面板内可选轨道时（如手动切 4K 单变体）
-                // 放行越顶轨道，不因封顶无轨报错黑屏
-                .setExceedRendererCapabilitiesIfNecessary(true)
-                .build()
+            parameters = buildUponParameters().apply {
+                // 420 画质默认最高：master 自适应不再从低档
+                // 爬坡，起播即选解码器支持的最高码率档。
+                // 低端档保留自适应保流畅；TV 仍受面板封顶。
+                if (!lowEnd) {
+                    setForceHighestSupportedBitrate(true)
+                }
+                if (tvForm || lowEnd) {
+                    val longEdge = panelLongEdge(appContext)
+                    setMaxVideoSize(longEdge, longEdge)
+                    // 无面板内可选轨道时（如手动切 4K 单变体）
+                    // 放行越顶轨道，不因封顶无轨报错黑屏
+                    setExceedRendererCapabilitiesIfNecessary(true)
+                }
+            }.build()
         }
     }
 
@@ -224,11 +230,7 @@ object KernelPlayerFactory {
         return ExoPlayer.Builder(appContext)
             .setRenderersFactory(renderersFactory)
             .setLoadControl(loadControl(appContext, feed, shadow))
-            .apply {
-                trackSelector(appContext)?.let {
-                    setTrackSelector(it)
-                }
-            }
+            .setTrackSelector(trackSelector(appContext))
             .build()
             .apply {
                 if (logFirstFrame) {

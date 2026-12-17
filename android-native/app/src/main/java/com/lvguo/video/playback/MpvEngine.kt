@@ -406,6 +406,9 @@ class MpvEngine private constructor(
         // Subprocess failed: init 盖住真因还白等一轮；
         // 本内核只播加密 MP4 直链，永不需要 yt-dlp
         setOption("ytdl", "no")
+        // 420 内置核画质默认最高：HLS master 直接选最高档，
+        // 不从低码率爬坡（单变体 URL 不受影响）
+        setOption("hls-bitrate", "max")
         setOption("sid", "no") // 305 字幕显示已删
         setOption("cache", "yes")
         // 低端档缓存减半（15s/16MiB，见 applyCacheProfile）；

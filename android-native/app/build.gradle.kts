@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 419 // 419 爱优腾广告底层修 VIP会话不覆盖 顶栏不复现 广告期出画面
-        versionName = "2.9.22"
+        versionCode = 420 // 420 爱优腾截流接原生播放器 系统优先内置其次 默认最高画质
+        versionName = "2.9.23"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
