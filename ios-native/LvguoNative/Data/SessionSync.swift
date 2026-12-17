@@ -663,6 +663,27 @@ final class SessionSyncCoordinator: ObservableObject {
         }
     }
 
+    /// 播放前会话注入（189）：embed 加载前等源
+    /// 存档会话恢复进网页库，官方播放器首帧就
+    /// 认 VIP，不再匿名开播只给试看 720P。只读
+    /// 源本地 exportSession、不向平台发请求；
+    /// 网页库已有该平台 cookie 时 restore 内按
+    /// 名核对跳过，不覆盖页内刷新过的新会话。
+    /// 同模块 20 秒内不重复跑（连切集不反复
+    /// export），调用方另有超时封顶不卡黑屏
+    private var lastPrepareAt: [String: Date] = [:]
+    func preparePlaybackSession(
+        moduleId: String, platform: String
+    ) async {
+        let key = moduleId + "|" + platform
+        if let last = lastPrepareAt[key],
+           Date().timeIntervalSince(last) < 20 {
+            return
+        }
+        lastPrepareAt[key] = Date()
+        await restoreLocalSessions(force: true)
+    }
+
     /// 结构化 cookie 名集合（核对注入是否真进
     /// 网页库；只有结构化、header 为空的记录
     /// 也能按名核对，不拿游客 cookie 冒充）

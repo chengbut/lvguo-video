@@ -184,37 +184,41 @@ struct WebPlaybackTarget: Identifiable {
               let scheme = web.scheme?.lowercased(),
               scheme == "https" || scheme == "http"
         else { return nil }
-        // 185 不走 embed：有原官方页就先开原页
-        // 认 VIP 会话、官方生成签名主流、截流进
-        // 本地播放器；embed 只在源没给原页时用，
-        // 不作回退（回退 embed 等于再走一轮广告）
-        let originalPage =
+        // 189 认源直给 embed（源 1.1.9）：185 改道
+        // 原官方页后腾讯 VIP 没认、只给 720P 试看；
+        // embed 是官方播放器本体，加载前注入会话
+        // （beginInitialLoad 等 SessionSync 恢复）
+        // 即认 VIP 最高清，截流 hook 照常装在
+        // embed 上验过主流切本地播放器。原页只作
+        // embed 加载失败/被拦的回退，不再当主路线
+        let borderlessRoute =
             provider.manifest.hasBorderlessPlayback
-            ? ext.fallbackURL : nil
-        let useOriginal = originalPage != nil
-            && (ext.route == "embed"
-                || ext.route == "lite")
-        let playURL = useOriginal
-            ? (originalPage ?? web) : web
-        let borderlessRoute = useOriginal ? "page"
-            : (provider.manifest.hasBorderlessPlayback
-               ? ext.route : "")
-        let borderless = !useOriginal
-            && provider.manifest.hasBorderlessPlayback
+            ? ext.route : ""
+        let borderless =
+            provider.manifest.hasBorderlessPlayback
             && ext.borderless
+        // 最高清兜底标签（189）：源 hints 没给
+        // qualityLabels 时 embed 内选档脚本直接
+        // 收工、停在默认 720P；宿主补通用档位序
+        // （锁定/试看/开通档 pickQuality 会跳过，
+        // 普通 VIP 不会误点 SVIP 臻彩）
+        let fallbackQualityLabels = [
+            "臻彩", "蓝光", "4K", "2160P", "1440P",
+            "1080P", "超清", "720P", "高清",
+        ]
         var gatedHints: WebNativeHints?
         if provider.manifest.hasWebNativeHints,
            var hints = ext.nativeHints {
-            if useOriginal {
-                // 原页要藏边框：embed 口径的清选择器
-                // 不适用，route 改 page 防脚本按
-                // borderless 放行整页边框
-                hints.borderless = false
-                hints.route = "page"
-            } else if borderless || hints.borderless {
+            if borderless || hints.borderless {
                 hints.hideSelectors = []
                 hints.hideChrome = false
                 hints.closeSelectors = []
+            }
+            if hints.qualityLabels.isEmpty,
+               borderlessRoute == "embed"
+                || borderlessRoute == "lite" {
+                hints.qualityLabels =
+                    fallbackQualityLabels
             }
             hints.preloadUrls = hints.preloadUrls.filter {
                 URL(string: $0)?.host.map {
@@ -222,9 +226,24 @@ struct WebPlaybackTarget: Identifiable {
                 } ?? false
             }
             gatedHints = hints
+        } else if provider.manifest
+                    .hasBorderlessPlayback,
+                  borderlessRoute == "embed"
+                    || borderlessRoute == "lite" {
+            // 源给了 embed 路线却没给 hints：合成
+            // 最小原生化（自动播放/最高清/全屏，
+            // 不藏元素），embed 不裸奔默认档
+            var hints = WebNativeHints()
+            hints.platform = ext.accountId
+            hints.route = borderlessRoute
+            hints.borderless = borderless
+            hints.autoPlay = true
+            hints.fullscreen = true
+            hints.qualityLabels = fallbackQualityLabels
+            gatedHints = hints
         }
         return WebPlaybackTarget(
-            url: playURL, title: title,
+            url: web, title: title,
             platform: ext.platform,
             moduleId: provider.manifest.id,
             appURL: ext.appURL,
@@ -233,10 +252,9 @@ struct WebPlaybackTarget: Identifiable {
             needsRelogin: ext.needsRelogin,
             userAgent: ext.userAgent,
             nativeHints: gatedHints,
-            fallbackURL: useOriginal ? nil
-                : (provider.manifest
-                   .hasBorderlessPlayback
-                   ? ext.fallbackURL : nil),
+            fallbackURL: provider.manifest
+                .hasBorderlessPlayback
+                ? ext.fallbackURL : nil,
             route: borderlessRoute,
             borderless: borderless)
     }
@@ -2796,8 +2814,10 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         webView.scrollView.backgroundColor = .black
         context.coordinator.webView = webView
         context.coordinator.loadedToken = reloadToken
-        context.coordinator.noteLoadStarted()
-        webView.load(URLRequest(url: target.url))
+        // 首载走 beginInitialLoad（189）：爱优腾
+        // 先等会话注入再加载 embed 认 VIP 最高清
+        context.coordinator.beginInitialLoad(
+            webView, target: target)
         return webView
     }
 
@@ -3705,6 +3725,58 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         /// 给出口；25 秒仍未播摆重试/继续等待，
         /// 不让用户对着黑屏干等。旧版无 hints
         /// 看守不启动、16 秒只记日记
+        /// 首载（189）：爱优腾三平台先等源存档
+        /// 会话注入网页库再加载，embed 首帧认
+        /// VIP 最高清，不匿名开播试看 720P。注入
+        /// 3 秒封顶，超时照常加载不卡黑屏（注入
+        /// 落地晚了下次进页生效）；需重登不等待，
+        /// 页内登录入口立刻可见。看守从真加载
+        /// 起算，不被注入等待吃掉 9 秒回退窗口
+        private var initialLoadStarted = false
+        func beginInitialLoad(
+            _ webView: WKWebView,
+            target: WebPlaybackTarget
+        ) {
+            guard !initialLoadStarted else { return }
+            initialLoadStarted = true
+            let needsSession = ["tencent", "iqiyi",
+                                "youku"]
+                .contains(target.accountId)
+                && !target.needsRelogin
+            guard needsSession else {
+                noteLoadStarted()
+                webView.load(URLRequest(url: target.url))
+                return
+            }
+            DiaryStore.shared.add(
+                "播放前注入会话：平台\(target.accountId)"
+                    + " 路线\(target.route.isEmpty ? "主" : target.route)"
+                    + "，注入完成再加载认VIP")
+            let moduleId = target.moduleId
+            let platform = target.accountId
+            let loadURL = target.url
+            Task { @MainActor [weak self, weak webView] in
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { @MainActor in
+                        await SessionSyncCoordinator.shared
+                            .preparePlaybackSession(
+                                moduleId: moduleId,
+                                platform: platform)
+                    }
+                    group.addTask {
+                        try? await Task.sleep(
+                            nanoseconds: 3_000_000_000)
+                    }
+                    await group.next()
+                    group.cancelAll()
+                }
+                guard let self, let webView,
+                      !self.dismantled else { return }
+                self.noteLoadStarted()
+                webView.load(URLRequest(url: loadURL))
+            }
+        }
+
         func noteLoadStarted() {
             playingSeen = false
             stallNotified = false
