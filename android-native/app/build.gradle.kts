@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 383 // 383 未登录也登记供空间显示，App列表只拉同账号
-        versionName = "2.7.6"
+        versionCode = 382 // 382 我的设备只认绿果账号登录设备
+        versionName = "2.7.5"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10019
-            versionName = "1.0.18"
+            versionCode = 10020
+            versionName = "1.0.19"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }
