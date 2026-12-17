@@ -2295,10 +2295,54 @@ struct DramaDetailView: View {
                                ? "" : " \(ext.qualityLabel)")
                             + (ext.route.isEmpty
                                ? "" : " 路线\(ext.route)"))
-                    if let target = WebPlaybackTarget.make(
+                    if var target = WebPlaybackTarget.make(
                         provider: provider, ext: ext,
                         title: "\(displayDrama.title)"
                             + " · \(chapter.episodeLabel)") {
+                        // 截流续播点：显式 startPosition
+                        // 优先，否则同集未看完历史进度
+                        let oldEntry = historyStore.entry(
+                            forDramaId: displayDrama.id)
+                        target.historyStart = startPosition
+                            ?? ((oldEntry?.episodeIndex
+                                 == index
+                                 && oldEntry?.finished
+                                     == false)
+                                ? (oldEntry?.position ?? 0)
+                                : 0)
+                        // 截流验过主流换原生播放页
+                        // （179）：真会话写历史进度；
+                        // 上下集/选集/刷新重取址只会
+                        // 回 external 计划、组不出原生
+                        // 请求，关掉入口不摆点了没反应
+                        // 的钮，换集回详情点播重新截流
+                        target.onCaptured = { [self] request in
+                            let session = makeSession(
+                                startIndex: index)
+                            session.canNext = false
+                            session.canPrevious = false
+                            session.episodeLabels = []
+                            session.onNext = nil
+                            session.onPrevious = nil
+                            session.onSelectEpisode = nil
+                            session.onRefresh = nil
+                            session.onPrefetchEpisode = nil
+                            // 单 cover 先撤网页页再呈现
+                            // 原生页，避免 item 身份直换
+                            // 呈现位卡死
+                            detailLaunch = nil
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.4
+                            ) {
+                                guard detailLaunch == nil
+                                else { return }
+                                detailLaunch = .player(
+                                    PlayerLaunch(
+                                        request: request,
+                                        session: session,
+                                        initialResolve: nil))
+                            }
+                        }
                         lastWebTarget = target
                         detailLaunch = .web(target)
                     } else if let app = ext.appURL {

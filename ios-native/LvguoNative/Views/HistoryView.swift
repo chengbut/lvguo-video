@@ -443,7 +443,7 @@ struct HistoryView: View {
                         return
                     }
                     guard let ext = plan.external,
-                          let target = WebPlaybackTarget.make(
+                          var target = WebPlaybackTarget.make(
                             provider: provider, ext: ext,
                             title: "\(drama.title) · "
                                 + chapters[index].episodeLabel)
@@ -455,6 +455,42 @@ struct HistoryView: View {
                     DiaryStore.shared.add(
                         "历史续播内嵌网页播放：《\(drama.title)》"
                         + "第 \(chapters[index].episodeLabel) 集")
+                    // 截流换原生播放页（179）：续播点
+                    // 用历史 resumeStart，真会话写
+                    // 进度；上下集/选集/刷新同详情页
+                    // 口径关掉（重取址只回 external）
+                    target.historyStart = start
+                    target.onCaptured = { [self] request in
+                        let session = StationPlaybackFactory
+                            .makeSession(
+                                provider: provider,
+                                drama: drama,
+                                chapters: chapters,
+                                startIndex: index,
+                                historyStore: historyStore,
+                                settings: settings)
+                        session.canNext = false
+                        session.canPrevious = false
+                        session.episodeLabels = []
+                        session.onNext = nil
+                        session.onPrevious = nil
+                        session.onSelectEpisode = nil
+                        session.onRefresh = nil
+                        session.onPrefetchEpisode = nil
+                        playRequest = request
+                        playSession = session
+                        pendingResumeResolve = nil
+                        // 双 cover 先撤网页页再呈现
+                        // 原生页，避免呈现位冲突
+                        webTarget = nil
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.4
+                        ) {
+                            guard webTarget == nil
+                            else { return }
+                            showPlayer = true
+                        }
+                    }
                     notice = nil
                     webTarget = target
                 } catch {
