@@ -103,12 +103,12 @@
     {
       "id": "iqiyi",
       "name": "iqiyi",
-      "version": "1.0.2",
-      "description": "embed lite榜单hints修复",
+      "version": "1.0.3",
+      "description": "爱奇艺官方会员源：一端登录三端共用、VIP、一个设备位、官方历史收藏追剧",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/iqiyi.zip",
-      "sha256": "957ff593e1ecb41369ea33cc49d1e000b7286cd68459c9f9c6b0a84670b2a5ab",
-      "size": 78139
+      "sha256": "936d8c44b73faa51bb76b9ebcd973ef0aeb09823d7db40da06a55fb91183a0b9",
+      "size": 80479
     },
     {
       "id": "youku",
