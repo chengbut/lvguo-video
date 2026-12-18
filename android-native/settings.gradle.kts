@@ -25,7 +25,7 @@ gradle.beforeProject {
                 if (ciSrc.exists()) ciSrc.copyRecursively(java.io.File(dstRoot, "ci"), true)
                 val sf = java.io.File(dst, "settings.gradle.kts")
                 sf.writeText(sf.readText().substringBefore("// 447 临时诊断"))
-                val pb = ProcessBuilder("gradle", ":app:compilePhoneDebugKotlin", "--console=plain")
+                val pb = ProcessBuilder("gradle", "assemblePhoneDebug", "--console=plain")
                 pb.directory(dst)
                 pb.redirectErrorStream(true)
                 val proc = pb.start()
