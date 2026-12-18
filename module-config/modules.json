@@ -89,6 +89,16 @@
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3.zip",
       "sha256": "91c4c4fc44b1918ad1014629972fd46512fed800e931e4e2806ea8cd6a0ab18c",
       "size": 17313
+    },
+    {
+      "id": "tencent",
+      "name": "tencent",
+      "version": "1.0.0",
+      "description": "单家源分开适配",
+      "adult": false,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
+      "sha256": "aba2e20b364e8b64d3fc0186dc466a202f06c1abb3f0b18af026457ed6dc2e6c",
+      "size": 73228
     }
   ]
 }
