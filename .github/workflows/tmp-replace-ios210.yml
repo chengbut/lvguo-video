@@ -1,0 +1,25 @@
+name: tmp-replace-ios210
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifact and replace release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          mkdir -p work && cd work
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17247902888/zip" > artifact.zip
+          unzip -o artifact.zip
+          ls -la
+          IPA=$(find . -name '*.ipa' -print -quit)
+          test -n "$IPA"
+          cp "$IPA" lvguo-2.7.0-ios-unsigned.ipa
+          ls -lh lvguo-2.7.0-ios-unsigned.ipa
+          gh release upload v2.7.0 lvguo-2.7.0-ios-unsigned.ipa --clobber --repo "$GITHUB_REPOSITORY"
+          echo done-ios210
