@@ -1,5 +1,4 @@
 import SwiftUI
-import WebKit
 
 /// 我的：照搬 Flutter mine_page.dart 的结构——页头下一列
 /// 设置分组入口卡（内容层卡片，批次 B 起不用液态玻璃，
@@ -578,12 +577,13 @@ struct MineView: View {
             // 按钮行只留按钮（模块名已在「当前源」
             // 里，不再重复摆一行）
             VStack(alignment: .leading, spacing: 10) {
-                if modules[0].manifest?.hasMultiAccount == true {
-                    // 多账号源（爱优腾）精简：不摆整源
-                    // 「模块登录」大头、不摆整源账号状态/
-                    // 同步行，只留源名一行 + 三平台各自
-                    // 头像昵称/刷新同步/登录退出
-                    multiAccountSection(modules[0])
+                if modules[0].manifest?.hasAccountSlots == true {
+                    // 槽位源精简：不摆整源「模块登录」
+                    // 大头、不摆整源账号状态/同步行，
+                    // 只留源名一行 + 各槽位（多账号三
+                    // 平台/单账号一行）头像昵称/VIP/
+                    // 刷新同步/登录退出，只显示当前源
+                    accountSlotsSection(modules[0])
                 } else {
                 Text("源账号")
                     .font(.caption.weight(.semibold))
@@ -664,7 +664,7 @@ struct MineView: View {
     /// 位先摆行（头像/昵称待 status），但不摆登录
     /// 按钮——已登录平台不能在确认前误显「登录」
     @ViewBuilder
-    private func multiAccountSection(
+    private func accountSlotsSection(
         _ module: InstalledModule
     ) -> some View {
         let slots = accountSlots.isEmpty
@@ -865,7 +865,7 @@ struct MineView: View {
             // 多账号源（爱优腾）不摆整源刷新同步行：
             // 刷新同步+同步历史分到三平台各自统一
             if module.manifest?.hasHistoryCapability == true,
-               module.manifest?.hasMultiAccount != true {
+               module.manifest?.hasAccountSlots != true {
                 Button {
                     Task { await invokeSyncHistory(module) }
                 } label: {
@@ -881,7 +881,7 @@ struct MineView: View {
             // 现（没声明登录的模块不显示）；先确认再退
             if loggedInModuleIds.contains(module.id),
                module.manifest?.supportsAccount == true,
-               module.manifest?.hasMultiAccount != true {
+               module.manifest?.hasAccountSlots != true {
                 Button(role: .destructive) {
                     pendingLogoutModule = module
                 } label: {
@@ -898,7 +898,7 @@ struct MineView: View {
             // 登录与退出登录只显其一：已登录只出退出
             if !loggedInModuleIds.contains(module.id),
                module.manifest?.hasLoginEntry == true,
-               module.manifest?.hasMultiAccount != true {
+               module.manifest?.hasAccountSlots != true {
                 Button {
                     Task { await invokeLogin(module) }
                 } label: {
@@ -912,7 +912,7 @@ struct MineView: View {
                 .buttonStyle(.plain)
                 .disabled(accountBusy)
             } else if !loggedInModuleIds.contains(module.id),
-                      module.manifest?.hasMultiAccount != true,
+                      module.manifest?.hasAccountSlots != true,
                       module.manifest?.capabilities.contains("login") == true {
                 Button {
                     Task { await invokeAccountStatus(module) }
@@ -1407,7 +1407,7 @@ struct MineView: View {
         // 槽位以本轮 status 为准：多账号源本轮没给
         // accounts 就清掉旧槽位，不留过期行；
         // 非多账号源恒清
-        accountSlots = modules[0].manifest?.hasMultiAccount == true
+        accountSlots = modules[0].manifest?.hasAccountSlots == true
             ? obtainedProfile.accounts : []
         // 本地关注增量跨刷新保留（见
         // followingCountDelta 注释）

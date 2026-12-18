@@ -97,10 +97,17 @@ enum LoginResultInterpreter {
                module.manifest?.hosts.isEmpty != false
                    || module.manifest?.allowsHost(host)
                        == true {
-                let slotId = accountId.isEmpty
+                var slotId = accountId.isEmpty
                     ? JSON.dictString(
                         dict["accountId"] ?? dict["platform"])
                     : accountId
+                // 单账号源回包没带标识时补本家槽位
+                // （193）：cookie 域名登记/qrHints
+                // 平台门控/pullSession 回传靠它
+                if slotId.isEmpty {
+                    slotId = module.manifest?
+                        .singleAccountSlot?.id ?? ""
+                }
                 SessionSyncCoordinator.shared
                     .rememberCookieDomains(
                         moduleId: module.id, slotId: slotId,

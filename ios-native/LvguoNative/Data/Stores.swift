@@ -247,18 +247,6 @@ final class SettingsStore: ObservableObject {
     /// 占比；横屏中间切集区域同用此宽度
     @Published var boostZoneWidth: Double { didSet { save() } }
     @Published var videoFit: String { didSet { save() } }
-    /// 播放内核偏好（修复轮 18）：auto / system /
-    /// software，默认 auto。didSet 除落盘外同步引擎侧
-    /// 镜像（KernelPreferenceStore），选核只经引擎读
-    /// 镜像一处判断
-    @Published var kernelPreference: String {
-        didSet {
-            save()
-            if let value = KernelPreference(rawValue: kernelPreference) {
-                KernelPreferenceStore.sync(value)
-            }
-        }
-    }
     /// 每个模块在首页的展示方式（修复轮 29 追加）：
     /// moduleId → "feed"（推荐流，默认）/ "grid"（网格）；
     /// 在资源页该源下方的设置里改
@@ -335,17 +323,9 @@ final class SettingsStore: ObservableObject {
         boostZoneWidth = min(max(storedZoneWidth, 0.2), 0.6)
         let storedFit = JSON.dictString(dict["videoFit"])
         videoFit = VideoFitMode(rawValue: storedFit) != nil ? storedFit : VideoFitMode.auto.rawValue
-        let storedKernel = JSON.dictString(dict["kernelPreference"])
-        kernelPreference = KernelPreference(rawValue: storedKernel) != nil
-            ? storedKernel : KernelPreference.auto.rawValue
         moduleHomeModes = dict["moduleHomeModes"] as? [String: String] ?? [:]
         moduleSwitchSettings =
             dict["moduleSwitchSettings"] as? [String: Bool] ?? [:]
-        // 引擎侧镜像在 init 同步一次（didSet 在 init 里
-        // 不触发）：引擎读到的偏好与设置页始终一致
-        KernelPreferenceStore.sync(
-            KernelPreference(rawValue: kernelPreference) ?? .auto
-        )
         loading = false
     }
 
@@ -373,7 +353,6 @@ final class SettingsStore: ObservableObject {
             "boostZone": boostZone,
             "boostZoneWidth": boostZoneWidth,
             "videoFit": videoFit,
-            "kernelPreference": kernelPreference,
             "moduleHomeModes": moduleHomeModes,
             "moduleSwitchSettings": moduleSwitchSettings,
         ], to: file)
@@ -680,6 +659,46 @@ struct StationHistoryEntry: Identifiable {
         }
     }
 
+    /// 旧多账号记录归一（193）：source=旧源、
+    /// platform/sourceId 前缀=某平台且该平台
+    /// 单源已装时，source/dramaId 映射到单源
+    /// （triple:tencent:raw → tencent:tencent:
+    /// raw）。只映射归属不删字段；单源没装
+    /// 原样保留，续播仍回旧源
+    mutating func normalizeLegacySource() {
+        normalizeSourceId()
+        normalizePlatform()
+        var platform = platform
+        if platform.isEmpty {
+            // sourceId 前缀认平台：只认注册表里
+            // 有单源的平台，不猜任意冒号命名空间
+            let sid = resolvedSourceId
+            if let colon = sid.firstIndex(of: ":") {
+                let candidate = String(sid[..<colon])
+                if ModuleManifest.canonicalModuleId(
+                    source: source, platform: candidate)
+                    != source {
+                    platform = candidate
+                }
+            }
+        }
+        let canonical = ModuleManifest
+            .canonicalModuleId(
+                source: source, platform: platform)
+        guard canonical != source else { return }
+        self.platform = platform
+        source = canonical
+        dramaId = canonical + ":" + resolvedSourceId
+    }
+
+    /// 归一副本（193）：显示/续播路由用，
+    /// 不改落盘原条目
+    func canonicalized() -> StationHistoryEntry {
+        var copy = self
+        copy.normalizeLegacySource()
+        return copy
+    }
+
     var dramaItem: DramaItem {
         DramaItem(
             id: dramaId,
@@ -930,8 +949,59 @@ final class HistoryStore: ObservableObject {
         self.dataDirectory = dataDirectory
         file = dataDirectory.appendingPathComponent("history.json")
         if let rows = AppData.readJSON(file) as? [Any] {
-            entries = Array(rows
-                .compactMap { ($0 as? [String: Any]).flatMap(StationHistoryEntry.fromJSON) }
+            // 加载归一（193）：旧 triple 记录映射
+            // 到已装单源，与新源条目同键合并去重
+            // （新者为准、收藏/最远进度取并集），
+            // triple 共存不重复显示、不丢收藏续播
+            var byId: [String: StationHistoryEntry] = [:]
+            for var entry in rows.compactMap({
+                ($0 as? [String: Any])
+                    .flatMap(StationHistoryEntry.fromJSON)
+            }) {
+                entry.normalizeLegacySource()
+                if let old = byId[entry.dramaId] {
+                    var merged = entry.updatedAt
+                        >= old.updatedAt ? entry : old
+                    let other = merged.dramaId
+                        == entry.dramaId
+                        && merged.updatedAt
+                            == entry.updatedAt ? old : entry
+                    if other.favorite, !merged.favorite,
+                       (other.favoriteUpdatedAt
+                           ?? other.updatedAt)
+                           >= (merged.favoriteUpdatedAt
+                               ?? .distantPast) {
+                        merged.favorite = true
+                        merged.favoriteUpdatedAt =
+                            other.favoriteUpdatedAt
+                    }
+                    if other.furthestEpisodeIndex
+                        > merged.furthestEpisodeIndex
+                        || (other.furthestEpisodeIndex
+                                == merged
+                                    .furthestEpisodeIndex
+                            && other.furthestPosition
+                                > merged.furthestPosition) {
+                        merged.furthestEpisodeIndex =
+                            other.furthestEpisodeIndex
+                        merged.furthestPosition =
+                            other.furthestPosition
+                    }
+                    if merged.title.isEmpty {
+                        merged.title = other.title
+                    }
+                    if merged.coverURL.isEmpty {
+                        merged.coverURL = other.coverURL
+                    }
+                    merged.hasPlaybackRecord =
+                        merged.hasPlaybackRecord
+                        || other.hasPlaybackRecord
+                    byId[entry.dramaId] = merged
+                } else {
+                    byId[entry.dramaId] = entry
+                }
+            }
+            entries = Array(byId.values
                 .sorted { $0.updatedAt > $1.updatedAt }
                 .prefix(Self.limit))
         }
@@ -939,6 +1009,10 @@ final class HistoryStore: ObservableObject {
 
     func entry(forDramaId dramaId: String) -> StationHistoryEntry? {
         entries.first { $0.dramaId == dramaId }
+            ?? entries.first {
+                $0.dramaId == ModuleManifest
+                    .canonicalDramaId(dramaId)
+            }
     }
 
     /// 进度回写后回调（播放上报）：App 装配处接模块
@@ -967,6 +1041,7 @@ final class HistoryStore: ObservableObject {
         // hasPlaybackRecord 与只收藏空壳区分
         guard !entry.dramaId.isEmpty else { return }
         var entry = entry
+        entry.normalizeLegacySource()
         entry.normalizePlatform()
         entry.hasPlaybackRecord = true
         let old = entries.first { $0.dramaId == entry.dramaId }
@@ -1121,10 +1196,14 @@ final class HistoryStore: ObservableObject {
                     $0.account.isEmpty
                         || $0.account == tombstoneAccount
                 }
-                .map { ($0.dramaId, $0.deletedAt) },
+                .map {
+                    (ModuleManifest.canonicalDramaId(
+                        $0.dramaId), $0.deletedAt)
+                },
             uniquingKeysWith: { first, _ in first })
         for var entry in synced {
             guard !entry.dramaId.isEmpty else { continue }
+            entry.normalizeLegacySource()
             entry.normalizeSourceId()
             entry.normalizePlatform()
             if fromOwnAccount {
@@ -1369,6 +1448,8 @@ final class HistoryStore: ObservableObject {
     /// 收藏开关（修复轮 27）：条目不存在时无操作（收
     /// 藏建立在历史之上，没有历史就没有可收藏的条目）
     func setFavorite(dramaId: String, favorite: Bool) {
+        let dramaId = ModuleManifest
+            .canonicalDramaId(dramaId)
         guard let index = entries.firstIndex(where: { $0.dramaId == dramaId })
         else { return }
         entries[index].normalizePlatform()
@@ -1397,6 +1478,7 @@ final class HistoryStore: ObservableObject {
             return
         }
         var entry = entry
+        entry.normalizeLegacySource()
         entry.normalizeSourceId()
         entry.normalizePlatform()
         entry.favorite = true
@@ -1410,6 +1492,8 @@ final class HistoryStore: ObservableObject {
     }
 
     func remove(dramaId: String) {
+        let dramaId = ModuleManifest
+            .canonicalDramaId(dramaId)
         entries.removeAll { $0.dramaId == dramaId }
         save()
         OwnSyncCoordinator.shared.noteDeleted(
@@ -1427,6 +1511,9 @@ final class HistoryStore: ObservableObject {
         recordTombstone: Bool = true
     ) {
         guard !dramaIds.isEmpty else { return }
+        let dramaIds = Set(dramaIds.map {
+            ModuleManifest.canonicalDramaId($0)
+        })
         entries.removeAll { dramaIds.contains($0.dramaId) }
         save()
         if recordTombstone {
@@ -1597,6 +1684,30 @@ enum HistorySyncRunner {
         accountId: String = "",
         accountName: String = ""
     ) async -> String {
+        // 单账号源 accountId 归一本家（193）：
+        // 资源页整源同步没带槽位时也按单槽走，
+        // 历史/收藏条目平台归属不丢
+        var accountId = accountId
+        var accountName = accountName
+        if accountId.isEmpty,
+           let slot = module.manifest?
+               .singleAccountSlot {
+            accountId = slot.id
+            if accountName.isEmpty {
+                accountName = slot.name
+            }
+        }
+        // 共存防重复打官方（193）：多账号源的
+        // 某平台已有单源装好时，该平台官方
+        // 历史只走单源一份，triple 跳过不双打
+        if let manifest = module.manifest,
+           manifest.hasMultiAccount,
+           !accountId.isEmpty,
+           ModuleManifest.canonicalModuleId(
+               source: module.id, platform: accountId)
+               != module.id {
+            return "「\(accountName.isEmpty ? module.name : accountName)」已由单源同步，本源跳过避免重复请求。"
+        }
         // 多账号按平台单飞/退避：三平台互不挡
         let runKey = accountId.isEmpty
             ? module.id : module.id + "/" + accountId
@@ -1700,6 +1811,47 @@ enum HistorySyncRunner {
                     || local.favoriteUpdatedAt != nil {
                     OwnAccountStore.shared
                         .pushFavorite(local)
+                }
+            }
+            // 官方收藏追加一拉（193）：声明
+            // favorites 能力的源（爱奇艺）把
+            // 官方收藏 favorite=true 合并进
+            // 本机收藏；不支持的源 provider 内
+            // 如实跳过不打接口。收藏条目零进度
+            // 空壳不冲观看进度（mergeSynced
+            // 既有口径），并入后推总账本
+            var favoriteMerged = 0
+            if let provider,
+               let favPayload = await provider
+                   .officialFavorites(
+                       accountId: accountId) {
+                let favEntries = ModuleHistorySync
+                    .entries(
+                        from: favPayload,
+                        moduleId: module.id,
+                        accountId: accountId,
+                        accountSlotIds: module.manifest?
+                            .accountSlots.map(\.id) ?? []
+                    ).map { entry in
+                        var entry = entry
+                        entry.favorite = true
+                        entry.favoriteFromModule = true
+                        return entry
+                    }
+                let favDetailed = historyStore
+                    .mergeSyncedDetailed(favEntries)
+                favoriteMerged = favDetailed.merged
+                for dramaId in favDetailed.mergedIds {
+                    if let local = historyStore
+                        .entry(forDramaId: dramaId),
+                       local.favorite {
+                        OwnAccountStore.shared
+                            .pushFavorite(local)
+                    }
+                }
+                if favoriteMerged > 0 {
+                    DiaryStore.shared.add(
+                        "官方收藏同步：模块 \(module.id) 并入 \(favoriteMerged) 条")
                 }
             }
             noteSuccess(runKey)

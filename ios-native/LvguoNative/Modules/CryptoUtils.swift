@@ -31,6 +31,18 @@ enum CryptoUtils {
         return Data(digest)
     }
 
+    /// 小写 hex 全文（每字节 %02x）：sha256 校验/
+    /// 指纹/缓存键共用一份口径，勿在各处重写
+    static func sha256Hex(_ data: Data) -> String {
+        hexLower(Array(SHA256.hash(data: data)))
+    }
+
+    /// 字节的小写 hex（流式摘要 finalize 后转
+    /// [UInt8] 亦走这里）
+    static func hexLower(_ bytes: [UInt8]) -> String {
+        bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
     static func sha512(_ data: Data) -> Data {
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA512_DIGEST_LENGTH))
         data.withUnsafeBytes { pointer in

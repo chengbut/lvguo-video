@@ -1,5 +1,4 @@
 import SwiftUI
-import CryptoKit
 
 /// 历史页：当前模块的观看记录——搜索 + 今天/昨天/更早
 /// 分段的海报网格（封面 2:3、集数进度条、「看到第 X 集 /
@@ -235,10 +234,8 @@ struct HistoryView: View {
             // 180 回传存在，补齐）：cookie 没变且
             // 非需重登不重复 pullSession；仅真登
             // 录才记指纹，pending 下次继续交回
-            let fingerprint = SHA256.hash(
-                data: Data(header.utf8))
-                .map { String(format: "%02x", $0) }
-                .joined()
+            let fingerprint =
+                CryptoUtils.sha256Hex(Data(header.utf8))
             let key = "webSessionReported:"
                 + target.moduleId + ":" + target.accountId
             if !target.needsRelogin,
@@ -272,7 +269,8 @@ struct HistoryView: View {
         _ entry: StationHistoryEntry, keyword: String
     ) -> Bool {
         if !moduleStore.currentSourceId.isEmpty,
-           entry.source != moduleStore.currentSourceId {
+           entry.canonicalized().source
+               != moduleStore.currentSourceId {
             return false
         }
         // 收藏过滤（2.2.21）：锁定模式只显示收藏，
@@ -342,7 +340,7 @@ struct HistoryView: View {
                 urls: Array(
                     historyStore.entries.lazy.filter {
                         (moduleStore.currentSourceId.isEmpty
-                            || $0.source
+                            || $0.canonicalized().source
                                 == moduleStore.currentSourceId)
                             && (!favoritesOnly || $0.favorite)
                     }.compactMap { CoverURL.make($0.coverURL) }
@@ -403,7 +401,10 @@ struct HistoryView: View {
                     description: Text("「\(currentStationName)」还没有收藏的剧。在详情页点星标收藏。")
                 )
             } else if !historyStore.entries.contains(
-                where: { $0.source == moduleStore.currentSourceId }
+                where: {
+                    $0.canonicalized().source
+                        == moduleStore.currentSourceId
+                }
             ) {
                 ContentUnavailableView(
                     "「\(currentStationName)」还没有观看记录",
@@ -786,7 +787,10 @@ struct HistoryView: View {
         return session
     }
 
-    private func resumeStation(_ entry: StationHistoryEntry) {
+    private func resumeStation(_ rawEntry: StationHistoryEntry) {
+        // 续播路由归一（193）：旧 triple 条目
+        // 单源已装时走单源详情/播放，不回 triple
+        let entry = rawEntry.canonicalized()
         // 已有续播在途时点别的条目给提示：旧版
         // 静默吞掉，看起来像按钮没反应
         guard resumingStationId == nil else {
@@ -913,8 +917,8 @@ struct HistoryView: View {
         HistoryPosterCell(
             entry: entry,
             sourceName: entry.platform.isEmpty
-                ? sourceName(entry.source)
-                : sourceName(entry.source)
+                ? sourceName(entry.canonicalized().source)
+                : sourceName(entry.canonicalized().source)
                     + " · "
                     + platformName(entry.platform),
             resuming: resumingStationId == entry.dramaId,
@@ -926,7 +930,8 @@ struct HistoryView: View {
     }
 
     @ViewBuilder
-    private func stationDestination(_ entry: StationHistoryEntry) -> some View {
+    private func stationDestination(_ rawEntry: StationHistoryEntry) -> some View {
+        let entry = rawEntry.canonicalized()
         if let provider = moduleStore.provider(for: entry.source) {
             DramaDetailView(provider: provider, item: entry.dramaItem)
         } else {

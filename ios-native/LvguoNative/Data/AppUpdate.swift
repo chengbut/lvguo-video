@@ -251,7 +251,8 @@ enum AppUpdate {
                 let data = try archive.extract(
                     entry, limit: 256 << 20)
                 if let expected = (file["sha256"] as? String)?
-                    .lowercased(), sha256Hex(data) != expected {
+                    .lowercased(),
+                   CryptoUtils.sha256Hex(data) != expected {
                     throw UpdateError.message("增量文件校验失败")
                 }
                 // 可执行位：清单 mode/executable 优先，
@@ -375,13 +376,7 @@ enum AppUpdate {
             try Task.checkCancellation()
             hasher.update(data: chunk)
         }
-        return hasher.finalize()
-            .map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data)
-            .map { String(format: "%02x", $0) }.joined()
+        return CryptoUtils.hexLower(Array(hasher.finalize()))
     }
 
     enum UpdateError: Error, LocalizedError {

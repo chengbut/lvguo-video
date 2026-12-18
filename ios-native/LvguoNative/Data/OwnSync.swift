@@ -40,7 +40,11 @@ struct OwnSyncTombstone: Equatable {
               let deletedAt = AppData.parseISODate(dict["deletedAt"])
         else { return nil }
         return OwnSyncTombstone(
-            dramaId: dramaId, deletedAt: deletedAt,
+            // 墓碑键归一（193）：旧 triple 墓碑
+            // 与新源条目同键，删除不复活不误杀
+            dramaId: ModuleManifest
+                .canonicalDramaId(dramaId),
+            deletedAt: deletedAt,
             account: JSON.dictString(dict["account"]))
     }
 }
@@ -91,10 +95,14 @@ struct OwnSyncState {
         dramaIds: [String], at date: Date = Date(),
         account: String = ""
     ) {
-        let ids = Set(dramaIds.filter { !$0.isEmpty })
+        let ids = Set(dramaIds.filter { !$0.isEmpty }
+            .map { ModuleManifest.canonicalDramaId($0) })
         guard !ids.isEmpty else { return }
         var byId = Dictionary(
-            tombstones.map { ($0.dramaId, $0) },
+            tombstones.map {
+                (ModuleManifest.canonicalDramaId(
+                    $0.dramaId), $0)
+            },
             uniquingKeysWith: { first, _ in first })
         for dramaId in ids {
             if let old = byId[dramaId],

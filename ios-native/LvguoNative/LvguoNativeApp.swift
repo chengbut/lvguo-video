@@ -121,10 +121,48 @@ struct LvguoNativeApp: App {
         history.onDelete = { dramaIds in
             OwnAccountStore.shared.pushTombstones(
                 dramaIds: dramaIds)
+            // 官方历史单删（193）：本地删一条
+            // 同步删官方一条（deleteHistory 单条，
+            // 绝不清空）；非官方库源 no-op。
+            // dramaId 已归一，源=单源/旧源
+            for dramaId in dramaIds {
+                let canonical = ModuleManifest
+                    .canonicalDramaId(dramaId)
+                guard let colon = canonical
+                    .firstIndex(of: ":") else { continue }
+                let source = String(canonical[..<colon])
+                let sourceId = String(canonical[
+                    canonical.index(after: colon)...])
+                let platform = sourceId
+                    .split(separator: ":").first
+                    .map(String.init) ?? ""
+                guard let provider = modules.provider(
+                    for: source),
+                      provider.usesOfficialLibrary
+                else { continue }
+                Task { @MainActor in
+                    await provider.deleteOfficialHistory(
+                        sourceId: sourceId,
+                        accountId: platform)
+                }
+            }
         }
         history.onFavoriteChange = { entry in
             OwnAccountStore.shared.pushFavorite(entry)
-            scheduleOfficialPush(entry)
+            // 官方库源收藏写回走 setFavorite 单条
+            // （193，含取消收藏）；混进 progress
+            // 批量会被源拒/误墓碑。其他源原路径
+            if let provider = modules.provider(
+                for: entry.source),
+               provider.usesOfficialLibrary {
+                Task { @MainActor in
+                    await provider.pushFavoriteOfficial(
+                        item: entry.toSyncJSON(),
+                        accountId: entry.platform)
+                }
+            } else {
+                scheduleOfficialPush(entry)
+            }
         }
         _historyStore = StateObject(wrappedValue: history)
         _settingsStore = StateObject(wrappedValue: SettingsStore(dataDirectory: dataDirectory))

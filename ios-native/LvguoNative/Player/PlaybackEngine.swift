@@ -104,28 +104,30 @@ struct PlaybackRequest {
     }
 }
 
-/// 代理 -12881 失败记忆（兜底快修）：某来源/主机经资源
-/// 代理打开时被 AVPlayer 以 -12881 custom url not
-/// redirect 拒收过，下次同来源/主机直接走直链+请求头，
-/// 省掉先失败一轮的 2-3 秒。落盘方式与来源内核记忆
-/// （KernelMemoryStore）同口径：AppData 目录 JSON、键
-/// 复用 KernelMemoryStore.key（src:<模块id> 优先，
-/// 其次 host:<主机名>）、条数封顶。记忆带 24 小时过期，
-/// 且代理一旦成功打开即清除——主修分片 UTI 纠正后代理
-/// 应能播，记忆只作兜底，不把能走代理的源永久打入直链
-enum ProxyFailureMemoryStore {
-    private static let lock = NSLock()
-    private static var storage: [String: Double]?
-    private static let ttl: TimeInterval = 24 * 3600
+/// 带 TTL 的时间戳记忆表（193 精简抽共用）：键 →
+/// 记录时刻（timeIntervalSince1970），落盘 AppData
+/// 目录 JSON，惰性加载时清过期与超长键，条数封顶
+/// 超限淘汰最旧。代理失败记忆与 403 主机记忆共用
+/// 本实现，各持独立实例（独立 lock/storage/文件/
+/// TTL），语义与抽取前两份逐字实现一致
+final class TimestampMemoryStore {
+    private let lock = NSLock()
+    private var storage: [String: Double]?
+    private let fileName: String
+    private let ttl: TimeInterval
     private static let maxEntries = 256
 
-    private static var fileURL: URL {
-        AppData.directory
-            .appendingPathComponent("proxy-failure-memory.json")
+    init(fileName: String, ttl: TimeInterval) {
+        self.fileName = fileName
+        self.ttl = ttl
+    }
+
+    private var fileURL: URL {
+        AppData.directory.appendingPathComponent(fileName)
     }
 
     /// 读表（惰性加载 + 过期清理）：调用方须已持 lock
-    private static func loadLocked() -> [String: Double] {
+    private func loadLocked() -> [String: Double] {
         if let storage { return storage }
         var dict: [String: Double] = [:]
         if let raw = AppData.readJSONDictionary(fileURL) {
@@ -141,14 +143,13 @@ enum ProxyFailureMemoryStore {
         return dict
     }
 
-    private static func saveLocked(_ dict: [String: Double]) {
+    private func saveLocked(_ dict: [String: Double]) {
         storage = dict
         AppData.writeJSON(dict, to: fileURL)
     }
 
-    /// 该请求是否命中未过期的代理失败记忆
-    static func shouldSkipProxy(for request: PlaybackRequest) -> Bool {
-        let key = KernelMemoryStore.key(for: request)
+    /// 该键是否命中未过期的记忆（过期即清除落盘）
+    func contains(_ key: String) -> Bool {
         guard !key.isEmpty else { return false }
         lock.lock()
         defer { lock.unlock() }
@@ -162,18 +163,17 @@ enum ProxyFailureMemoryStore {
         return true
     }
 
-    /// 记一次代理 -12881 失败（同键刷新时间戳）
-    static func record(for request: PlaybackRequest) {
-        let key = KernelMemoryStore.key(for: request)
+    /// 记一次（同键刷新时间戳）；超限淘汰最旧的，
+    /// 刚记的键不淘汰
+    func record(_ key: String) {
         guard !key.isEmpty, key.count <= 256 else { return }
         lock.lock()
         var dict = loadLocked()
         dict[key] = Date().timeIntervalSince1970
-        if dict.count > maxEntries {
-            // 超限淘汰最旧的（host 键随 CDN 主机名增长）
+        if dict.count > Self.maxEntries {
             let victims = dict
                 .sorted { $0.value < $1.value }
-                .prefix(dict.count - maxEntries)
+                .prefix(dict.count - Self.maxEntries)
             for victim in victims where victim.key != key {
                 dict[victim.key] = nil
             }
@@ -182,9 +182,8 @@ enum ProxyFailureMemoryStore {
         lock.unlock()
     }
 
-    /// 代理成功打开即清除该来源/主机的失败记忆
-    static func clear(for request: PlaybackRequest) {
-        let key = KernelMemoryStore.key(for: request)
+    /// 清除该键的记忆（无记录时不写盘）
+    func clear(_ key: String) {
         guard !key.isEmpty else { return }
         lock.lock()
         var dict = loadLocked()
@@ -196,92 +195,64 @@ enum ProxyFailureMemoryStore {
     }
 }
 
+/// 代理 -12881 失败记忆（兜底快修）：某来源/主机经资源
+/// 代理打开时被 AVPlayer 以 -12881 custom url not
+/// redirect 拒收过，下次同来源/主机直接走直链+请求头，
+/// 省掉先失败一轮的 2-3 秒。键复用 KernelMemoryStore.key
+/// （src:<模块id> 优先，其次 host:<主机名>）。记忆带
+/// 24 小时过期，且代理一旦成功打开即清除——主修分片
+/// UTI 纠正后代理应能播，记忆只作兜底，不把能走代理
+/// 的源永久打入直链
+enum ProxyFailureMemoryStore {
+    private static let store = TimestampMemoryStore(
+        fileName: "proxy-failure-memory.json", ttl: 24 * 3600
+    )
+
+    /// 该请求是否命中未过期的代理失败记忆
+    static func shouldSkipProxy(for request: PlaybackRequest) -> Bool {
+        store.contains(KernelMemoryStore.key(for: request))
+    }
+
+    /// 记一次代理 -12881 失败（同键刷新时间戳）
+    static func record(for request: PlaybackRequest) {
+        store.record(KernelMemoryStore.key(for: request))
+    }
+
+    /// 代理成功打开即清除该来源/主机的失败记忆
+    static func clear(for request: PlaybackRequest) {
+        store.clear(KernelMemoryStore.key(for: request))
+    }
+}
+
 /// 403 主机记忆：某 CDN 主机实播吃过严格口径 403
 /// （日记 #222：红果 v26 主机全变体 403、备用 v13
 /// 主机首帧 345ms），1 小时内起播/预解析优先选
 /// backupUrls 的其他主机，不再每条先撞一轮 403
-/// + 首帧超时。落盘口径与 ProxyFailureMemoryStore
-/// 一致（AppData JSON、条数封顶）；键只用主机名
-/// （403 是主机级拒绝，与模块无关）。该主机一旦
-/// 成功出首帧即清除（noteFirstFrameEvidence），
-/// 不把已恢复的主机继续打入冷宫
+/// + 首帧超时。键只用主机名（403 是主机级拒绝，
+/// 与模块无关）。该主机一旦成功出首帧即清除
+/// （noteFirstFrameEvidence），不把已恢复的主机
+/// 继续打入冷宫
 enum Host403MemoryStore {
-    private static let lock = NSLock()
-    private static var storage: [String: Double]?
-    private static let ttl: TimeInterval = 3600
-    private static let maxEntries = 256
-
-    private static var fileURL: URL {
-        AppData.directory
-            .appendingPathComponent("host-403-memory.json")
-    }
-
-    /// 读表（惰性加载 + 过期清理）：调用方须已持 lock
-    private static func loadLocked() -> [String: Double] {
-        if let storage { return storage }
-        var dict: [String: Double] = [:]
-        if let raw = AppData.readJSONDictionary(fileURL) {
-            let now = Date().timeIntervalSince1970
-            for (key, value) in raw {
-                guard key.count <= 256,
-                      let stamp = (value as? NSNumber)?.doubleValue,
-                      now - stamp < ttl else { continue }
-                dict[key] = stamp
-            }
-        }
-        storage = dict
-        return dict
-    }
-
-    private static func saveLocked(_ dict: [String: Double]) {
-        storage = dict
-        AppData.writeJSON(dict, to: fileURL)
-    }
+    private static let store = TimestampMemoryStore(
+        fileName: "host-403-memory.json", ttl: 3600
+    )
 
     /// 该主机是否在 1 小时 403 记忆期内
     static func isBlocked(host: String?) -> Bool {
         guard let host, !host.isEmpty else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        var dict = loadLocked()
-        guard let stamp = dict[host] else { return false }
-        if Date().timeIntervalSince1970 - stamp >= ttl {
-            dict[host] = nil
-            saveLocked(dict)
-            return false
-        }
-        return true
+        return store.contains(host)
     }
 
     /// 记一次实播 403（同主机刷新时间戳）
     static func record(host: String?) {
-        guard let host, !host.isEmpty, host.count <= 256
-        else { return }
-        lock.lock()
-        var dict = loadLocked()
-        dict[host] = Date().timeIntervalSince1970
-        if dict.count > maxEntries {
-            let victims = dict
-                .sorted { $0.value < $1.value }
-                .prefix(dict.count - maxEntries)
-            for victim in victims where victim.key != host {
-                dict[victim.key] = nil
-            }
-        }
-        saveLocked(dict)
-        lock.unlock()
+        guard let host, !host.isEmpty else { return }
+        store.record(host)
     }
 
     /// 该主机成功出首帧即清除记忆
     static func clear(host: String?) {
         guard let host, !host.isEmpty else { return }
-        lock.lock()
-        var dict = loadLocked()
-        if dict[host] != nil {
-            dict[host] = nil
-            saveLocked(dict)
-        }
-        lock.unlock()
+        store.clear(host)
     }
 }
 
@@ -2843,10 +2814,6 @@ final class PlaybackEngine: ObservableObject {
     /// 锁集结构化信息（模块 DOUYIN_LOCKED 透传）：失败页
     /// 据此呈现解锁文案/官方页入口；新装载清零
     @Published private(set) var lockedEpisode: LockedEpisodeInfo?
-    /// 一次性提示（修复轮 18）：强制内核档下结构回退
-    /// 时经此透出给播放页 toast（同时进日记），不静默
-    /// 换核。页面消费后可不清，靠值变化触发一次提示
-    @Published private(set) var noticeText = ""
     @Published private(set) var currentTime: Double = 0
     @Published private(set) var duration: Double = 0
     @Published private(set) var bufferedPosition: Double = 0
@@ -3719,7 +3686,6 @@ final class PlaybackEngine: ObservableObject {
                 "音频会话配置失败：setCategory(.playback"
                     + "/.moviePlayback)：\(error.localizedDescription)"
             )
-            print("[Playback] audio session category error: \(error)")
         }
     }
 
@@ -3764,7 +3730,6 @@ final class PlaybackEngine: ObservableObject {
                     + " pid=\(ProcessInfo.processInfo.processIdentifier)"
                     + " \(stamp)）"
             )
-            print("[Playback] audio session error: \(error)")
             return false
         }
     }
@@ -4112,7 +4077,7 @@ final class PlaybackEngine: ObservableObject {
                     // 软件内核不覆盖探针结论——抖音 1440P
                     // MP4 被记忆路由进软件内核，FFmpeg 硬解
                     // 失败刷屏首帧超时；未就绪时切回系统
-                    // 内核（带密钥/强制档除外，系统失败后
+                    // 内核（带密钥除外，系统失败后
                     // 恢复链仍可回软件）
                     if verdict.support == .supported,
                        self.activeKernel == .software,
@@ -4122,7 +4087,6 @@ final class PlaybackEngine: ObservableObject {
                        // 容器支持 != 编码（hvc1 等）系统能解
                        KernelMemoryStore.shared.kernel(for: request)
                            != .software,
-                       KernelPreferenceStore.current == .auto,
                        let current = self.currentRequest,
                        current.decryptionKeyHex.isEmpty {
                         DiaryStore.shared.add(
@@ -4138,7 +4102,6 @@ final class PlaybackEngine: ObservableObject {
                        self.activeKernel == .avplayer,
                        self.phase != .ready,
                        !self.triedSoftwareThisChain,
-                       KernelPreferenceStore.current == .auto,
                        KernelMemoryStore.shared.kernel(for: request) == nil,
                        let current = self.currentRequest,
                        current.url != nil {
@@ -4184,24 +4147,11 @@ final class PlaybackEngine: ObservableObject {
         openWithRouting(request, generation: generation)
     }
 
-    /// 双内核路由：有记忆先用记忆的内核；没记忆先走
-    /// 系统内核，探针分流与失败换内核在后续环节处理。
-    /// 只有播放列表文本、没有地址的计划进不了软件
-    /// 内核（KSPlayer 需要真实地址），固定系统内核。
-    /// 变体改选后以最终打开的请求记账（currentRequest
-    /// 在此统一落定，内核记忆按它所属来源记，与改
-    /// 选前同一口径）。
-    /// 选核合成（修复轮 18）：全仓唯一的选核判断点——
-    /// 用户偏好（设置「播放 → 播放内核」）先行，自动档
-    /// 才轮到密钥固定、来源记忆与默认系统内核。强制档
-    /// 下结构上播不了的组合（带密钥选了系统、只有播
-    /// 放列表文本选了软件）不静默换核：日记 + 页面
-    /// 提示（noticeText）双通道明示后才回退
     /// hvc1/hev1 路由：结构探针/变体审计拿到视频
     /// codec 时，HEVC 条目系统内核常以 -11829/-12848
-    /// 拒收——未就绪、未试软件、自动档、无密钥时直
-    /// 接切软件并记负记忆（该来源记软件），不等系统
-    /// 内核先失败一轮。已在软件/已就绪/强制档不动
+    /// 拒收——未就绪、未试软件、无密钥时直接切软件
+    /// 并记负记忆（该来源记软件），不等系统内核先
+    /// 失败一轮。已在软件/已就绪不动
     private func routeHvc1ToSoftwareIfNeeded(
         codec: String?, generation: Int
     ) {
@@ -4209,7 +4159,6 @@ final class PlaybackEngine: ObservableObject {
               generation == loadGeneration, !didShutdown,
               activeKernel == .avplayer, phase != .ready,
               !triedSoftwareThisChain,
-              KernelPreferenceStore.current == .auto,
               let current = currentRequest, current.url != nil,
               current.decryptionKeyHex.isEmpty
         else { return }
@@ -4224,48 +4173,18 @@ final class PlaybackEngine: ObservableObject {
         startSoftwareKernel(routed, generation: generation)
     }
 
-    private func notifyKernelFallback(_ message: String) {
-        DiaryStore.shared.add("路由：\(message)")
-        noticeText = message
-    }
-
+    /// 双内核自动路由（178 定版一律自动，193 精简
+    /// 删强制档）：带密钥固定软件内核；有来源记忆先
+    /// 用记忆的内核；没记忆先走系统内核，探针分流
+    /// 与失败换内核在后续环节处理。只有播放列表文
+    /// 本、没有地址的计划进不了软件内核（KSPlayer
+    /// 需要真实地址），自然落系统内核。变体改选后
+    /// 以最终打开的请求记账（currentRequest 在此统
+    /// 一落定，内核记忆按它所属来源记）
     private func openWithRouting(_ request: PlaybackRequest, generation: Int) {
         currentRequest = request
-        let preference = KernelPreferenceStore.current
         let hasKey = !request.decryptionKeyHex.isEmpty
             && request.url != nil && !request.isLocal
-        let playlistOnly = request.url == nil
-            && !(request.playlistText ?? "").isEmpty
-        switch preference {
-        case .system where hasKey:
-            notifyKernelFallback(
-                "已选系统内核，但这条是加密流、系统内核没有解密口，已改用软件内核播放"
-            )
-            startSoftwareKernel(request, generation: generation)
-            return
-        case .software where playlistOnly:
-            notifyKernelFallback(
-                "已选软件内核，但这条只有播放列表文本、没有真实地址，软件内核打不开，已改用系统内核播放"
-            )
-            installAVPlayer(request, generation: generation)
-            return
-        case .system:
-            DiaryStore.shared.add("路由：用户强制系统内核")
-            installAVPlayer(request, generation: generation)
-            return
-        case .software:
-            if request.url != nil {
-                DiaryStore.shared.add("路由：用户强制软件内核")
-                startSoftwareKernel(request, generation: generation)
-                return
-            }
-            // 无地址也无播放列表文本：退回系统内核走
-            // 既有失败口径，不在此处假造错误
-            installAVPlayer(request, generation: generation)
-            return
-        case .auto:
-            break
-        }
         // 计划自带密钥（修复轮 10）：系统内核没有
         // CENC 解密口，带密钥的计划固定走软件内核
         // （密钥经 FFmpeg decryption_key 传入，见
@@ -4506,27 +4425,14 @@ final class PlaybackEngine: ObservableObject {
         )
     }
 
-    /// 影子选核预测：与 openWithRouting 同口径（偏
-    /// 好先行、密钥固定软件、来源记忆优先、默认系
-    /// 统），只算不落副作用；结构上定不了的组合返
-    /// 回 nil、不预开
+    /// 影子选核预测：与 openWithRouting 同口径（密
+    /// 钥固定软件、来源记忆优先、默认系统），只算
+    /// 不落副作用
     private func predictedShadowKernel(
         for request: PlaybackRequest
     ) -> PlaybackKernel? {
-        let preference = KernelPreferenceStore.current
         let hasKey = !request.decryptionKeyHex.isEmpty
             && request.url != nil && !request.isLocal
-        let playlistOnly = request.url == nil
-            && !(request.playlistText ?? "").isEmpty
-        switch preference {
-        case .system:
-            return hasKey ? .software : .avplayer
-        case .software:
-            if playlistOnly { return .avplayer }
-            return request.url != nil ? .software : nil
-        case .auto:
-            break
-        }
         if hasKey { return .software }
         if let memory = KernelMemoryStore.shared
             .kernel(for: request) {
@@ -5551,13 +5457,10 @@ final class PlaybackEngine: ObservableObject {
                         }
                     }
                     if formatFatal, !self.triedSoftwareThisChain,
-                       KernelPreferenceStore.current == .auto,
                        let request = self.currentRequest, request.url != nil {
                         // 系统内核格式拒收且软件内核还没
                         // 试过：直连兜底对同一文件必然同
                         // 错，跳过它，直接换软件内核。
-                        // 强制系统档不走此路（修复轮 18）：
-                        // 失败如实落失败页，不静默换核
                         DiaryStore.shared.add("路由：系统内核格式拒收，换软件内核")
                         var routed = request
                         if self.currentTime > 1 {
@@ -5589,7 +5492,6 @@ final class PlaybackEngine: ObservableObject {
                         self.installDirectFallback(generation: generation)
                     } else if !self.proxyFailureRaw.isEmpty,
                               !self.triedSoftwareThisChain,
-                              KernelPreferenceStore.current == .auto,
                               let request = self.currentRequest,
                               IPLiteralTLS.isIPLiteralHTTPS(request.url) {
                         // 代理与直连都败的 IP https 线：同线
@@ -6417,10 +6319,7 @@ final class PlaybackEngine: ObservableObject {
                 generation: generation
             )
         case .format:
-            // 强制软件档不换核（修复轮 18）：如实走
-            // 失败口径，不静默回系统内核
-            if !triedAVPlayerThisChain,
-               KernelPreferenceStore.current == .auto {
+            if !triedAVPlayerThisChain {
                 swapToAVPlayerAfterSoftwareFailure()
             } else {
                 handleFailure(
@@ -6429,8 +6328,7 @@ final class PlaybackEngine: ObservableObject {
                 )
             }
         case .other:
-            if !triedAVPlayerThisChain,
-               KernelPreferenceStore.current == .auto {
+            if !triedAVPlayerThisChain {
                 swapToAVPlayerAfterSoftwareFailure()
             } else {
                 handleFailure(
@@ -8272,7 +8170,6 @@ final class PlaybackEngine: ObservableObject {
         // 优先），本集立刻换软件内核，不烧恢复预算
         if activeKernel == .avplayer,
            !triedSoftwareThisChain,
-           KernelPreferenceStore.current == .auto,
            let request = currentRequest, request.url != nil,
            !request.isLocal,
            IPLiteralTLS.isIPLiteralHTTPS(request.url),
@@ -8525,7 +8422,6 @@ final class PlaybackEngine: ObservableObject {
             // 落失败页，与软件内核侧的闭环口径一致。
             // 本地文件不走此路（失败与内核无关）
             if activeKernel == .avplayer, !triedSoftwareThisChain,
-               KernelPreferenceStore.current == .auto,
                let current = currentRequest, current.url != nil,
                !current.isLocal {
                 DiaryStore.shared.add("路由：系统内核多次打开失败，换软件内核再试")

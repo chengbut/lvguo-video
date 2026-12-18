@@ -125,7 +125,6 @@ final class ModuleHostBridge {
             shared.logs.removeFirst(shared.logs.count - 200)
         }
         shared.lock.unlock()
-        print("[Module \(manifest.id)] \(message)")
         // 同步进播放调试日记（诊断页可见，与 Flutter DiaryService 汇流一致）
         DiaryStore.shared.add("[模块 \(manifest.id)] \(message)")
     }

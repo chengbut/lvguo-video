@@ -15,41 +15,13 @@ enum PlaybackKernel: String {
     }
 }
 
-/// 播放内核选择（178，用户 2026-12-17 定版）：
-/// 不再手动强制选核，一律自动——优先系统内核，
+/// 播放内核选择（178，用户 2026-12-17 定版，193
+/// 精简删强制档死链）：一律自动——优先系统内核，
 /// 系统播不了（探针判定不支持/编码拒收/打开失败）
-/// 自动换内置软件内核，谁真播成功记谁（来源记忆，
-/// 下次同源直接用好播的那个，不重复试注定失败的
-/// 一轮）。旧设置里存的强制档忽略，设置页不再摆
-/// 播放内核选项。枚举与落盘键保留只为旧备份兼容，
-/// 选核判断全仓只经 KernelPreferenceStore.current
-/// 一处读取，恒为自动
-enum KernelPreference: String, CaseIterable {
-    case auto
-    case system
-    case software
-
-    var label: String {
-        switch self {
-        case .auto: return "自动"
-        case .system: return "系统内核"
-        case .software: return "软件内核"
-        }
-    }
-}
-
-enum KernelPreferenceStore {
-    private static let key = "kernelPreference.v1"
-
-    /// 恒自动：系统优先、内置兜底、成功记忆选核。
-    /// 旧版存的强制档不再生效（178 定版）
-    static var current: KernelPreference { .auto }
-
-    static func sync(_ preference: KernelPreference) {
-        UserDefaults.standard.set(
-            KernelPreference.auto.rawValue, forKey: key)
-    }
-}
+/// 自动换内置软件内核，谁真播成功记谁（下方来源
+/// 记忆，下次同源直接用好播的那个）。旧设置/备份
+/// 里的 kernelPreference 键直接忽略（settings.json
+/// 是字典解码、不依赖该字段），设置页无选核选项。
 
 /// 按来源记住「上次哪个内核播成功了」，落盘
 /// kernel-memory.json（与 settings.json 同目录）。

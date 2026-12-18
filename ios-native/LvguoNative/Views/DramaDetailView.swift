@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import WebKit
 import CryptoKit
 
 /// 详情页：模块 detail() 拉剧目信息与集数列表，
@@ -357,8 +356,21 @@ struct DramaDetailView: View {
                 entries.append((source, sourceId))
             }
         }
-        return entries.map {
-            (source: $0.0, sourceId: $0.1)
+        // 归属归一去重（193）：旧 triple 备选
+        // 与单源主条目同平台同剧只留一份，
+        // 取消追剧不向同一官方账号发两次
+        var seen = Set<String>()
+        return entries.compactMap { entry in
+            let platform = entry.1
+                .split(separator: ":").first
+                .map(String.init) ?? ""
+            let source = ModuleManifest
+                .canonicalModuleId(
+                    source: entry.0, platform: platform)
+            let key = source + ":" + entry.1
+            guard seen.insert(key).inserted
+            else { return nil }
+            return (source: source, sourceId: entry.1)
         }
     }
 

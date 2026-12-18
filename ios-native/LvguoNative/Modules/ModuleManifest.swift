@@ -78,6 +78,12 @@ struct ModuleManifest: Equatable {
     /// cookie 库），不跳官方 App/浏览器
     var webPlaybackEntry: String = ""
     var accountSlots: [ModuleAccountSlot] = []
+    /// 单账号声明（193 三源拆分）：manifest
+    /// account{slotCount:1} 或 multiAccount
+    /// {enabled:false,slots:[单槽]} 解析时置真；
+    /// capabilities 含 singleAccount 同认。
+    /// enabled:false 绝不判 multi
+    var declaredSingleAccount: Bool = false
     var hasExternalPlayback: Bool {
         capabilities.contains("externalPlayback")
             || !externalPlaybackEntry.isEmpty
@@ -137,23 +143,31 @@ struct ModuleManifest: Equatable {
             || capabilities.contains("originalPagePlayback")
             || capabilities.contains("memberPlayback")
     }
-    /// hints 契约版本标识（manifest
-    /// contractVersion/hintsVersion，只记录
-    /// 源口径供诊断，不作解析门控）
-    var contractVersion: String = ""
-    var hintsVersion: String = ""
-    /// manifest 层固定指纹口径（语言/时区/视口/
-    /// 终端，deviceId 随账号在 status/playback
-    /// 给）：源没给为 nil
-    var deviceFingerprint: DeviceFingerprint? = nil
     /// 点集走取址判 external/web 的源（不进宿主
     /// 播放器、无流可预热、不可下载）
     var hasOffHostPlayback: Bool {
         hasExternalPlayback || hasWebPlayback
     }
+    /// 单账号源（193）：一个源一个平台账号，
+    /// 槽位 id=platform=源 id。我的页一行、
+    /// 会话同步/历史/VIP 全走单槽路径，
+    /// 与 multi 共用槽位逻辑不复制一套
+    var hasSingleAccount: Bool {
+        capabilities.contains("singleAccount")
+            || declaredSingleAccount
+    }
     var hasMultiAccount: Bool {
-        capabilities.contains("multiAccount")
-            || accountSlots.count > 1
+        !hasSingleAccount
+            && (capabilities.contains("multiAccount")
+                || accountSlots.count > 1)
+    }
+    /// 有账号槽位（multi 或 single）：我的页
+    /// 槽位区/槽位状态赋值共用此门控
+    var hasAccountSlots: Bool {
+        hasMultiAccount || hasSingleAccount
+    }
+    var singleAccountSlot: ModuleAccountSlot? {
+        hasSingleAccount ? accountSlots.first : nil
     }
     /// 账号槽位登记（181 平台区分）：历史/追剧
     /// 条目只有 source+sourceId 时，平台只能从
@@ -170,6 +184,57 @@ struct ModuleManifest: Equatable {
         slotRegistryLock.lock()
         defer { slotRegistryLock.unlock() }
         return slotIdsByModule[moduleId] ?? []
+    }
+    /// 旧多账号记录归属映射（193）：条目
+    /// source=旧多账号源、platform=某平台，
+    /// 且该平台的单账号源已装（注册表里
+    /// moduleId==platform 且槽位含 platform）
+    /// 时，归属映射到单账号源——只映射不删
+    /// 数据；单源没装时原样归旧源。去重键
+    /// 用映射后的 canonical id，triple 与
+    /// 三源共存时同一条不重复显示
+    static func canonicalModuleId(
+        source: String, platform: String
+    ) -> String {
+        guard !platform.isEmpty, source != platform
+        else { return source }
+        slotRegistryLock.lock()
+        defer { slotRegistryLock.unlock() }
+        return (slotIdsByModule[platform] ?? [])
+            .contains(platform) ? platform : source
+    }
+    /// 复合键归一（193）：dramaId=
+    /// "旧源:platform:raw" 且 platform 单源
+    /// 已装时映射为 "platform:platform:raw"，
+    /// 与新源同步条目同键去重；墓碑/收藏/
+    /// 追剧 alternates 共用此口径。单源没装
+    /// 或形状不符原样返回，只映射不删数据
+    static func canonicalDramaId(_ dramaId: String) -> String {
+        let parts = dramaId.split(
+            separator: ":", maxSplits: 2,
+            omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return dramaId }
+        let source = String(parts[0])
+        let platform = String(parts[1])
+        let canonical = canonicalModuleId(
+            source: source, platform: platform)
+        guard canonical != source else { return dramaId }
+        return canonical + ":" + platform
+            + ":" + String(parts[2])
+    }
+    /// 注册表以启用中模块为准（193）：停用/
+    /// 卸载的单源不触发旧记录归一映射，
+    /// 历史仍归旧源可见可续播。ModuleStore
+    /// reload 后整表刷新，parse 时的登记
+    /// 只作商店未就绪时的兜底
+    static func refreshSlotRegistry(
+        _ entries: [(id: String, slots: [String])]
+    ) {
+        slotRegistryLock.lock()
+        slotIdsByModule = Dictionary(
+            entries.map { ($0.id, $0.slots) },
+            uniquingKeysWith: { first, _ in first })
+        slotRegistryLock.unlock()
     }
     private func registerAccountSlots() {
         guard !id.isEmpty else { return }
@@ -216,7 +281,7 @@ struct ModuleManifest: Equatable {
     /// 的源也会被打 accountEntry("history")
     func canSyncHistory(accountId: String) -> Bool {
         if hasHistoryCapability { return true }
-        guard hasMultiAccount, !accountId.isEmpty
+        guard hasAccountSlots, !accountId.isEmpty
         else { return false }
         return accountSlots.contains { $0.id == accountId }
     }
@@ -240,6 +305,8 @@ struct ModuleManifest: Equatable {
             || capabilities.contains("login")
             || capabilities.contains("account")
             || capabilities.contains("multiAccount")
+            || capabilities.contains("singleAccount")
+            || declaredSingleAccount
     }
 
     static let apiVersion = 1
@@ -297,6 +364,10 @@ struct ModuleManifest: Equatable {
         // trialMarking（试看标记过滤）；登记后
         // 不再记未知能力日记（#484 实证刷屏）
         "embedPlayback", "trialMarking",
+        // singleAccount：193 三源单账号声明，
+        // 宿主已消费（单槽解析/我的页一行/
+        // 会话同步），登记后不记未知日记
+        "singleAccount",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -352,14 +423,18 @@ struct ModuleManifest: Equatable {
         }
         manifest.noPrefetch = JSON.dictBool(dict["noPrefetch"])
             || manifest.capabilities.contains("noPrefetch")
-        // allowEmptyCatalog / groupName / baseUrl 三个字段
-        // 已删（修复轮 32 清理）：全树只写不读，解码走字典
-        // 取值、删字段不影响模块 JSON 解析
         manifest.mediaAuthPaths = Array(
             JSON.dictStringArray(dict["mediaAuthPaths"]).prefix(256)
         )
         manifest.rankings = ModuleRanking.parseList(dict["rankings"])
         manifest.loginEntry = JSON.dictString(dict["loginEntry"])
+        if manifest.loginEntry.isEmpty,
+           let accountDecl = dict["account"]
+               as? [String: Any] {
+            // 单账号 account.loginEntry 兜底
+            manifest.loginEntry = JSON.dictString(
+                accountDecl["loginEntry"])
+        }
         manifest.historySyncEntry = JSON.dictString(dict["historySyncEntry"])
         manifest.followSyncEntry = JSON.dictString(dict["followSyncEntry"])
         if let mode = dict["shortVideoMode"] as? [String: Any] {
@@ -394,23 +469,52 @@ struct ModuleManifest: Equatable {
             manifest.sessionSyncExportAction = "exportSession"
             manifest.sessionSyncImportAction = "importSession"
         }
-        // hints 契约版本 + manifest 层指纹口径
-        // （1.1.6）：只记录源声明，deviceId 随
-        // 账号在 status/playback 给、不在清单里
-        let contract = JSON.dictString(
-            dict["contractVersion"])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        manifest.contractVersion =
-            contract.count <= 64 ? contract : ""
-        let hintsVer = JSON.dictString(dict["hintsVersion"])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        manifest.hintsVersion =
-            hintsVer.count <= 64 ? hintsVer : ""
-        manifest.deviceFingerprint =
-            DeviceFingerprint.parse(dict["deviceFingerprint"])
+        // 账号槽位解析（193 单账号适配）：多账号
+        // 认 multiAccount.accounts；单账号认
+        // account{slotCount:1,accountId=platform=id}
+        // 与 multiAccount{enabled:false,slots:[单槽]}
+        // （enabled:false 绝不判 multi，slots 只作
+        // 兼容读取）。account 声明优先（cookie
+        // Domains 以 account 为准），其次 slots
         let multi = dict["multiAccount"] as? [String: Any]
-        manifest.accountSlots = ModuleAccountSlot.parseList(
-            multi?["accounts"] ?? dict["accounts"]).map {
+        let multiDisabled = (multi?["enabled"] as? Bool) == false
+        let accountDecl = dict["account"] as? [String: Any]
+        let accountSlotCount = JSON.dictInt(
+            accountDecl?["slotCount"])
+        var single = manifest.capabilities
+            .contains("singleAccount") || multiDisabled
+        if let accountDecl,
+           (accountDecl["enabled"] as? Bool) != false,
+           accountSlotCount == 1 || single {
+            single = true
+        }
+        manifest.declaredSingleAccount = single
+        let slotSource: Any?
+        if single, let accountDecl,
+           (accountDecl["enabled"] as? Bool) != false {
+            slotSource = [accountDecl]
+        } else if single, multiDisabled {
+            slotSource = multi?["slots"]
+                ?? multi?["accounts"] ?? dict["accounts"]
+        } else {
+            slotSource = multi?["accounts"] ?? dict["accounts"]
+        }
+        var parsedSlots = ModuleAccountSlot.parseList(
+            slotSource)
+        if single {
+            // 单账号只留一槽；声明缺槽时按契约
+            // accountId=platform=id 合成占位槽，
+            // 槽位注册/会话同步/cookie 域不断链
+            parsedSlots = Array(parsedSlots.prefix(1))
+            if parsedSlots.isEmpty, !manifest.id.isEmpty {
+                var slot = ModuleAccountSlot()
+                slot.id = manifest.id
+                slot.name = manifest.name.isEmpty
+                    ? manifest.id : manifest.name
+                parsedSlots = [slot]
+            }
+        }
+        manifest.accountSlots = parsedSlots.map {
             var slot = $0
             slot.known = false
             slot.loggedIn = false
@@ -613,10 +717,6 @@ struct ModuleAccountSlot: Identifiable, Equatable {
     var vipKnown: Bool = false
     /// 会员到期毫秒（0=源没给）
     var vipExpiresAt: Int64 = 0
-    /// 本平台固定指纹（status deviceFingerprint
-    /// + deviceId）：三端共用同一身份只占一个
-    /// 网页终端名额，宿主复用不轮换
-    var deviceFingerprint: DeviceFingerprint? = nil
 
     static func parseList(_ value: Any?) -> [ModuleAccountSlot] {
         var seen = Set<String>()
@@ -688,8 +788,6 @@ struct ModuleAccountSlot: Identifiable, Equatable {
                 slot.vipKnown = info.known
                 slot.vipExpiresAt = info.expiresAt
             }
-            slot.deviceFingerprint =
-                DeviceFingerprint.parse(dicts: [dict])
             slot.cookieDomains = JSON.dictStringArray(
                 dict["cookieDomains"])
                 .map {
@@ -710,8 +808,6 @@ struct ModuleAccountSlot: Identifiable, Equatable {
                 slot.vipTier = "unknown"
                 slot.vipKnown = false
                 slot.vipExpiresAt = 0
-                // 指纹保留：失效重登复用原身份，
-                // 不新增终端名额
             }
             slot.known = true
             guard !slot.id.isEmpty,

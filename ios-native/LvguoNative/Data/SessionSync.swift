@@ -3,7 +3,6 @@ import Combine
 import CommonCrypto
 import CryptoKit
 import Security
-import WebKit
 
 /// 三端会话同步宿主通用层（源契约 HOST-SESSION-
 /// SYNC，triple 1.1.0 起）：宿主只提供通用接口——
@@ -592,7 +591,14 @@ final class SessionSyncCoordinator: ObservableObject {
             // 变，最新会话照常同步；没变化不打服务端、
             // 不复活其他端已墓碑的会话。密钥更换后
             // reexportAll 走 force 绕过
-            let printKey = username + ":" + manifest.id
+            // 指纹键按归属归一（193 共存防重复）：
+            // triple 与单源导出同一平台会话时
+            // 共用指纹账，谁先推谁记账，另一份
+            // 内容一致不再重复 PUT
+            let canonicalId = ModuleManifest
+                .canonicalModuleId(
+                    source: manifest.id, platform: platform)
+            let printKey = username + ":" + canonicalId
                 + ":" + platform
             let fingerprint = Self.recordFingerprint(record)
             if !force, !fingerprint.isEmpty,
@@ -618,7 +624,7 @@ final class SessionSyncCoordinator: ObservableObject {
             if status == 200 {
                 pushed += 1
                 var seen = seenUpdatedAt
-                seen["v2:" + username + ":" + manifest.id
+                seen["v2:" + username + ":" + canonicalId
                     + ":" + platform] =
                     JSON.dictInt64(record["updatedAt"])
                 seenUpdatedAt = seen
@@ -673,6 +679,60 @@ final class SessionSyncCoordinator: ObservableObject {
             await self.pullNow(force: force)
             await self.restoreLocalSessions(force: force)
         }
+    }
+
+    /// 打开 loginPage 前先拉取 import（193）：
+    /// 服务端已有会话先采纳旧 deviceId 再开
+    /// 登录页，绝不先生成新身份占新设备位
+    /// （每家一个设备位）。封顶等待 12 秒，
+    /// 拉取失败/超时不卡死登录（后台拉取
+    /// 继续，关页 pullSession 再对账）。
+    /// 返回 true=本轮拉取已完成，调用方可
+    /// 复查是否已免登
+    func importBeforeLogin(
+        provider: ModuleProvider
+    ) async -> Bool {
+        guard provider.manifest.hasSessionSync,
+              OwnAccountStore.shared.isLoggedIn
+        else { return false }
+        let deadline = Date().addingTimeInterval(12)
+        // 已有拉取在途先等它落地（不与之并发
+        // import 同一平台），超时直接放行登录
+        while inFlight, Date() < deadline {
+            try? await Task.sleep(
+                nanoseconds: 100_000_000)
+        }
+        if inFlight {
+            DiaryStore.shared.add(
+                "会话同步：登录前拉取等待超时，先打开登录页（后台拉取继续）")
+            return false
+        }
+        let completed = await withTaskGroup(
+            of: Bool.self
+        ) { group in
+            group.addTask { @MainActor in
+                let coordinator =
+                    SessionSyncCoordinator.shared
+                await coordinator
+                    .flushPendingCookieClears()
+                await coordinator.flushDirty()
+                await coordinator.pullNow(force: true)
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(
+                    nanoseconds: 12_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        if !completed {
+            DiaryStore.shared.add(
+                "会话同步：登录前拉取超时，先打开登录页（后台拉取继续）")
+        }
+        return completed
     }
 
     /// 本地会话恢复注入（171 长久登录）：启动/回
@@ -1510,7 +1570,7 @@ final class SessionSyncCoordinator: ObservableObject {
         }
         if provider.manifest.hasLoginEntry,
            let raw = try? await provider.login(
-               accountId: platform),
+               accountId: platform, importFirst: false),
            let dict = raw as? [String: Any] {
             // 登录声明带了平台标识时必须对得上，
             // 防把别平台域名拿来种本平台会话
@@ -2181,20 +2241,49 @@ final class SessionSyncCoordinator: ObservableObject {
             nonce: nonce,
             ciphertext: sealedData.dropLast(16),
             tag: sealedData.suffix(16))
-        guard let box,
-              let plain = try? AES.GCM.open(
-                  box, using: key,
-                  authenticating: aad(
-                      moduleId: moduleId, platform: platform)),
-              let record = (try? JSONSerialization.jsonObject(
-                  with: plain)) as? [String: Any]
-        else { return nil }
-        return record
+        guard let box else { return nil }
+        // 先试过渡统一 AAD，再试本模块 AAD
+        // （过渡期个别端先行写出的信封也能解）
+        let candidates = [
+            aad(moduleId: moduleId, platform: platform),
+            Data(("lvguo-session-sync|v1|"
+                + moduleId + "|" + platform).utf8),
+        ]
+        for candidate in candidates {
+            if let plain = try? AES.GCM.open(
+                box, using: key,
+                authenticating: candidate),
+               let record = (try? JSONSerialization
+                   .jsonObject(with: plain))
+                   as? [String: Any] {
+                return record
+            }
+        }
+        return nil
     }
 
+    /// AAD 过渡期统一口径（193 三源拆分，
+    /// 三端须一致、勿单端改）：爱优腾三平台
+    /// 会话信封历史上由 triple 模块加密
+    /// （AAD 含 moduleId=triple），拆分后
+    /// tencent/iqiyi/youku 单源与 triple
+    /// 共存过渡期统一用 aad(moduleId:"triple",
+    /// platform:) 加密/解密，否则新源解不开
+    /// 旧信封、免登承接不成立，新旧端还会
+    /// 互相覆盖成对方解不开的密文。其他
+    /// 模块/平台 AAD 不变。triple 下线且
+    /// 三端都切单源后如需改口径须三端同改
     private func aad(moduleId: String, platform: String) -> Data {
-        Data("lvguo-session-sync|v1|\(moduleId)|\(platform)"
-            .utf8)
+        let legacyPlatforms: Set<String> = [
+            "tencent", "iqiyi", "youku"]
+        let effectiveId = legacyPlatforms
+            .contains(platform)
+            && (moduleId == "triple"
+                || legacyPlatforms.contains(moduleId))
+            ? "triple" : moduleId
+        return Data(
+            "lvguo-session-sync|v1|\(effectiveId)|\(platform)"
+                .utf8)
     }
 
     private func keyFingerprint(_ key: SymmetricKey) -> String {

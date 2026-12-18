@@ -170,14 +170,12 @@ struct ContentView: View {
     @MainActor
     private func refreshFollowBadge() async {
         badgeRefreshedAt = Date()
-        let providers = moduleStore.modules
-            .filter { $0.enabled && $0.isUsable }
-            .compactMap { module -> ModuleProvider? in
-                guard module.manifest?
-                    .hasFollowCapability == true
-                else { return nil }
-                return moduleStore.provider(for: module.id)
-            }
+        // 共存防重复（193）：与追剧页同目标
+        // 构建，triple 已覆盖平台不双打官方
+        let providers = FollowTargets.build(
+            modules: moduleStore.modules,
+            currentSourceId: moduleStore.currentSourceId,
+            providerFor: { moduleStore.provider(for: $0) })
         guard !providers.isEmpty else {
             followBadge.updateCount = 0
             return
@@ -185,14 +183,20 @@ struct ContentView: View {
         let results = await withTaskGroup(
             of: [FollowDramaItem]?.self
         ) { group in
-            for provider in providers {
+            for target in providers {
                 group.addTask {
+                    let provider = target.provider
                     guard let result = await provider
-                        .followList(force: false)
+                        .followList(
+                            force: false,
+                            accountId: target.accountId)
                     else { return nil }
                     return result.items.map { item in
                         var item = item
-                        item.source = provider.manifest.id
+                        item.source = ModuleManifest
+                            .canonicalModuleId(
+                                source: provider.manifest.id,
+                                platform: item.platform)
                         return item
                     }
                 }

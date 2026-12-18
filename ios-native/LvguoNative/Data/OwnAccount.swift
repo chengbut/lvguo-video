@@ -308,11 +308,37 @@ struct OwnSyncRecord {
             durationMs: JSON.dictInt64(dict["durationMs"]),
             deleted: JSON.dictBool(dict["deleted"]),
             updatedAtMs: JSON.dictInt64(dict["updatedAt"])
-        )
+        ).normalized()
     }
 
     /// 本机复合键（与 HistoryStore 条目 dramaId 同形）
     var compositeId: String { "\(source):\(dramaId)" }
+
+    /// 旧多账号记录归一（193）：source=旧源、
+    /// dramaId 以 platform: 开头且单源已装时
+    /// source 映射到单源；追剧 alternates
+    /// （chapterId 逗号分隔 source:sourceId）
+    /// 逐个同口径映射。拉取应用与推送前共用，
+    /// 只映射不删数据，共存不重复
+    func normalized() -> OwnSyncRecord {
+        var record = self
+        if let colon = dramaId.firstIndex(of: ":") {
+            let platform = String(dramaId[..<colon])
+            record.source = ModuleManifest
+                .canonicalModuleId(
+                    source: source, platform: platform)
+        }
+        if kind == "follow", !chapterId.isEmpty {
+            record.chapterId = chapterId
+                .split(separator: ",")
+                .map {
+                    ModuleManifest.canonicalDramaId(
+                        String($0))
+                }
+                .joined(separator: ",")
+        }
+        return record
+    }
 }
 
 // MARK: - 账号 Store（单飞，UI 观察）
@@ -1125,6 +1151,7 @@ final class OwnAccountStore: ObservableObject {
             deleted: false,
             updatedAtMs: Int64(
                 Date().timeIntervalSince1970 * 1000))
+        let record = record.normalized()
         upsertSyncedFollow(record)
         enqueue(record)
     }
@@ -1305,6 +1332,7 @@ final class OwnAccountStore: ObservableObject {
     }
 
     private func enqueue(_ record: OwnSyncRecord) {
+        let record = record.normalized()
         guard record.isSendable,
               !state.username.isEmpty else { return }
         restorePendingPushIfNeeded()

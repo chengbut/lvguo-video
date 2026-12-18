@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import UIKit
 
@@ -151,6 +150,14 @@ final class ModuleStore: ObservableObject {
             loaded.append(module)
         }
         modules = loaded
+        ModuleManifest.refreshSlotRegistry(
+            loaded.filter { $0.enabled && $0.isUsable }
+                .compactMap { module in
+                    module.manifest.map {
+                        (id: module.id,
+                         slots: $0.accountSlots.map(\.id))
+                    }
+                })
         // 版本变化失效 provider/池与账号/评论缓存：
         // 磁盘上源已换新代码时不拿旧 provider 顶
         // （finishInstall 已清的这里重复清无害）；
@@ -347,9 +354,7 @@ final class ModuleStore: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         if !expected.isEmpty {
-            let digest = SHA256.hash(data: data)
-                .map { String(format: "%02x", $0) }
-                .joined()
+            let digest = CryptoUtils.sha256Hex(data)
             guard digest == expected else {
                 throw ModuleValidationError(
                     message: "模块包校验失败：下载内容与仓库清单不一致，请换一条线路重试"

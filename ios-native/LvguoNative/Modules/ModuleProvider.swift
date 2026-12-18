@@ -208,31 +208,6 @@ struct ModuleProvider {
         return DramaPage.parse(result, fallbackSource: manifest.id)
     }
 
-    /// recommendations(genre, cursor, seen) → 同
-    /// catalogPage 的分页结构（抖音 1.0.15 契约）：
-    /// 刷新换批的 refresh/seen 放在 cursor 里
-    /// （cursor.refresh=true 才绕缓存换批），seen
-    /// 另作第三参交源去重。首开 refresh=false 时
-    /// cursor 不带 refresh 字段。宿主首页现走
-    /// catalogPage，本封装供推荐流首屏刷新同口径
-    /// 调用；条目顺序原样保留源的官方顺序，不洗牌
-    func recommendations(
-        genre: String, refresh: Bool = false,
-        seen: [String] = [], timeout: TimeInterval? = nil
-    ) async throws -> DramaPage {
-        let seenIds = Self.normalizedSeen(seen)
-        var cursor: [String: Any] = [:]
-        if refresh {
-            cursor["refresh"] = true
-            cursor["seen"] = seenIds
-        }
-        let result = try await pool.call(
-            "recommendations",
-            arguments: [genre, cursor, seenIds], timeout: timeout
-        )
-        return DramaPage.parse(result, fallbackSource: manifest.id)
-    }
-
     /// search(page, query) → 同 catalogPage 的分页结构
     func search(
         page: Int, query: String, timeout: TimeInterval? = nil
@@ -491,10 +466,42 @@ struct ModuleProvider {
     /// 约定解读：字典带 url → 模块自有登录页；带 message
     /// → 展示文案；其余 → 视为流程已唤起。宿主不提供凭
     /// 据输入、不收集不存储任何账号信息
-    func login(accountId: String? = nil) async throws -> Any? {
+    func login(
+        accountId: String? = nil,
+        importFirst: Bool = true
+    ) async throws -> Any? {
+        // 打开 loginPage 前先 import 采纳旧
+        // deviceId（193 一端登录三端共用、每家
+        // 一个设备位）：绝不先调源 loginPage
+        // 生成新身份占位。服务端已有会话采纳
+        // 成功即已登录，不再开登录页。内部取
+        // cookie 域名声明的调用传 importFirst:
+        // false 防与拉取互等
+        if importFirst, manifest.hasSessionSync,
+           await SessionSyncCoordinator.shared
+               .importBeforeLogin(provider: self) {
+            let slotId = accountId
+                ?? manifest.singleAccountSlot?.id ?? ""
+            if let profile = await accountProfile(
+                force: false) {
+                let loggedIn = slotId.isEmpty
+                    ? profile.loggedIn
+                    : profile.accounts.first {
+                        $0.id == slotId
+                    }?.loggedIn == true
+                if loggedIn {
+                    return ["alreadyLoggedIn": true,
+                            "accountId": slotId,
+                            "platform": slotId]
+                }
+            }
+        }
         // 多账号：payload 带 accountId+platform 双键，
-        // 源认哪个都行；单账号传 nil 行为不变
-        let payload: [String: Any]? = accountId.map {
+        // 源认哪个都行；单账号没传时补本家 id
+        // （源契约可省略，带上与逐平台口径一致）
+        let effectiveId = accountId
+            ?? manifest.singleAccountSlot?.id
+        let payload: [String: Any]? = effectiveId.map {
             ["accountId": $0, "platform": $0]
         }
         do {
@@ -714,27 +721,6 @@ struct ModuleProvider {
         )
     }
 
-    /// 刷新账号权益（锁集「已解锁，刷新」次要动作）：
-    /// accountEntry 双通道调模块 refreshAccountEntitlement，
-    /// 模块不支持时静默无事，调用方随后重取流判结果
-    func refreshAccountEntitlement() async {
-        do {
-            _ = try await accountEntryChecked(
-                action: "refreshAccountEntitlement",
-                timeout: 15)
-        } catch {
-            // 只在未导出 accountEntry 时降级 account
-            // 通道；已送达的刷新失败不重打
-            guard Self.isMissingExport(
-                error, function: "accountEntry")
-            else { return }
-            _ = try? await account(
-                command: "refreshAccountEntitlement",
-                payload: nil, timeout: 15
-            )
-        }
-    }
-
     /// 历史同步（双通道版，修复轮 37）：优先清单声明
     /// 的 historySyncEntry 命令；没声明但能力含
     /// history 的，走单入口 accountEntry("history")，
@@ -797,7 +783,154 @@ struct ModuleProvider {
     /// 日记）。返回模块接受的条数（data.accepted），缺
     /// 该字段也按未实现处理。解包沿用 accountProfile
     /// 的方式（{ok,data} 信封或直接字典）
+    /// 官方库源（193）：声明 librarySync 且无
+    /// followSyncEntry 的源（三单源/triple）
+    /// 账号动作是 history/favorites/follow
+    /// 列表读 + setFavorite/setFollow/progress
+    /// 单条写回，与抖音 followList 口径不同；
+    /// 按能力判定不写死模块 id
+    var usesOfficialLibrary: Bool {
+        manifest.followSyncEntry.isEmpty
+            && manifest.capabilities
+                .contains("librarySync")
+    }
+
+    /// 官方库单条写回翻译（193）：源拒绝
+    /// {items:[...]} 批量（只单个删/写），
+    /// 宿主逐条发 progress（+收藏为真时
+    /// setFavorite），源内防抖排队限速。
+    /// progress payload 必须剥 favorite/follow
+    /// 键——源以 favorite:false 判删除墓碑，
+    /// 带上会把观看记录误墓碑。queued 也算
+    /// 接受（源队列不丢）
+    private func pushHistoryOfficialLibrary(
+        items: [[String: Any]], accountId: String
+    ) async -> Int? {
+        var accepted = 0
+        var anyAccepted = false
+        for item in items {
+            var payload = item
+            payload.removeValue(forKey: "items")
+            let favorite = JSON.dictBool(
+                payload.removeValue(forKey: "favorite"))
+            payload.removeValue(forKey: "follow")
+            payload.removeValue(forKey: "followed")
+            let slotId = accountId.isEmpty
+                ? (manifest.singleAccountSlot?.id
+                    ?? JSON.dictString(
+                        payload["platform"]))
+                : accountId
+            if !slotId.isEmpty {
+                payload["accountId"] = slotId
+                payload["platform"] = slotId
+            }
+            // position 秒字段源认 position/
+            // progressSec；episode 1 基照传
+            if payload["progressSec"] == nil {
+                payload["progressSec"] =
+                    payload["positionSeconds"]
+                    ?? payload["position"]
+            }
+            if payload["durationSec"] == nil {
+                payload["durationSec"] =
+                    payload["durationSeconds"]
+                    ?? payload["duration"]
+            }
+            guard let raw = await accountEntry(
+                action: "progress", payload: payload,
+                timeout: 20),
+                let data = Self.unwrapAccountEnvelope(raw)
+                    as? [String: Any],
+                data["message"] == nil else {
+                continue
+            }
+            if JSON.dictBool(data["ok"])
+                || JSON.dictBool(data["queued"]) {
+                accepted += 1
+                anyAccepted = true
+            }
+            if favorite {
+                var favPayload = payload
+                favPayload["favorite"] = true
+                _ = await accountEntry(
+                    action: "setFavorite",
+                    payload: favPayload, timeout: 20)
+            }
+        }
+        return anyAccepted ? accepted : nil
+    }
+
+    /// 官方收藏写回单条（取消收藏也走这里，
+    /// 不混进 progress 误墓碑观看记录）
+    func pushFavoriteOfficial(
+        item: [String: Any], accountId: String = ""
+    ) async {
+        guard usesOfficialLibrary else { return }
+        var payload = item
+        payload.removeValue(forKey: "items")
+        payload.removeValue(forKey: "follow")
+        let slotId = accountId.isEmpty
+            ? (manifest.singleAccountSlot?.id
+                ?? JSON.dictString(payload["platform"]))
+            : accountId
+        if !slotId.isEmpty {
+            payload["accountId"] = slotId
+            payload["platform"] = slotId
+        }
+        _ = await accountEntry(
+            action: "setFavorite", payload: payload,
+            timeout: 20)
+    }
+
+    /// 官方历史单删（193）：本地删一条同步
+    /// 删官方一条，绝不清空；非官方库源 no-op
+    func deleteOfficialHistory(
+        sourceId: String, accountId: String
+    ) async {
+        guard usesOfficialLibrary,
+              !sourceId.isEmpty else { return }
+        var payload: [String: Any] = [
+            "sourceId": sourceId, "deleted": true]
+        if !accountId.isEmpty {
+            payload["accountId"] = accountId
+            payload["platform"] = accountId
+        }
+        _ = await accountEntry(
+            action: "deleteHistory", payload: payload,
+            timeout: 20)
+    }
+
+    /// 官方收藏拉取（193）：声明 favorites
+    /// 能力的源才调 accountEntry("favorites")，
+    /// 不支持的源（腾讯/优酷）如实跳过不打
+    func officialFavorites(
+        accountId: String = ""
+    ) async -> Any? {
+        guard manifest.capabilities
+            .contains("favorites") else { return nil }
+        let slotId = accountId.isEmpty
+            ? (manifest.singleAccountSlot?.id ?? "")
+            : accountId
+        let payload: [String: Any]? = slotId.isEmpty
+            ? nil
+            : ["accountId": slotId, "platform": slotId]
+        guard let raw = await accountEntry(
+            action: "favorites", payload: payload,
+            timeout: 30),
+            let data = Self.unwrapAccountEnvelope(raw)
+                as? [String: Any],
+            data["message"] == nil,
+            JSON.dictBool(data["supported"]) else {
+            return nil
+        }
+        return data
+    }
+
     func pushHistory(items: [[String: Any]], accountId: String = "") async -> Int? {
+        if usesOfficialLibrary {
+            return await pushHistoryOfficialLibrary(
+                items: items, accountId: accountId)
+        }
         // 分批回推（日记 294/311：模块限速逐条写回，
         // 50 条一批仍超 45 秒守门、accountEntry 超时
         // 报废实例且整批进度全丢）：批大小降到 10
@@ -931,22 +1064,45 @@ struct ModuleProvider {
     func followList(force: Bool, accountId: String = "") async
         -> (items: [FollowDramaItem], updateCount: Int)? {
         guard supportsFollow else { return nil }
-        let action = manifest.followSyncEntry.isEmpty
-            ? "followList" : manifest.followSyncEntry
+        // 官方库源列表读动作是 "follow"（193）：
+        // 宿主旧调 followList 源回未知动作，
+        // 追剧恒空。抖音 followSyncEntry 不变
+        let action = !manifest.followSyncEntry.isEmpty
+            ? manifest.followSyncEntry
+            : usesOfficialLibrary ? "follow" : "followList"
+        let effectiveId = accountId.isEmpty
+            ? (manifest.singleAccountSlot?.id ?? "")
+            : accountId
+        // 官方库追剧列表 60 秒缓存（防风控）：
+        // 详情页 isFollowing 派生/角标/追剧页
+        // 共用一轮，不连环打官方；force 绕过
+        let cacheKey = manifest.id + "|" + effectiveId
+        if usesOfficialLibrary, !force,
+           let cached = Self.followListCache
+               .get(cacheKey) {
+            return cached
+        }
         guard let raw = await accountEntry(
             action: action,
             payload: {
                 var payload: [String: Any] = [
-                    "limit": accountId.isEmpty ? 300 : 100,
+                    "limit": effectiveId.isEmpty ? 300 : 100,
                     "force": force, "manual": force]
-                if !accountId.isEmpty {
-                    payload["accountId"] = accountId
-                    payload["platform"] = accountId
+                if !effectiveId.isEmpty {
+                    payload["accountId"] = effectiveId
+                    payload["platform"] = effectiveId
                 }
                 return payload
             }()
         ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
            data["message"] == nil else { return nil }
+        // 官方库 supported:false（如实不支持）
+        // 按失败回 nil，调用方保留旧列表/缓存
+        if usesOfficialLibrary,
+           data["supported"] != nil,
+           !JSON.dictBool(data["supported"]) {
+            return nil
+        }
         let rows = (data["items"] as? [Any]) ?? (data["follows"] as? [Any]) ?? []
         let slotIds = manifest.accountSlots.map(\.id)
         let items = rows.prefix(200).compactMap {
@@ -970,11 +1126,77 @@ struct ModuleProvider {
         let count = data["updateCount"] != nil
             ? JSON.dictInt(data["updateCount"])
             : items.filter(\.hasUpdate).count
+        if usesOfficialLibrary {
+            Self.followListCache.set(
+                cacheKey, (items, count))
+        }
         return (items, count)
     }
 
+    /// 官方库追剧列表缓存（60 秒，见 followList）
+    private final class FollowListCacheStore {
+        static let shared = FollowListCacheStore()
+        private let lock = NSLock()
+        private var entries: [String: (
+            at: Date,
+            value: (items: [FollowDramaItem],
+                    updateCount: Int)
+        )] = [:]
+        func get(
+            _ key: String
+        ) -> (items: [FollowDramaItem],
+              updateCount: Int)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[key],
+                  Date().timeIntervalSince(entry.at)
+                      < 60 else { return nil }
+            return entry.value
+        }
+        func set(
+            _ key: String,
+            _ value: (items: [FollowDramaItem],
+                      updateCount: Int)
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries[key] = (Date(), value)
+        }
+        func invalidate(moduleId: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries = entries.filter {
+                !$0.key.hasPrefix(moduleId + "|")
+            }
+        }
+    }
+    private static var followListCache:
+        FollowListCacheStore { .shared }
+
     func isFollowing(sourceId: String, accountId: String = "") async -> FollowDramaItem?? {
         guard supportsFollow else { return nil }
+        // 官方库源无 isFollowing 动作（193）：
+        // 由追剧列表派生（60 秒缓存不连环打
+        // 官方），列表拉不到回 nil 未知，
+        // 不误报未追剧
+        if usesOfficialLibrary {
+            let slotId = accountId.isEmpty
+                ? (manifest.singleAccountSlot?.id ?? "")
+                : accountId
+            guard let result = await followList(
+                force: false, accountId: slotId)
+            else { return nil }
+            if let item = result.items.first(where: {
+                $0.sourceId == sourceId
+                    || $0.sourceId.hasSuffix(
+                        ":" + sourceId)
+                    || sourceId.hasSuffix(
+                        ":" + $0.sourceId)
+            }) {
+                return .some(item)
+            }
+            return .some(nil)
+        }
         guard let raw = await accountEntry(
             action: "isFollowing", payload: {
                 var payload: [String: Any] = ["sourceId": sourceId]
@@ -1008,9 +1230,52 @@ struct ModuleProvider {
             "follow": followed, "followed": followed,
         ]
         if episode > 0 { payload["episode"] = episode }
-        if !drama.platform.isEmpty {
-            payload["accountId"] = drama.platform
-            payload["platform"] = drama.platform
+        let slotId = !drama.platform.isEmpty
+            ? drama.platform
+            : (manifest.singleAccountSlot?.id ?? "")
+        if !slotId.isEmpty {
+            payload["accountId"] = slotId
+            payload["platform"] = slotId
+        }
+        // 官方库源（193）：写回动作 setFollow，
+        // 绝不调 "follow"——那是列表读，宿主读
+        // followed=false 会误入取消发墓碑，
+        // 点追剧反取消。取消带 follow:false
+        // 单条墓碑。回包 queued/ok 认成功，
+        // supported:false 认失败不假报
+        if usesOfficialLibrary {
+            let rawId = drama.sourceId.hasPrefix(
+                slotId + ":")
+                ? String(drama.sourceId.dropFirst(
+                    slotId.count + 1))
+                : drama.sourceId
+            if !rawId.isEmpty { payload["rawId"] = rawId }
+            guard let raw = await accountEntry(
+                action: "setFollow", payload: payload,
+                timeout: 20),
+                let data = Self.unwrapAccountEnvelope(raw)
+                    as? [String: Any],
+                data["message"] == nil else {
+                return nil
+            }
+            if data["supported"] != nil,
+               !JSON.dictBool(data["supported"]),
+               !JSON.dictBool(data["queued"]) {
+                return nil
+            }
+            Self.followListCache.invalidate(
+                moduleId: manifest.id)
+            if let followedValue = data["followed"]
+                as? Bool {
+                return followedValue
+            }
+            if let followValue = data["follow"]
+                as? Bool {
+                return followValue
+            }
+            return JSON.dictBool(data["ok"])
+                || JSON.dictBool(data["queued"])
+                ? followed : nil
         }
         guard let raw = await accountEntry(
             action: followed ? "follow" : "unfollow", payload: payload
@@ -1021,6 +1286,9 @@ struct ModuleProvider {
 
     func followSeen(sourceId: String, accountId: String = "") async {
         guard supportsFollow else { return }
+        // 官方库源无 followSeen 动作（193）：
+        // 本地角标清零即可，不打未知动作
+        if usesOfficialLibrary { return }
         _ = await accountEntry(
             action: "followSeen", payload: {
                 var payload: [String: Any] = ["sourceId": sourceId]
@@ -1945,6 +2213,10 @@ struct ModuleProvider {
         if profile.name.isEmpty {
             profile.name = JSON.dictString(data["nickname"])
         }
+        if profile.name.isEmpty {
+            profile.name = JSON.dictString(
+                data["displayName"])
+        }
         // 多账号合并：status.accounts 给登录态，
         // manifest 槽位补齐未登录的平台行；任一
         // 账号已登录即整体已登录（顶部卡不误报）
@@ -2066,6 +2338,89 @@ struct ModuleProvider {
             for slot in statusSlots
             where !merged.contains(where: { $0.id == slot.id }) {
                 merged.append(completed(slot, base: nil))
+            }
+            // 单账号顶层合并（193）：status 顶层
+            // loggedIn/nickname/avatar/VIP 与
+            // accounts[1] 合并进单槽——accounts
+            // 缺失时顶层即槽位实回（known 置真），
+            // accounts 在时顶层只补空不覆盖；
+            // VIP 顶层 vip/member/vipStatus 认档，
+            // accountId 对不上本家不认，unknown
+            // 不猜不覆盖快照已知档
+            if manifest.hasSingleAccount,
+               merged.count == 1 {
+                var slot = merged[0]
+                if !slot.known,
+                   let topLoggedIn = data["loggedIn"]
+                       as? Bool {
+                    slot.known = true
+                    slot.loggedIn = topLoggedIn
+                        && !slot.sessionExpired
+                        && !slot.sessionStale
+                    slot.needsRelogin = slot.needsRelogin
+                        || JSON.dictBool(
+                            data["needsRelogin"])
+                        || JSON.dictBool(
+                            data["sessionExpired"])
+                    slot.sessionExpired = slot
+                        .sessionExpired
+                        || JSON.dictBool(
+                            data["sessionExpired"])
+                    if slot.sessionExpired {
+                        slot.loggedIn = false
+                    }
+                }
+                if slot.accountName.isEmpty {
+                    for key in ["nickname", "name",
+                                "displayName",
+                                "accountName"] {
+                        let text = JSON.dictString(
+                            data[key]).trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            slot.accountName = text
+                            break
+                        }
+                    }
+                }
+                if slot.avatarURL == nil {
+                    for key in ["avatar", "avatarUrl",
+                                "avatar_url", "headImg",
+                                "headimgurl", "headUrl"] {
+                        let text = JSON.dictString(
+                            data[key])
+                        if let url = URL(string: text),
+                           url.scheme == "https"
+                            || url.scheme == "http" {
+                            slot.avatarURL = url
+                            break
+                        }
+                    }
+                }
+                let topAccountId = [
+                    JSON.dictString(data["accountId"]),
+                    JSON.dictString(data["platform"]),
+                ].first { !$0.isEmpty } ?? ""
+                if slot.loggedIn, !slot.vipKnown,
+                   topAccountId.isEmpty
+                    || topAccountId == slot.id,
+                   let signal = Self.vipSignal(
+                       from: data), signal.known {
+                    slot.vip = signal.isVip
+                    slot.vipLabel = signal.isVip
+                        ? signal.label : ""
+                    slot.vipTier = signal.tier
+                    slot.vipKnown = true
+                    slot.vipExpiresAt = signal.expiresAt
+                }
+                if !slot.loggedIn {
+                    slot.vip = false
+                    slot.vipLabel = ""
+                    slot.vipTier = "unknown"
+                    slot.vipKnown = false
+                    slot.vipExpiresAt = 0
+                }
+                merged[0] = slot
             }
             // 先认 VIP（triple 1.1.6）：status 刷新
             // 后对已登录槽位串行调 vipStatus，只读

@@ -952,17 +952,13 @@ struct PlayerLayerView: UIViewRepresentable {
     /// 等非播放界面传 nil——不建 PiP 控制器，退后台
     /// 绝不自动进小窗
     let pipBridge: PiPBridge?
-    /// 背景透出（修复轮 18）：播放页垫了封面模糊背景
-    /// 时容器底色改透明，让上下空白区透出模糊封面；
-    /// 默认 false = 原纯黑底
-    var backdropTransparent: Bool = false
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
         view.playerLayer.player = player
         view.fit = fit
         view.videoSize = videoSize
-        view.backgroundColor = backdropTransparent ? .clear : .black
+        view.backgroundColor = .black
         view.pipBridge = pipBridge
         // 补启校验的宿主取样（2.2.16）：桥靠它判页
         // 内表面是否已入窗呈上
@@ -980,7 +976,7 @@ struct PlayerLayerView: UIViewRepresentable {
         pipBridge?.hostView = view
         view.fit = fit
         view.videoSize = videoSize
-        view.backgroundColor = backdropTransparent ? .clear : .black
+        view.backgroundColor = .black
     }
 
     /// 拆除编排（修复轮 15，返回闪退候选 3）：旧版没有
@@ -1619,8 +1615,7 @@ struct PlayerPage: View {
                 player: engine.player,
                 fit: fit,
                 videoSize: engine.presentationSize,
-                pipBridge: pipBridge,
-                backdropTransparent: false
+                pipBridge: pipBridge
             )
             // 同上（修复轮 20）：系统内核表面同样钉死
             // 窗口尺寸，PlayerContainerView 在真实屏宽
@@ -2373,11 +2368,6 @@ struct PlayerPage: View {
                 duration: engine.duration,
                 episodeLabel: activityEpisodeLabel
             )
-        }
-        // 引擎一次性提示（修复轮 18）：强制内核档的
-        // 结构回退明示——不静默换核，用户要能看到
-        .onChange(of: engine.noticeText) { _, notice in
-            if !notice.isEmpty { showToast(notice) }
         }
         .onChange(of: danmakuPreferences.words) { _, _ in
             danmakuController.reprocess(preferences: danmakuPreferences)

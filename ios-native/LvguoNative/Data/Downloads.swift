@@ -1,9 +1,8 @@
 import AVFoundation
-import CryptoKit
 import Foundation
 import Network
 
-/// JSON 序列化小工具（原在文件源文件里，文件源删除后迁到此处）
+/// JSON 序列化小工具
 func serializeJSON(_ value: Any) -> String {
     guard JSONSerialization.isValidJSONObject(value),
           let data = try? JSONSerialization.data(withJSONObject: value),
@@ -1709,8 +1708,7 @@ final class LocalFileServer {
     }
 
     private static func fullPrefetchKey(for url: URL) -> String {
-        SHA256.hash(data: Data(url.absoluteString.utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        CryptoUtils.sha256Hex(Data(url.absoluteString.utf8))
     }
 
     /// 下一集整集预下：用户口径「带宽无所谓，不能因

@@ -506,17 +506,12 @@ struct DeviceFingerprint: Equatable {
     var terminal: String = ""
     var userAgent: String = ""
     var language: String = ""
-    var acceptLanguage: String = ""
     var timezone: String = ""
     /// 视口宽（源恒 1280，钳 320–2560，0=不设）
     var viewportWidth: Int = 0
-    var sharedAcrossEnds: Bool = false
-    var sharedDeviceSlot: Bool = false
-    /// 源声明指纹固定（fixed=true）/禁止轮换
-    /// （rotate=false）：只记录源口径，宿主据此
-    /// 不生成、不轮换身份
+    /// 源声明指纹固定（fixed=true）：只记录
+    /// 源口径，宿主据此不生成、不轮换身份
     var fixed: Bool = false
-    var rotate: Bool = false
 
     var isEmpty: Bool {
         deviceId.isEmpty && userAgent.isEmpty
@@ -559,21 +554,12 @@ struct DeviceFingerprint: Equatable {
             : (known.contains(deviceType) ? deviceType : "")
         fp.userAgent = text(dict["userAgent"], limit: 512)
         fp.language = text(dict["language"], limit: 64)
-        fp.acceptLanguage = text(
-            dict["acceptLanguage"], limit: 128)
         fp.timezone = text(dict["timezone"], limit: 64)
         let width = JSON.dictInt(dict["viewportWidth"])
         if width > 0 {
             fp.viewportWidth = min(max(width, 320), 2560)
         }
-        fp.sharedAcrossEnds =
-            JSON.dictBool(dict["sharedAcrossEnds"])
-        fp.sharedDeviceSlot =
-            JSON.dictBool(dict["sharedDeviceSlot"])
-            || JSON.dictBool(
-                dict["sharedDeviceSlotPerPlatform"])
         fp.fixed = JSON.dictBool(dict["fixed"])
-        fp.rotate = JSON.dictBool(dict["rotate"])
         return fp.isEmpty ? nil : fp
     }
 
@@ -645,7 +631,6 @@ struct MemberVipInfo: Equatable {
     var checkedAt: Int64 = 0
     var stale: Bool = false
     var source: String = ""
-    var confidence: String = ""
 
     /// 档位文案/别名归一（镜像源 vipTierOfText
     /// 口径）：认不出回 nil（不猜）；unknown/
@@ -771,7 +756,6 @@ struct MemberVipInfo: Equatable {
         var checkedAt: Int64 = 0
         var staleRaw: Bool? = nil
         var sourceText = ""
-        var confidenceText = ""
         var sawMemberField = !nested.isEmpty
         // 对象内字段（vip/member 对象同值，取
         // 第一份认到的信号）
@@ -818,10 +802,6 @@ struct MemberVipInfo: Equatable {
             }
             if sourceText.isEmpty {
                 sourceText = JSON.dictString(dict["source"])
-            }
-            if confidenceText.isEmpty {
-                confidenceText = JSON.dictString(
-                    dict["confidence"])
             }
         }
         // 平铺字段补空（status 槽位 isVip/vipTier/
@@ -876,7 +856,6 @@ struct MemberVipInfo: Equatable {
         info.expiresAt = expiresAt
         info.checkedAt = checkedAt
         info.source = sourceText
-        info.confidence = confidenceText
         let nowMs = Int64(
             Date().timeIntervalSince1970 * 1000)
         info.expired = expiredRaw
@@ -928,17 +907,9 @@ struct MemberVipInfo: Equatable {
 /// 绝不拼进 JS 字符串；选不到元素逐个容错不报错。
 /// 旧源不给 hints 时为 nil，宿主行为与此前一致
 struct WebNativeHints: Equatable {
-    var version: Int = 0
+    /// 平台 id：与账号槽位对不上时整段 hints
+    /// 不认（防串平台选择器，见 effectiveHints）
     var platform: String = ""
-    var platformName: String = ""
-    /// hints 契约版本标识（1.1.6 hintsVersion/
-    /// contractVersion/sourceVersion）：只记录
-    /// 源口径供诊断，解析门控仍看 version
-    var hintsVersion: String = ""
-    var contractVersion: String = ""
-    var sourceVersion: String = ""
-    /// 画质口径（源恒 "highest"：账号可选最高档）
-    var quality: String = ""
     /// 无边框路线（1.0.4）：embed=官方无边框播放器
     /// （勿藏元素，只自动播放/最高清/全屏）、
     /// lite=边框少的 lite 页（照常藏边框）、
@@ -970,16 +941,6 @@ struct WebNativeHints: Equatable {
     /// 整段拒绝网络/存储/cookie/动态执行），
     /// 任一命中整段不认回落声明式 hints
     var injectScript: String = ""
-    /// 源声明须确保 video 可见（1.1.4
-    /// ensureVideoVisible）+ 播放器/video 铺满
-    var ensureVideoVisible: Bool = false
-    var playerFill: Bool = false
-    var videoFill: Bool = false
-    /// 诊断全局名与字段（1.1.4 diagnostics：
-    /// window.__triplePlayDiag），宿主可回报
-    /// 排查黑屏只有声音；只记录不执行
-    var diagnosticsGlobal: String = ""
-    var diagnosticsFields: [String] = []
     var autoPlay: Bool = false
     var fullscreen: Bool = false
     var hideChrome: Bool = false
@@ -993,10 +954,9 @@ struct WebNativeHints: Equatable {
     var sessionWarmEnabled: Bool = false
     var sessionWarmAccountId: String = ""
     var sessionWarmCookieDomains: [String] = []
-    /// sessionWarm 固定身份（1.1.6）：deviceId
-    /// 与完整指纹，宿主注入 cookie 时复用同一
-    /// 身份，只占一个网页终端名额不轮换
-    var sessionWarmDeviceId: String = ""
+    /// sessionWarm 固定身份指纹（1.1.6）：
+    /// 宿主注入 cookie 时复用同一身份，
+    /// 只占一个网页终端名额不轮换
     var sessionWarmDeviceFingerprint:
         DeviceFingerprint? = nil
     /// hints 层指纹（sessionWarm 内同值兜底）
@@ -1129,7 +1089,7 @@ struct WebNativeHints: Equatable {
     ) -> WebNativeHints? {
         // 版本语义未知不猜：认 version=1（1.0.3）
         // 与 version=2（1.1.6 新口径：injectScript/
-        // ensureVideoVisible/diagnostics/指纹），
+        // 指纹），
         // 其余整份忽略回落旧行为。旧版只认 1，
         // 1.1.6 源 hints 被整份吞掉、藏边框与
         // 出画面脚本全失效
@@ -1137,7 +1097,6 @@ struct WebNativeHints: Equatable {
         guard version == 1 || version == 2
         else { return nil }
         var hints = WebNativeHints()
-        hints.version = version
         func shortText(_ key: String) -> String {
             let text = JSON.dictString(dict[key])
                 .trimmingCharacters(
@@ -1145,11 +1104,6 @@ struct WebNativeHints: Equatable {
             return text.count <= 64 ? text : ""
         }
         hints.platform = shortText("platform")
-        hints.platformName = shortText("platformName")
-        hints.hintsVersion = shortText("hintsVersion")
-        hints.contractVersion = shortText("contractVersion")
-        hints.sourceVersion = shortText("sourceVersion")
-        hints.quality = shortText("quality")
         let route = JSON.dictString(dict["route"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -1182,28 +1136,6 @@ struct WebNativeHints: Equatable {
         // 拒绝网络/存储/cookie/动态执行整段不认）
         hints.injectScript = LoginQrHints.injectScriptText(
             dict["injectScript"])
-        hints.ensureVideoVisible =
-            JSON.dictBool(dict["ensureVideoVisible"])
-        hints.playerFill = JSON.dictBool(dict["playerFill"])
-        hints.videoFill = JSON.dictBool(dict["videoFill"])
-        if let diagnostics = dict["diagnostics"]
-            as? [String: Any] {
-            let global = JSON.dictString(
-                diagnostics["global"])
-                .trimmingCharacters(
-                    in: .whitespacesAndNewlines)
-            // 诊断全局名只认标识符形，防拼进脚本
-            if !global.isEmpty, global.count <= 64,
-               global.allSatisfy({
-                   $0.isLetter || $0.isNumber
-                       || $0 == "_" || $0 == "$"
-                       || $0 == "."
-               }) {
-                hints.diagnosticsGlobal = global
-            }
-            hints.diagnosticsFields = labels(
-                diagnostics["fields"])
-        }
         hints.deviceFingerprint = DeviceFingerprint.parse(
             dict["deviceFingerprint"])
         // 布尔缺失按开处理（源给了 hints 即要原生化），
@@ -1252,27 +1184,11 @@ struct WebNativeHints: Equatable {
                 hints.sessionWarmCookieDomains =
                     domains(warm["cookieDomains"])
                 // 固定身份随 sessionWarm 给：宿主
-                // 注入 cookie 复用同一 deviceId/指纹，
+                // 注入 cookie 复用同一指纹，
                 // 不每端生成新身份占新名额
                 hints.sessionWarmDeviceFingerprint =
                     DeviceFingerprint.parse(
                         warm["deviceFingerprint"])
-                hints.sessionWarmDeviceId =
-                    hints.sessionWarmDeviceFingerprint?
-                        .deviceId ?? ""
-                if hints.sessionWarmDeviceId.isEmpty {
-                    for key in ["deviceId",
-                                "stableDeviceId"] {
-                        let text = JSON.dictString(warm[key])
-                            .trimmingCharacters(
-                                in: .whitespacesAndNewlines)
-                        if !text.isEmpty, text.count <= 128,
-                           !text.contains(" ") {
-                            hints.sessionWarmDeviceId = text
-                            break
-                        }
-                    }
-                }
                 if hints.deviceFingerprint == nil {
                     hints.deviceFingerprint =
                         hints.sessionWarmDeviceFingerprint
@@ -1787,10 +1703,6 @@ struct ExternalPlayback: Equatable {
     var platform: String = ""
     var qualityLabel: String = ""
     var message: String = ""
-    /// 源显式声明内嵌网页播放（webPlayback 对象/
-    /// type="web"）；未声明但给了 webURL 的外部源
-    /// 宿主同样内嵌（无感优先，深链只作兜底按钮）
-    var embedded: Bool = false
     /// 多账号平台 id（爱优腾 webPlayback.accountId）：
     /// 网页内重登后关页 pullSession 回传靠它，缺了
     /// 源会抛「缺少有效 accountId」、登录存不进去
@@ -1816,9 +1728,6 @@ struct ExternalPlayback: Equatable {
     var route: String = ""
     var borderless: Bool = false
     var fallbackURL: URL? = nil
-    /// 画质口径（1.1.6 quality="highest"：账号
-    /// 可选最高档），qualityLabel 是展示文案
-    var quality: String = ""
     /// 会员档位认到结果（1.1.6 先认 VIP：
     /// webPlayback/playbackInfo/顶层 vip/member
     /// 对象）；unknown 时 known=false 不猜，
@@ -2094,16 +2003,6 @@ struct ExternalPlayback: Equatable {
                 || JSON.dictBool($0["sessionExpired"])
                 || JSON.dictBool($0["sessionStale"])
         }
-        ext.embedded = media["webPlayback"] != nil
-            || !playbackDicts.isEmpty
-            || JSON.dictBool(media["localPlayback"])
-            || JSON.dictBool(media["officialPlayback"])
-            || isExternalKind(media["playbackType"])
-                && JSON.dictString(media["playbackType"])
-                    .lowercased().contains("web")
-            || isExternalKind(media["type"])
-                && JSON.dictString(media["type"])
-                    .lowercased().contains("web")
         ext.nativeHints = WebNativeHints.parse(dicts: dicts)
         let route = firstText(["route"]).lowercased()
         ext.route = ["embed", "lite", "page"]
@@ -2117,13 +2016,6 @@ struct ExternalPlayback: Equatable {
         // 本就是原页，回退与主地址相同已在上面剔除；
         // embed/lite 没给回退就只播主路线、失败摆
         // 错误页重试，不猜原页地址
-        // 画质口径（quality="highest"）：web 显式
-        // 优先，playbackInfo/顶层同值兜底
-        let quality = firstText(["quality"])
-        ext.quality = quality.count <= 32 ? quality : ""
-        if ext.quality.isEmpty {
-            ext.quality = ext.nativeHints?.quality ?? ""
-        }
         // 会员档位：web/playbackInfo/顶层 vip/member
         // 对象逐份认，第一份认到档位（known）即定；
         // 全是 unknown 只留显式未知不猜

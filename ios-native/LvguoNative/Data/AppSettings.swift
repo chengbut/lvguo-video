@@ -285,8 +285,9 @@ enum ThemeColorOption: String, CaseIterable {
 
 /// 外观设置：键名与 Flutter LocalStore 的全局设置一致
 /// （themeMode / pureBlack / themeColor /
-/// displayMode / historyTab / blurCoversButton /
-/// blurCoversLaunch / blurAllCovers），单独落盘 appearance.json。
+/// displayMode / blurCoversButton / blurCoversLaunch /
+/// blurAllCovers），单独落盘 appearance.json。historyTab
+/// 已删（193 精简）：假设置无消费点，旧同名键忽略。
 /// followSystemColor 已删（修复轮 32 清理）：落盘回读
 /// 齐全却全树无任何生效读取点，是个假设置项；旧
 /// appearance.json 里的同名键从此被忽略，无害
@@ -296,7 +297,6 @@ final class AppearanceStore: ObservableObject {
     @Published var pureBlack: Bool { didSet { save() } }
     @Published var themeColorName: String { didSet { save() } }
     @Published var displayMode: String { didSet { save() } }
-    @Published var historyTab: Bool { didSet { save() } }
     @Published var blurCoversButton: Bool { didSet { save() } }
     @Published var blurCoversLaunch: String { didSet { save() } }
     @Published var blurAllCovers: Bool { didSet { save() } }
@@ -342,8 +342,6 @@ final class AppearanceStore: ObservableObject {
         let display = JSON.dictString(source["displayMode"])
         displayMode = Self.displayModes.contains { $0.0 == display }
             ? display : "auto"
-        historyTab = source["historyTab"] == nil
-            ? true : JSON.dictBool(source["historyTab"])
         blurCoversButton = JSON.dictBool(source["blurCoversButton"])
         let launch = JSON.dictString(source["blurCoversLaunch"])
         if Self.blurLaunchModes.contains(where: { $0.0 == launch }) {
@@ -413,7 +411,6 @@ final class AppearanceStore: ObservableObject {
             "pureBlack": pureBlack,
             "themeColor": themeColorName,
             "displayMode": displayMode,
-            "historyTab": historyTab,
             "blurCoversButton": blurCoversButton,
             "blurCoversLaunch": blurCoversLaunch,
             "blurAllCovers": blurAllCovers,

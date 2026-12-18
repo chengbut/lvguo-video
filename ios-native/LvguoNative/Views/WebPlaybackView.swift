@@ -210,8 +210,17 @@ struct WebPlaybackTarget: Identifiable {
         // 即认 VIP 最高清，截流 hook 照常装在
         // embed 上验过主流切本地播放器。原页只作
         // embed 加载失败/被拦的回退，不再当主路线
-        let borderlessRoute =
+        // 路线/回退认领（193）：borderless 能力
+        // 源照旧；单账号 webPlayback 源（如爱
+        // 奇艺 lite，无 borderless 声明）也认
+        // embed/lite 路线与原页回退，确定失败
+        // 才回退+冷却的 192 口径不变。borderless
+        // 本身仍只认能力声明，不藏 lite 边框
+        let routeAllowed =
             provider.manifest.hasBorderlessPlayback
+            || (provider.manifest.hasSingleAccount
+                && provider.manifest.hasWebPlayback)
+        let borderlessRoute = routeAllowed
             ? ext.route : ""
         let borderless =
             provider.manifest.hasBorderlessPlayback
@@ -245,15 +254,17 @@ struct WebPlaybackTarget: Identifiable {
                 } ?? false
             }
             gatedHints = hints
-        } else if provider.manifest
-                    .hasBorderlessPlayback,
+        } else if routeAllowed,
                   borderlessRoute == "embed"
                     || borderlessRoute == "lite" {
             // 源给了 embed 路线却没给 hints：合成
             // 最小原生化（自动播放/最高清/全屏，
             // 不藏元素），embed 不裸奔默认档
             var hints = WebNativeHints()
-            hints.platform = ext.accountId
+            hints.platform = ext.accountId.isEmpty
+                ? (provider.manifest
+                    .singleAccountSlot?.id ?? "")
+                : ext.accountId
             hints.route = borderlessRoute
             hints.borderless = borderless
             hints.autoPlay = true
@@ -266,13 +277,23 @@ struct WebPlaybackTarget: Identifiable {
             platform: ext.platform,
             moduleId: provider.manifest.id,
             appURL: ext.appURL,
-            accountId: ext.accountId,
-            cookieDomains: ext.cookieDomains,
+            // accountId/cookie 域兜底单槽声明
+            // （193）：源没给时补本家，播放前
+            // 注入会话认 VIP、关页 pullSession
+            // 回传、清 cookie 只本家域不断链
+            accountId: ext.accountId.isEmpty
+                ? (provider.manifest
+                    .singleAccountSlot?.id ?? "")
+                : ext.accountId,
+            cookieDomains: ext.cookieDomains.isEmpty
+                ? (provider.manifest
+                    .singleAccountSlot?
+                    .cookieDomains ?? [])
+                : ext.cookieDomains,
             needsRelogin: ext.needsRelogin,
             userAgent: ext.userAgent,
             nativeHints: gatedHints,
-            fallbackURL: provider.manifest
-                .hasBorderlessPlayback
+            fallbackURL: routeAllowed
                 ? ext.fallbackURL : nil,
             route: borderlessRoute,
             borderless: borderless)
@@ -1137,11 +1158,6 @@ enum WebNativeHintsScript {
 /// 不卡黑屏。日记只记状态（平台/类型/时长/
 /// 画质/条数），完整 URL 与 cookie 永不进日记
 enum WebStreamCapture {
-    /// hook 只进三家域 frame（含跨域 iframe），
-    /// 原生桥再按 frame origin + base 双重收窄
-    static let platformDomains = [
-        "qq.com", "iqiyi.com", "qiyi.com", "youku.com",
-    ]
     static let adHosts = [
         "doubleclick.net", "googlesyndication.com",
         "google-analytics.com", "googletagmanager.com",

@@ -111,6 +111,62 @@ struct FollowDramaItem: Identifiable, Equatable {
     }
 }
 
+/// 追剧拉取目标（193 共存防重复）：多账号源
+/// 的平台已有单源装好时跳过该平台，只走
+/// 单源一份，不双打官方；未覆盖平台逐槽
+/// 拉取。单源/其他源一个目标带本家槽位
+struct FollowTarget {
+    let provider: ModuleProvider
+    let accountId: String
+}
+
+enum FollowTargets {
+    static func build(
+        modules: [InstalledModule],
+        currentSourceId: String,
+        providerFor: (String) -> ModuleProvider?
+    ) -> [FollowTarget] {
+        let usable = modules.filter {
+            $0.enabled && $0.isUsable
+        }
+        let covered = Set(usable.filter {
+            $0.manifest?.hasSingleAccount == true
+        }.map(\.id))
+        let ordered = usable.sorted { lhs, rhs in
+            (lhs.id == currentSourceId ? 0 : 1)
+                < (rhs.id == currentSourceId ? 0 : 1)
+        }
+        var targets: [FollowTarget] = []
+        for module in ordered {
+            guard module.manifest?
+                    .hasFollowCapability == true,
+                  let provider = providerFor(module.id)
+            else { continue }
+            if module.manifest?.hasMultiAccount == true {
+                let slots = module.manifest?
+                    .accountSlots ?? []
+                if slots.isEmpty {
+                    targets.append(FollowTarget(
+                        provider: provider, accountId: ""))
+                } else {
+                    for slot in slots
+                    where !covered.contains(slot.id) {
+                        targets.append(FollowTarget(
+                            provider: provider,
+                            accountId: slot.id))
+                    }
+                }
+            } else {
+                targets.append(FollowTarget(
+                    provider: provider,
+                    accountId: module.manifest?
+                        .singleAccountSlot?.id ?? ""))
+            }
+        }
+        return targets
+    }
+}
+
 /// 追剧新集角标共享态：底栏与追剧页共用，按
 /// 跨源合并后有更新的剧数算（同剧多源只算一）。
 final class FollowBadgeStore: ObservableObject {
@@ -158,23 +214,11 @@ struct FollowView: View {
 
     /// 全部支持追剧的源（当前源排第一，合并时
     /// 主条目优先当前源，点开进当前源详情）
-    private var followProviders: [ModuleProvider] {
-        let modules = moduleStore.modules.filter {
-            $0.enabled && $0.isUsable
-        }
-        let ordered = modules.sorted { lhs, rhs in
-            (lhs.id == moduleStore.currentSourceId ? 0 : 1)
-                < (rhs.id == moduleStore.currentSourceId ? 0 : 1)
-        }
-        return ordered.compactMap { module in
-            // 先按 manifest 声明过滤再取 provider：
-            // provider(for:) 会建运行时池，不支持
-            // 追剧的源不许被追剧页顺手拉起来
-            guard module.manifest?.hasFollowCapability == true,
-                  let provider = moduleStore.provider(for: module.id)
-            else { return nil }
-            return provider
-        }
+    private var followProviders: [FollowTarget] {
+        FollowTargets.build(
+            modules: moduleStore.modules,
+            currentSourceId: moduleStore.currentSourceId,
+            providerFor: { moduleStore.provider(for: $0) })
     }
 
     /// 重拉触发键：源增删/启停、切当前源（主条目
@@ -596,16 +640,29 @@ struct FollowView: View {
         let results = await withTaskGroup(
             of: (Int, String, [FollowDramaItem]?).self
         ) { group in
-            for (index, provider) in providers.enumerated() {
+            for (index, target) in providers.enumerated() {
                 group.addTask {
+                    let provider = target.provider
                     guard let result = await provider
-                        .followList(force: force) else {
+                        .followList(
+                            force: force,
+                            accountId: target.accountId)
+                    else {
                         return (index, provider.manifest.id, nil)
                     }
                     let tagged = result.items.map { item in
                         var item = item
-                        item.source = provider.manifest.id
-                        item.sourceName = provider.manifest.name
+                        // 归属归一（193）：旧源条目
+                        // 平台单源已装时记单源，
+                        // 取消/详情走单源不重复
+                        item.source = ModuleManifest
+                            .canonicalModuleId(
+                                source: provider.manifest.id,
+                                platform: item.platform)
+                        item.sourceName = item.source
+                            == provider.manifest.id
+                            ? provider.manifest.name
+                            : item.source
                         return item
                     }
                     return (index, provider.manifest.id, tagged)
