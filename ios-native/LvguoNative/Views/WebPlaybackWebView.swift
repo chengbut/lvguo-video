@@ -66,18 +66,33 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 204 优酷留页内播，宿主底栏控件才
             // 在场；禁 inline 会被系统全屏接管
             || target.accountId == "youku"
-        configuration.allowsPictureInPictureMediaPlayback = true
+        configuration.allowsPictureInPictureMediaPlayback =
+            target.accountId != "youku"
         // 无感自动播放：不要求用户手势才出声出画
         configuration.mediaTypesRequiringUserActionForPlayback = []
+        // 210 优酷封堵最先装（injectScript之前）：
+        // playsinline+封全屏/PiP全frame
+        if target.accountId == "youku" {
+            configuration.userContentController
+                .add(context.coordinator,
+                     name: "lvguoNativeHints")
+            configuration.userContentController
+                .addUserScript(WKUserScript(
+                    source: Coordinator.youkuFullscreenBlockJS,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: false))
+        }
         let hints = effectiveHints
         context.coordinator.hasNativeHints = hints != nil
         if let hints {
             // nativeHints：documentStart 注入藏边框/
             // 最高清/全屏脚本，只主框架；脚本回报考
             // 日记（去重），不回传 cookie/页面内容
-            configuration.userContentController
-                .add(context.coordinator,
-                     name: "lvguoNativeHints")
+            if target.accountId != "youku" {
+                configuration.userContentController
+                    .add(context.coordinator,
+                         name: "lvguoNativeHints")
+            }
             if let script = WebNativeHintsScript.make(
                 target: target, hints: hints) {
                 configuration.userContentController
@@ -167,21 +182,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 source: WebProgressScript.source,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: false))
-        // 208 优酷全屏封堵独立全frame：不再绑
-        // injectScript非空、不只主frame，官方
-        // JS调全屏抢走宿主底栏的路封死并留痕
-        if target.accountId == "youku" {
-            if hints == nil {
-                configuration.userContentController
-                    .add(context.coordinator,
-                         name: "lvguoNativeHints")
-            }
-            configuration.userContentController
-                .addUserScript(WKUserScript(
-                    source: Coordinator.youkuFullscreenBlockJS,
-                    injectionTime: .atDocumentStart,
-                    forMainFrameOnly: false))
-        }
         let webView = WKWebView(
             frame: .zero, configuration: configuration)
         // UA 与登录/模块取流一致，会话指纹不分叉；
@@ -397,6 +397,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private var bareAt = Date.distantPast
         var bareMode = false
         private var controlStateLogged = false
+        private var progressLogged = false
         private var progressOffset = 0.0
         private var lastRawPos = -1.0
         private var lastRawDur = 0.0
@@ -406,10 +407,24 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private static var capturePublishedAt:
             [String: Date] = [:]
 
-        /// 真开始播统一入口（hints/进度脚本共用，
-        /// 181）：无 hints 时看守靠这里解除
+        /// 210 优酷全frame封系统接管：playsinline
+        /// 盯新video+封全屏/PiP/presentationMode
         static let youkuFullscreenBlockJS: String = #"""
-        (function(){try{if(window.__lvguoFsBlock)return;window.__lvguoFsBlock=1;function blocked(){try{window.webkit.messageHandlers.lvguoNativeHints.postMessage({event:'fullscreen-blocked',detail:''});}catch(e){}return Promise.resolve();}try{Element.prototype.requestFullscreen=blocked;}catch(e){}try{Element.prototype.webkitRequestFullscreen=blocked;}catch(e){}try{HTMLVideoElement.prototype.webkitEnterFullscreen=function(){blocked();};}catch(e){}try{HTMLVideoElement.prototype.webkitRequestFullscreen=blocked;}catch(e){}}catch(e){}})();
+        (function(){try{if(window.__lvguoFsBlock)return;window.__lvguoFsBlock=1;function blocked(){try{window.webkit.messageHandlers.lvguoNativeHints.postMessage({event:'fullscreen-blocked',detail:''});}catch(e){}return Promise.resolve();}
+        function inline(v){try{v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','');v.playsInline=true;v.disablePictureInPicture=true;}catch(e){}}
+        function scan(){try{document.querySelectorAll('video').forEach(inline);}catch(e){}}
+        scan();try{new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
+        document.addEventListener('play',function(e){if(e.target&&e.target.tagName==='VIDEO')inline(e.target);},true);
+        try{Element.prototype.requestFullscreen=blocked;}catch(e){}
+        try{Element.prototype.webkitRequestFullscreen=blocked;}catch(e){}
+        try{HTMLVideoElement.prototype.webkitEnterFullscreen=function(){blocked();};}catch(e){}
+        try{HTMLVideoElement.prototype.webkitRequestFullscreen=blocked;}catch(e){}
+        try{HTMLVideoElement.prototype.webkitEnterFullScreen=function(){blocked();};}catch(e){}
+        try{HTMLVideoElement.prototype.webkitRequestFullScreen=blocked;}catch(e){}
+        try{Element.prototype.webkitRequestFullScreen=blocked;}catch(e){}
+        try{var origMode=HTMLVideoElement.prototype.webkitSetPresentationMode;HTMLVideoElement.prototype.webkitSetPresentationMode=function(m){if(m==='fullscreen'||m==='picture-in-picture'){blocked();return;}return origMode.call(this,m);};}catch(e){}
+        try{if(window.HTMLVideoElement)HTMLVideoElement.prototype.requestPictureInPicture=function(){blocked();return Promise.reject(new Error('blocked'));};}catch(e){}
+        }catch(e){}})();
         """#
 
         /// 208 自动加载限流：连环切线/回退
@@ -634,10 +649,10 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 页内回报净化（181 合并核验）：inf/NaN
             // 时长旧守门放行（inf>100 且 pos<=inf），
             // 后续 Int 转换/续播点直接崩或钉死
-            let pos = sanitizedSeconds(pos)
+            let rawPos = sanitizedSeconds(pos)
             let dur = sanitizedSeconds(dur)
-            guard dur > 100, pos <= dur + 5
-            else { return }
+            guard dur > 100 else { return }
+            let pos: Double = min(rawPos, dur)
             let expected = Self.effectiveExpected(target)
             // 试看过滤（不错写历史）：与可信预期
             // 差大、页内试看标记且时长不够正片、
@@ -645,7 +660,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 当正片写历史+当截流佐证抢切）一律
             // 只记试看时长，不进续播点/历史
             let trialSuspect: Bool
-            if target?.accountId == "youku", !trial {
+            if target?.accountId == "youku" {
                 // 204 优酷定版网页播：分段时长是正片
                 // 下发形态不是试看，进度必须落历史，
                 // 否则关页续播永远停在进页那一刻；
@@ -718,6 +733,13 @@ struct WebPlaybackWebView: UIViewRepresentable {
             else { return }
             lastProgressPos = pos
             lastProgressAt = now
+            if !progressLogged {
+                progressLogged = true
+                var msg: String = "网页进度接本地 平台="
+                msg += target.accountId
+                msg += " pos=\(safeSecondsInt(pos))"
+                DiaryStore.shared.add(msg)
+            }
             onWebProgress(
                 pos,
                 historyDuration > 0
@@ -1280,7 +1302,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private func publishCaptured(
             target: WebPlaybackTarget
         ) {
-            guard !capturePublished,
+            // 210 优酷彻底关截流切系统（双保险）
+            guard target.accountId != "youku",
+                  !capturePublished,
                   let onCaptured = target.onCaptured
             else { return }
             // 发布再过试看总闸（入池后试看标记/

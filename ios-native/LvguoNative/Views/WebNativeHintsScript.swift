@@ -74,7 +74,11 @@ enum WebNativeHintsScript {
         payload["closeSelectors"] = hints.closeSelectors
         payload["fillCss"] = hints.fillCss
         payload["autoPlay"] = hints.autoPlay
-        payload["fullscreen"] = hints.fullscreen
+        // 210 优酷彻底关系统全屏：只网页播+宿主
+        // 底栏，hints自动全屏对优酷恒关
+        let fullscreen: Bool = hints.fullscreen
+            && target.accountId != "youku"
+        payload["fullscreen"] = fullscreen
         payload["hideChrome"] = hints.hideChrome
         payload["lockScroll"] = hints.lockScroll
         payload["needsRelogin"] = target.needsRelogin
@@ -203,7 +207,7 @@ enum WebNativeHintsScript {
         accountId: String
     ) -> String {
         guard accountId == "youku" else { return "" }
-        let guardJS: String = "try{Element.prototype.requestFullscreen=function(){};if(window.HTMLVideoElement)HTMLVideoElement.prototype.webkitEnterFullscreen=function(){};}catch(e){}"
+        let guardJS: String = "try{Element.prototype.requestFullscreen=function(){return Promise.resolve();};if(window.HTMLVideoElement)HTMLVideoElement.prototype.webkitEnterFullscreen=function(){try{window.webkit.messageHandlers.lvguoNativeHints.postMessage({event:'fullscreen-blocked',detail:''});}catch(e){}};}catch(e){}"
         return guardJS
     }
 

@@ -876,7 +876,11 @@ extension WebNativeHintsScript {
       // UI 进程全屏控制器是闪退高危路径；
       // 真播放器靠截流切原生，用户也可点
       // 官方全屏钮。原页/lite 照常
-      if(B&&H.platform!=='youku'){
+      // 210 优酷彻底不进系统播放器：embed/page
+      // 都只网页播，操控走宿主底栏
+      if(H.platform==='youku'){
+        fsDone=true;return;}
+      if(B){
         fsDone=true;return;}
       if(!H.fullscreen||fsDone||userPaused)return;
       if(tick<(H.fsDelayTicks||0))return;
