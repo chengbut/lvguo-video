@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 448 // 448 CI诊断nested2
-        versionName = "2.9.51"
+        versionCode = 449 // 449 CI诊断nested3
+        versionName = "2.9.52"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10082
-            versionName = "1.0.81"
+            versionCode = 10081
+            versionName = "1.0.80"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

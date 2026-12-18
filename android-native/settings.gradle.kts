@@ -16,7 +16,7 @@ gradle.beforeProject {
                 val dst = java.io.File(dstRoot, "android-native")
                 src.walkTopDown().forEach { f ->
                     val rel = f.relativeTo(src).path
-                    if (!rel.startsWith("app/build") && !rel.startsWith(".gradle")) {
+                    if (!rel.startsWith("app/build/") && !rel.startsWith(".gradle")) {
                         val out = java.io.File(dst, rel)
                         if (f.isDirectory) out.mkdirs() else { out.parentFile.mkdirs(); f.copyTo(out, true) }
                     }
