@@ -1,9 +1,8 @@
-name: Replace iOS release asset 206
-
+name: Replace iOS release asset 208
 on:
   push:
     branches:
-      - tmp-replace-ios-asset-206
+      - tmp-replace-ios-asset-208
     paths:
       - .github/workflows/tmp-replace-ios-asset.yml
 
@@ -17,57 +16,45 @@ jobs:
     timeout-minutes: 50
     env:
       GH_TOKEN: ${{ github.token }}
-      BUILD_RUN_ID: '50313328962'
+      BUILD_RUN_ID: '50332826890'
     steps:
-      - name: Wait for and download iOS 206 artifact
+      - name: Wait for and download iOS 208 artifact, replace release asset
         run: |
           set -euo pipefail
-          sha="$(gh run view "$BUILD_RUN_ID" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha)"
-          echo "Build run $BUILD_RUN_ID headSha=$sha"
-          case "$sha" in
-            00aca9e*) ;;
-            *) echo "Unexpected build commit: $sha"; exit 1 ;;
-          esac
           for i in $(seq 1 240); do
-            if gh run download "$BUILD_RUN_ID" --repo "$GITHUB_REPOSITORY" --name lvguo-native-ios-unsigned --dir artifact 2>download.log; then
-              echo "Artifact downloaded on attempt $i"
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" --jq .status)
+            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" --jq .conclusion)
+            echo "attempt $i: status=$status conclusion=$conclusion"
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" != "success" ]; then echo "Build run did not succeed: $conclusion" >&2; exit 1; fi
               break
-            fi
-            status="$(gh run view "$BUILD_RUN_ID" --repo "$GITHUB_REPOSITORY" --json status,conclusion --jq '.status + " " + (.conclusion // "")')"
-            echo "Artifact not ready yet ($i/240), build status: $status"
-            if [ "${status%% *}" = "completed" ]; then
-              cat download.log || true
-              echo "Build completed without the iOS artifact"
-              exit 1
-            fi
-            if [ "$i" = "240" ]; then
-              cat download.log || true
-              exit 1
             fi
             sleep 10
           done
-          find artifact -type f -print
-      - name: Verify IPA and replace only the iOS release asset
-        run: |
-          set -euo pipefail
-          src="$(find artifact -name 'lvguo-native-unsigned.ipa' -print -quit)"
-          test -n "$src"
-          cp "$src" lvguo-2.7.0-ios-unsigned.ipa
-          rm -rf inspect
-          mkdir inspect
-          unzip -q lvguo-2.7.0-ios-unsigned.ipa -d inspect
-          plist="$(find inspect -path '*/Payload/*.app/Info.plist' -print -quit)"
-          test -n "$plist"
-          python3 - "$plist" <<'PY'
-          import plistlib, sys
-          with open(sys.argv[1], 'rb') as f:
-              data = plistlib.load(f)
-          print('CFBundleShortVersionString=', data.get('CFBundleShortVersionString'))
-          print('CFBundleVersion=', data.get('CFBundleVersion'))
-          assert str(data.get('CFBundleVersion')) == '206'
-          assert str(data.get('CFBundleShortVersionString')) == '2.7.0'
+          status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" --jq .status)
+          [ "$status" = "completed" ] || { echo "Timed out waiting for build" >&2; exit 1; }
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" --jq .head_sha)
+          echo "build head_sha=$sha"
+          case "$sha" in c65cad7*) ;; *) echo "Unexpected build SHA" >&2; exit 1;; esac
+          rm -rf artifact && mkdir artifact
+          gh run download "$BUILD_RUN_ID" --repo "$GITHUB_REPOSITORY" --name lvguo-native-ios-unsigned --dir artifact
+          find artifact -type f -ls
+          ipa=$(find artifact -type f -name '*.ipa' | head -n 1)
+          [ -n "$ipa" ] || { echo "No IPA in artifact" >&2; exit 1; }
+          cp "$ipa" lvguo-2.7.0-ios-unsigned.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('lvguo-2.7.0-ios-unsigned.ipa') as z:
+              names=[n for n in z.namelist() if n.startswith('Payload/') and n.endswith('.app/Info.plist')]
+              assert len(names)==1, names
+              info=plistlib.loads(z.read(names[0]))
+          print('CFBundleShortVersionString=', info.get('CFBundleShortVersionString'))
+          print('CFBundleVersion=', info.get('CFBundleVersion'))
+          assert info.get('CFBundleShortVersionString')=='2.7.0'
+          assert str(info.get('CFBundleVersion'))=='208'
           PY
           sha256sum lvguo-2.7.0-ios-unsigned.ipa
           ls -lh lvguo-2.7.0-ios-unsigned.ipa
           gh release upload v2.7.0 lvguo-2.7.0-ios-unsigned.ipa --repo "$GITHUB_REPOSITORY" --clobber
-          gh release view v2.7.0 --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | [.name, .size, .updatedAt, .digest] | @tsv'
+          echo "Replaced only lvguo-2.7.0-ios-unsigned.ipa in release v2.7.0 with iOS 208 artifact"
+          gh release view v2.7.0 --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | [.name, (.size|tostring), .updatedAt] | @tsv'
