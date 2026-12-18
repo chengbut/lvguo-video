@@ -144,6 +144,14 @@ struct WebPlaybackTarget: Identifiable {
     var fallbackURL: URL? = nil
     var route: String = ""
     var borderless: Bool = false
+    /// 多线路聚合表（198）：源 playbackLines，
+    /// 主线失败/无画面/试看小段按 priority 串行
+    /// 切下一可播线；playable=false 永不试。
+    /// 无表时只有主线+原页回退旧行为不变
+    var lines: [WebPlaybackLine] = []
+    /// 源主流最短时长（minMainDurationSec）：
+    /// 截流候选低于它不切原生（预期 85% 口径）
+    var minMainDuration: Double = 0
     /// 截流切原生时的历史续播点（秒）：网页正片
     /// 进度优先，无则用它（调用方按同集未看完
     /// 历史填，规则与原生点播续播一致）
@@ -289,7 +297,7 @@ struct WebPlaybackTarget: Identifiable {
             hints.qualityLabels = fallbackQualityLabels
             gatedHints = hints
         }
-        return WebPlaybackTarget(
+        var target = WebPlaybackTarget(
             url: web, title: title,
             platform: ext.platform,
             moduleId: provider.manifest.id,
@@ -313,7 +321,14 @@ struct WebPlaybackTarget: Identifiable {
             fallbackURL: routeAllowed
                 ? ext.fallbackURL : nil,
             route: borderlessRoute,
-            borderless: borderless)
+            borderless: borderless,
+            // 多线路/预期时长（198）：路线未放行
+            // 的源不认线路表（防串路线），预期
+            // 时长只作截流佐证照常认
+            lines: routeAllowed ? ext.lines : [],
+            minMainDuration: ext.minMainDuration)
+        target.expectedDuration = ext.expectedDuration
+        return target
     }
 
     var effectiveHints: WebNativeHints? {
@@ -707,6 +722,10 @@ enum WebNativeHintsScript {
             ||!!document.querySelector(
               'input[type="password"]');}
         function applyCSS(){
+          // 裸开兜底（198 腾讯无画面）：宿主置
+          // __lvguoBare 后停藏边框/铺满干预，
+          // 官方页原样呈现先出画面
+          if(window.__lvguoBare)return;
           if(loginPage())return;
           // 需重登/源关掉原生化时不铺满不藏边框
           // （181）：登录入口与付费墙要能点能滚；
@@ -1583,6 +1602,11 @@ struct CapturedStreamCandidate {
     /// 同桶低码率先到就抢切
     var bandwidth: Int64 = 0
     var height: Int = 0
+    /// 音轨配对（198 优酷音轨不对）：master 独立
+    /// 音轨组须与所选变体 AUDIO 组对上且候选
+    /// 播 master 本体（拆变体单播丢音轨/错轨）；
+    /// 配不上验流直接拒，发布总闸再查
+    var audioPaired: Bool = true
 }
 
 /// 截流验流（同安卓 421 fail-closed）：清单
@@ -1665,18 +1689,34 @@ enum WebStreamVerifier {
                 let height = max(best.height, sub.height)
                 let bandwidth = max(
                     best.bandwidth, sub.bandwidth)
+                // 独立音轨组（198）：候选播 master
+                // 清单本体（绝对化），播放器按
+                // AUDIO 组配音轨；拆最高变体单播
+                // 会丢音轨或拼错轨（优酷实证）。
+                // 无独立音轨才拆变体直达最高档
+                let audio = audioPairing(
+                    in: playlistText, variant: best)
+                guard audio.paired else { return nil }
                 let variant = PlaybackVariant(
                     quality: WebStreamCapture.quality(
                         height: height,
                         bandwidth: bandwidth),
-                    url: best.url,
-                    backupUrls: url.map { [$0] } ?? [],
+                    url: audio.separate ? nil : best.url,
+                    backupUrls: audio.separate
+                        ? []
+                        : (url.map { [$0] } ?? []),
+                    playlistText: audio.separate
+                        ? absolutizePlaylist(
+                            playlistText,
+                            base: url ?? referer)
+                        : nil,
                     headers: headers)
                 return CapturedStreamCandidate(
                     variant: variant,
                     duration: sub.duration,
                     isManifest: true,
-                    bandwidth: bandwidth, height: height)
+                    bandwidth: bandwidth, height: height,
+                    audioPaired: audio.paired)
             }
             let duration = extinfSum(playlistText)
             guard duration > 100 else { return nil }
@@ -1718,11 +1758,18 @@ enum WebStreamVerifier {
             // master 留作同档备用（弱网/签名过期
             // 恢复链可切回 ABR），旧版直接播
             // master，系统核 ABR 常从低档爬起
-            if let bestURL = parsed.bestVariantURL,
+            // 独立音轨组（198）：播 master 本体
+            // 让播放器配音轨，不拆变体；配不上
+            // （变体 AUDIO 组无对应音轨）拒切
+            guard parsed.audioPaired else { return nil }
+            if !parsed.hasSeparateAudio,
+               let bestURL = parsed.bestVariantURL,
                bestURL != url {
                 playURL = bestURL
                 backupURLs = [url]
             }
+            // 独立音轨不设备用变体（198 核验）：
+            // 恢复链切无音轨变体等于绕过配对
         case .dash:
             // DASH 不当候选（181）：系统内核不能
             // 播 mpd，切原生必失败再横跳回网页；
@@ -1734,6 +1781,9 @@ enum WebStreamVerifier {
             else { return nil }
             duration = probed.duration
             height = probed.height
+            // 无音轨 MP4 不切（198）：多半是无声
+            // 分段/预览，音画不对齐留网页
+            guard probed.hasAudio else { return nil }
         }
         guard duration > 100 else { return nil }
         let variant = PlaybackVariant(
@@ -1752,6 +1802,57 @@ enum WebStreamVerifier {
         var height: Int
         var bandwidth: Int64
         var bestVariantURL: URL? = nil
+        var hasSeparateAudio: Bool = false
+        var audioPaired: Bool = true
+    }
+
+    /// 音轨配对判定（198）：扫 EXT-X-MEDIA
+    /// TYPE=AUDIO 的 GROUP-ID 集合；变体带
+    /// AUDIO="组" 时组必须存在才算配对；
+    /// 变体无 AUDIO 但清单有独立音轨组 =
+    /// 音画分离未声明配对，按配不上拒（宁留
+    /// 网页不切错轨）。无音轨组 = 音画同清单
+    static func audioPairing(
+        in text: String,
+        variant: (url: URL, bandwidth: Int64,
+                  height: Int, audioGroup: String)
+    ) -> (separate: Bool, paired: Bool) {
+        var groups = Set<String>()
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(
+                in: .whitespaces)
+            guard line.hasPrefix("#EXT-X-MEDIA"),
+                  line.uppercased().contains("TYPE=AUDIO")
+            else { continue }
+            if let group = firstText(
+                pattern: "(?i)GROUP-ID=\"([^\"]+)\"",
+                in: line) {
+                groups.insert(group)
+            }
+        }
+        if groups.isEmpty {
+            return (separate: false, paired: true)
+        }
+        guard !variant.audioGroup.isEmpty,
+              groups.contains(variant.audioGroup)
+        else { return (separate: true, paired: false) }
+        return (separate: true, paired: true)
+    }
+
+    private static func firstText(
+        pattern: String, in text: String
+    ) -> String? {
+        guard let regex = try? NSRegularExpression(
+                pattern: pattern),
+              let match = regex.firstMatch(
+                in: text,
+                range: NSRange(
+                    text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(
+                match.range(at: 1), in: text)
+        else { return nil }
+        return String(text[range])
     }
 
     private static func parseHLS(
@@ -1772,6 +1873,10 @@ enum WebStreamVerifier {
         if depth == 0,
            text.contains("#EXT-X-STREAM-INF"),
            let best = bestVariant(in: text, base: url) {
+            let audio = audioPairing(
+                in: text, variant: best)
+            parsed.hasSeparateAudio = audio.separate
+            parsed.audioPaired = audio.paired
             parsed.bestVariantURL = best.url
             parsed.height = max(parsed.height, best.height)
             parsed.bandwidth = max(
@@ -1795,11 +1900,13 @@ enum WebStreamVerifier {
     /// 解析。无变体行返回 nil
     private static func bestVariant(
         in text: String, base: URL
-    ) -> (url: URL, bandwidth: Int64, height: Int)? {
+    ) -> (url: URL, bandwidth: Int64, height: Int,
+          audioGroup: String)? {
         var best: (bandwidth: Int64, height: Int,
-                   url: URL)?
+                   url: URL, audioGroup: String)?
         var pendingBandwidth: Int64 = 0
         var pendingHeight = 0
+        var pendingAudio = ""
         var pending = false
         for rawLine in text.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(
@@ -1812,6 +1919,9 @@ enum WebStreamVerifier {
                 pendingHeight = Int(firstInt(
                     pattern: "RESOLUTION=\\d+x(\\d+)",
                     in: line) ?? 0)
+                pendingAudio = firstText(
+                    pattern: "(?i)AUDIO=\"([^\"]+)\"",
+                    in: line) ?? ""
                 continue
             }
             if line.isEmpty || line.hasPrefix("#") {
@@ -1828,17 +1938,20 @@ enum WebStreamVerifier {
                         && pendingHeight > best!.height)
                 if better {
                     best = (pendingBandwidth,
-                            pendingHeight, resolved)
+                            pendingHeight, resolved,
+                            pendingAudio)
                 }
             }
             pending = false
             pendingBandwidth = 0
             pendingHeight = 0
+            pendingAudio = ""
         }
         guard let best else { return nil }
         return (url: best.url,
                 bandwidth: best.bandwidth,
-                height: best.height)
+                height: best.height,
+                audioGroup: best.audioGroup)
     }
 
     /// MP4 元数据探针：AVURLAsset 带请求头读
@@ -1846,7 +1959,8 @@ enum WebStreamVerifier {
     /// （留网页兜底，不无限等）
     private static func probeMP4(
         url: URL, headers: [String: String]
-    ) async -> (duration: Double, height: Int)? {
+    ) async -> (duration: Double, height: Int,
+                hasAudio: Bool)? {
         var options: [String: Any] = [:]
         if !headers.isEmpty {
             // 键名即 AVURLAssetHTTPHeaderFieldsKey，
@@ -1854,22 +1968,28 @@ enum WebStreamVerifier {
             options["AVURLAssetHTTPHeaderFieldsKey"] = headers
         }
         let asset = AVURLAsset(url: url, options: options)
-        let work: () async -> (Double, Int)? = {
+        let work: () async
+            -> (Double, Int, Bool)? = {
             do {
                 let duration = try await asset.load(.duration)
                 let seconds = duration.seconds
                 guard seconds.isFinite, seconds > 0
                 else { return nil }
                 var height = 0
+                var hasAudio = false
                 let tracks = try await asset.load(.tracks)
-                for track in tracks
-                where track.mediaType == .video {
+                for track in tracks {
+                    if track.mediaType == .audio {
+                        hasAudio = true
+                    }
+                    guard track.mediaType == .video
+                    else { continue }
                     let size = try await track.load(
                         .naturalSize)
                     height = max(
                         height, Int(abs(size.height)))
                 }
-                return (seconds, height)
+                return (seconds, height, hasAudio)
             } catch {
                 return nil
             }
@@ -1878,7 +1998,8 @@ enum WebStreamVerifier {
             seconds: 6, work: work),
             let probed = result
         else { return nil }
-        return (duration: probed.0, height: probed.1)
+        return (duration: probed.0, height: probed.1,
+                hasAudio: probed.2)
     }
 
     /// 超时竞速：先到先得，迟到结果丢弃（探针
@@ -3169,6 +3290,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         /// 旧版重试只 reload 当前 embed/失败页，
         /// 冷却期内永远到不了官方页
         private var pendingManualFallback = false
+        /// 多线路聚合状态（198）：已试线地址集
+        /// （每线只试一次串行）、裸开兜底已试
+        private var triedLineURLs = Set<String>()
+        private var bareRetryTried = false
+        private var lineSwitching = false
         /// 主路线已首次加载完成：之后的页内导航
         /// （登录/选集/付费墙）失败不再 yank 回
         /// 原页，只有空白看守还能触发回退
@@ -3297,7 +3423,14 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             target: WebPlaybackTarget
         ) -> Bool {
             let dur = candidate.duration
-            guard dur > 100 else { return false }
+            guard dur > 100, candidate.audioPaired
+            else { return false }
+            // 源主流门槛（198）：低于 minMain
+            // （预期 85%）的短段不切原生
+            if target.minMainDuration > 420,
+               dur < target.minMainDuration {
+                return false
+            }
             // 页内试看标记在场：与已知试看时长吻合
             // 的流任何长度都不切；中短流（<900）除非
             // 明显长于已知试看时长（正片到了）也不切
@@ -3371,6 +3504,16 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                       !self.capturePublished,
                       !self.dismantled
                 else { return }
+                // 多线路（198）：当前线小段风险且
+                // 有未试全段线，试看久等切下一线
+                // （爱奇艺 lite 小段→www 全段），
+                // 不干等试看播完；无可切线才唤顶栏
+                if let webView = self.webView,
+                   self.tryNextLine(
+                       webView, token: "trialSegment",
+                       reason: "试看小段无正片") {
+                    return
+                }
                 DiaryStore.shared.add(
                     "网页试看30秒仍无正片，"
                         + "唤顶栏给刷新出口 平台="
@@ -3428,7 +3571,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                             + "等正片 平台="
                             + (target?.accountId ?? ""))
                 }
-                scheduleTrialStallIfNeeded()
+                // 试看久等只认页内试看标记（198）：
+                // 优酷全段播时网页时长报分段短值
+                // 旧版误报试看唤顶栏；无标记短时长
+                // 不调度、不误判
+                if trial { scheduleTrialStallIfNeeded() }
                 return
             }
             // 正片时长确认：清试看状态，后续候选
@@ -3921,7 +4068,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                         $0.variant.quality
                             == candidate.variant.quality
                     }) {
-                    if let url = candidate.variant.url,
+                    if candidate.audioPaired,
+                       deduped[index].audioPaired,
+                       candidate.variant.playlistText == nil,
+                       deduped[index].variant.playlistText == nil,
+                       let url = candidate.variant.url,
                        url != deduped[index].variant.url,
                        !deduped[index].variant.backupUrls
                            .contains(url) {
@@ -4078,6 +4229,157 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             webView.load(URLRequest(url: url))
         }
 
+        /// 多线路聚合切线（198）：按 priority
+        /// 串行试下一条 playable 线，每线只试
+        /// 一次、playable=false 永不试（腾讯受
+        /// 限 embed 恒 400 不硬打），每线用自带
+        /// UA 不混身份。自动切线受回退冷却门控
+        /// 防反复打官方招风控；手动重试绕冷却。
+        /// 成功切线返回 true
+        @discardableResult
+        private func tryNextLine(
+            _ webView: WKWebView, token: String,
+            reason: String, manual: Bool = false
+        ) -> Bool {
+            guard let target, !lineSwitching,
+                  !needsRelogin, !dismantled
+            else { return false }
+            if playingSeen, token != "trialSegment" {
+                return false
+            }
+            // 全段线慢启动保护（198 核验）：当前
+            // 线源标全段预期时无画面不切走（优酷
+            // 能播线别玩坏），走裸开/等待；小段
+            // 风险线才切
+            if token == "noVideo",
+               let current = target.lines.first(
+                   where: { $0.url == webView.url }),
+               current.fullSegmentExpected,
+               !current.smallSegmentRisk {
+                return false
+            }
+            let eligible = target.lines.filter {
+                $0.playable
+                    && !triedLineURLs.contains(
+                        $0.url.absoluteString)
+                    && $0.url != webView.url
+                    && ($0.switchOn.isEmpty
+                        || $0.switchOn.contains(
+                            token.lowercased()))
+            }
+            // 试看切线优先全段线（198 核验）
+            let next = token == "trialSegment"
+                ? (eligible.first(
+                    where: { $0.fullSegmentExpected })
+                   ?? eligible.first)
+                : eligible.first
+            guard let next else { return false }
+            if !manual, fallbackCoolingDown() {
+                pendingManualFallback = true
+                DiaryStore.shared.add(
+                    "多线路：\(reason)，回退冷却中"
+                        + "不自动切线，手动重试切"
+                        + (next.name.isEmpty
+                           ? next.route : next.name))
+                onLoading(false)
+                onStalled()
+                onError(
+                    "当前线路暂时不可用，点重试切换"
+                        + "线路，或继续等待。")
+                return false
+            }
+            // 自动切线记冷却（198 核验）：防 8 秒
+            // 探针/HTTP 连环切线打官方招风控，
+            // 后续切线走手动出口
+            if !manual { markFallbackCooldown() }
+            lineSwitching = true
+            triedLineURLs.insert(
+                next.url.absoluteString)
+            if let fallback = fallbackURL,
+               next.url == fallback {
+                fallbackTried = true
+            }
+            pendingManualFallback = false
+            route = next.route.isEmpty
+                ? route : next.route
+            watchdogToken += 1
+            resetCapture()
+            autoplayInjected = false
+            stopAllMedia(in: webView)
+            if !next.userAgent.isEmpty {
+                currentUserAgent = next.userAgent
+                webView.customUserAgent =
+                    currentUserAgent
+            }
+            noteLoadStarted()
+            DiaryStore.shared.add(
+                "多线路切换：\(reason)，切"
+                    + (next.name.isEmpty
+                       ? next.route : next.name)
+                    + " 线路 priority="
+                    + "\(next.priority) 平台="
+                    + target.accountId)
+            onError(nil)
+            onLoading(true)
+            onFallback()
+            webView.load(URLRequest(url: next.url))
+            lineSwitching = false
+            return true
+        }
+
+        /// 裸开兜底（198 腾讯出画面优先）：无
+        /// 可切线且页面无 video/iframe 时，撤掉
+        /// 藏边框/铺满干预让官方页原样呈现并点
+        /// 播放钮——藏27 误藏播放器容器是无画
+        /// 面嫌疑之一。只在页内撤销不重载、不
+        /// 多打官方请求；只试一次
+        private func bareUnhideRetry(
+            _ webView: WKWebView
+        ) {
+            guard !bareRetryTried, hasNativeHints
+            else { return }
+            bareRetryTried = true
+            DiaryStore.shared.add(
+                "内嵌网页播放无画面，裸开兜底撤"
+                    + "藏边框干预先出画面 平台="
+                    + (target?.accountId ?? ""))
+            webView.evaluateJavaScript(
+                "(function(){try{"
+                    + "window.__lvguoBare=1;"
+                    + "['lvguo-fill-css',"
+                    + "'lvguo-generic-fill']"
+                    + ".forEach(function(id){"
+                    + "var el=document"
+                    + ".getElementById(id);"
+                    + "if(el)el.remove();});"
+                    + "document.querySelectorAll('*')"
+                    + ".forEach(function(el){try{"
+                    + "if(el.style"
+                    + "&&el.style.display==='none')"
+                    + "el.style.removeProperty"
+                    + "('display');}catch(e){}});"
+                    + "if(document.body){"
+                    + "document.body.style"
+                    + ".removeProperty('overflow');}"
+                    + "document.documentElement.style"
+                    + ".removeProperty('overflow');"
+                    + "var cands=document"
+                    + ".querySelectorAll("
+                    + "'.txp_btn_play,"
+                    + "[class*=\"btn_play\"],"
+                    + "[class*=\"play_btn\"],"
+                    + "[class*=\"playBtn\"],"
+                    + "[aria-label*=\"播放\"]');"
+                    + "for(var i=0;i<cands.length;i++){"
+                    + "var r=cands[i]"
+                    + ".getBoundingClientRect();"
+                    + "if(r.width>0&&r.height>0){"
+                    + "try{cands[i].click();}"
+                    + "catch(e){}break;}}"
+                    + "}catch(e){}})()",
+                completionHandler: nil)
+        }
+
         /// 手动重试直达官方页（195）：待手动回退
         /// 置位时用户点重试/刷新即打开官方页，
         /// 绕过回退冷却（冷却只防自动反复打招
@@ -4088,6 +4390,28 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         func consumeManualFallback(
             _ webView: WKWebView
         ) -> Bool {
+            // 多线路手动切线（198）：待手动时先
+            // 切下一可播线（绕冷却），无线可切
+            // 才走原页回退旧路
+            if pendingManualFallback,
+               tryNextLine(
+                   webView, token: "noVideo",
+                   reason: "用户手动重试",
+                   manual: true)
+                || tryNextLine(
+                    webView, token: "trialSegment",
+                    reason: "用户手动重试",
+                    manual: true)
+                || tryNextLine(
+                    webView, token: "http>=400",
+                    reason: "用户手动重试",
+                    manual: true)
+                || tryNextLine(
+                    webView, token: "shortSegment",
+                    reason: "用户手动重试",
+                    manual: true) {
+                return true
+            }
             guard pendingManualFallback,
                   let fallback = fallbackURL,
                   !fallbackTried,
@@ -4137,6 +4461,15 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         ) {
             guard !initialLoadStarted else { return }
             initialLoadStarted = true
+            triedLineURLs.insert(
+                target.url.absoluteString)
+            if !target.lines.isEmpty {
+                DiaryStore.shared.add(
+                    "多线路聚合：共\(target.lines.count)线"
+                        + " 可播"
+                        + "\(target.lines.filter(\.playable).count)线"
+                        + " 平台=" + target.accountId)
+            }
             currentUserAgent = target.effectiveUserAgent
             webView.customUserAgent = currentUserAgent
             let needsSession = ["tencent", "iqiyi",
@@ -4193,6 +4526,38 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 冷却门控（见 tryFallback）；195 起
             // 加载完无视频元素也不自动回退，只摆
             // 手动重试（冷却/无视频都不封官方页）
+            // 无画面切线探针（198 多线路）：8 秒
+            // 仍未播且页面无 video/iframe/密码框
+            // = 当前线没出画面，切下一可播线串行
+            // 试（腾讯 page 无 video 优先出画面）；
+            // 有 video 只等不切（广告/缓冲不误切，
+            // 优酷能播线不玩坏）；无线可切裸开兜底
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 8
+            ) { [weak self] in
+                guard let self,
+                      token == self.stallToken,
+                      !self.playingSeen,
+                      !self.needsRelogin,
+                      let webView = self.webView
+                else { return }
+                webView.evaluateJavaScript(
+                    "!!document.querySelector("
+                        + "'video,iframe,"
+                        + "input[type=\"password\"]')"
+                ) { result, _ in
+                    guard token == self.stallToken,
+                          !self.playingSeen,
+                          (result as? Bool) == false
+                    else { return }
+                    if self.tryNextLine(
+                        webView, token: "noVideo",
+                        reason: "当前线无画面") {
+                        return
+                    }
+                    self.bareUnhideRetry(webView)
+                }
+            }
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 16
             ) { [weak self] in
@@ -4463,6 +4828,17 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             _ webView: WKWebView, reason: String,
             fromWatchdog: Bool = false
         ) -> Bool {
+            // 多线路优先（198）：HTTP/导航失败先
+            // 按线路表切下一可播线，无线才原页回退
+            if reason.hasPrefix("HTTP")
+                || reason.contains("加载失败")
+                || reason.contains("错误页") {
+                if tryNextLine(
+                    webView, token: "http>=400",
+                    reason: reason) {
+                    return true
+                }
+            }
             guard let fallback = fallbackURL,
                   !fallbackTried,
                   fromWatchdog || !mainRouteFinished,
@@ -4527,9 +4903,14 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                let http = navigationResponse.response
                    as? HTTPURLResponse,
                http.statusCode >= 400,
-               fallbackURL != nil, !fallbackTried,
-               http.url != fallbackURL,
-               webView.url != fallbackURL {
+               (fallbackURL != nil && !fallbackTried
+                   && http.url != fallbackURL
+                   && webView.url != fallbackURL)
+                   || (target?.lines.contains {
+                       $0.playable
+                           && !triedLineURLs.contains(
+                               $0.url.absoluteString)
+                   } ?? false) {
                 decisionHandler(.cancel)
                 tryFallback(
                     webView,

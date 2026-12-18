@@ -2341,6 +2341,9 @@ struct DramaDetailView: View {
         // 预期时长（181）：计划 durationMs 优先，
         // 同集历史时长次之，剧目时长文案兜底
         let old = historyStore.entry(forDramaId: drama.id)
+        // 源预期时长（198）可信时不被计划/历史
+        // 覆盖：源 chapter 真值优先于文案估算
+        if target.expectedDuration <= 420 {
         target.expectedDuration =
             Double(plan.durationMs) / 1000 > 100
             ? Double(plan.durationMs) / 1000
@@ -2349,6 +2352,7 @@ struct DramaDetailView: View {
                ? (old?.duration ?? 0)
                : WebPlaybackTarget.parseDurationText(
                    drama.durationText))
+        }
         // 网页进度回写历史（181）：截不到留网页
         // 播时进度也进历史，关页续播不丢
         target.onWebProgress = { [self] position, duration in

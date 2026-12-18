@@ -1694,6 +1694,27 @@ struct LoginQrHints: Equatable {
 /// resolveMedia 的结果 → 播放计划（对应 Dart 侧 PlaybackPlan）。
 /// 全部变体都保留：播放页的清晰度切换与恢复时的「备用线路」
 /// 直接用变体重开，不必再问模块。
+/// 多线路聚合一条线（源 playbackLines 契约）：
+/// 源给有序自包含线路表，宿主按 priority 串行
+/// 试、每线用自带 UA、playable=false 排除线
+/// 绝不试（腾讯受限 embed 恒 400），switchOn
+/// 命中（http>=400/noVideo/trialSegment/
+/// shortSegment）切下一线，别并行探活防风控
+struct WebPlaybackLine: Equatable {
+    var id: String = ""
+    var name: String = ""
+    var route: String = ""
+    var url: URL
+    var priority: Int = 0
+    var playable: Bool = true
+    var fullSegmentExpected: Bool = false
+    var smallSegmentRisk: Bool = false
+    var onlyOnPrimaryFailure: Bool = false
+    var userAgent: String = ""
+    var expectedDuration: Double = 0
+    var switchOn: [String] = []
+}
+
 /// 外部播放目标：appUrl/deepLink 优先（官方 App），
 /// webUrl/pageUrl/fallbackWebUrl/url 兜底（浏览器/网页）；
 /// platform/qualityLabel 只展示，宿主不合成
@@ -1737,6 +1758,14 @@ struct ExternalPlayback: Equatable {
     /// 宿主 WebView 复用同一 deviceId/UA/语言/
     /// 时区/视口，只占一个网页终端名额
     var deviceFingerprint: DeviceFingerprint? = nil
+    /// 多线路聚合表（源 playbackLines/lines）：
+    /// 已按 priority 排序、去重、限本平台域；
+    /// playable=false 保留标记供日记，宿主不试
+    var lines: [WebPlaybackLine] = []
+    /// 源预期时长（expectedDurationSec/streamInfo，
+    /// 1.0.3）：截流主流判定佐证，无真值 0 不编造
+    var expectedDuration: Double = 0
+    var minMainDuration: Double = 0
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
         // 爱优腾源形状：顶层 type/playbackType="external"
@@ -2039,6 +2068,153 @@ struct ExternalPlayback: Equatable {
         if ext.userAgent.isEmpty {
             ext.userAgent =
                 ext.deviceFingerprint?.userAgent ?? ""
+        }
+        // 预期时长（源 1.0.3 expectedDurationSec/
+        // streamInfo/mainStream）：逐份候选认第一
+        // 个正值，封顶 6 小时防脏数据钉死判定
+        func durationValue(_ dict: [String: Any],
+                           _ keys: [String]) -> Double {
+            for key in keys {
+                let value = Double(JSON.dictInt(dict[key]))
+                if value > 0, value <= 21600 {
+                    return value
+                }
+            }
+            return 0
+        }
+        for source in dicts {
+            if ext.expectedDuration == 0 {
+                ext.expectedDuration = durationValue(
+                    source,
+                    ["expectedDurationSec",
+                     "expectedDuration"])
+            }
+            if let info = source["streamInfo"]
+                as? [String: Any] {
+                if ext.expectedDuration == 0 {
+                    ext.expectedDuration = durationValue(
+                        info,
+                        ["expectedDurationSec",
+                         "durationSec"])
+                }
+                if ext.minMainDuration == 0 {
+                    ext.minMainDuration = durationValue(
+                        info, ["minMainDurationSec"])
+                }
+            }
+            if ext.minMainDuration == 0,
+               let main = source["mainStream"]
+                as? [String: Any] {
+                ext.minMainDuration = durationValue(
+                    main,
+                    ["acceptDurationSecAtLeast",
+                     "minDurationSec"])
+            }
+            if ext.expectedDuration > 0,
+               ext.minMainDuration > 0 { break }
+        }
+        // 多线路聚合表：playbackLines/lines/
+        // playLines 任一别名，第一份非空认；逐线
+        // 校验 http(s)+本平台域（accountId 已归一，
+        // 异平台线剔除防 cookie 串台），priority
+        // 排序（无 priority 按表序），去重封顶 6
+        let lineDomains: [String] = {
+            switch ext.accountId {
+            case "tencent": return ["qq.com"]
+            case "iqiyi": return ["iqiyi.com", "qiyi.com"]
+            case "youku": return ["youku.com"]
+            default: return []
+            }
+        }()
+        for source in dicts where ext.lines.isEmpty {
+            for key in ["playbackLines", "lines",
+                        "playLines"] {
+                guard let rawLines = source[key]
+                    as? [[String: Any]],
+                    !rawLines.isEmpty else { continue }
+                var parsed: [WebPlaybackLine] = []
+                var seenLineURLs = Set<String>()
+                for (index, raw) in rawLines
+                    .prefix(12).enumerated() {
+                    let text = JSON.nativeText(
+                        raw["url"] ?? raw["pageUrl"]
+                            ?? raw["webUrl"])
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    guard let lineURL = URL(string: text),
+                          ["http", "https"].contains(
+                            lineURL.scheme?
+                                .lowercased() ?? ""),
+                          let host = lineURL.host?
+                            .lowercased(),
+                          lineDomains.isEmpty
+                            || lineDomains.contains(
+                                where: {
+                                    host == $0
+                                        || host.hasSuffix(
+                                            "." + $0)
+                                }),
+                          seenLineURLs.insert(
+                            lineURL.absoluteString)
+                            .inserted
+                    else { continue }
+                    var line = WebPlaybackLine(url: lineURL)
+                    line.id = JSON.nativeText(raw["id"])
+                    line.name = JSON.nativeText(raw["name"])
+                    let lineRoute = JSON.nativeText(
+                        raw["route"]).lowercased()
+                    line.route = ["embed", "lite", "page"]
+                        .contains(lineRoute) ? lineRoute : ""
+                    let priority = JSON.dictInt(
+                        raw["priority"])
+                    line.priority = priority > 0
+                        ? priority : index + 1
+                    // playable 显式 false/excluded 真
+                    // 才排除，缺失按可播（旧源无字段）
+                    line.playable =
+                        (raw["playable"] as? Bool) != false
+                        && JSON.nativeText(raw["playable"])
+                            .lowercased() != "false"
+                        && !JSON.dictBool(raw["excluded"])
+                        && JSON.nativeText(raw["excluded"])
+                            .lowercased() != "true"
+                    line.fullSegmentExpected = JSON.dictBool(
+                        raw["fullSegmentExpected"])
+                    line.smallSegmentRisk = JSON.dictBool(
+                        raw["smallSegmentRisk"])
+                    line.onlyOnPrimaryFailure =
+                        JSON.dictBool(
+                            raw["onlyOnPrimaryFailure"])
+                    line.userAgent = JSON.nativeText(
+                        raw["userAgent"])
+                    line.expectedDuration = durationValue(
+                        raw, ["expectedDurationSec"])
+                    let switchRaw = JSON.dictStringArray(
+                        raw["switchOn"])
+                    line.switchOn = (switchRaw.isEmpty
+                        ? [JSON.nativeText(raw["switchOn"])]
+                        : switchRaw)
+                        .map {
+                            $0.trimmingCharacters(
+                                in: .whitespaces)
+                                .lowercased()
+                        }
+                        .filter { !$0.isEmpty }
+                    parsed.append(line)
+                }
+                if !parsed.isEmpty {
+                    ext.lines = Array(parsed.sorted {
+                        $0.priority < $1.priority
+                    }.prefix(6))
+                    break
+                }
+            }
+        }
+        if ext.expectedDuration == 0 {
+            ext.expectedDuration = ext.lines
+                .filter { $0.playable }
+                .map(\.expectedDuration)
+                .first { $0 > 0 } ?? 0
         }
         guard ext.appURL != nil || ext.webURL != nil
         else { return nil }

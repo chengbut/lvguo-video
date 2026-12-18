@@ -152,6 +152,21 @@ struct ModuleManifest: Equatable {
     /// 槽位 id=platform=源 id。我的页一行、
     /// 会话同步/历史/VIP 全走单槽路径，
     /// 与 multi 共用槽位逻辑不复制一套
+    /// 源预期时长/主流选择/试看段标记（1.0.3）：
+    /// expectedDurationSec/streamInfo 宿主已消费
+    /// （截流主流判定），登记防未知能力刷屏
+    var hasExpectedDuration: Bool {
+        capabilities.contains("expectedDuration")
+            || capabilities.contains("mainStreamSelection")
+            || capabilities.contains("trialSegmentMarking")
+    }
+    /// 多线路聚合（源 playbackLines）：宿主按
+    /// priority 串行试线，playable=false 不试
+    var hasPlaybackLines: Bool {
+        capabilities.contains("playbackLines")
+            || capabilities.contains("multiLineAggregation")
+            || capabilities.contains("lineAggregation")
+    }
     var hasSingleAccount: Bool {
         capabilities.contains("singleAccount")
             || declaredSingleAccount
@@ -368,6 +383,15 @@ struct ModuleManifest: Equatable {
         // 宿主已消费（单槽解析/我的页一行/
         // 会话同步），登记后不记未知日记
         "singleAccount",
+        // 三源 1.0.3 声明、198 宿主已消费：
+        // expectedDuration/mainStreamSelection/
+        // trialSegmentMarking（预期时长佐证主流、
+        // 试看段拒绝切原生）；playbackLines/
+        // multiLineAggregation/lineAggregation
+        // （多线路聚合串行试线）
+        "expectedDuration", "mainStreamSelection",
+        "trialSegmentMarking", "playbackLines",
+        "multiLineAggregation", "lineAggregation",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
