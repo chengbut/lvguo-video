@@ -22,7 +22,7 @@ enum WebStreamCaptureScript {
             of: "__PLATFORM_DOMAINS__", with: list)
     }
 
-    private static let template = #"""
+    private static let template: String = #"""
 (function(){
 try{
 if(window.__lvguoStreamHook)return;
@@ -489,7 +489,7 @@ setInterval(function(){
 /// 度给历史回写。只报位置/时长/事件名，不读
 /// 页面内容；5 秒节流，暂停/结束/离页补报
 enum WebProgressScript {
-    static let source = #"""
+    static let source: String = #"""
 (function(){
 try{
 if(window.__lvguoProgressHook)return;

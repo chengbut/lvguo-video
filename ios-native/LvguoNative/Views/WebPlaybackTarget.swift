@@ -281,7 +281,7 @@ struct WebPlaybackTarget: Identifiable {
         // 收工、停在默认 720P；宿主补通用档位序
         // （锁定/试看/开通档 pickQuality 会跳过，
         // 普通 VIP 不会误点 SVIP 臻彩）
-        let fallbackQualityLabels = [
+        let fallbackQualityLabels: [String] = [
             "臻彩", "蓝光", "4K", "2160P", "1440P",
             "1080P", "超清", "720P", "高清",
         ]
@@ -343,6 +343,18 @@ struct WebPlaybackTarget: Identifiable {
             gatedHints?.route = primaryRoute
             gatedHints?.borderless = primaryBorderless
         }
+        // 207 init 内三元先落带标注变量
+        let slotId: String = provider.manifest
+            .singleAccountSlot?.id ?? ""
+        let targetAccountId: String =
+            ext.accountId.isEmpty ? slotId : ext.accountId
+        let slotDomains: [String] = provider.manifest
+            .singleAccountSlot?.cookieDomains ?? []
+        let targetCookieDomains: [String] =
+            ext.cookieDomains.isEmpty
+            ? slotDomains : ext.cookieDomains
+        let targetMinMain: Double = expectedAllowed
+            ? ext.minMainDuration : 0
         var target = WebPlaybackTarget(
             url: primaryURL, title: title,
             platform: ext.platform,
@@ -352,15 +364,8 @@ struct WebPlaybackTarget: Identifiable {
             // （193）：源没给时补本家，播放前
             // 注入会话认 VIP、关页 pullSession
             // 回传、清 cookie 只本家域不断链
-            accountId: ext.accountId.isEmpty
-                ? (provider.manifest
-                    .singleAccountSlot?.id ?? "")
-                : ext.accountId,
-            cookieDomains: ext.cookieDomains.isEmpty
-                ? (provider.manifest
-                    .singleAccountSlot?
-                    .cookieDomains ?? [])
-                : ext.cookieDomains,
+            accountId: targetAccountId,
+            cookieDomains: targetCookieDomains,
             needsRelogin: ext.needsRelogin,
             userAgent: ext.userAgent,
             nativeHints: gatedHints,
@@ -371,8 +376,7 @@ struct WebPlaybackTarget: Identifiable {
             // 未声明对应能力的源不认线路表/
             // 预期时长，调用方计划/历史时长兜底
             lines: normalizedLines,
-            minMainDuration: expectedAllowed
-                ? ext.minMainDuration : 0)
+            minMainDuration: targetMinMain)
         target.expectedDuration = expectedAllowed
             ? ext.expectedDuration : 0
         // 202 预期时长留痕：优酷截流报无预期
@@ -380,16 +384,13 @@ struct WebPlaybackTarget: Identifiable {
         // 覆盖，进页先记一笔（只记秒数不记地址）
         if ["tencent", "iqiyi", "youku"]
             .contains(target.accountId) {
-            DiaryStore.shared.add(
-                "网页播放预期时长 平台="
-                    + target.accountId
-                    + " 源预期="
-                    + "\(Int(ext.expectedDuration))秒"
-                    + " 门控后="
-                    + "\(Int(target.expectedDuration))秒"
-                    + " 主流门槛="
-                    + "\(Int(target.minMainDuration))秒"
-                    + " 线路=\(target.lines.count)")
+            var diaryMsg: String =
+                "网页播放预期时长 平台=" + target.accountId
+            diaryMsg += " 源预期=\(Int(ext.expectedDuration))秒"
+            diaryMsg += " 门控后=\(Int(target.expectedDuration))秒"
+            diaryMsg += " 主流门槛=\(Int(target.minMainDuration))秒"
+            diaryMsg += " 线路=\(target.lines.count)"
+            DiaryStore.shared.add(diaryMsg)
         }
         return target
     }

@@ -110,27 +110,32 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 宿主不后台校验登录态）
             // 主路线/回退原页域名一并预热（同安卓
             // 390），不只 hints 给的 origin
-            WebPreconnect.warm(
-                urls: hints.preloadUrls
-                    + [target.url.absoluteString]
-                    + (target.fallbackURL.map {
-                        [$0.absoluteString]
-                    } ?? []))
-            DiaryStore.shared.add(
-                "内嵌网页原生化："
-                    + (hints.platform.isEmpty
-                       ? target.platform : hints.platform)
-                    + " hints 藏\(hints.hideSelectors.count)"
-                    + "/播\(hints.playSelectors.count)"
-                    + "/清\(hints.qualityLabels.count)"
-                    + "，预连接\(hints.preloadUrls.count)"
-                    + (hints.sessionWarmEnabled
-                       ? "，sessionWarm只注入cookie不探活"
-                       : "")
-                    + (target.route.isEmpty
-                       ? "" : "，路线\(target.route)")
-                    + (target.fallbackURL == nil
-                       ? "" : "，原页回退已备"))
+            var warmUrls: [String] = hints.preloadUrls
+            warmUrls.append(target.url.absoluteString)
+            if let fallback = target.fallbackURL {
+                warmUrls.append(fallback.absoluteString)
+            }
+            WebPreconnect.warm(urls: warmUrls)
+            // 207 三元拼接链拆变量，防 type-check 超时
+            let diaryPlatform: String =
+                hints.platform.isEmpty
+                ? target.platform : hints.platform
+            var diaryMsg: String =
+                "内嵌网页原生化：" + diaryPlatform
+            diaryMsg += " hints 藏\(hints.hideSelectors.count)"
+            diaryMsg += "/播\(hints.playSelectors.count)"
+            diaryMsg += "/清\(hints.qualityLabels.count)"
+            diaryMsg += "，预连接\(hints.preloadUrls.count)"
+            if hints.sessionWarmEnabled {
+                diaryMsg += "，sessionWarm只注入cookie不探活"
+            }
+            if !target.route.isEmpty {
+                diaryMsg += "，路线\(target.route)"
+            }
+            if target.fallbackURL != nil {
+                diaryMsg += "，原页回退已备"
+            }
+            DiaryStore.shared.add(diaryMsg)
         }
         if target.captureEnabled {
             // 截流 hook：document-start 进每 frame
