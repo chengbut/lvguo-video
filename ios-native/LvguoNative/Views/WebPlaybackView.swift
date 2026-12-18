@@ -294,8 +294,10 @@ struct WebPlaybackTarget: Identifiable {
         var primaryFallback = routeAllowed
             ? ext.fallbackURL : nil
         var normalizedLines = gatedLines
-        if platformId == "tencent"
-            || platformId == "iqiyi" {
+        let isTencentOrIqiyi: Bool =
+            platformId == "tencent"
+            || platformId == "iqiyi"
+        if isTencentOrIqiyi {
             for index in normalizedLines.indices
             where normalizedLines[index].route
                 == "embed" {
@@ -314,8 +316,10 @@ struct WebPlaybackTarget: Identifiable {
             }
             normalizedLines = pageLines + liteLines
                 + otherLines
-            if primaryRoute == "embed"
-                || primaryRoute == "lite" {
+            let primaryIsEmbedOrLite: Bool =
+                primaryRoute == "embed"
+                || primaryRoute == "lite"
+            if primaryIsEmbedOrLite {
                 let pageLine = pageLines.first {
                     $0.playable
                 }
@@ -358,11 +362,11 @@ struct WebPlaybackTarget: Identifiable {
                 }
             }
         }
-        if (platformId == "tencent"
-            || platformId == "iqiyi"),
-           !routeAllowed,
-           ext.route == "embed"
-            || ext.route == "lite" {
+        let extRouteEmbedOrLite: Bool =
+            ext.route == "embed"
+            || ext.route == "lite"
+        if isTencentOrIqiyi, !routeAllowed,
+           extRouteEmbedOrLite {
             DiaryStore.shared.add(
                 "top-level归一被能力门控拦 平台="
                     + platformId
@@ -375,10 +379,17 @@ struct WebPlaybackTarget: Identifiable {
         // lite 线后藏边框无从做起。有可播非
         // embed 线时保留选择器，JS 按当前线
         // borderless 判定，embed 线仍不藏
-        let hasNonEmbedLine = normalizedLines.contains {
-            $0.playable && $0.route != "embed"
-                && !$0.route.isEmpty
-        }
+        let hasNonEmbedLine: Bool =
+            normalizedLines.contains {
+                $0.playable && $0.route != "embed"
+                    && !$0.route.isEmpty
+            }
+        let hasPlayableEmbedOrLiteLine: Bool =
+            normalizedLines.contains {
+                $0.playable
+                    && ($0.route == "embed"
+                        || $0.route == "lite")
+            }
         // 最高清兜底标签（189）：源 hints 没给
         // qualityLabels 时 embed 内选档脚本直接
         // 收工、停在默认 720P；宿主补通用档位序
@@ -394,23 +405,23 @@ struct WebPlaybackTarget: Identifiable {
             // 204 首载已归一 page 时不许按旧 embed
             // borderless 清藏边框选择器，官方页边框
             // 要藏；只有真 embed 首载才清
-            if (primaryBorderless
-                || (hints.borderless
-                    && primaryRoute == "embed")),
-               !hasNonEmbedLine {
+            let clearHideSelectors: Bool =
+                (primaryBorderless
+                    || (hints.borderless
+                        && primaryRoute == "embed"))
+                && !hasNonEmbedLine
+            if clearHideSelectors {
                 hints.hideSelectors = []
                 hints.hideChrome = false
                 hints.closeSelectors = []
             }
-            if hints.qualityLabels.isEmpty,
-               primaryRoute == "page"
-                || borderlessRoute == "embed"
-                || borderlessRoute == "lite"
-                || normalizedLines.contains(where: {
-                    $0.playable
-                        && ($0.route == "embed"
-                            || $0.route == "lite")
-                }) {
+            let needsQualityLabels: Bool =
+                hints.qualityLabels.isEmpty
+                && (primaryRoute == "page"
+                    || borderlessRoute == "embed"
+                    || borderlessRoute == "lite"
+                    || hasPlayableEmbedOrLiteLine)
+            if needsQualityLabels {
                 hints.qualityLabels =
                     fallbackQualityLabels
             }
@@ -420,18 +431,13 @@ struct WebPlaybackTarget: Identifiable {
                 } ?? false
             }
             gatedHints = hints
-        } else if routeAllowed,
-                  primaryRoute == "page"
-                    && (platformId == "tencent"
-                        || platformId == "iqiyi"
-                        || platformId == "youku")
-                    || borderlessRoute == "embed"
-                    || borderlessRoute == "lite"
-                    || normalizedLines.contains(where: {
-                        $0.playable
-                            && ($0.route == "embed"
-                                || $0.route == "lite")
-                    }) {
+        } else if routeAllowed
+            && shouldSynthesizeHints(
+                primaryRoute: primaryRoute,
+                borderlessRoute: borderlessRoute,
+                platformId: platformId,
+                hasPlayableEmbedOrLiteLine:
+                    hasPlayableEmbedOrLiteLine) {
             // 源给了 embed 路线却没给 hints：合成
             // 最小原生化（自动播放/最高清/全屏，
             // 不藏元素），embed 不裸奔默认档
@@ -447,8 +453,7 @@ struct WebPlaybackTarget: Identifiable {
             hints.qualityLabels = fallbackQualityLabels
             gatedHints = hints
         }
-        if platformId == "tencent"
-            || platformId == "iqiyi" {
+        if isTencentOrIqiyi {
             gatedHints?.route = primaryRoute
             gatedHints?.borderless = primaryBorderless
         }
@@ -501,6 +506,27 @@ struct WebPlaybackTarget: Identifiable {
                     + " 线路=\(target.lines.count)")
         }
         return target
+    }
+
+    /// 合成 hints 判定（205 拆表达式防
+    /// type-check 超时）：page 首载三平台/
+    /// embed/lite 路线/有可播 embed/lite 线
+    private static func shouldSynthesizeHints(
+        primaryRoute: String,
+        borderlessRoute: String,
+        platformId: String,
+        hasPlayableEmbedOrLiteLine: Bool
+    ) -> Bool {
+        let pagePlatform: Bool =
+            primaryRoute == "page"
+            && (platformId == "tencent"
+                || platformId == "iqiyi"
+                || platformId == "youku")
+        let embedOrLiteRoute: Bool =
+            borderlessRoute == "embed"
+            || borderlessRoute == "lite"
+        return pagePlatform || embedOrLiteRoute
+            || hasPlayableEmbedOrLiteLine
     }
 
     var effectiveHints: WebNativeHints? {
@@ -3374,6 +3400,151 @@ struct WebPlaybackView: View {
             format: "%d:%02d", total / 60, total % 60)
     }
 
+    /// 进度滑杆位置（205 拆表达式）：拖动中
+    /// 跟手，其余按网页回报位置/时长
+    private var scrubFraction: Double {
+        if scrubbing { return scrubFrac }
+        guard webDur > 0 else { return 0 }
+        return min(1.0, max(0.0, webPos / webDur))
+    }
+
+    @ViewBuilder
+    private var controlsRow: some View {
+    HStack(spacing: 14) {
+        Button {
+            webPaused.toggle()
+            sendControl("toggle")
+        } label: {
+            Image(systemName: webPaused
+                  ? "play.fill"
+                  : "pause.fill")
+                .font(.system(
+                    size: 18,
+                    weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44,
+                       height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            webPaused ? "播放" : "暂停")
+        Button {
+            webPos = max(0, webPos - 15)
+            sendControl("seekBy:-15")
+        } label: {
+            Image(systemName:
+                  "gobackward.15")
+                .font(.system(size: 20))
+                .foregroundStyle(.white)
+                .frame(width: 44,
+                       height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("快退15秒")
+        Button {
+            webPos = min(
+                webDur, webPos + 15)
+            sendControl("seekBy:15")
+        } label: {
+            Image(systemName:
+                  "goforward.15")
+                .font(.system(size: 20))
+                .foregroundStyle(.white)
+                .frame(width: 44,
+                       height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("快进15秒")
+        Text(formatWebTime(
+            scrubbing
+                ? scrubFrac * webDur
+                : webPos))
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.white)
+        Slider(
+            value: Binding<Double>(
+                get: { scrubFraction },
+                set: { scrubFrac = $0 }),
+            in: 0...1
+        ) { editing in
+            if editing {
+                let frac: Double =
+                    scrubFraction
+                scrubbing = true
+                scrubFrac = frac
+            } else {
+                scrubbing = false
+                webPos = scrubFrac * webDur
+                sendControl(
+                    "seekFrac:\(scrubFrac)")
+            }
+        }
+        .tint(.white)
+        Text(formatWebTime(webDur))
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(
+                .white.opacity(0.7))
+        Button {
+            let rates: [Double] = [1.0, 1.25, 1.5,
+                         2.0, 0.5]
+            let idx = rates.firstIndex(
+                where: {
+                    abs($0 - webRate)
+                        < 0.01
+                }) ?? 0
+            let next = rates[
+                (idx + 1) % rates.count]
+            webRate = next
+            sendControl("rate:\(next)")
+        } label: {
+            Text(webRate == 1
+                 ? "倍速"
+                 : String(
+                     format: "%.2gx",
+                     webRate))
+                .font(.subheadline
+                    .weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(minWidth: 44,
+                       minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("倍速")
+    }
+    .padding(.horizontal, 16)
+    .padding(.top, 18)
+    .padding(.bottom, 10)
+    .background(
+        LinearGradient(
+            colors: [
+                .black.opacity(0),
+                .black.opacity(0.72)],
+            startPoint: .top,
+            endPoint: .bottom))
+    }
+
+    @ViewBuilder
+    private var controlsHandle: some View {
+    Button {
+        withAnimation(
+            .easeInOut(duration: 0.25)
+        ) { showControls = true }
+        scheduleControlsHide()
+    } label: {
+        Capsule()
+            .fill(Color.white.opacity(0.35))
+            .frame(width: 44, height: 5)
+            .frame(width: 180, height: 36)
+            .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("显示播放控件")
+    }
+
     @ViewBuilder
     private var webControlsBar: some View {
           // 宿主底栏控件（203）：暂停/快退快进
@@ -3384,145 +3555,9 @@ struct WebPlaybackView: View {
             VStack {
                 Spacer()
                 if showControls {
-                    HStack(spacing: 14) {
-                        Button {
-                            webPaused.toggle()
-                            sendControl("toggle")
-                        } label: {
-                            Image(systemName: webPaused
-                                  ? "play.fill"
-                                  : "pause.fill")
-                                .font(.system(
-                                    size: 18,
-                                    weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 44,
-                                       height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(
-                            webPaused ? "播放" : "暂停")
-                        Button {
-                            webPos = max(0, webPos - 15)
-                            sendControl("seekBy:-15")
-                        } label: {
-                            Image(systemName:
-                                  "gobackward.15")
-                                .font(.system(size: 20))
-                                .foregroundStyle(.white)
-                                .frame(width: 44,
-                                       height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("快退15秒")
-                        Button {
-                            webPos = min(
-                                webDur, webPos + 15)
-                            sendControl("seekBy:15")
-                        } label: {
-                            Image(systemName:
-                                  "goforward.15")
-                                .font(.system(size: 20))
-                                .foregroundStyle(.white)
-                                .frame(width: 44,
-                                       height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("快进15秒")
-                        Text(formatWebTime(
-                            scrubbing
-                                ? scrubFrac * webDur
-                                : webPos))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.white)
-                        Slider(
-                            value: Binding(
-                                get: {
-                                    scrubbing
-                                        ? scrubFrac
-                                        : (webDur > 0
-                                           ? min(1, max(
-                                               0, webPos
-                                                   / webDur))
-                                           : 0)
-                                },
-                                set: { scrubFrac = $0 }),
-                            in: 0...1
-                        ) { editing in
-                            if editing {
-                                scrubbing = true
-                                scrubFrac = webDur > 0
-                                    ? min(1, max(
-                                        0, webPos / webDur))
-                                    : 0
-                            } else {
-                                scrubbing = false
-                                webPos = scrubFrac * webDur
-                                sendControl(
-                                    "seekFrac:\(scrubFrac)")
-                            }
-                        }
-                        .tint(.white)
-                        Text(formatWebTime(webDur))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(
-                                .white.opacity(0.7))
-                        Button {
-                            let rates = [1.0, 1.25, 1.5,
-                                         2.0, 0.5]
-                            let idx = rates.firstIndex(
-                                where: {
-                                    abs($0 - webRate)
-                                        < 0.01
-                                }) ?? 0
-                            let next = rates[
-                                (idx + 1) % rates.count]
-                            webRate = next
-                            sendControl("rate:\(next)")
-                        } label: {
-                            Text(webRate == 1
-                                 ? "倍速"
-                                 : String(
-                                     format: "%.2gx",
-                                     webRate))
-                                .font(.subheadline
-                                    .weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(minWidth: 44,
-                                       minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("倍速")
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 18)
-                    .padding(.bottom, 10)
-                    .background(
-                        LinearGradient(
-                            colors: [
-                                .black.opacity(0),
-                                .black.opacity(0.72)],
-                            startPoint: .top,
-                            endPoint: .bottom))
+                    controlsRow
                 } else {
-                    Button {
-                        withAnimation(
-                            .easeInOut(duration: 0.25)
-                        ) { showControls = true }
-                        scheduleControlsHide()
-                    } label: {
-                        Capsule()
-                            .fill(Color.white.opacity(0.35))
-                            .frame(width: 44, height: 5)
-                            .frame(width: 180, height: 36)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("显示播放控件")
+                    controlsHandle
                 }
             }
           }
@@ -3531,19 +3566,212 @@ struct WebPlaybackView: View {
     private func requestOrientation(
         _ mask: UIInterfaceOrientationMask
     ) {
-        guard let scene = UIApplication.shared
-            .connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .first(where: {
+        let scenes: [UIWindowScene] =
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+        let scene: UIWindowScene? =
+            scenes.first {
                 $0.activationState == .foregroundActive
-            })
-            ?? UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene })
-                .first
-        else { return }
+            } ?? scenes.first
+        guard let scene else { return }
         scene.requestGeometryUpdate(
             UIWindowScene.GeometryPreferences.iOS(
                 interfaceOrientations: mask)) { _ in }
+    }
+
+    private func handleControlState(
+        _ pos: Double, _ dur: Double,
+        _ paused: Bool, _ rate: Double
+    ) {
+        if !scrubbing { webPos = pos }
+        if dur > 0 { webDur = dur }
+        webPaused = paused
+        if rate > 0 { webRate = rate }
+    }
+
+    private func handlePlaying() {
+        // 真开始播才撤转圈+藏顶栏，只剩画面；
+        // 宿主底栏先亮 4 秒让用户知道快进/
+        // 暂停在哪（203）
+        loading = false
+        errorText = nil
+        if autoHideChrome {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showChrome = false
+            }
+        }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            showControls = true
+        }
+        scheduleControlsHide()
+    }
+
+    private func handleStalled() {
+        // 卡住给出口（181）：唤出顶栏（关闭/
+        // 刷新/官方 App）+ 轻提示，顶栏不自动
+        // 藏，播起来 handlePlaying 会藏
+        loading = false
+        withAnimation(.easeInOut(duration: 0.25)) {
+            showChrome = true
+        }
+        showToast("加载较慢，可刷新或打开官方 App")
+    }
+
+    @ViewBuilder
+    private var errorOverlay: some View {
+        if let errorText {
+            VStack(spacing: 12) {
+                Text("播放页加载失败")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Text(errorText)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 12) {
+                    Button("重试") {
+                        self.errorText = nil
+                        loading = true
+                        reloadToken += 1
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 9)
+                    .background(
+                        Color.accentColor,
+                        in: Capsule())
+                    .buttonStyle(.plain)
+                    // 继续等待（181）：慢网误判
+                    // 时不强迫刷新，撤掉提示让
+                    // 页面自己播出来
+                    Button("继续等待") {
+                        self.errorText = nil
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 9)
+                    .background(
+                        Color.white.opacity(0.15),
+                        in: Capsule())
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(24)
+            // 官方错误页常是白底，白字提示
+            // 必须自带深色底才看得见（181）
+            .background(
+                Color.black.opacity(0.82),
+                in: RoundedRectangle(
+                    cornerRadius: 20))
+            .padding(.horizontal, 24)
+        }
+    }
+
+    @ViewBuilder
+    private var chromeOverlay: some View {
+    if showChrome {
+      HStack(spacing: 12) {
+          Button {
+              dismiss()
+          } label: {
+              Image(systemName: "xmark")
+                  .font(.system(size: 13, weight: .bold))
+                  .foregroundStyle(.white)
+                  .frame(width: 32, height: 32)
+                  .background(
+                      Color.white.opacity(0.12),
+                      in: Circle())
+                  .frame(width: 44, height: 44)
+                  .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("关闭")
+          VStack(alignment: .leading, spacing: 1) {
+              Text(target.title)
+                  .font(.headline)
+                  .foregroundStyle(.white)
+                  .lineLimit(1)
+              if !target.platform.isEmpty {
+                  Text(target.platform)
+                      .font(.caption)
+                      .foregroundStyle(.white.opacity(0.55))
+                      .lineLimit(1)
+              }
+          }
+          Spacer()
+          Button {
+              errorText = nil
+              loading = true
+              reloadToken += 1
+              scheduleChromeHide()
+          } label: {
+              Image(systemName: "arrow.clockwise")
+                  .font(.system(size: 14, weight: .semibold))
+                  .foregroundStyle(.white)
+                  .frame(width: 32, height: 32)
+                  .background(
+                      Color.white.opacity(0.12),
+                      in: Circle())
+                  .frame(width: 44, height: 44)
+                  .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("刷新")
+          if let app = target.appURL {
+              Button("官方App") {
+                  scheduleChromeHide()
+                  Task { @MainActor in
+                      let opened = await UIApplication
+                          .shared.open(app)
+                      if !opened {
+                          showToast(
+                              "未检测到官方 App，继续页内播放")
+                      }
+                  }
+              }
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.white)
+              .padding(.horizontal, 14)
+              .padding(.vertical, 8)
+              .background(Color.accentColor, in: Capsule())
+              .buttonStyle(.plain)
+          }
+      }
+      .padding(.horizontal, 16)
+      .padding(.top, 10)
+      .padding(.bottom, 12)
+      .background(
+          LinearGradient(
+              colors: [.black.opacity(0.72),
+                       .black.opacity(0)],
+              startPoint: .top, endPoint: .bottom))
+      // 栏内任何点按续期自动隐藏计时
+      .simultaneousGesture(
+          TapGesture().onEnded {
+              scheduleChromeHide()
+          })
+    } else {
+      // 常驻小把手唤出顶栏：只占顶部中央一小
+      // 块，不再整条透明区盖住网页顶部控件
+      Button {
+          withAnimation(.easeInOut(duration: 0.25)) {
+              showChrome = true
+              showControls = true
+          }
+          scheduleChromeHide()
+          scheduleControlsHide()
+      } label: {
+          Capsule()
+              .fill(Color.white.opacity(0.35))
+              .frame(width: 44, height: 5)
+              .frame(width: 180, height: 48)
+              .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("显示工具栏")
+    }
     }
 
     var body: some View {
@@ -3558,200 +3786,23 @@ struct WebPlaybackView: View {
                     controlCommand: controlCommand,
                     onLoading: { loading = $0 },
                     onError: { errorText = $0 },
-                    onControlState: { pos, dur, paused, rate in
-                        if !scrubbing { webPos = pos }
-                        if dur > 0 { webDur = dur }
-                        webPaused = paused
-                        if rate > 0 { webRate = rate }
-                    },
+                    onControlState: handleControlState,
                     // 加载过程不摆提示（178）：拦深链、
                     // 切原页、加载慢都只记日记，画面
                     // 自己说话，不弹胶囊打扰
                     onBlockedScheme: {},
                     onFallback: {},
-                    onPlaying: {
-                        // 真开始播才撤转圈+藏顶栏
-                        // （同安卓 390），只剩画面；
-                        // 宿主底栏先亮 4 秒让用户知道
-                        // 快进/暂停在哪（203）
-                        loading = false
-                        errorText = nil
-                        if autoHideChrome {
-                            withAnimation(
-                                .easeInOut(duration: 0.25)
-                            ) { showChrome = false }
-                        }
-                        withAnimation(
-                            .easeInOut(duration: 0.25)
-                        ) { showControls = true }
-                        scheduleControlsHide()
-                    },
+                    onPlaying: handlePlaying,
                     // 卡住给出口（181）：旧版 onStalled
                     // 是空闭包，16 秒未播只记日记，
                     // 用户对着黑屏无路可走；现唤出顶
                     // 栏（关闭/刷新/官方 App）+ 轻提示
-                    onStalled: {
-                        loading = false
-                        withAnimation(
-                            .easeInOut(duration: 0.25)
-                        ) { showChrome = true }
-                        showToast(
-                            "加载较慢，可刷新或打开官方 App")
-                        // 顶栏不自动藏：播起来 onPlaying
-                        // 会藏，卡住时出口一直留着
-                    })
+                    onStalled: handleStalled)
                 // 不摆加载转圈（178）：黑底等画面，
                 // 官方页出画即播；真失败才摆重试
-                if let errorText {
-                    VStack(spacing: 12) {
-                        Text("播放页加载失败")
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                        Text(errorText)
-                            .font(.footnote)
-                            .foregroundStyle(.white.opacity(0.6))
-                            .multilineTextAlignment(.center)
-                        HStack(spacing: 12) {
-                            Button("重试") {
-                                self.errorText = nil
-                                loading = true
-                                reloadToken += 1
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 9)
-                            .background(
-                                Color.accentColor,
-                                in: Capsule())
-                            .buttonStyle(.plain)
-                            // 继续等待（181）：慢网误判
-                            // 时不强迫刷新，撤掉提示让
-                            // 页面自己播出来
-                            Button("继续等待") {
-                                self.errorText = nil
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 9)
-                            .background(
-                                Color.white.opacity(0.15),
-                                in: Capsule())
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(24)
-                    // 官方错误页常是白底，白字提示
-                    // 必须自带深色底才看得见（181）
-                    .background(
-                        Color.black.opacity(0.82),
-                        in: RoundedRectangle(
-                            cornerRadius: 20))
-                    .padding(.horizontal, 24)
-                }
+                errorOverlay
             }
-          if showChrome {
-            HStack(spacing: 12) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(
-                            Color.white.opacity(0.12),
-                            in: Circle())
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭")
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(target.title)
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    if !target.platform.isEmpty {
-                        Text(target.platform)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.55))
-                            .lineLimit(1)
-                    }
-                }
-                Spacer()
-                Button {
-                    errorText = nil
-                    loading = true
-                    reloadToken += 1
-                    scheduleChromeHide()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(
-                            Color.white.opacity(0.12),
-                            in: Circle())
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("刷新")
-                if let app = target.appURL {
-                    Button("官方App") {
-                        scheduleChromeHide()
-                        Task { @MainActor in
-                            let opened = await UIApplication
-                                .shared.open(app)
-                            if !opened {
-                                showToast(
-                                    "未检测到官方 App，继续页内播放")
-                            }
-                        }
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.accentColor, in: Capsule())
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 12)
-            .background(
-                LinearGradient(
-                    colors: [.black.opacity(0.72),
-                             .black.opacity(0)],
-                    startPoint: .top, endPoint: .bottom))
-            // 栏内任何点按续期自动隐藏计时
-            .simultaneousGesture(
-                TapGesture().onEnded {
-                    scheduleChromeHide()
-                })
-          } else {
-            // 常驻小把手唤出顶栏：只占顶部中央一小
-            // 块，不再整条透明区盖住网页顶部控件
-            Button {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    showChrome = true
-                    showControls = true
-                }
-                scheduleChromeHide()
-                scheduleControlsHide()
-            } label: {
-                Capsule()
-                    .fill(Color.white.opacity(0.35))
-                    .frame(width: 44, height: 5)
-                    .frame(width: 180, height: 48)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("显示工具栏")
-          }
+          chromeOverlay
           if webDur > 0 {
             webControlsBar
           }
