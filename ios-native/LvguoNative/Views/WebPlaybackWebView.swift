@@ -1,0 +1,2740 @@
+import AVFoundation
+import SwiftUI
+import UIKit
+import WebKit
+import CryptoKit
+import Network
+
+struct WebPlaybackWebView: UIViewRepresentable {
+    let target: WebPlaybackTarget
+    let reloadToken: Int
+    var controlToken: Int = 0
+    var controlCommand: String = ""
+    let onLoading: (Bool) -> Void
+    let onError: (String?) -> Void
+    var onControlState:
+        (Double, Double, Bool, Double) -> Void =
+            { _, _, _, _ in }
+    var onBlockedScheme: () -> Void = {}
+    var onFallback: () -> Void = {}
+    var onPlaying: () -> Void = {}
+    var onStalled: () -> Void = {}
+
+    var effectiveHints: WebNativeHints? {
+        target.effectiveHints
+    }
+
+    func makeCoordinator() -> Coordinator {
+        let coordinator = Coordinator(
+            onLoading: onLoading, onError: onError)
+        coordinator.onBlockedScheme = onBlockedScheme
+        coordinator.onFallback = onFallback
+        coordinator.onPlaying = onPlaying
+        coordinator.onStalled = onStalled
+        coordinator.onControlState = onControlState
+        coordinator.target = target
+        coordinator.fallbackURL = target.fallbackURL
+        coordinator.route = target.route
+        coordinator.needsRelogin = target.needsRelogin
+        return coordinator
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        // 201 优酷无声音量键无反应：网页播放从
+        // 未激活音频会话（启动只配 category，
+        // 激活只在原生播放器路径），直达继续播
+        // 放时会话未激活、音量键无反应。进网页
+        // 播放先激活 .playback 会话
+        PlaybackEngine.configureAudioSession()
+        let configuration = WKWebViewConfiguration()
+        // 与登录页同一个模块持久化库：已登录状态
+        // 直接带进播放页
+        configuration.websiteDataStore =
+            ModuleWebDataStore.store(for: target.moduleId)
+        // 系统原生播放器体验：有 hints 的爱优腾
+        // 网页播放不走页内小窗，一播即进 iOS
+        // 原生全屏播放器；无 hints 旧源页内播放。
+        // 截流开启/需重登必须允许 inline（181）：
+        // 截流靠延迟全屏留约 10 秒窗口切原生，
+        // 禁 inline 时一播就被系统全屏播放器接
+        // 管，窗口与网页控件全没了；需重登页内
+        // 登录也不能被全屏播放器盖住
+        configuration.allowsInlineMediaPlayback =
+            effectiveHints == nil
+            || target.captureEnabled
+            || target.needsRelogin
+            // 204 优酷留页内播，宿主底栏控件才
+            // 在场；禁 inline 会被系统全屏接管
+            || target.accountId == "youku"
+        configuration.allowsPictureInPictureMediaPlayback = true
+        // 无感自动播放：不要求用户手势才出声出画
+        configuration.mediaTypesRequiringUserActionForPlayback = []
+        let hints = effectiveHints
+        context.coordinator.hasNativeHints = hints != nil
+        if let hints {
+            // nativeHints：documentStart 注入藏边框/
+            // 最高清/全屏脚本，只主框架；脚本回报考
+            // 日记（去重），不回传 cookie/页面内容
+            configuration.userContentController
+                .add(context.coordinator,
+                     name: "lvguoNativeHints")
+            if let script = WebNativeHintsScript.make(
+                target: target, hints: hints) {
+                configuration.userContentController
+                    .addUserScript(WKUserScript(
+                        source: script,
+                        injectionTime: .atDocumentStart,
+                        forMainFrameOnly: true))
+            }
+            // nativeHints.injectScript（新口径）：
+            // 门控在 injectScriptSource（域名/主
+            // 框架/每页一次/需重登不执行），只主
+            // 框架 documentStart 注入；日记只记
+            // 长度不记脚本内容
+            if let inject = WebNativeHintsScript
+                .injectScriptSource(
+                    target: target, hints: hints) {
+                configuration.userContentController
+                    .addUserScript(WKUserScript(
+                        source: inject,
+                        injectionTime: .atDocumentStart,
+                        forMainFrameOnly: true))
+                DiaryStore.shared.add(
+                    "nativeHints injectScript已装 平台="
+                        + target.accountId
+                        + " 长\(hints.injectScript.count)")
+            }
+            // preloadUrls 只 TLS 预热不打接口；
+            // sessionWarm 靠与登录共用的持久化
+            // cookie 库天然满足（只注入不探活，
+            // 宿主不后台校验登录态）
+            // 主路线/回退原页域名一并预热（同安卓
+            // 390），不只 hints 给的 origin
+            WebPreconnect.warm(
+                urls: hints.preloadUrls
+                    + [target.url.absoluteString]
+                    + (target.fallbackURL.map {
+                        [$0.absoluteString]
+                    } ?? []))
+            DiaryStore.shared.add(
+                "内嵌网页原生化："
+                    + (hints.platform.isEmpty
+                       ? target.platform : hints.platform)
+                    + " hints 藏\(hints.hideSelectors.count)"
+                    + "/播\(hints.playSelectors.count)"
+                    + "/清\(hints.qualityLabels.count)"
+                    + "，预连接\(hints.preloadUrls.count)"
+                    + (hints.sessionWarmEnabled
+                       ? "，sessionWarm只注入cookie不探活"
+                       : "")
+                    + (target.route.isEmpty
+                       ? "" : "，路线\(target.route)")
+                    + (target.fallbackURL == nil
+                       ? "" : "，原页回退已备"))
+        }
+        if target.captureEnabled {
+            // 截流 hook：document-start 进每 frame
+            // （含跨域 iframe，腾讯 txp/优酷播放器
+            // 常在子 frame 发取流请求），赶在官方
+            // JS 发请求前装好；JS 侧只进本平台域，
+            // 原生桥再按账号槽位验 frame origin
+            configuration.userContentController
+                .add(context.coordinator,
+                     name: "lvguoStream")
+            configuration.userContentController
+                .addUserScript(WKUserScript(
+                    source: WebStreamCaptureScript.source(
+                        accountId: target.accountId),
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: false))
+            DiaryStore.shared.add(
+                "截流已装：平台\(target.accountId)"
+                    + "，验过主流切原生播放器，"
+                    + "验不过留网页播放")
+        }
+        // 进度/开播回报（181）：无条件装每 frame，
+        // 卡死看守与历史回写不依赖 hints/截流
+        configuration.userContentController
+            .add(context.coordinator,
+                 name: "lvguoProgress")
+        configuration.userContentController
+            .addUserScript(WKUserScript(
+                source: WebProgressScript.source,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false))
+        let webView = WKWebView(
+            frame: .zero, configuration: configuration)
+        // UA 与登录/模块取流一致，会话指纹不分叉；
+        // deviceFingerprint UA 可达时优先（固定身份）
+        webView.customUserAgent = target.effectiveUserAgent
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        // 锁滚动只认 hints.lockScroll 且非需重登
+        // （181）：旧版有 hints 就锁，源显式关/
+        // 需重登登录页都滚不动
+        if let hints, hints.lockScroll,
+           !target.needsRelogin {
+            webView.scrollView.isScrollEnabled = false
+            webView.scrollView.bounces = false
+        }
+        webView.isOpaque = false
+        webView.backgroundColor = .black
+        webView.scrollView.backgroundColor = .black
+        context.coordinator.webView = webView
+        context.coordinator.loadedToken = reloadToken
+        // 首载走 beginInitialLoad（189）：爱优腾
+        // 先等会话注入再加载 embed 认 VIP 最高清
+        context.coordinator.beginInitialLoad(
+            webView, target: target)
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.target = target
+        context.coordinator.onLoading = onLoading
+        context.coordinator.onError = onError
+        context.coordinator.onBlockedScheme = onBlockedScheme
+        context.coordinator.onFallback = onFallback
+        context.coordinator.onPlaying = onPlaying
+        context.coordinator.onStalled = onStalled
+        context.coordinator.onControlState = onControlState
+        if context.coordinator.controlToken
+            != controlToken {
+            context.coordinator.controlToken =
+                controlToken
+            context.coordinator.sendControl(
+                controlCommand, in: uiView)
+        }
+        if context.coordinator.loadedToken != reloadToken {
+            context.coordinator.loadedToken = reloadToken
+            // 刷新前停声防双声残留（181）
+            context.coordinator.stopAllMedia(in: uiView)
+            // 待手动回退（195）：重试/刷新直达官方
+            // 页，不受回退冷却门控（冷却只拦自动
+            // 打，不封死官方页）；无待回退才照常
+            // 刷新当前页
+            if context.coordinator
+                .consumeManualFallback(uiView) {
+                return
+            }
+            // 刷新后自动播放兜底要能重新注入，
+            // 旧空白看守作废（防刷新中误判回退）
+            context.coordinator.noteManualReload()
+            // 刷新当前页（页内已选集/跳转不回原始
+            // URL）；还没加载出 URL 才载目标地址
+            if uiView.url != nil {
+                uiView.reload()
+            } else {
+                uiView.customUserAgent =
+                    target.effectiveUserAgent
+                uiView.load(URLRequest(url: target.url))
+            }
+        }
+    }
+
+    static func dismantleUIView(
+        _ uiView: WKWebView, coordinator: Coordinator
+    ) {
+        uiView.configuration.userContentController
+            .removeScriptMessageHandler(
+                forName: "lvguoNativeHints")
+        uiView.configuration.userContentController
+            .removeScriptMessageHandler(
+                forName: "lvguoStream")
+        uiView.configuration.userContentController
+            .removeScriptMessageHandler(
+                forName: "lvguoProgress")
+        // 关页补报最后进度（181）：JS pause 回报
+        // 可能赶不上拆除，宿主存的最后位置兜底
+        coordinator.markDismantled()
+        coordinator.flushProgress()
+        uiView.stopLoading()
+        // 关页即停声（含跨域 iframe，181）：主
+        // frame 停自己的并 postMessage 转发各
+        // frame，旧版只停主 frame，iframe 播放
+        // 器双声残留
+        coordinator.stopAllMedia(in: uiView)
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate,
+        WKUIDelegate, WKScriptMessageHandler {
+        var onLoading: (Bool) -> Void
+        var onError: (String?) -> Void
+        var onBlockedScheme: () -> Void = {}
+        var onFallback: () -> Void = {}
+        var onPlaying: () -> Void = {}
+        var onStalled: () -> Void = {}
+        var onControlState:
+            (Double, Double, Bool, Double) -> Void =
+                { _, _, _, _ in }
+        var controlToken = 0
+        /// 真开始播（JS playing 事件）：卡死看守
+        /// 与耗时日记据此判定，不拿 didFinish 冒充
+        private var playingSeen = false
+        private var loadStartedAt = Date()
+        private var stallToken = 0
+        /// 无边框主路线回退（1.0.4）：只回退一次，
+        /// 回退页再失败摆错误页重试，不来回跳
+        var fallbackURL: URL?
+        var route: String = ""
+        var needsRelogin = false
+        private var fallbackTried = false
+        /// 待手动回退（195）：自动回退被冷却拦下、
+        /// 命中风控验证页、或 embed 加载完无视频
+        /// 元素时置位——冷却只拦自动打官方页，
+        /// 不封死官方页；用户点重试/刷新即直达
+        /// 官方页（手动意图，不受冷却门控）。
+        /// 旧版重试只 reload 当前 embed/失败页，
+        /// 冷却期内永远到不了官方页
+        private var pendingManualFallback = false
+        /// 多线路聚合状态（198）：已试线地址集
+        /// （每线只试一次串行）、裸开兜底已试
+        private var triedLineURLs = Set<String>()
+        private var bareRetryTried = false
+        /// 切线后 hints 纠正（199）：切到某线/
+        /// 回退官方页后记当前线 route，页面
+        /// 重定向改址匹配不上线路表时，宿主在
+        /// didCommit/didFinish 经 __lvguoSetLine
+        /// 把 JS 的 route/borderless 纠到当前线；
+        /// nil=仍在主线，JS 自行判定不干预
+        private var hintsLineRoute: String? = nil
+        private var lineSwitching = false
+        /// 主路线已首次加载完成：之后的页内导航
+        /// （登录/选集/付费墙）失败不再 yank 回
+        /// 原页，只有空白看守还能触发回退
+        private var mainRouteFinished = false
+        private var watchdogToken = 0
+        /// WebContent 进程终止恢复只试一次
+        /// （191 #487 兜底）：防终止-重载循环
+        private var contentProcessRecovered = false
+        weak var webView: WKWebView?
+        var loadedToken = 0
+        var autoplayInjected = false
+        var hasNativeHints = false
+        /// 当前页实际 UA（196）：爱奇艺回退官方
+        /// 页切移动 UA 后，截流验流/本地播放头
+        /// 必须跟当前页一致，不拿桌面指纹头去
+        /// 拉移动页签出的流
+        private var currentUserAgent = ""
+        private var blockedSchemeLogged = false
+        private var hintEventsLogged = Set<String>()
+        /// 截流目标与状态（179）：候选池/去重集/
+        /// 网页正片进度（广告短进度不进这里）
+        var target: WebPlaybackTarget?
+        private var capturedCandidates:
+            [CapturedStreamCandidate] = []
+        /// 去重键 -> 上次验流时刻（202）：优酷
+        /// 同址清单随分段推进长大，旧版一址只验
+        /// 一次，196 秒短流验过后整集主流同址
+        /// 再到被去重吞掉。30 秒后同键可重验
+        private var captureSeen: [String: Date] = [:]
+        private var captureVerifyCount = 0
+        private var captureCapLogged = false
+        /// 同键重验次数（202 核验）：周期重扫每
+        /// 30 秒重报同址，单键封顶重验 3 次防
+        /// 验流反复打官方+烧穿总封顶
+        private var captureKeyVerifyCounts:
+            [String: Int] = [:]
+        private var capturePublished = false
+        private var capturePublishToken = 0
+        private var captureWebPosition = 0.0
+        private var captureWebDuration = 0.0
+        private var captureRejectLogged = false
+        private var captureFirstAt: Date?
+        /// 试看状态：页内试看标记/试看时长（秒）。
+        /// 试看流绝不切本地、不写历史，继续等正
+        /// 片；正片时长确认后清掉
+        private var trialPageSeen = false
+        private var trialWebDuration = 0.0
+        private var trialLogged = false
+        /// 试看久等看守令牌（197）：刷新/回退作废
+        private var trialStallToken = 0
+        private var trialStallScheduled = false
+        /// 已拆除标记：切原生后网页页没被撤下 =
+        /// 调用方没接管，超时回网页播放不黑屏
+        private var dismantled = false
+        /// 网页进度回写节流（181）：位置变化
+        /// >=4 秒或距上次 >=10 秒才回调落历史
+        private var lastProgressPos = -1.0
+        private var lastProgressAt = Date.distantPast
+        private var stallNotified = false
+        /// 看守触发账本（202 腾讯看守沉默）：
+        /// 三档看守各自记已触发，周期兜底据此
+        /// 补触发漏掉的档位，不重复摆错误
+        private var noVideoProbeDone = false
+        private var stallErrorDone = false
+        /// 空 video 候选账本（203 爱奇艺 www
+        /// 页 video=1 ready=0 dur=-1 不切 lite）：
+        /// 12 秒首探命中空壳只记候选，16 秒复探
+        /// 仍全空才判无画面切线，慢网缓冲不误切
+        private var emptyVideoCandidate = false
+        private var emptyVideoProbeDone = false
+        private var emptyLoadingExtended = false
+        /// 同址刚切过原生又回来=原生播不好，3 分钟
+        /// 内留网页兜底不循环横跳（同安卓 421）；
+        /// 只存地址哈希+时刻，不存完整 URL
+        private static var capturePublishedAt:
+            [String: Date] = [:]
+
+        /// 真开始播统一入口（hints/进度脚本共用，
+        /// 181）：无 hints 时看守靠这里解除
+        func notePlaying() {
+            guard !playingSeen else { return }
+            playingSeen = true
+            stallNotified = false
+            pendingManualFallback = false
+            // 真播起来清回退冷却（192）：官方已放
+            // 行，后续集失败可正常回退一次
+            var dict = UserDefaults.standard.dictionary(
+                forKey: "webFallbackCooldown")
+                as? [String: Double] ?? [:]
+            if dict.removeValue(
+                forKey: fallbackCooldownKey) != nil {
+                UserDefaults.standard.set(
+                    dict, forKey: "webFallbackCooldown")
+            }
+            DiaryStore.shared.add(
+                "内嵌网页播放已开始："
+                    + "\(route.isEmpty ? "主" : route)路线"
+                    + " 耗时\(Int(Date().timeIntervalSince(loadStartedAt) * 1000))ms")
+            onPlaying()
+        }
+
+        /// 时长吻合判定（181）：容差取 25% 与
+        /// 120 秒较大者，片头片尾/版本差异不误
+        /// 杀，错集/合集/预告时长差远超此界
+        static func durationMatches(
+            _ candidate: Double, reference: Double
+        ) -> Bool {
+            guard reference > 100 else { return true }
+            return abs(candidate - reference)
+                <= max(reference * 0.25, 120)
+        }
+
+        /// 试看时长上限（秒）：三家试看多在
+        /// 209–360 秒，取 420 封顶。无可信预期
+        /// 时长时 <=420 一律按试看嫌疑处理（不
+        /// 切本地、不写历史、等正片），真短集留
+        /// 网页播也不误切
+        static let trialDurationCap = 420.0
+        /// 无预期时可直接认正片的时长下限：试看
+        /// 很少给到 15 分钟；420–900 之间要网页
+        /// 正片时长佐证+延长观察才切
+        static let fullDurationFloor = 900.0
+
+        /// 可信预期时长：<=420 的预期多半是被试
+        /// 看污染的历史时长（试看 209 写进历史
+        /// 后又被当预期，试看与它吻合、正片反被
+        /// 拒），不作参考按未知处理
+        static func effectiveExpected(
+            _ target: WebPlaybackTarget?
+        ) -> Double {
+            guard let expected = target?.expectedDuration,
+                  expected > trialDurationCap
+            else { return 0 }
+            return expected
+        }
+
+        func markDismantled() {
+            dismantled = true
+        }
+
+        /// 候选可否切本地（试看过滤总闸，入池与
+        /// 发布双查）：标记流已在桥入口拒掉，这里
+        /// 查时长口径——有可信预期须吻合；无预期
+        /// 短流不切、中长流须网页正片时长佐证且
+        /// 页内无试看标记；与已知试看时长吻合的
+        /// 一律不切。返回 false = 继续等正片
+        private func publishable(
+            _ candidate: CapturedStreamCandidate,
+            target: WebPlaybackTarget
+        ) -> Bool {
+            let dur = candidate.duration
+            guard dur > 100, candidate.audioPaired
+            else { return false }
+            // 源主流门槛（198）：低于 minMain
+            // （预期 85%）的短段不切原生
+            if target.minMainDuration > 420,
+               dur < target.minMainDuration {
+                return false
+            }
+            // 页内试看标记在场：与已知试看时长吻合
+            // 的流任何长度都不切；中短流（<900）除非
+            // 明显长于已知试看时长（正片到了）也不切
+            // ——有预期时长时短集试看与预期容差内
+            // 吻合旧版会抢切，试看绝不切本地
+            if trialPageSeen {
+                if trialWebDuration > 100,
+                   Self.durationMatches(
+                       dur, reference: trialWebDuration) {
+                    return false
+                }
+                if dur < Self.fullDurationFloor,
+                   !(trialWebDuration > 100
+                     && dur > trialWebDuration * 1.5) {
+                    return false
+                }
+            }
+            let expected = Self.effectiveExpected(target)
+            if expected > 0 {
+                // 201 分段防切：预期本身 <900 多半
+                // 是历史分段时长污染（源真预期整集
+                // 通常 >=900），与分段流吻合也不切，
+                // 留网页播全段不刷新
+                if dur < Self.fullDurationFloor,
+                   expected < Self.fullDurationFloor {
+                    return false
+                }
+                return Self.durationMatches(
+                    dur, reference: expected)
+            }
+            if dur <= Self.trialDurationCap {
+                return false
+            }
+            if trialWebDuration > 100,
+               dur < Self.fullDurationFloor,
+               Self.durationMatches(
+                   dur, reference: trialWebDuration) {
+                return false
+            }
+            // 明显长于已知试看时长 = 正片到了，
+            // 不再等网页时长佐证（网页还停在试
+            // 看画面时正片流先到）
+            if trialWebDuration > 100,
+               dur > trialWebDuration * 1.5,
+               dur >= Self.fullDurationFloor {
+                return true
+            }
+            if dur >= Self.fullDurationFloor {
+                return true
+            }
+            // 201 优酷时长几分钟：420–900 无预期
+            // 不切。旧版拿网页时长互证放行，但优
+            // 酷网页时长与截流时长同是分段值，同
+            // 源互证必然吻合，几分钟分段被当正片
+            // 切原生、播完刷新。无预期只认 >=900
+            // 整集，短集留网页播不误切
+            return false
+        }
+
+        /// 试看久等出口（197 爱奇艺只播一小段）：
+        /// 试看开播解除 16/25 秒看守，30 秒仍无
+        /// 正片时长确认记日记+唤顶栏给刷新出口，
+        /// 不摆错误盖画面、不自动重载招风控。
+        /// 独立调度标记：试看标记流先到置
+        /// trialLogged 时定时器照样装，不顺序失效
+        private func scheduleTrialStallIfNeeded() {
+            guard !trialStallScheduled else { return }
+            trialStallScheduled = true
+            trialStallToken += 1
+            let token = trialStallToken
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 30
+            ) { [weak self] in
+                guard let self,
+                      token == self.trialStallToken,
+                      self.captureWebDuration
+                          <= Self.trialDurationCap,
+                      !self.capturePublished,
+                      !self.dismantled
+                else { return }
+                // 多线路（198）：当前线小段风险且
+                // 有未试全段线，试看久等切下一线
+                // （爱奇艺 lite 小段→www 全段），
+                // 不干等试看播完；无可切线才唤顶栏
+                if let webView = self.webView,
+                   self.tryNextLine(
+                       webView, token: "trialSegment",
+                       reason: "试看小段无正片") {
+                    return
+                }
+                DiaryStore.shared.add(
+                    "网页试看30秒仍无正片，"
+                        + "唤顶栏给刷新出口 平台="
+                        + (self.target?.accountId ?? ""))
+                self.onStalled()
+            }
+        }
+
+        /// 网页正片进度（181）：位置允许减小
+        /// （用户在网页里回拖/重播，旧版只增不
+        /// 减，续播点永远钉在最远处）；时长与
+        /// 预期/已知正片差太远的是广告/预告，
+        /// 不进续播点也不写历史。节流后回调
+        /// onWebProgress 落历史
+        func noteWebProgress(
+            pos: Double, dur: Double, force: Bool,
+            trial: Bool = false
+        ) {
+            // 页内回报净化（181 合并核验）：inf/NaN
+            // 时长旧守门放行（inf>100 且 pos<=inf），
+            // 后续 Int 转换/续播点直接崩或钉死
+            let pos = sanitizedSeconds(pos)
+            let dur = sanitizedSeconds(dur)
+            guard dur > 100, pos <= dur + 5
+            else { return }
+            let expected = Self.effectiveExpected(target)
+            // 试看过滤（不错写历史）：与可信预期
+            // 差大、页内试看标记且时长不够正片、
+            // 无预期时短时长（试看 209 秒旧版直接
+            // 当正片写历史+当截流佐证抢切）一律
+            // 只记试看时长，不进续播点/历史
+            let trialSuspect: Bool
+            if target?.accountId == "youku", !trial {
+                // 204 优酷定版网页播：分段时长是正片
+                // 下发形态不是试看，进度必须落历史，
+                // 否则关页续播永远停在进页那一刻；
+                // 页内真试看标记仍走下面试看过滤
+                trialSuspect = false
+            } else if trial, dur < Self.fullDurationFloor {
+                // 页内试看标记 + 中短时长：即使与
+                // 预期容差内吻合也按试看（短集试看
+                // 不写历史、不作截流佐证）
+                trialSuspect = true
+            } else if expected > 0 {
+                trialSuspect = !Self.durationMatches(
+                    dur, reference: expected)
+            } else if trial {
+                trialSuspect = dur < Self.fullDurationFloor
+            } else {
+                trialSuspect = dur <= Self.trialDurationCap
+            }
+            if trialSuspect {
+                if trial { trialPageSeen = true }
+                trialWebDuration = max(
+                    trialWebDuration, dur)
+                if !trialLogged {
+                    trialLogged = true
+                    DiaryStore.shared.add(
+                        "网页试看时长\(safeSecondsInt(dur))秒"
+                            + "不写历史不作截流佐证，"
+                            + "等正片 平台="
+                            + (target?.accountId ?? ""))
+                }
+                // 试看久等只认页内试看标记（198）：
+                // 优酷全段播时网页时长报分段短值
+                // 旧版误报试看唤顶栏；无标记短时长
+                // 不调度、不误判
+                if trial { scheduleTrialStallIfNeeded() }
+                return
+            }
+            // 正片时长确认：清试看状态，后续候选
+            // 按正片口径判定
+            if dur > Self.trialDurationCap {
+                trialPageSeen = false
+                trialWebDuration = 0
+            }
+            // 页内换集嫌疑（181）：时长大变且位置
+            // 回到开头，清截流池按新集重新截，
+            // 旧集候选不许切到新集画面上
+            if captureWebDuration > 100,
+               !Self.durationMatches(
+                   dur, reference: captureWebDuration),
+               pos < 15, !capturePublished {
+                capturedCandidates = []
+                captureSeen = [:]
+                captureVerifyCount = 0
+                captureCapLogged = false
+                captureKeyVerifyCounts = [:]
+                captureFirstAt = nil
+                capturePublishToken += 1
+            }
+            captureWebPosition = pos
+            captureWebDuration = dur
+            guard let target,
+                  let onWebProgress = target.onWebProgress
+            else { return }
+            let now = Date()
+            guard force
+                    || abs(pos - lastProgressPos) >= 4
+                    || now.timeIntervalSince(
+                        lastProgressAt) >= 10
+            else { return }
+            lastProgressPos = pos
+            lastProgressAt = now
+            onWebProgress(pos, dur)
+        }
+
+        /// 关页补报最后已知进度（181）
+        func flushProgress() {
+            // captureWebDuration 只存过试看过滤的
+            // 正片时长；再卡一道上限，试看进度
+            // 关页也不补写历史
+            guard captureWebDuration > 100,
+                  captureWebDuration
+                    > Self.trialDurationCap
+                    || target?.accountId == "youku",
+                  captureWebPosition > 0,
+                  let onWebProgress = target?.onWebProgress
+            else { return }
+            onWebProgress(
+                captureWebPosition, captureWebDuration)
+        }
+
+        /// 停全部媒体含跨域 iframe（181）：主
+        /// frame 自停 + postMessage 转发，hook/
+        /// 进度脚本在各 frame 收到即停并再转发
+        func stopAllMedia(in webView: WKWebView) {
+            webView.evaluateJavaScript(
+                #"""
+                document.querySelectorAll('video,audio').forEach(function(v){try{v.pause();v.muted=true;}catch(e){}});document.querySelectorAll('iframe').forEach(function(fr){try{fr.contentWindow.postMessage('lvguoStopMedia','*');}catch(e){}});
+                """#,
+                completionHandler: nil)
+        }
+
+        /// 宿主控件命令（203）：主 frame 自发 +
+        /// 转发各 iframe，进度脚本在有正片
+        /// video 的 frame 执行（暂停/快进退/
+        /// 拖进度/倍速），短广告不接管
+        func sendControl(
+            _ command: String, in webView: WKWebView
+        ) {
+            guard !command.isEmpty,
+                  command.allSatisfy({
+                      $0.isLetter || $0.isNumber
+                          || $0 == ":" || $0 == "-"
+                          || $0 == "."
+                  })
+            else { return }
+            DiaryStore.shared.add(
+                "网页播放控件命令 \(command) 平台="
+                    + (target?.accountId ?? ""))
+            // 只发主 frame（203 核验 P0）：主
+            // frame 无正片 video 时进度脚本自己
+            // 转发子 frame；宿主再直发 iframe 会
+            // 双发，toggle 自我抵消、seek 变双倍
+            webView.evaluateJavaScript(
+                "window.postMessage('lvguoCtl:"
+                    + command + "','*');",
+                completionHandler: nil)
+        }
+
+        /// nativeHints 脚本回报：只记事件名+短详情，
+        /// 同事件去重不刷屏；页面可伪造，故详情截断
+        /// 且不据此做任何动作
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            if message.name == "lvguoStream" {
+                handleStreamMessage(message)
+                return
+            }
+            if message.name == "lvguoProgress" {
+                guard let body = message.body
+                        as? [String: Any] else { return }
+                let event = body["event"] as? String ?? ""
+                let pos = (body["pos"] as? NSNumber)?
+                    .doubleValue ?? 0
+                let dur = (body["dur"] as? NSNumber)?
+                    .doubleValue ?? 0
+                if event == "playing" {
+                    notePlaying()
+                }
+                // 控件状态回报（203）：不走试看过滤
+                // ——优酷分段时长 196 秒在 noteWeb
+                // Progress 被判试看早退，底栏拿不到
+                // 位置/时长就永远不显示。但短广告
+                // （<=60 秒，控件不接管同口径）不
+                // 回报，数值净化防页面灌超大值崩
+                // formatWebTime（核验 P1/P2）
+                if dur > 60, dur.isFinite,
+                   dur <= 6 * 3600 {
+                    let safePos = pos.isFinite
+                        ? min(max(pos, 0), dur) : 0
+                    let rawRate = (body["rate"]
+                        as? NSNumber)?.doubleValue ?? 1
+                    onControlState(
+                        safePos, dur,
+                        (body["paused"] as? Bool)
+                            ?? (event == "pause"),
+                        rawRate.isFinite
+                            && rawRate >= 0.25
+                            && rawRate <= 4
+                            ? rawRate : 1)
+                }
+                noteWebProgress(
+                    pos: pos, dur: dur,
+                    force: event == "pause"
+                        || event == "ended",
+                    trial: (body["trial"] as? Bool)
+                        ?? false)
+                return
+            }
+            guard message.name == "lvguoNativeHints",
+                  let body = message.body as? [String: Any]
+            else { return }
+            let event = String(
+                (body["event"] as? String ?? "")
+                    .prefix(24))
+            let detail = String(
+                (body["detail"] as? String ?? "")
+                    .prefix(40))
+            if event == "playing" {
+                notePlaying()
+                return
+            }
+            // playclick（197）：自动播到底点了播放
+            // 钮还是中央进日记，腾讯不播时分得清
+            // 是没点、点了没反应还是选择器全 miss
+            guard event == "quality"
+                    || event == "fullscreen"
+                    || event == "playclick"
+            else { return }
+            let key = event + "|" + detail
+            guard hintEventsLogged.count < 4,
+                  hintEventsLogged.insert(key).inserted
+            else { return }
+            DiaryStore.shared.add(
+                "内嵌网页原生化回报：\(event)"
+                    + (detail.isEmpty ? "" : " \(detail)"))
+        }
+
+
+        /// 刷新/回退原页清截流池：新页主流与旧页
+        /// 同址时不被旧去重集吞掉永不进原生
+        private func resetCapture() {
+            capturePublishToken += 1
+            capturedCandidates = []
+            captureSeen = [:]
+            captureVerifyCount = 0
+            captureCapLogged = false
+            captureKeyVerifyCounts = [:]
+            captureFirstAt = nil
+            captureRejectLogged = false
+            // 发布标记一并清（旧版不清：切过原生
+            // 又回网页/刷新后截流永久关闭）；试看
+            // 状态按新页重新判定
+            capturePublished = false
+            trialPageSeen = false
+            trialWebDuration = 0
+            trialLogged = false
+            trialStallToken += 1
+            trialStallScheduled = false
+            // 网页进度不清（181）：刷新/回退原页
+            // 还是同一集，清掉后截流续播点退回
+            // 历史旧点；换集由 noteWebProgress
+            // 时长大变判定清池
+        }
+
+        /// 截流桥入口：origin 双收窄（frame 安全源
+        /// + 页内 base 均须三家域）、流地址白名单
+        /// （https/非广告域/分类器认的清单或 mp4/
+        /// 无广告路径）、清单限长，防任意 frame
+        /// 伪造 stream 事件灌假流
+        private func handleStreamMessage(
+            _ message: WKScriptMessage
+        ) {
+            guard let target, target.captureEnabled,
+                  !capturePublished,
+                  let body = message.body as? [String: Any]
+            else { return }
+            let frameHost = message.frameInfo.request.url?
+                .host
+                ?? message.frameInfo.securityOrigin.host
+            // origin 按当前平台收窄（cookie/截流
+            // 隔离）：别家 frame/base 一律不认，
+            // 旧版三家域全放行可串台截流
+            guard WebStreamCapture.hostInScope(
+                      frameHost,
+                      accountId: target.accountId),
+                  let base = body["base"] as? String,
+                  WebStreamCapture.hostInScope(
+                      URL(string: base)?.host,
+                      accountId: target.accountId)
+            else { return }
+            let pos = (body["pos"] as? NSNumber)?
+                .doubleValue ?? 0
+            let dur = (body["dur"] as? NSNumber)?
+                .doubleValue ?? 0
+            // 进度统一走 noteWebProgress（181）：
+            // 允许回拖减小、预期时长过滤、回写
+            // 历史；旧版只增不减钉死最远点。试看
+            // 标记一并传，试看进度不写历史
+            noteWebProgress(
+                pos: pos, dur: dur, force: false,
+                trial: (body["trial"] as? Bool) ?? false)
+            if (body["event"] as? String) == "time" {
+                return
+            }
+            let rawURL = body["url"] as? String ?? ""
+            let playlist = body["playlist"] as? String ?? ""
+            guard playlist.count <= 700_000 else { return }
+            var streamURL: URL?
+            if !rawURL.isEmpty {
+                guard rawURL.count < 4096,
+                      let url = URL(string: rawURL),
+                      url.scheme?.lowercased() == "https",
+                      let host = url.host,
+                      !WebStreamCapture.isAdHost(host),
+                      // DASH 不入候选（181，系统核不播）
+                      WebStreamCapture.kind(for: url) != nil,
+                      WebStreamCapture.kind(for: url) != .dash
+                else { return }
+                let lower = rawURL.lowercased()
+                guard !lower.contains("/ad/"),
+                      !lower.contains("/ads/"),
+                      !lower.contains("advert")
+                else { return }
+                streamURL = url
+            }
+            guard streamURL != nil
+                    || playlist.contains("#EXTM3U")
+            else { return }
+            // 试看标记流绝不切本地：不入池、不验
+            // 流发请求（防风控），继续等正片流；
+            // 同址去重不占位，正片换址照常进来
+            if WebStreamCapture.hasTrialMarker(
+                url: streamURL, playlist: playlist) {
+                trialPageSeen = true
+                if !trialLogged {
+                    trialLogged = true
+                    DiaryStore.shared.add(
+                        "截流命中试看标记流，不切本地"
+                            + "等正片 平台="
+                            + target.accountId)
+                }
+                return
+            }
+            // 去重键带清单内容哈希（181）：同长
+            // 不同档/不同集清单不互吞
+            let playlistHash = playlist.isEmpty ? ""
+                : SHA256.hash(data: Data(playlist.utf8))
+                    .prefix(8)
+                    .map { String(format: "%02x", $0) }
+                    .joined()
+            let key = rawURL + "|" + playlistHash
+            // 202 去重重验+上限：同键 30 秒内不重
+            // 验（防验流刷官方），过后可重验同址
+            // 长大的清单；总验流封顶 160 次防分段
+            // 清单灌爆，触顶记日记不静默吞主流
+            let now = Date()
+            if let last = captureSeen[key],
+               now.timeIntervalSince(last) < 30 {
+                return
+            }
+            if (captureKeyVerifyCounts[key] ?? 0) >= 3 {
+                return
+            }
+            guard captureVerifyCount < 160 else {
+                if !captureCapLogged {
+                    captureCapLogged = true
+                    DiaryStore.shared.add(
+                        "截流验流触顶160次，留网页播放"
+                            + " 平台=" + target.accountId)
+                }
+                return
+            }
+            captureSeen[key] = now
+            captureVerifyCount += 1
+            captureKeyVerifyCounts[key] =
+                (captureKeyVerifyCounts[key] ?? 0) + 1
+            if let streamURL,
+               let at = Self.capturePublishedAt[
+                   Self.captureHash(streamURL)],
+               Date().timeIntervalSince(at) < 180 {
+                if !captureRejectLogged {
+                    captureRejectLogged = true
+                    DiaryStore.shared.add(
+                        "截流暂缓：同址刚切过原生，"
+                            + "留网页播放防横跳 平台="
+                            + target.accountId)
+                }
+                return
+            }
+            let referer = webView?.url ?? target.url
+            // 验流/本地播放请求头 UA 与网页同一
+            // 指纹 UA，会话指纹不分叉
+            let userAgent = currentUserAgent.isEmpty
+                ? target.effectiveUserAgent
+                : currentUserAgent
+            let moduleId = target.moduleId
+            Task { [weak self] in
+                var headers = [
+                    "Referer": referer.absoluteString,
+                    "User-Agent": userAgent,
+                ]
+                // Cookie 只带给流域名本身（cookie
+                // 隔离）：内嵌清单无流域名时不带——
+                // 旧版按 referer 取 cookie 塞进清单
+                // 变体头，引擎拉分片时把会话发给任
+                // 意 CDN 域。清单靠签名分片播
+                if let streamURL {
+                    let cookie = await WebStreamCapture
+                        .cookieHeader(
+                            moduleId: moduleId,
+                            url: streamURL,
+                            accountId: target.accountId,
+                            cookieDomains:
+                                target.cookieDomains)
+                    if !cookie.isEmpty {
+                        headers["Cookie"] = cookie
+                    }
+                }
+                let candidate = await WebStreamVerifier
+                    .verify(
+                        url: streamURL,
+                        playlistText: playlist,
+                        headers: headers,
+                        referer: referer)
+                await MainActor.run { [weak self] in
+                    self?.acceptCaptured(
+                        candidate, target: target)
+                }
+            }
+        }
+
+        /// 验流结果入池：验不过（贴片/分片/未知
+        /// 时长）只记一条状态日记留网页；与网页
+        /// 正片时长差超 20% 拒（截到别的视频）
+        private func acceptCaptured(
+            _ candidate: CapturedStreamCandidate?,
+            target: WebPlaybackTarget
+        ) {
+            guard !capturePublished else { return }
+            guard let candidate else {
+                if !captureRejectLogged {
+                    captureRejectLogged = true
+                    DiaryStore.shared.add(
+                        "截流候选验不过（贴片/分片/"
+                            + "未知时长），留网页播放 平台="
+                            + target.accountId)
+                }
+                return
+            }
+            // 预期时长判定（181）：计划/历史/文案
+            // 给的本集时长与流差太远 = 认错正片
+            // （合集/下一集预加载/长预告/试看），
+            // 拒；旧版只看 >100 秒，长视频全放行。
+            // 预期 <=420 视为被试看污染的历史不
+            // 作参考（effectiveExpected）
+            let expected = Self.effectiveExpected(target)
+            if expected > 0,
+               !Self.durationMatches(
+                   candidate.duration,
+                   reference: expected) {
+                if !trialLogged {
+                    trialLogged = true
+                    DiaryStore.shared.add(
+                        "截流时长与预期不吻合 流="
+                            + "\(safeSecondsInt(candidate.duration))秒"
+                            + " 预期="
+                            + "\(safeSecondsInt(expected))秒"
+                            + "，不切本地等正片")
+                }
+                return
+            }
+            // 无可信预期时短流按试看拒（试看 209
+            // 秒旧版与网页试看时长互证抢切本地，
+            // 进本地后播完试看就卡死无下一集）
+            if expected == 0,
+               candidate.duration
+                   <= Self.trialDurationCap {
+                if !trialLogged {
+                    trialLogged = true
+                    DiaryStore.shared.add(
+                        "截流短流\(safeSecondsInt(candidate.duration))秒"
+                            + "无预期时长佐证，按试看"
+                            + "不切本地等正片 平台="
+                            + target.accountId)
+                }
+                return
+            }
+            // 与已知试看时长吻合任何长度不入池
+            // （长试看 >900 旧版入池后发布总闸
+            // dur>=900 直接放行抢切）
+            if trialWebDuration > 100,
+               Self.durationMatches(
+                   candidate.duration,
+                   reference: trialWebDuration) {
+                return
+            }
+            // 网页正片时长不吻合拒（截到别的视
+            // 频）；但流明显长于网页时长时网页
+            // 多半是未标记的长试看，正片流不许
+            // 被它反杀，降级网页时长为试看记录
+            if captureWebDuration
+                   > Self.trialDurationCap,
+               !Self.durationMatches(
+                   candidate.duration,
+                   reference: captureWebDuration) {
+                if candidate.duration
+                    > captureWebDuration * 1.4 {
+                    trialWebDuration = max(
+                        trialWebDuration,
+                        captureWebDuration)
+                    captureWebDuration = 0
+                    captureWebPosition = 0
+                } else {
+                    if !captureRejectLogged {
+                        captureRejectLogged = true
+                        DiaryStore.shared.add(
+                            "截流时长不吻合 流="
+                                + "\(safeSecondsInt(candidate.duration))秒"
+                                + " 网页="
+                                + "\(safeSecondsInt(captureWebDuration))秒"
+                                + "，留网页播放")
+                    }
+                    return
+                }
+            }
+            let duplicate = capturedCandidates.contains {
+                $0.variant.url == candidate.variant.url
+                    && $0.variant.playlistText
+                        == candidate.variant.playlistText
+            }
+            guard !duplicate else { return }
+            if captureFirstAt == nil {
+                captureFirstAt = Date()
+            }
+            capturedCandidates.append(candidate)
+            DiaryStore.shared.add(
+                "截流候选验过 平台=" + target.accountId
+                    + " 类型="
+                    + (candidate.isManifest
+                       ? "清单" : "MP4")
+                    + " 时长=\(safeSecondsInt(candidate.duration))秒"
+                    + " 画质=\(candidate.variant.quality)P"
+                    + " 池=\(capturedCandidates.count)")
+            scheduleCapturePublish(target: target)
+        }
+
+        /// 发布窗口（181）：首候选起等最高档到
+        /// 齐——旧版固定 2.5 秒且新候选重置，低
+        /// 档先到高档晚到常抢切低档、候选 trickle
+        /// 又无限拖。现首等 4 秒、新候选重置但
+        /// 总等待封顶 8 秒；已拿到 >=1080 清单
+        /// 只等 1.5 秒不干等
+        private func scheduleCapturePublish(
+            target: WebPlaybackTarget
+        ) {
+            capturePublishToken += 1
+            let token = capturePublishToken
+            let elapsed = captureFirstAt.map {
+                Date().timeIntervalSince($0)
+            } ?? 0
+            let hasHigh = capturedCandidates.contains {
+                $0.isManifest && $0.variant.quality >= 1080
+            }
+            var delay = hasHigh
+                ? min(1.5, max(0.3, 8 - elapsed))
+                : min(4.0, max(0.3, 8 - elapsed))
+            // 无可信预期且池里只有中长流（420–
+            // 900）：延长观察到首候选后 15 秒，
+            // 给正片流/网页正片时长确认留窗口，
+            // 防试看后段/长试看抢切；发布时再过
+            // publishable 总闸
+            if Self.effectiveExpected(target) == 0,
+               !capturedCandidates.contains(where: {
+                   $0.duration >= Self.fullDurationFloor
+               }) {
+                delay = max(delay, 15 - elapsed)
+            }
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay
+            ) { [weak self] in
+                guard let self,
+                      token == self.capturePublishToken
+                else { return }
+                self.publishCaptured(target: target)
+            }
+        }
+
+        /// 切原生播放器：清单池优先于 mp4（分片
+        /// 嫌疑）、默认最高画质、续播点网页正片
+        /// 进度优先无则历史进度；选核走 PlayerPage
+        /// 既有自动链（系统优先、内置兜底）
+        private func publishCaptured(
+            target: WebPlaybackTarget
+        ) {
+            guard !capturePublished,
+                  let onCaptured = target.onCaptured
+            else { return }
+            // 发布再过试看总闸（入池后试看标记/
+            // 网页时长可能才到）：不过闸的不切，
+            // 池里留着等正片/佐证，不误切不错杀
+            var pool = capturedCandidates.filter {
+                publishable($0, target: target)
+            }
+            if pool.contains(where: { $0.isManifest }) {
+                pool = pool.filter { $0.isManifest }
+            }
+            // 同桶比码率再比高度（181）
+            pool.sort {
+                if $0.variant.quality
+                    != $1.variant.quality {
+                    return $0.variant.quality
+                        > $1.variant.quality
+                }
+                if $0.bandwidth != $1.bandwidth {
+                    return $0.bandwidth > $1.bandwidth
+                }
+                return $0.height > $1.height
+            }
+            // 同画质只留最高码率一条进清晰度菜单，
+            // 其余地址并入备用线路（181）：旧版
+            // 同档多条并列，菜单重复且恢复链乱切
+            var deduped: [CapturedStreamCandidate] = []
+            for candidate in pool {
+                if let index = deduped.firstIndex(
+                    where: {
+                        $0.variant.quality
+                            == candidate.variant.quality
+                    }) {
+                    if candidate.audioPaired,
+                       deduped[index].audioPaired,
+                       candidate.variant.playlistText == nil,
+                       deduped[index].variant.playlistText == nil,
+                       let url = candidate.variant.url,
+                       url != deduped[index].variant.url,
+                       !deduped[index].variant.backupUrls
+                           .contains(url) {
+                        deduped[index].variant.backupUrls
+                            .append(url)
+                    }
+                } else {
+                    deduped.append(candidate)
+                }
+            }
+            pool = deduped
+            guard let best = pool.first,
+                  best.variant.url != nil
+                      || !(best.variant.playlistText
+                          ?? "").isEmpty
+            else {
+                // 候选都在等佐证/正片：60 秒内每
+                // 5 秒复查一次（网页正片时长确认
+                // 后即可切），超时留网页播放不横跳
+                if !capturedCandidates.isEmpty,
+                   let firstAt = captureFirstAt,
+                   Date().timeIntervalSince(firstAt)
+                       < 60 {
+                    capturePublishToken += 1
+                    let token = capturePublishToken
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 5
+                    ) { [weak self] in
+                        guard let self,
+                              token
+                                  == self.capturePublishToken,
+                              !self.capturePublished
+                        else { return }
+                        self.publishCaptured(
+                            target: target)
+                    }
+                }
+                return
+            }
+            capturePublished = true
+            // 续播点净化（181 合并核验）：>1 秒才
+            // 续播（片头零点不跳），非有限/超时长
+            // 一律归 0 从头，不把 inf/NaN 交引擎
+            let webPos = sanitizedSeconds(captureWebPosition)
+            let webDur = sanitizedSeconds(captureWebDuration)
+            let histStart = sanitizedSeconds(target.historyStart)
+            let bestDur = sanitizedSeconds(best.duration)
+            let start: Double
+            if webDur > 100, webPos > 1,
+               webPos < min(webDur, bestDur) - 5 {
+                start = webPos
+            } else if histStart > 1,
+                      histStart < bestDur - 5 {
+                start = histStart
+            } else {
+                start = 0
+            }
+            let request = PlaybackRequest(
+                url: best.variant.url,
+                playlistText: best.variant.playlistText,
+                headers: best.variant.headers,
+                title: target.title,
+                startPosition: start,
+                variants: pool.map(\.variant),
+                quality: best.variant.quality,
+                sourceId: target.moduleId,
+                // 内核记忆分平台（181 合并核验）：
+                // 三平台共用模块 id，不填 platformId
+                // 腾讯播成功的内核会被爱奇艺/优酷套用
+                platformId: target.accountId,
+                expectedDuration: bestDur
+            ).applyingHost403Preference(
+                logContext: "截流起播")
+            for candidate in pool {
+                if let url = candidate.variant.url {
+                    Self.capturePublishedAt[
+                        Self.captureHash(url)] = Date()
+                }
+            }
+            DiaryStore.shared.add(
+                "截流切原生播放器 平台=" + target.accountId
+                    + " 画质=\(best.variant.quality)P"
+                    + " 变体=\(pool.count)"
+                    + " 续播=\(safeSecondsInt(start))秒"
+                    + " 系统核优先内置其次")
+            // 网页视频停声让位（含 iframe，181），
+            // 原生页接管画面不双声
+            if let webView {
+                stopAllMedia(in: webView)
+            }
+            onCaptured(request)
+            // 失败回网页：调用方正常接管会先撤下
+            // 网页页（dismantle）；6 秒后网页页还
+            // 在 = 原生页没接上（呈现被守卫吞掉
+            // 等），恢复网页播放并重开截流，不留
+            // 停声黑屏。选集/连播由调用方 session
+            // 承接（详情/历史 makeCapturedSession
+            // + resolveCapturedEpisode 已接）
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 6
+            ) { [weak self] in
+                guard let self, !self.dismantled,
+                      self.capturePublished,
+                      let webView = self.webView
+                else { return }
+                DiaryStore.shared.add(
+                    "截流切原生未被接管，回网页播放"
+                        + " 平台=" + target.accountId)
+                self.resetCapture()
+                webView.evaluateJavaScript(
+                    "document.querySelectorAll('video')"
+                        + ".forEach(function(v){"
+                        + "try{v.muted=false;"
+                        + "var p=v.play();"
+                        + "if(p&&p.catch)p.catch("
+                        + "function(){});}catch(e){}});",
+                    completionHandler: nil)
+            }
+        }
+
+        private static func captureHash(_ url: URL) -> String {
+            SHA256.hash(
+                data: Data(url.absoluteString.utf8))
+                .prefix(8)
+                .map { String(format: "%02x", $0) }
+                .joined()
+        }
+
+        func noteManualReload() {
+            resetCapture()
+            autoplayInjected = false
+            watchdogToken += 1
+            noteLoadStarted()
+        }
+
+        /// 打开回退官方页统一入口（196）：爱奇艺
+        /// 官方页切移动 UA（桌面 UA+fill 把画面
+        /// 顶偏半屏空白），其余平台保持指纹 UA
+        /// 认 VIP；截流 hook 是 document-start
+        /// 全 frame 用户脚本，导航后自动重装，
+        /// 这里只清候选池不关截流。自动播由
+        /// hints 脚本（官方根域已放行）+ didFinish
+        /// 通用补播双路承接
+        private func loadFallbackPage(
+            _ webView: WKWebView, url: URL
+        ) {
+            // 回退官方页即 page 线（199）：route
+            // 与 hints 判定同步更新，不再顶着
+            // embed 路线名播官方页
+            route = "page"
+            hintsLineRoute = "page"
+            if target?.accountId == "iqiyi" {
+                currentUserAgent =
+                    ModuleHostBridge.defaultUserAgent
+                webView.customUserAgent =
+                    currentUserAgent
+            }
+            autoplayInjected = false
+            webView.load(URLRequest(url: url))
+        }
+
+        /// 多线路聚合切线（198）：按 priority
+        /// 串行试下一条 playable 线，每线只试
+        /// 一次、playable=false 永不试（腾讯受
+        /// 限 embed 恒 400 不硬打），每线用自带
+        /// UA 不混身份。自动切线受回退冷却门控
+        /// 防反复打官方招风控；手动重试绕冷却。
+        /// 成功切线返回 true
+        @discardableResult
+        private func tryNextLine(
+            _ webView: WKWebView, token: String,
+            reason: String, manual: Bool = false
+        ) -> Bool {
+            guard let target, !lineSwitching,
+                  !needsRelogin, !dismantled
+            else { return false }
+            if playingSeen, token != "trialSegment" {
+                return false
+            }
+            // 201 腾讯/爱奇艺播放器出不来死门一：
+            // 旧版全段线保护——当前线标全段预期
+            // 时无画面不切走。腾讯 page 线标全段
+            // 但页面无 video 无钮，保护把切线堵
+            // 死、多线路聚合走不出去。无可见播
+            // 放器已是当前线没出画面的实证（探针
+            // 查可见尺寸），不再保护，切下一线；
+            // 已开播不切的门在上面，优酷能播线
+            // 不受影响
+            var eligible = target.lines.filter {
+                $0.playable
+                    && !triedLineURLs.contains(
+                        $0.url.absoluteString)
+                    && $0.url != webView.url
+                    && ($0.switchOn.isEmpty
+                        || $0.switchOn.contains(
+                            token.lowercased()))
+            }
+            // 死门二：switchOn 词表对不上 token
+            // 时 eligible 全空、切线永不发生。无
+            // 画面/试看小段是实证失败，词表没匹
+            // 配上也认未试可播线串行试
+            if eligible.isEmpty,
+               token == "noVideo"
+                || token == "trialSegment" {
+                eligible = target.lines.filter {
+                    $0.playable
+                        && !triedLineURLs.contains(
+                            $0.url.absoluteString)
+                        && $0.url != webView.url
+                }
+            }
+            // 试看切线优先全段线（198 核验）
+            let next = token == "trialSegment"
+                ? (eligible.first(
+                    where: { $0.fullSegmentExpected })
+                   ?? eligible.first)
+                : eligible.first
+            guard let next else { return false }
+            // 死门三：旧版自动切一次就记 10 分钟
+            // 回退冷却，第二次切线被冷却堵死走手
+            // 动，多线路只走得出去一条。线路表是
+            // 源声明的串行试线、每线只试一次，本
+            // 集自动切线封顶 3 次防连环打官方，
+            // 不再借回退冷却账本封死
+            if !manual,
+               triedLineURLs.count > 2 {
+                pendingManualFallback = true
+                onLoading(false)
+                onStalled()
+                onError(
+                    "当前线路暂时不可用，点重试切换"
+                        + "线路，或继续等待。")
+                return false
+            }
+            if !manual, token != "noVideo",
+               token != "trialSegment",
+               fallbackCoolingDown() {
+                pendingManualFallback = true
+                DiaryStore.shared.add(
+                    "多线路：\(reason)，回退冷却中"
+                        + "不自动切线，手动重试切"
+                        + (next.name.isEmpty
+                           ? next.route : next.name))
+                onLoading(false)
+                onStalled()
+                onError(
+                    "当前线路暂时不可用，点重试切换"
+                        + "线路，或继续等待。")
+                return false
+            }
+            // 自动切线不再记回退冷却（201 死门
+            // 三）：封顶靠 triedLineURLs 每线一
+            // 次+本集自动切 2 次，冷却账本只管
+            // 回退官方页不封线路表
+            lineSwitching = true
+            triedLineURLs.insert(
+                next.url.absoluteString)
+            if let fallback = fallbackURL,
+               next.url == fallback {
+                fallbackTried = true
+            }
+            pendingManualFallback = false
+            route = next.route.isEmpty
+                ? route : next.route
+            // 切线 hints 更新（199）：记当前线
+            // route 供 didCommit/didFinish 纠正
+            // JS；线 route 未声明且切的是回退
+            // 官方页按 page，未声明又非回退不
+            // 干预（JS 线路表匹配/主线判定兜底，
+            // 不擅自放宽 embed 安全模式）
+            hintsLineRoute = !next.route.isEmpty
+                ? next.route
+                : (fallbackURL != nil
+                    && next.url == fallbackURL
+                    ? "page" : nil)
+            if hintsLineRoute == "page" {
+                route = "page"
+            }
+            watchdogToken += 1
+            resetCapture()
+            autoplayInjected = false
+            stopAllMedia(in: webView)
+            if !next.userAgent.isEmpty {
+                currentUserAgent = next.userAgent
+            } else if target.accountId == "iqiyi",
+                      next.route != "embed" {
+                // 切线 UA 不串台（201）：下一线没
+                // 自带 UA 时旧版沿用上一线 UA，桌
+                // 面 embed UA 带进爱奇艺 m 页排版
+                // 顶偏/播放器出不来。lite/m 线回
+                // 移动 UA，其余回目标生效 UA
+                currentUserAgent =
+                    ModuleHostBridge.defaultUserAgent
+            } else if next.route == "embed",
+                      !target.userAgent.isEmpty {
+                // embed 线用源声明 UA，不带初始
+                // lite 线的移动纠偏进桌面契约
+                currentUserAgent = target.userAgent
+            } else {
+                currentUserAgent =
+                    target.effectiveUserAgent
+            }
+            webView.customUserAgent = currentUserAgent
+            noteLoadStarted()
+            DiaryStore.shared.add(
+                "多线路切换：\(reason)，切"
+                    + (next.name.isEmpty
+                       ? next.route : next.name)
+                    + " 线路 priority="
+                    + "\(next.priority) 平台="
+                    + target.accountId)
+            onError(nil)
+            onLoading(true)
+            onFallback()
+            webView.load(URLRequest(url: next.url))
+            lineSwitching = false
+            return true
+        }
+
+        /// 裸开兜底（198 腾讯出画面优先）：无
+        /// 可切线且页面无 video/iframe 时，撤掉
+        /// 藏边框/铺满干预让官方页原样呈现并点
+        /// 播放钮——藏27 误藏播放器容器是无画
+        /// 面嫌疑之一。只在页内撤销不重载、不
+        /// 多打官方请求；只试一次
+        private func bareUnhideRetry(
+            _ webView: WKWebView
+        ) {
+            guard !bareRetryTried, hasNativeHints
+            else { return }
+            bareRetryTried = true
+            DiaryStore.shared.add(
+                "内嵌网页播放无画面，裸开兜底撤"
+                    + "藏边框干预先出画面 平台="
+                    + (target?.accountId ?? ""))
+            // 锁滚动一并撤（199 裸开撤干净）：
+            // 官方页原样呈现要能滚到播放器
+            webView.scrollView.isScrollEnabled = true
+            webView.scrollView.bounces = true
+            webView.evaluateJavaScript(
+                #"""
+                (function(){try{if(window.__lvguoRestoreBare)window.__lvguoRestoreBare();window.__lvguoBare=1;['lvguo-fill-css','lvguo-generic-fill'].forEach(function(id){var el=document.getElementById(id);if(el)el.remove();});if(!window.__lvguoRestoreBare){document.querySelectorAll('*').forEach(function(el){try{if(el.style&&el.style.display==='none')el.style.removeProperty('display');}catch(e){}});if(document.body){document.body.style.removeProperty('overflow');}document.documentElement.style.removeProperty('overflow');document.querySelectorAll('video,iframe,canvas,[class*="player"],[class*="txp"],[class*="iqp"]').forEach(function(el){try{['position','inset','z-index','width','height','max-width','max-height','transform','margin','background'].forEach(function(pr){el.style.removeProperty(pr);});}catch(e){}});}var cands=document.querySelectorAll('.txp_btn_play,[class*="btn_play"],[class*="play_btn"],[class*="playBtn"],[aria-label*="播放"]');for(var i=0;i<cands.length;i++){var r=cands[i].getBoundingClientRect();if(r.width>0&&r.height>0){try{cands[i].click();}catch(e){}break;}}}catch(e){}})()
+                """#,
+                completionHandler: nil)
+        }
+
+        /// 手动重试直达官方页（195）：待手动回退
+        /// 置位时用户点重试/刷新即打开官方页，
+        /// 绕过回退冷却（冷却只防自动反复打招
+        /// 风控，不封死官方页）。不清除冷却账本：
+        /// 下一集自动回退仍受门控，真播起来才
+        /// 由 notePlaying 清。返回 true 表示已
+        /// 接管本次刷新，调用方不再 reload 当前页
+        func consumeManualFallback(
+            _ webView: WKWebView
+        ) -> Bool {
+            // 多线路手动切线（198）：待手动时先
+            // 切下一可播线（绕冷却），无线可切
+            // 才走原页回退旧路
+            if pendingManualFallback,
+               tryNextLine(
+                   webView, token: "noVideo",
+                   reason: "用户手动重试",
+                   manual: true)
+                || tryNextLine(
+                    webView, token: "trialSegment",
+                    reason: "用户手动重试",
+                    manual: true)
+                || tryNextLine(
+                    webView, token: "http>=400",
+                    reason: "用户手动重试",
+                    manual: true)
+                || tryNextLine(
+                    webView, token: "shortSegment",
+                    reason: "用户手动重试",
+                    manual: true) {
+                return true
+            }
+            guard pendingManualFallback,
+                  let fallback = fallbackURL,
+                  !fallbackTried,
+                  webView.url != fallback
+            else { return false }
+            pendingManualFallback = false
+            fallbackTried = true
+            watchdogToken += 1
+            resetCapture()
+            autoplayInjected = false
+            noteLoadStarted()
+            DiaryStore.shared.add(
+                "内嵌网页播放：用户手动重试直达官方页 "
+                    + "\(fallback.host ?? "?")"
+                    + "\(fallback.path)"
+                    + "（绕回退冷却，账本保留）")
+            onError(nil)
+            onLoading(true)
+            onFallback()
+            loadFallbackPage(webView, url: fallback)
+            return true
+        }
+
+        /// 卡死看守（181 重写）：进度脚本无条件
+        /// 装，playing 信号不再依赖 hints，无
+        /// hints/需重登也启动看守。9 秒未播且有
+        /// 回退路线切原页（需重登不切，用户可能
+        /// 正在页内登录）；16 秒未播唤顶栏+提示
+        /// 给出口；25 秒仍未播摆重试/继续等待，
+        /// 不让用户对着黑屏干等。旧版无 hints
+        /// 看守不启动、16 秒只记日记
+        /// 首载（189）：爱优腾三平台先等源存档
+        /// 会话注入网页库再加载，embed 首帧认
+        /// VIP 最高清，不匿名开播试看 720P。注入
+        /// 6 秒封顶（197 爱奇艺只播试看小段：
+        /// 会话没注入完就加载等于匿名开播，官方
+        /// 只发试看流；先保证认 VIP 播全段，
+        /// 多等几秒比试看强），超时照常加载不卡
+        /// 黑屏（注入
+        /// 落地晚了下次进页生效）；需重登不等待，
+        /// 页内登录入口立刻可见。看守从真加载
+        /// 起算，不被注入等待吃掉 9 秒回退窗口
+        private var initialLoadStarted = false
+        func beginInitialLoad(
+            _ webView: WKWebView,
+            target: WebPlaybackTarget
+        ) {
+            guard !initialLoadStarted else { return }
+            initialLoadStarted = true
+            triedLineURLs.insert(
+                target.url.absoluteString)
+            if !target.lines.isEmpty {
+                DiaryStore.shared.add(
+                    "多线路聚合：共\(target.lines.count)线"
+                        + " 可播"
+                        + "\(target.lines.filter(\.playable).count)线"
+                        + " 平台=" + target.accountId)
+            }
+            currentUserAgent = target.effectiveUserAgent
+            webView.customUserAgent = currentUserAgent
+            let needsSession = ["tencent", "iqiyi",
+                                "youku"]
+                .contains(target.accountId)
+                && !target.needsRelogin
+            guard needsSession else {
+                noteLoadStarted()
+                webView.load(URLRequest(url: target.url))
+                return
+            }
+            DiaryStore.shared.add(
+                "播放前注入会话：平台\(target.accountId)"
+                    + " 路线\(target.route.isEmpty ? "主" : target.route)"
+                    + "，注入完成再加载认VIP")
+            let moduleId = target.moduleId
+            let platform = target.accountId
+            let loadURL = target.url
+            Task { @MainActor [weak self, weak webView] in
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { @MainActor in
+                        await SessionSyncCoordinator.shared
+                            .preparePlaybackSession(
+                                moduleId: moduleId,
+                                platform: platform)
+                    }
+                    group.addTask {
+                        try? await Task.sleep(
+                            nanoseconds: 6_000_000_000)
+                    }
+                    await group.next()
+                    group.cancelAll()
+                }
+                guard let self, let webView,
+                      !self.dismantled else { return }
+                self.noteLoadStarted()
+                webView.load(URLRequest(url: loadURL))
+            }
+        }
+
+        private static let stallProbeJS: String = #"""
+        (function(){try{var vs=document.querySelectorAll('video');var v=vs[0];var btns=0;document.querySelectorAll('[class*="btn_play"],[class*="play_btn"],[class*="play-btn"],[class*="playBtn"]').forEach(function(el){var r=el.getBoundingClientRect();if(r.width>0&&r.height>0)btns++;});return 'video='+vs.length+' ready='+(v?v.readyState:-1)+' paused='+(v?v.paused:'-')+' dur='+(v&&isFinite(v.duration)?Math.round(v.duration):-1)+' playBtn='+btns+' iframe='+document.querySelectorAll('iframe').length;}catch(e){return 'probeErr';}})()
+        """#
+
+        /// 空 video 判定 JS（203）：可见 video
+        /// 全是空壳（ready=0/无时长/videoWidth=0/
+        /// currentTime~0/无 buffered）才回 empty；
+        /// 任一有数据回 has；大尺寸跨域 iframe
+        /// 播放器读不到内层回 iframe 豁免不切；
+        /// 密码框/异常回 skip。paused 不参与判定
+        private static let emptyVideoProbeJS: String = #"""
+        (function(){try{if(document.querySelector('input[type="password"]'))return 'skip|pwd';var vids=[];function collect(doc){try{var vs=doc.querySelectorAll('video');for(var i=0;i<vs.length;i++)vids.push(vs[i]);}catch(e){}}collect(document);var frames=document.querySelectorAll('iframe');var crossBig=false;var vw0=window.innerWidth||1;var vh0=window.innerHeight||1;for(var f=0;f<frames.length;f++){var fr=frames[f];var r=fr.getBoundingClientRect();var big=r.width*r.height>0.5*vw0*vh0;try{if(fr.contentDocument)collect(fr.contentDocument);else if(big)crossBig=true;}catch(e){if(big)crossBig=true;}}var vis=[];for(var i=0;i<vids.length;i++){var v=vids[i];try{var rc=v.getBoundingClientRect();var st=getComputedStyle(v);if(rc.width>40&&rc.height>40&&st.display!=='none'&&st.visibility!=='hidden')vis.push(v);}catch(e){}}if(!vis.length)return 'none|f='+frames.length;for(var j=0;j<vis.length;j++){var x=vis[j];var buf=0;try{buf=x.buffered?x.buffered.length:0;}catch(e){}var has=(x.readyState>=1&&isFinite(x.duration)&&x.duration>0)||x.readyState>=2||x.videoWidth>0||x.currentTime>0.5||buf>0;if(has)return 'has|ready='+x.readyState+' dur='+(isFinite(x.duration)?Math.round(x.duration):-1)+' vw='+x.videoWidth;}for(var k=0;k<vis.length;k++){if(vis[k].currentSrc&&vis[k].networkState===2)return 'loading|v='+vis.length+' ready='+vis[k].readyState;}if(crossBig)return 'iframe|v='+vis.length;var v0=vis[0];return 'empty|v='+vis.length+' ready='+v0.readyState+' dur='+(isFinite(v0.duration)?Math.round(v0.duration):-1)+' vw='+v0.videoWidth+' ct='+(v0.currentTime||0).toFixed(1)+' net='+v0.networkState;}catch(e){return 'skip|err';}})()
+        """#
+
+        func noteLoadStarted() {
+            // 裸开每页只试一次（199）：新线/回退/
+            // 手动刷新是新页面，hints 干预重新
+            // 在场，裸开资格随新加载重置
+            bareRetryTried = false
+            playingSeen = false
+            stallNotified = false
+            noVideoProbeDone = false
+            stallErrorDone = false
+            emptyVideoCandidate = false
+            emptyVideoProbeDone = false
+            emptyLoadingExtended = false
+            loadStartedAt = Date()
+            stallToken += 1
+            let token: Int = stallToken
+            // 看守装载留痕（202）：日记 #508 腾讯
+            // 33 秒看守全程无记录，分不清没装/
+            // 装了没触发。装载先记一笔，下轮对账
+            DiaryStore.shared.add(
+                "网页播放看守已装 平台="
+                    + (target?.accountId ?? "")
+                    + " 路线="
+                    + (route.isEmpty ? "主" : route))
+            // 192 去掉 9 秒未播自动回退官方页：
+            // embed 慢启动/广告/缓冲 9 秒未播不是
+            // 被拦证据，自动再打一次官方页等于同
+            // 集双倍请求自己招风控（日记 #490 优
+            // 酷一分钟三载后跳 punish 验证页）。
+            // 自动回退只留确定失败：导航失败/
+            // HTTP>=400/官方错误页，且受 10 分钟
+            // 冷却门控（见 tryFallback）；195 起
+            // 加载完无视频元素也不自动回退，只摆
+            // 手动重试（冷却/无视频都不封官方页）
+            // 无画面切线探针（198 多线路）：8 秒
+            // 仍未播且页面无 video/iframe/密码框
+            // = 当前线没出画面，切下一可播线串行
+            // 试（腾讯 page 无 video 优先出画面）；
+            // 有 video 只等不切（广告/缓冲不误切，
+            // 优酷能播线不玩坏）；无线可切裸开兜底
+            scheduleNoVideoProbe(token: token)
+            scheduleStallProbe(token: token)
+            scheduleStallError(token: token)
+            scheduleWatchdogBackup(token: token)
+            // 空 video 双探（203）：8 秒探针只看
+            // 元素可见性，可见空壳（ready=0 无
+            // 时长）被误判有画面、爱奇艺 www 页
+            // 白等不切 lite。12 秒候选+16 秒落
+            // 锤，16 秒连元数据都没到才切下一线
+            scheduleEmptyVideoProbe(
+                token: token, delay: 12, confirm: false)
+            scheduleEmptyVideoProbe(
+                token: token, delay: 16, confirm: true)
+        }
+
+        /// 看守周期兜底（202）：三档一次性定时器
+        /// 任一因令牌被顶/协调器弱引用失效/主队
+        /// 列延迟没触发时，每 4 秒对账补触发，
+        /// 44 秒封顶。强引用协调器到兜底结束，
+        /// 拆除后只停不摆错误。腾讯不出画面时
+        /// 8 秒切线/裸开、16 秒探针、25 秒重试
+        /// 出口必达其一，不再全程沉默
+        private func scheduleWatchdogBackup(token: Int) {
+            DispatchQueue.main.asyncAfter(
+                deadline: DispatchTime.now() + 4
+            ) { [self] in
+                guard token == stallToken,
+                      !dismantled, !playingSeen
+                else { return }
+                let age = Date()
+                    .timeIntervalSince(loadStartedAt)
+                if age >= 9, !noVideoProbeDone {
+                    DiaryStore.shared.add(
+                        "网页播放看守兜底补触发无画面探针"
+                            + " 平台="
+                            + (target?.accountId ?? ""))
+                    fireNoVideoProbe(token: token)
+                }
+                if age >= 17, !stallNotified {
+                    fireStallProbe(token: token)
+                }
+                if age >= 17, !emptyVideoProbeDone {
+                    fireEmptyVideoProbe(
+                        token: token, confirm: true)
+                }
+                if age >= 26, !stallErrorDone {
+                    fireStallError(token: token)
+                }
+                if age < 44 {
+                    scheduleWatchdogBackup(token: token)
+                }
+            }
+        }
+
+        private func scheduleNoVideoProbe(token: Int) {
+            // 强引用到触发（202）：弱引用协调器被
+            // SwiftUI 重建释放时看守静默失效
+            DispatchQueue.main.asyncAfter(
+                deadline: DispatchTime.now() + 8
+            ) { [self] in
+                fireNoVideoProbe(token: token)
+            }
+        }
+
+        private func fireNoVideoProbe(token: Int) {
+            guard token == stallToken,
+                  !playingSeen, !dismantled,
+                  !noVideoProbeDone
+            else { return }
+            noVideoProbeDone = true
+            guard !needsRelogin,
+                  let webView
+            else {
+                DiaryStore.shared.add(
+                    "网页播放无画面探针跳过 平台="
+                        + (target?.accountId ?? "")
+                        + (needsRelogin
+                           ? " 需重登" : " 无webView"))
+                return
+            }
+                // 201 腾讯/爱奇艺播放器出不来：有
+                // video/iframe 但不可见（0 尺寸/被
+                // 藏）也算无画面，旧版只查存在就放
+                // 过，裸开/切线永远不触发、黑屏干等
+            webView.evaluateJavaScript(
+                #"""
+                (function(){try{if(document.querySelector('input[type="password"]'))return true;var els=document.querySelectorAll('video,iframe');for(var i=0;i<els.length;i++){var r=els[i].getBoundingClientRect();var st=getComputedStyle(els[i]);if(r.width>40&&r.height>40&&st.display!=='none'&&st.visibility!=='hidden')return true;}return false;}catch(e){return true;}})()
+                """#
+            ) { [weak self] result, _ in
+                guard let self,
+                      token == self.stallToken,
+                      !self.playingSeen
+                else { return }
+                // 判定留痕（203）：旧版判有画面静默
+                // 放行，日记分不清没探还是探了放行；
+                // 空壳有画面假阳性靠空 video 双探
+                DiaryStore.shared.add(
+                    "无画面探针判定="
+                        + ((result as? Bool) == false
+                           ? "无画面" : "有可见元素")
+                        + " 平台="
+                        + (self.target?.accountId ?? ""))
+                guard (result as? Bool) == false
+                else { return }
+                if self.tryNextLine(
+                    webView, token: "noVideo",
+                    reason: "当前线无画面") {
+                    return
+                }
+                self.bareUnhideRetry(webView)
+                    // 裸开后仍无画面时手动重试要有
+                    // 出口（201）：置待手动，点重试
+                    // 切线/直达官方页，不 reload
+                    // 同一黑屏页
+                self.pendingManualFallback = true
+            }
+        }
+
+        private func scheduleEmptyVideoProbe(
+            token: Int, delay: Double, confirm: Bool
+        ) {
+            DispatchQueue.main.asyncAfter(
+                deadline: DispatchTime.now() + delay
+            ) { [self] in
+                fireEmptyVideoProbe(
+                    token: token, confirm: confirm)
+            }
+        }
+
+        /// 空 video 切线（203 爱奇艺 www 页
+        /// video=1 ready=0 dur=-1）：12 秒首探
+        /// 命中空壳只记候选，16 秒复探仍全空
+        /// 判无画面切下一线（lite 至少能播）；
+        /// 候选没记上（晚挂载/定时器漏档）复探
+        /// 命中先记候选再延 4 秒落锤，不误切
+        /// 刚挂载还在拉元数据的 video
+        private func fireEmptyVideoProbe(
+            token: Int, confirm: Bool
+        ) {
+            guard token == stallToken,
+                  !playingSeen, !dismantled,
+                  !emptyVideoProbeDone,
+                  !needsRelogin, let webView
+            else { return }
+            webView.evaluateJavaScript(
+                Self.emptyVideoProbeJS
+            ) { [weak self] (result: Any?, _: Error?) in
+                guard let self,
+                      token == self.stallToken,
+                      !self.playingSeen,
+                      !self.dismantled,
+                      !self.emptyVideoProbeDone,
+                      !self.capturePublished,
+                      let text = result as? String
+                else { return }
+                let verdict = text
+                    .split(separator: "|")
+                    .first.map(String.init) ?? ""
+                let platform =
+                    self.target?.accountId ?? ""
+                // 拉流中空壳（203 核验 P1）：慢缓冲/
+                // VIP 校验慢时 16 秒落锤会误切全段
+                // 线，延 8 秒一次，仍空才切；卡死
+                // 拉流 networkState 同样是 2，只延
+                // 一次不无限等
+                if verdict == "loading", confirm,
+                   self.emptyVideoCandidate,
+                   !self.emptyLoadingExtended {
+                    self.emptyLoadingExtended = true
+                    DiaryStore.shared.add(
+                        "空video拉流中延8秒 "
+                            + "\(String(text.prefix(80)))"
+                            + " 平台=\(platform)")
+                    self.scheduleEmptyVideoProbe(
+                        token: token, delay: 8,
+                        confirm: true)
+                    return
+                }
+                guard verdict == "empty"
+                        || verdict == "loading"
+                else {
+                    if confirm {
+                        self.emptyVideoProbeDone = true
+                    }
+                    if self.emptyVideoCandidate
+                        || confirm {
+                        DiaryStore.shared.add(
+                            "空video探针判定=\(verdict) "
+                                + "\(String(text.prefix(80)))"
+                                + " 平台=\(platform)"
+                                + " 不切线")
+                    }
+                    self.emptyVideoCandidate = false
+                    return
+                }
+                if !confirm {
+                    self.emptyVideoCandidate = true
+                    DiaryStore.shared.add(
+                        "空video候选 "
+                            + "\(String(text.prefix(80)))"
+                            + " 平台=\(platform)"
+                            + " 16秒复探仍空切下一线")
+                    return
+                }
+                if !self.emptyVideoCandidate {
+                    self.emptyVideoCandidate = true
+                    DiaryStore.shared.add(
+                        "空video复探命中无候选账 "
+                            + "\(String(text.prefix(80)))"
+                            + " 平台=\(platform)"
+                            + " 延4秒再落锤")
+                    self.scheduleEmptyVideoProbe(
+                        token: token, delay: 4,
+                        confirm: true)
+                    return
+                }
+                self.emptyVideoProbeDone = true
+                DiaryStore.shared.add(
+                    "空video确认无画面 "
+                        + "\(String(text.prefix(80)))"
+                        + " 平台=\(platform) 切下一线")
+                if self.tryNextLine(
+                    webView, token: "noVideo",
+                    reason: "当前线空video无画面") {
+                    return
+                }
+                self.bareUnhideRetry(webView)
+                self.pendingManualFallback = true
+            }
+        }
+
+        private func scheduleStallProbe(token: Int) {
+            DispatchQueue.main.asyncAfter(
+                deadline: DispatchTime.now() + 16
+            ) { [self] in
+                fireStallProbe(token: token)
+            }
+        }
+
+        private func fireStallProbe(token: Int) {
+            guard token == stallToken,
+                  !playingSeen, !dismantled,
+                  !stallNotified
+            else { return }
+            stallNotified = true
+            DiaryStore.shared.add(
+                "内嵌网页播放16秒未开始播放，"
+                    + "唤出顶栏给刷新/官方App出口")
+            onLoading(false)
+            onStalled()
+                // 卡点探针（197）：只记结构计数，
+                // 不读页面文案/不回传内容——video
+                // 几个、readyState、paused、播放
+                // 钮可见几个、iframe 几个。腾讯
+                // 不播时分得清无 video 没点起来、
+                // 有 video 没数据、还是被藏边框
+                // 藏掉，下轮不用猜
+            let probeJS: String = Self.stallProbeJS
+            webView?.evaluateJavaScript(
+                probeJS
+            ) { [weak self] (result: Any?, _: Error?) in
+                guard let self,
+                      token == self.stallToken,
+                      let text = result as? String
+                else { return }
+                let platform: String =
+                    self.target?.accountId ?? ""
+                let routeName: String =
+                    self.route.isEmpty ? "主" : self.route
+                DiaryStore.shared.add(
+                    "内嵌网页播放卡点探针：\(String(text.prefix(120))) 平台=\(platform) 路线=\(routeName)")
+            }
+        }
+
+        private func scheduleStallError(token: Int) {
+            DispatchQueue.main.asyncAfter(
+                deadline: DispatchTime.now() + 25
+            ) { [self] in
+                fireStallError(token: token)
+            }
+        }
+
+        private func fireStallError(token: Int) {
+            guard token == stallToken,
+                  !playingSeen, !dismantled,
+                  !stallErrorDone
+            else { return }
+            stallErrorDone = true
+            guard !needsRelogin else { return }
+            DiaryStore.shared.add(
+                "内嵌网页播放25秒未开始播放，"
+                    + "摆重试/继续等待")
+            onLoading(false)
+            onError(
+                "页面长时间没有开始播放，"
+                    + "可重试或继续等待。")
+        }
+
+        init(onLoading: @escaping (Bool) -> Void,
+             onError: @escaping (String?) -> Void) {
+            self.onLoading = onLoading
+            self.onError = onError
+        }
+
+        /// 主框架导航域名收束（181）：只放行目标/
+        /// 回退主机、本平台域、本平台 cookie 域
+        /// 与常见登录域；广告/劫持跳转到陌生域
+        /// 拦下留页内。子 frame 不收束（播放器/
+        /// CDN iframe 域杂，拦了播不了），只拦
+        /// 非 http(s) scheme 拉起外部 App。平台
+        /// 域按当前账号收窄（cookie 隔离）：旧版
+        /// 三家全放行+源声明 cookie 域照单全收，
+        /// 腾讯页能主框架跳爱奇艺带会话串台
+        private func mainFrameHostAllowed(
+            _ host: String?
+        ) -> Bool {
+            guard let host = host?.lowercased(),
+                  !host.isEmpty else { return false }
+            var suffixes: [String] = []
+            suffixes += ["alipay.com", "apple.com"]
+            if let target {
+                suffixes += WebStreamCapture.domains(
+                    for: target.accountId)
+                if let targetHost = target.url.host {
+                    suffixes.append(targetHost.lowercased())
+                }
+                if let fallbackHost = target.fallbackURL?.host {
+                    suffixes.append(fallbackHost.lowercased())
+                }
+                // 三平台只认与本平台求交后的声明
+                // 域；通用单账号源声明域照认（无
+                // 串平台问题，登录常跨域）
+                if WebStreamCapture.domains(
+                    for: target.accountId).isEmpty {
+                    suffixes += target.cookieDomains.map {
+                        $0.lowercased()
+                            .trimmingCharacters(
+                                in: CharacterSet(
+                                    charactersIn: "."))
+                    }
+                } else {
+                    suffixes += WebStreamCapture
+                        .scopedCookieDomains(
+                            target.cookieDomains,
+                            accountId: target.accountId,
+                            declaredOnly: true)
+                }
+                // 通用源（非三平台）：目标主机同注册
+                // 域子站放行（登录/播放常跨子域），
+                // 陌生域仍拦
+                if !["tencent", "iqiyi", "youku"]
+                    .contains(target.accountId),
+                   let targetHost = target.url.host {
+                    let labels = targetHost.lowercased()
+                        .split(separator: ".")
+                    if labels.count >= 2 {
+                        suffixes.append(
+                            labels.suffix(2)
+                                .joined(separator: "."))
+                    }
+                }
+            }
+            return suffixes.contains {
+                !$0.isEmpty
+                    && (host == $0
+                        || host.hasSuffix("." + $0))
+            }
+        }
+
+        /// 页面内导航：scheme 只放行 http/https，
+        /// 主框架再过域名收束；官方页拉起官方
+        /// App 的自定义 scheme 一律拦下留在内嵌
+        /// 页，用户想去官方 App 点顶部按钮
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            let url = navigationAction.request.url
+            let scheme = url?.scheme?.lowercased() ?? ""
+            if scheme == "about" || scheme == "data"
+                || scheme == "blob" {
+                decisionHandler(.allow)
+                return
+            }
+            if scheme == "http" || scheme == "https" {
+                let isMainFrame = navigationAction
+                    .targetFrame?.isMainFrame ?? true
+                // 官方风控验证页（192 日记 #490 优酷
+                // _____tmd_____/punish）：识别即停，
+                // 不加载验证页、不再自动回退反复打，
+                // 记 30 分钟冷却摆手动出口
+                if isMainFrame, let url,
+                   url.path.contains("_____tmd_____")
+                    || url.path.contains("/punish") {
+                    handlePunish(host: url.host)
+                    decisionHandler(.cancel)
+                    return
+                }
+                // 201 爱奇艺跳注册页：非用户点击
+                // 主框架跳 passport/register/login
+                // 且宿主不认为需重登 = 会话没认/
+                // 当前线失败，不停在注册页干等。
+                // 取消跳转切下一线；无线可切摆手
+                // 动重试（重进页重注会话），不黑屏
+                if isMainFrame, let url,
+                   !needsRelogin, !playingSeen,
+                   navigationAction.navigationType
+                       != .linkActivated,
+                   ["tencent", "iqiyi", "youku"]
+                       .contains(target?.accountId ?? ""),
+                   url.path.lowercased().contains(
+                       "register")
+                       || url.path.lowercased()
+                           .contains("passport")
+                       || (url.host?.lowercased()
+                               .contains("passport")
+                           ?? false) {
+                    DiaryStore.shared.add(
+                        "内嵌网页播放：跳注册/登录页"
+                            + "判当前线失败切线 平台="
+                            + (target?.accountId ?? ""))
+                    if !tryNextLine(
+                        webView,
+                        token: "trialSegment",
+                        reason: "跳注册页") {
+                        pendingManualFallback = true
+                        onLoading(false)
+                        onStalled()
+                        onError(
+                            "官方未认登录状态，"
+                                + "点重试重新进入，"
+                                + "或打开官方 App。")
+                    }
+                    decisionHandler(.cancel)
+                    return
+                }
+                if isMainFrame,
+                   !mainFrameHostAllowed(url?.host) {
+                    if !blockedSchemeLogged {
+                        blockedSchemeLogged = true
+                        DiaryStore.shared.add(
+                            "内嵌网页播放：拦下主框架跳陌生域"
+                                + "（\(url?.host ?? "?")），"
+                                + "留在页内播放")
+                        onBlockedScheme()
+                    }
+                    decisionHandler(.cancel)
+                    return
+                }
+                decisionHandler(.allow)
+                return
+            }
+            if !blockedSchemeLogged {
+                blockedSchemeLogged = true
+                DiaryStore.shared.add(
+                    "内嵌网页播放：拦下页面拉起外部 App"
+                        + "（scheme=\(scheme)），留在页内播放")
+                // 只轻提示一次，不反复打扰播放
+                onBlockedScheme()
+            }
+            decisionHandler(.cancel)
+        }
+
+        /// 回退冷却账本（192）：同模块+平台 10 分
+        /// 钟内只自动回退官方页一次，跨集/跨进页
+        /// 生效（落盘）；命中官方 punish 验证页记
+        /// 30 分钟。冷却内不再自动打官方页，摆手
+        /// 动重试出口，用户点重试才再打
+        private var fallbackCooldownKey: String {
+            (target?.moduleId ?? "") + "|"
+                + (target?.accountId ?? route)
+        }
+
+        private func fallbackCoolingDown() -> Bool {
+            let dict = UserDefaults.standard.dictionary(
+                forKey: "webFallbackCooldown")
+                as? [String: Double] ?? [:]
+            guard let until = dict[fallbackCooldownKey]
+            else { return false }
+            return Date().timeIntervalSince1970 < until
+        }
+
+        private func markFallbackCooldown(
+            seconds: TimeInterval
+        ) {
+            var dict = UserDefaults.standard.dictionary(
+                forKey: "webFallbackCooldown")
+                as? [String: Double] ?? [:]
+            dict[fallbackCooldownKey] = Date()
+                .timeIntervalSince1970 + seconds
+            UserDefaults.standard.set(
+                dict, forKey: "webFallbackCooldown")
+        }
+
+        /// 命中官方风控验证页（192/195）：停打、
+        /// 记 30 分钟自动冷却，但不封死官方页——
+        /// 置待手动回退，用户点重试可直达官方页，
+        /// 自动路径绝不再打
+        private func handlePunish(host: String?) {
+            markFallbackCooldown(seconds: 1800)
+            if fallbackURL != nil, !fallbackTried {
+                pendingManualFallback = true
+            }
+            DiaryStore.shared.add(
+                "内嵌网页播放：命中官方风控验证页"
+                    + "（\(host ?? "?")），"
+                    + "暂停自动重试 30 分钟，"
+                    + "手动重试可直达官方页")
+            onLoading(false)
+            onStalled()
+            onError(
+                "官方验证拦截，已暂停自动重试，"
+                    + "点重试打开官方页面，"
+                    + "或稍后重试/打开官方 App。")
+        }
+
+        /// 主路线失败自动回退原官方播放页：导航
+        /// 失败、主框架 HTTP>=400、官方错误页时
+        /// 触发；只一次，回退页失败不再跳；192
+        /// 跨进页冷却防反复打官方招风控，195
+        /// 冷却只拦自动、手动重试直达官方页。
+        /// embed 加载完无视频元素不再自动回退
+        /// （195，见 didFinish 空白看守）
+        @discardableResult
+        private func tryFallback(
+            _ webView: WKWebView, reason: String,
+            fromWatchdog: Bool = false
+        ) -> Bool {
+            // 多线路优先（198）：HTTP/导航失败先
+            // 按线路表切下一可播线，无线才原页回退
+            if reason.hasPrefix("HTTP")
+                || reason.contains("加载失败")
+                || reason.contains("错误页") {
+                if tryNextLine(
+                    webView, token: "http>=400",
+                    reason: reason) {
+                    return true
+                }
+            }
+            guard let fallback = fallbackURL,
+                  !fallbackTried,
+                  fromWatchdog || !mainRouteFinished,
+                  webView.url != fallback
+            else { return false }
+            if fallbackCoolingDown() {
+                // 195 冷却只拦自动回退，不封死官方
+                // 页：置待手动回退，用户点重试直达
+                pendingManualFallback = true
+                DiaryStore.shared.add(
+                    "内嵌网页播放：\(route.isEmpty ? "主" : route)"
+                        + "路线\(reason)，回退冷却中不自动"
+                        + "打官方页，手动重试可直达")
+                onLoading(false)
+                onStalled()
+                onError(
+                    "官方页面暂时不可用，点重试打开"
+                        + "官方页面，或稍后重试/"
+                        + "打开官方 App。")
+                return false
+            }
+            fallbackTried = true
+            pendingManualFallback = false
+            markFallbackCooldown(seconds: 600)
+            watchdogToken += 1
+            resetCapture()
+            autoplayInjected = false
+            // 切页前停声防双声（181）
+            stopAllMedia(in: webView)
+            noteLoadStarted()
+            DiaryStore.shared.add(
+                "内嵌网页播放：\(route.isEmpty ? "主" : route)"
+                    + "路线\(reason)，回退原官方播放页 "
+                    + "\(fallback.host ?? "?")"
+                    + "\(fallback.path)")
+            onError(nil)
+            onLoading(true)
+            onFallback()
+            loadFallbackPage(webView, url: fallback)
+            return true
+        }
+
+        /// 主框架 HTTP 错误（embed 404/403 被拦）：
+        /// WKNavigation 不算失败、会摆官方错误页，
+        /// 这里拦下改走原页回退；子资源不看
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            // 重定向落 punish 验证页（192）：响应
+            // 阶段拦下停打，记 30 分钟冷却
+            if navigationResponse.isForMainFrame,
+               let respURL = navigationResponse.response.url,
+               respURL.path.contains("_____tmd_____")
+                || respURL.path.contains("/punish") {
+                handlePunish(host: respURL.host)
+                decisionHandler(.cancel)
+                return
+            }
+            if navigationResponse.isForMainFrame,
+               let http = navigationResponse.response
+                   as? HTTPURLResponse,
+               http.statusCode >= 400,
+               (fallbackURL != nil && !fallbackTried
+                   && http.url != fallbackURL
+                   && webView.url != fallbackURL)
+                   || (target?.lines.contains {
+                       $0.playable
+                           && !triedLineURLs.contains(
+                               $0.url.absoluteString)
+                   } ?? false) {
+                decisionHandler(.cancel)
+                tryFallback(
+                    webView,
+                    reason: "HTTP \(http.statusCode)")
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        /// target=_blank 新窗在当前页打开，不丢页
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https",
+               mainFrameHostAllowed(url.host) {
+                if target?.accountId == "iqiyi",
+                   url.host?.contains("iqiyi.com") == true {
+                    currentUserAgent =
+                        ModuleHostBridge.defaultUserAgent
+                    webView.customUserAgent =
+                        currentUserAgent
+                }
+                webView.load(URLRequest(url: url))
+            }
+            return nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didStartProvisionalNavigation navigation: WKNavigation!
+        ) {
+            onLoading(true)
+        }
+
+        /// 切线 hints 纠正（199）：切线/回退后
+        /// 页面可能重定向改址，JS 线路表匹配
+        /// 不上仍按初始线判定（embed→page 还
+        /// 按 embed 安全模式）。宿主按切线状态
+        /// 经 __lvguoSetLine 纠正 route/
+        /// borderless，JS 随即重跑 applyCSS/
+        /// tryPlay；仍在主线不干预
+        private func applyHintsLineState(
+            _ webView: WKWebView,
+            retry: Bool = false
+        ) {
+            guard hasNativeHints,
+                  let lineRoute = hintsLineRoute,
+                  // route 白名单再验（199 核验）：
+                  // 拼 JS 前只认三值，来源变化不破
+                  ["embed", "lite", "page"]
+                      .contains(lineRoute),
+                  // 页内导航到平台外页面不强制旧
+                  // 线判定（199 核验 P2）
+                  let host = webView.url?.host?
+                      .lowercased(),
+                  WebStreamCapture.domains(
+                      for: target?.accountId ?? "")
+                      .contains(where: {
+                          host == $0
+                              || host.hasSuffix(
+                                  "." + $0)
+                      })
+            else { return }
+            let borderless = lineRoute == "embed"
+            webView.evaluateJavaScript(
+                "if(window.__lvguoSetLine)"
+                    + "window.__lvguoSetLine('"
+                    + lineRoute + "',"
+                    + (borderless ? "true" : "false")
+                    + ");",
+                completionHandler: nil)
+            // 延迟重试一次（199 核验 P1）：
+            // didCommit 时 user script 可能未
+            // 定义 SetLine、SPA 晚挂载也要对账；
+            // 线状态已变/已拆除不重试
+            if retry {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 1.2
+                ) { [weak self, weak webView] in
+                    guard let self, let webView,
+                          !self.dismantled,
+                          self.hintsLineRoute
+                              == lineRoute
+                    else { return }
+                    self.applyHintsLineState(webView)
+                }
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didCommit navigation: WKNavigation!
+        ) {
+            applyHintsLineState(webView)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFinish navigation: WKNavigation!
+        ) {
+            applyHintsLineState(webView, retry: true)
+            onLoading(false)
+            onError(nil)
+            DiaryStore.shared.add(
+                "内嵌网页播放页加载完成："
+                    + "\(webView.url?.host ?? "?")"
+                    + "\(webView.url?.path ?? "")")
+            // 看守补装（202 腾讯不出画面）：页面
+            // 加载完成却未播、且本轮看守已过期
+            // （装载距今 >44 秒兜底已收工或从未
+            // 装过），重新装一轮看守。SPA 页内
+            // 跳转 didFinish 且看守在跑时不重装，
+            // 不把 8/16/25 秒窗口无限推后
+            if !playingSeen, !dismantled,
+               Date().timeIntervalSince(loadStartedAt)
+                   > 44 {
+                DiaryStore.shared.add(
+                    "网页播放看守补装 平台="
+                        + (target?.accountId ?? ""))
+                noteLoadStarted()
+            }
+            // 自动播放兜底只注入一次：SPA 多次
+            // didFinish 叠 interval 会把用户暂停又
+            // 抢播起来
+            // 有 nativeHints 时播放由 hints 脚本管
+            // （含用户暂停守卫），旧兜底不再叠加抢播
+            // 官方错误页探针（181）：HTTP 200 的
+            // 错误页 didFinish 算「加载完成」，旧版
+            // 就此收工黑屏/白页无出口。2.5 秒后仍
+            // 未播、无 video/iframe/密码框且正文
+            // 命中错误文案才判错误页：有回退切原
+            // 页，无回退唤顶栏+摆重试。登录/付费
+            // 墙有密码框或无错误文案，不误判
+            if !playingSeen, !needsRelogin {
+                let probeToken = stallToken
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 2.5
+                ) { [weak self, weak webView] in
+                    guard let self, let webView,
+                          probeToken == self.stallToken,
+                          !self.playingSeen
+                    else { return }
+                    webView.evaluateJavaScript(
+                        #"""
+                        (function(){if(document.querySelector('video,iframe,input[type="password"]'))return 'ok';var t=((document.title||'')+' '+((document.body&&document.body.innerText)||'')).slice(0,2000);return /(404|403|页面不存在|访问受限|系统繁忙|播放失败|视频不存在|内容已下线|error|not found)/i.test(t)?'error':'ok';})()
+                        """#
+                    ) { result, _ in
+                        guard probeToken == self.stallToken,
+                              !self.playingSeen,
+                              (result as? String) == "error"
+                        else { return }
+                        DiaryStore.shared.add(
+                            "内嵌网页播放命中官方错误页，"
+                                + "走回退/重试出口")
+                        if self.tryFallback(
+                            webView, reason: "官方错误页",
+                            fromWatchdog: true) {
+                            return
+                        }
+                        self.onStalled()
+                        self.onError(
+                            "官方页面返回错误，"
+                                + "可重试或打开官方 App。")
+                    }
+                }
+            }
+            // embed/lite 空白看守（195 改口径）：
+            // 加载完 15 秒仍无 video 元素不再自动
+            // 回退官方页——无视频可能是慢启动/广告/
+            // 播放器晚挂载，自动再打一次官方页等于
+            // 同集双倍请求自己招风控（优酷 punish
+            // 就是这么招来的）。只置待手动回退摆
+            // 重试/继续等待，用户点重试才直达官方
+            // 页。需重登时不看守（用户可能正在页
+            // 内登录，不能中途摆错误盖登录页）
+            if fallbackURL != nil, !fallbackTried,
+               !mainRouteFinished, !needsRelogin,
+               route == "embed" || route == "lite" {
+                watchdogToken += 1
+                let token = watchdogToken
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 15) { [weak self, weak webView] in
+                    guard let self, let webView,
+                          token == self.watchdogToken,
+                          !self.fallbackTried,
+                          !self.playingSeen
+                    else { return }
+                    // video 在嵌套 iframe 里也算有
+                    // 播放器；密码框在场是登录页，
+                    // 用户可能正在输入，绝不打扰
+                    webView.evaluateJavaScript(
+                        "!!document.querySelector("
+                            + "'video,iframe,"
+                            + "input[type=\"password\"]')"
+                    ) { result, _ in
+                        guard token == self.watchdogToken,
+                              !self.fallbackTried,
+                              !self.playingSeen,
+                              (result as? Bool) == false
+                        else { return }
+                        self.pendingManualFallback = true
+                        DiaryStore.shared.add(
+                            "内嵌网页播放：\(self.route)"
+                                + "路线加载后无视频元素，"
+                                + "不自动回退招风控，"
+                                + "摆手动重试直达官方页")
+                        self.onLoading(false)
+                        self.onStalled()
+                        self.onError(
+                            "播放器长时间没有出现，"
+                                + "点重试打开官方页面，"
+                                + "或继续等待。")
+                    }
+                }
+            }
+            if !fallbackTried {
+                mainRouteFinished = true
+            }
+            // 196 回退官方页自动播：有 hints 时旧版
+            // 只靠 hints 脚本，官方页重定向/选择器
+            // 全 miss 就黑屏等点。回退页额外注入
+            // 通用补播，截流照常等主流
+            // 197 腾讯 page 主路线同理：官方页就
+            // 是主路线、没走回退，旧门控
+            // （!hasNativeHints||fallbackTried）
+            // 把通用补播挡死，只剩 hints 一条路，
+            // 选择器 miss 即黑屏。page/无路线官方
+            // 页放行通用补播双路承接；embed/lite
+            // 有 hints 不叠加（优酷 embed 能播、
+            // 爱奇艺 lite 能播小段，不扰动现行
+            // 路线，先保证能播）
+            guard !needsRelogin,
+                  !autoplayInjected,
+                  !hasNativeHints || fallbackTried
+                    || (route != "embed"
+                        && route != "lite")
+            else { return }
+            autoplayInjected = true
+            // 自动播放兜底：官方页播放器就绪后补
+            // play（已在播则无害），无 video 时点
+            // 通用播放钮（腾讯官方页点了才创建
+            // video），同源 iframe 内 video 一并
+            // 找；用户暂停即停不抢播，20 秒封顶
+            let script = """
+            (function(){var n=0,was=false,clicks=0;\
+            var stopped=false,seen=false;\
+            document.addEventListener('pause',\
+            function(e){var v=e.target;\
+            if(was||(v&&v.currentTime>0))\
+            stopped=true;},true);\
+            function bestVideo(){\
+            var best=null,area=-1;\
+            function scan(doc){try{\
+            doc.querySelectorAll('video')\
+            .forEach(function(v){\
+            var r=v.getBoundingClientRect();\
+            var a=r.width*r.height;\
+            if(a>area){area=a;best=v;}});\
+            }catch(e){}}\
+            scan(document);\
+            if(!best){document\
+            .querySelectorAll('iframe')\
+            .forEach(function(fr){try{\
+            if(fr.contentDocument)\
+            scan(fr.contentDocument);\
+            }catch(e){}});}\
+            return best;}\
+            var t=setInterval(function(){\
+            if(stopped){clearInterval(t);return;}\
+            if(++n>40){clearInterval(t);return;}\
+            if(/login|passport|pay/.test(\
+            location.pathname)\
+            ||document.querySelector(\
+            'input[type="password"]')){\
+            clearInterval(t);return;}\
+            var best=bestVideo();\
+            if(!best){\
+            if(!window.__lvguoNativeHints\
+            &&clicks<6&&n%3===1){\
+            var cands=document.querySelectorAll(\
+            '.txp_btn_play,[class*="btn_play"],'\
+            +'[class*="play_btn"],'\
+            +'[class*="play-btn"],'\
+            +'[class*="playBtn"],'\
+            +'[aria-label*="播放"]');\
+            for(var i=0;i<cands.length;i++){\
+            var el=cands[i];\
+            var r=el.getBoundingClientRect();\
+            var tx=((el.textContent||'')\
+            .slice(0,60))+' '\
+            +String(el.getAttribute\
+            &&el.getAttribute('aria-label')||'')\
+            +' '+String(el.getAttribute\
+            &&el.getAttribute('title')||'');\
+            var st=getComputedStyle(el);\
+            if(r.width>0&&r.height>0\
+            &&r.width<=420&&r.height<=420\
+            &&st.display!=='none'\
+            &&st.visibility!=='hidden'\
+            &&!/开通|登录|试看|会员|打开App|下载/\
+            .test(tx)){\
+            clicks++;try{el.click();}catch(e){}\
+            break;}}}\
+            return;}\
+            if(!seen){seen=true;\
+            if(best.paused&&best.currentTime>1){\
+            clearInterval(t);return;}}\
+            if(!best.paused&&!best.ended){was=true;}\
+            if(was&&best.paused){\
+            clearInterval(t);return;}\
+            try{var p=best.play();\
+            if(p&&p.catch){p.catch(function(){});}}\
+            catch(e){}},500);})();
+            """
+            webView.evaluateJavaScript(
+                script, completionHandler: nil)
+        }
+
+        /// WebContent 进程终止兜底（191 日记
+        /// #487）：记日记留痕，有原页回退切原
+        /// 页，没有重载一次；只恢复一次防循环。
+        /// 注：#487 是 UI 进程 EXC_BREAKPOINT
+        /// 整应用重启，此回调未必能接住，主修
+        /// 在 embed 安全模式去高危干预
+        func webViewWebContentProcessDidTerminate(
+            _ webView: WKWebView
+        ) {
+            DiaryStore.shared.add(
+                "内嵌网页播放 WebContent 进程终止，"
+                    + "路线\(route.isEmpty ? "主" : route)"
+                    + " 平台=\(target?.accountId ?? "")")
+            guard !contentProcessRecovered,
+                  !dismantled else {
+                onLoading(false)
+                onStalled()
+                onError("官方播放页异常退出，可重试或打开官方 App。")
+                return
+            }
+            contentProcessRecovered = true
+            if tryFallback(
+                webView, reason: "WebContent进程终止",
+                fromWatchdog: true) {
+                return
+            }
+            resetCapture()
+            noteLoadStarted()
+            onError(nil)
+            onLoading(true)
+            if webView.url != nil {
+                webView.reload()
+            } else if let target {
+                webView.load(URLRequest(url: target.url))
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFail navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            // 帧框加载已中断（195 腾讯截图）：cancelled
+            // 是导航被新导航/拦截取代，不是真失败，
+            // 不摆错误页、不自动回退打官方页；真卡住
+            // 由 16/25 秒看守给出口（与 provisional
+            // 同口径，旧版只 provisional 认 cancelled）
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain,
+               nsError.code == NSURLErrorCancelled {
+                DiaryStore.shared.add(
+                    "内嵌网页播放页加载中断（cancelled），"
+                        + "不判失败不回退")
+                return
+            }
+            if tryFallback(webView, reason: "加载失败") {
+                return
+            }
+            onLoading(false)
+            onError(error.localizedDescription)
+            DiaryStore.shared.add(
+                "内嵌网页播放页加载失败："
+                    + error.localizedDescription)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            // 被拦的深链跳转也会走到这里（cancelled），
+            // 不是真失败，不摆错误页
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain,
+               nsError.code == NSURLErrorCancelled {
+                return
+            }
+            if tryFallback(webView, reason: "初始加载失败") {
+                return
+            }
+            onLoading(false)
+            onError(error.localizedDescription)
+            DiaryStore.shared.add(
+                "内嵌网页播放页加载失败（初始）："
+                    + error.localizedDescription)
+        }
+    }
+}
