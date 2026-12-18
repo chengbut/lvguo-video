@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 442 // 442 CI诊断注解
-        versionName = "2.9.45"
+        versionCode = 441 // 441 修CI编译错误dirSize
+        versionName = "2.9.44"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10072
-            versionName = "1.0.71"
+            versionCode = 10073
+            versionName = "1.0.72"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }
@@ -138,33 +138,3 @@ dependencies {
     implementation("org.mozilla:rhino:1.7.15")
     implementation("dev.chrisbanes.haze:haze:1.5.3")
 }
-
-// 442 临时诊断：CI 日志拿不到，把嵌套编译的 e: 行打成 ::error:: 注解。修好后删。
-val ciDiag = tasks.register("ciDiag") {
-    doLast {
-        val src = rootProject.projectDir
-        val dstRoot = java.io.File("/tmp/lvguo-diag")
-        dstRoot.deleteRecursively()
-        val dst = java.io.File(dstRoot, "android-native")
-        src.walkTopDown().forEach { f ->
-            val rel = f.relativeTo(src).path
-            if (rel.startsWith("app/build") || rel.startsWith(".gradle") || rel.contains("/build/")) return@forEach
-            val out = java.io.File(dst, rel)
-            if (f.isDirectory) out.mkdirs() else { out.parentFile.mkdirs(); f.copyTo(out, overwrite = true) }
-        }
-        val ciSrc = java.io.File(src.parentFile, "ci")
-        if (ciSrc.exists()) ciSrc.copyRecursively(java.io.File(dstRoot, "ci"), overwrite = true)
-        // 嵌套工程去掉诊断任务自身，防递归
-        val bf = java.io.File(dst, "app/build.gradle.kts")
-        bf.writeText(bf.readText().substringBefore("// 442 临时诊断"))
-        val pb = ProcessBuilder("gradle", ":app:compilePhoneDebugKotlin", ":app:compileTvDebugKotlin", "--console=plain", "--stacktrace")
-            .directory(dst).redirectErrorStream(true)
-        val proc = pb.start()
-        val lines = proc.inputStream.bufferedReader().readLines()
-        val code = proc.waitFor()
-        lines.filter { it.startsWith("e: ") || it.contains("error:") || it.startsWith("FAILURE") || it.startsWith("* What went wrong") }
-            .take(40).forEach { println("::error::" + it.replace("%", "%25").replace("\n", "%0A")) }
-        if (code != 0) throw GradleException("ciDiag nested compile failed code=" + code)
-    }
-}
-tasks.matching { it.name == "assemblePhoneDebug" || it.name == "assembleTvDebug" }.configureEach { dependsOn(ciDiag) }
