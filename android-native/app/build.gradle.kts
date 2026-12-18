@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 450 // 450 修LvguoSync Result类型+删CI诊断
-        versionName = "2.9.53"
+        versionCode = 451 // 451 CI诊断nested再抓
+        versionName = "2.9.54"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
