@@ -1105,6 +1105,19 @@ enum WebNativeHintsScript {
           if(v&&v.currentTime>0
              &&!v.ended&&!v.seeking)userPaused=true;
         },true);
+        // 宿主底栏暂停闩（203 核验 P1）：video
+        // 在 iframe 时 pause 事件进不了主 frame，
+        // 控件脚本 postMessage 通知主 frame 闩死
+        // 补播/全屏，用户点播放再解闩
+        window.addEventListener('message',function(e){
+          if(e.data==='lvguoUserPaused:1'){
+            userPaused=true;
+            window.__lvguoUserPaused=true;
+          }else if(e.data==='lvguoUserPaused:0'){
+            userPaused=false;
+            window.__lvguoUserPaused=false;
+          }
+        });
         function videoEl(){
           var vs=q(H.videoSelectors);
           for(var i=0;i<vs.length;i++){
@@ -1233,7 +1246,9 @@ enum WebNativeHintsScript {
           }
         }
         function tryPlay(){
-          if(!H.autoPlay||userPaused||loginPage())return;
+          if(!H.autoPlay||userPaused
+             ||window.__lvguoUserPaused
+             ||loginPage())return;
           var v=videoEl();
           // 197 腾讯 page 路线根因：官方页先摆
           // 封面/播放钮、点了才创建 video，旧版
@@ -2905,6 +2920,7 @@ try{
 if(window.__lvguoProgressHook)return;
 window.__lvguoProgressHook=true;
 var lastSent=0,lastPos=-1,playingSent=false;
+var wantRate=0;
 function bestVideo(){
   var vs=document.querySelectorAll('video');
   var best=null,bestDur=0;
@@ -2940,10 +2956,13 @@ function send(event,force){
     if(!force&&now-lastSent<5000
        &&Math.abs((v.currentTime||0)-lastPos)<4)
       return;
+    if(wantRate&&v.playbackRate!==wantRate){
+      try{v.playbackRate=wantRate;}catch(e){}}
     lastSent=now;lastPos=v.currentTime||0;
     window.webkit.messageHandlers.lvguoProgress
       .postMessage({event:event,
         pos:v.currentTime||0,dur:v.duration||0,
+        paused:!!v.paused,rate:v.playbackRate||1,
         trial:trialHere()});
   }catch(e){}
 }
@@ -2971,6 +2990,61 @@ window.addEventListener('pagehide',function(){
 });
 try{
   window.addEventListener('message',function(e){
+    // 宿主控件通道（203 优酷快进等正常操作
+    // 没有）：官方控件被 hints 藏掉、截流切
+    // 不进原生时宿主底栏驱动页内 video。
+    // 只认本脚本的 lvguoCtl: 前缀，短广告
+    // video（时长<=60）不接管，无正片 video
+    // 的 frame 转发子 frame
+    if(typeof e.data==='string'
+       &&e.data.indexOf('lvguoCtl:')===0){
+      try{
+        var parts=e.data.split(':');
+        var cmd=parts[1]||'';
+        var arg=parseFloat(parts[2]||'0');
+        var v=bestVideo();
+        var dur=v&&isFinite(v.duration)
+          ?v.duration:0;
+        if(!v||(dur>0&&dur<=60)){
+          document.querySelectorAll('iframe')
+            .forEach(function(fr){
+              try{fr.contentWindow.postMessage(
+                e.data,'*');}catch(err){}
+            });
+          return;
+        }
+        if(cmd==='toggle'){
+          if(v.paused){
+            window.__lvguoUserPaused=false;
+            try{window.parent.postMessage(
+              'lvguoUserPaused:0','*');}catch(err){}
+            var p=v.play();
+            if(p&&p.catch)p.catch(function(){});}
+          else{
+            window.__lvguoUserPaused=true;
+            try{window.parent.postMessage(
+              'lvguoUserPaused:1','*');}catch(err){}
+            v.pause();}
+        }else if(cmd==='seekBy'&&isFinite(arg)){
+          var t=(v.currentTime||0)+arg;
+          if(t<0)t=0;
+          if(dur>0&&t>dur-0.5)t=dur-0.5;
+          v.currentTime=t;
+        }else if(cmd==='seekFrac'
+                 &&isFinite(arg)&&dur>0){
+          var f=Math.min(1,Math.max(0,arg));
+          v.currentTime=Math.min(
+            dur-0.5,Math.max(0,f*dur));
+        }else if(cmd==='rate'&&isFinite(arg)
+                 &&arg>=0.25&&arg<=4){
+          wantRate=arg;v.playbackRate=arg;
+        }else{return;}
+        send('time',true);
+        setTimeout(function(){
+          send('time',true);},350);
+      }catch(err){}
+      return;
+    }
     if(e.data!=='lvguoStopMedia')return;
     try{
       document.querySelectorAll('video,audio')
@@ -3060,6 +3134,21 @@ struct WebPlaybackView: View {
     @State private var chromeToken = 0
     @State private var toast: String?
     @State private var toastToken = 0
+    /// 宿主播放控件（203 优酷快进等正常操作
+    /// 没有）：官方控件被 hints 藏掉、截流切
+    /// 不进原生时底栏驱动页内 video，暂停/
+    /// 快进退/拖进度/倍速齐全；状态由进度
+    /// 脚本回报，命令经 postMessage 到各 frame
+    @State private var showControls = false
+    @State private var controlsToken = 0
+    @State private var webPos = 0.0
+    @State private var webDur = 0.0
+    @State private var webPaused = false
+    @State private var webRate = 1.0
+    @State private var scrubbing = false
+    @State private var scrubFrac = 0.0
+    @State private var controlToken = 0
+    @State private var controlCommand = ""
 
     init(target: WebPlaybackTarget) {
         self.target = target
@@ -3115,6 +3204,199 @@ struct WebPlaybackView: View {
         }
     }
 
+    private func scheduleControlsHide() {
+        controlsToken += 1
+        let token = controlsToken
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 4_000_000_000)
+            guard token == controlsToken else {
+                return
+            }
+            // 暂停/拖动中不藏控件，用户正操作
+            if webPaused || scrubbing {
+                scheduleControlsHide()
+                return
+            }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showControls = false
+            }
+        }
+    }
+
+    private func sendControl(_ command: String) {
+        controlCommand = command
+        controlToken += 1
+        scheduleControlsHide()
+    }
+
+    private func formatWebTime(_ seconds: Double)
+        -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total >= 3600 {
+            return String(
+                format: "%d:%02d:%02d",
+                total / 3600, (total % 3600) / 60,
+                total % 60)
+        }
+        return String(
+            format: "%d:%02d", total / 60, total % 60)
+    }
+
+    @ViewBuilder
+    private var webControlsBar: some View {
+          // 宿主底栏控件（203）：暂停/快退快进
+          // 15 秒/拖进度/倍速，驱动页内 video；
+          // 时长是页内可 seek 范围（优酷分段时
+          // 为分段时长，整集靠官方续播下一段）
+          if webDur > 0 {
+            VStack {
+                Spacer()
+                if showControls {
+                    HStack(spacing: 14) {
+                        Button {
+                            webPaused.toggle()
+                            sendControl("toggle")
+                        } label: {
+                            Image(systemName: webPaused
+                                  ? "play.fill"
+                                  : "pause.fill")
+                                .font(.system(
+                                    size: 18,
+                                    weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44,
+                                       height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            webPaused ? "播放" : "暂停")
+                        Button {
+                            webPos = max(0, webPos - 15)
+                            sendControl("seekBy:-15")
+                        } label: {
+                            Image(systemName:
+                                  "gobackward.15")
+                                .font(.system(size: 20))
+                                .foregroundStyle(.white)
+                                .frame(width: 44,
+                                       height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("快退15秒")
+                        Button {
+                            webPos = min(
+                                webDur, webPos + 15)
+                            sendControl("seekBy:15")
+                        } label: {
+                            Image(systemName:
+                                  "goforward.15")
+                                .font(.system(size: 20))
+                                .foregroundStyle(.white)
+                                .frame(width: 44,
+                                       height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("快进15秒")
+                        Text(formatWebTime(
+                            scrubbing
+                                ? scrubFrac * webDur
+                                : webPos))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white)
+                        Slider(
+                            value: Binding(
+                                get: {
+                                    scrubbing
+                                        ? scrubFrac
+                                        : (webDur > 0
+                                           ? min(1, max(
+                                               0, webPos
+                                                   / webDur))
+                                           : 0)
+                                },
+                                set: { scrubFrac = $0 }),
+                            in: 0...1
+                        ) { editing in
+                            if editing {
+                                scrubbing = true
+                                scrubFrac = webDur > 0
+                                    ? min(1, max(
+                                        0, webPos / webDur))
+                                    : 0
+                            } else {
+                                scrubbing = false
+                                webPos = scrubFrac * webDur
+                                sendControl(
+                                    "seekFrac:\(scrubFrac)")
+                            }
+                        }
+                        .tint(.white)
+                        Text(formatWebTime(webDur))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(
+                                .white.opacity(0.7))
+                        Button {
+                            let rates = [1.0, 1.25, 1.5,
+                                         2.0, 0.5]
+                            let idx = rates.firstIndex(
+                                where: {
+                                    abs($0 - webRate)
+                                        < 0.01
+                                }) ?? 0
+                            let next = rates[
+                                (idx + 1) % rates.count]
+                            webRate = next
+                            sendControl("rate:\(next)")
+                        } label: {
+                            Text(webRate == 1
+                                 ? "倍速"
+                                 : String(
+                                     format: "%.2gx",
+                                     webRate))
+                                .font(.subheadline
+                                    .weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(minWidth: 44,
+                                       minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("倍速")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 18)
+                    .padding(.bottom, 10)
+                    .background(
+                        LinearGradient(
+                            colors: [
+                                .black.opacity(0),
+                                .black.opacity(0.72)],
+                            startPoint: .top,
+                            endPoint: .bottom))
+                } else {
+                    Button {
+                        withAnimation(
+                            .easeInOut(duration: 0.25)
+                        ) { showControls = true }
+                        scheduleControlsHide()
+                    } label: {
+                        Capsule()
+                            .fill(Color.white.opacity(0.35))
+                            .frame(width: 44, height: 5)
+                            .frame(width: 180, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("显示播放控件")
+                }
+            }
+          }
+    }
+
     private func requestOrientation(
         _ mask: UIInterfaceOrientationMask
     ) {
@@ -3141,8 +3423,16 @@ struct WebPlaybackView: View {
                 WebPlaybackWebView(
                     target: target,
                     reloadToken: reloadToken,
+                    controlToken: controlToken,
+                    controlCommand: controlCommand,
                     onLoading: { loading = $0 },
                     onError: { errorText = $0 },
+                    onControlState: { pos, dur, paused, rate in
+                        if !scrubbing { webPos = pos }
+                        if dur > 0 { webDur = dur }
+                        webPaused = paused
+                        if rate > 0 { webRate = rate }
+                    },
                     // 加载过程不摆提示（178）：拦深链、
                     // 切原页、加载慢都只记日记，画面
                     // 自己说话，不弹胶囊打扰
@@ -3150,7 +3440,9 @@ struct WebPlaybackView: View {
                     onFallback: {},
                     onPlaying: {
                         // 真开始播才撤转圈+藏顶栏
-                        // （同安卓 390），只剩画面
+                        // （同安卓 390），只剩画面；
+                        // 宿主底栏先亮 4 秒让用户知道
+                        // 快进/暂停在哪（203）
                         loading = false
                         errorText = nil
                         if autoHideChrome {
@@ -3158,6 +3450,10 @@ struct WebPlaybackView: View {
                                 .easeInOut(duration: 0.25)
                             ) { showChrome = false }
                         }
+                        withAnimation(
+                            .easeInOut(duration: 0.25)
+                        ) { showControls = true }
+                        scheduleControlsHide()
                     },
                     // 卡住给出口（181）：旧版 onStalled
                     // 是空闭包，16 秒未播只记日记，
@@ -3311,8 +3607,10 @@ struct WebPlaybackView: View {
             Button {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     showChrome = true
+                    showControls = true
                 }
                 scheduleChromeHide()
+                scheduleControlsHide()
             } label: {
                 Capsule()
                     .fill(Color.white.opacity(0.35))
@@ -3322,6 +3620,9 @@ struct WebPlaybackView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("显示工具栏")
+          }
+          if webDur > 0 {
+            webControlsBar
           }
         }
         .background(Color.black)
@@ -3363,8 +3664,13 @@ struct WebPlaybackView: View {
 private struct WebPlaybackWebView: UIViewRepresentable {
     let target: WebPlaybackTarget
     let reloadToken: Int
+    var controlToken: Int = 0
+    var controlCommand: String = ""
     let onLoading: (Bool) -> Void
     let onError: (String?) -> Void
+    var onControlState:
+        (Double, Double, Bool, Double) -> Void =
+            { _, _, _, _ in }
     var onBlockedScheme: () -> Void = {}
     var onFallback: () -> Void = {}
     var onPlaying: () -> Void = {}
@@ -3381,6 +3687,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         coordinator.onFallback = onFallback
         coordinator.onPlaying = onPlaying
         coordinator.onStalled = onStalled
+        coordinator.onControlState = onControlState
         coordinator.target = target
         coordinator.fallbackURL = target.fallbackURL
         coordinator.route = target.route
@@ -3543,6 +3850,14 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         context.coordinator.onFallback = onFallback
         context.coordinator.onPlaying = onPlaying
         context.coordinator.onStalled = onStalled
+        context.coordinator.onControlState = onControlState
+        if context.coordinator.controlToken
+            != controlToken {
+            context.coordinator.controlToken =
+                controlToken
+            context.coordinator.sendControl(
+                controlCommand, in: uiView)
+        }
         if context.coordinator.loadedToken != reloadToken {
             context.coordinator.loadedToken = reloadToken
             // 刷新前停声防双声残留（181）
@@ -3602,6 +3917,10 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         var onFallback: () -> Void = {}
         var onPlaying: () -> Void = {}
         var onStalled: () -> Void = {}
+        var onControlState:
+            (Double, Double, Bool, Double) -> Void =
+                { _, _, _, _ in }
+        var controlToken = 0
         /// 真开始播（JS playing 事件）：卡死看守
         /// 与耗时日记据此判定，不拿 didFinish 冒充
         private var playingSeen = false
@@ -3697,6 +4016,13 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         /// 补触发漏掉的档位，不重复摆错误
         private var noVideoProbeDone = false
         private var stallErrorDone = false
+        /// 空 video 候选账本（203 爱奇艺 www
+        /// 页 video=1 ready=0 dur=-1 不切 lite）：
+        /// 12 秒首探命中空壳只记候选，16 秒复探
+        /// 仍全空才判无画面切线，慢网缓冲不误切
+        private var emptyVideoCandidate = false
+        private var emptyVideoProbeDone = false
+        private var emptyLoadingExtended = false
         /// 同址刚切过原生又回来=原生播不好，3 分钟
         /// 内留网页兜底不循环横跳（同安卓 421）；
         /// 只存地址哈希+时刻，不存完整 URL
@@ -4007,6 +4333,33 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 completionHandler: nil)
         }
 
+        /// 宿主控件命令（203）：主 frame 自发 +
+        /// 转发各 iframe，进度脚本在有正片
+        /// video 的 frame 执行（暂停/快进退/
+        /// 拖进度/倍速），短广告不接管
+        func sendControl(
+            _ command: String, in webView: WKWebView
+        ) {
+            guard !command.isEmpty,
+                  command.allSatisfy({
+                      $0.isLetter || $0.isNumber
+                          || $0 == ":" || $0 == "-"
+                          || $0 == "."
+                  })
+            else { return }
+            DiaryStore.shared.add(
+                "网页播放控件命令 \(command) 平台="
+                    + (target?.accountId ?? ""))
+            // 只发主 frame（203 核验 P0）：主
+            // frame 无正片 video 时进度脚本自己
+            // 转发子 frame；宿主再直发 iframe 会
+            // 双发，toggle 自我抵消、seek 变双倍
+            webView.evaluateJavaScript(
+                "window.postMessage('lvguoCtl:"
+                    + command + "','*');",
+                completionHandler: nil)
+        }
+
         /// nativeHints 脚本回报：只记事件名+短详情，
         /// 同事件去重不刷屏；页面可伪造，故详情截断
         /// 且不据此做任何动作
@@ -4028,6 +4381,28 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     .doubleValue ?? 0
                 if event == "playing" {
                     notePlaying()
+                }
+                // 控件状态回报（203）：不走试看过滤
+                // ——优酷分段时长 196 秒在 noteWeb
+                // Progress 被判试看早退，底栏拿不到
+                // 位置/时长就永远不显示。但短广告
+                // （<=60 秒，控件不接管同口径）不
+                // 回报，数值净化防页面灌超大值崩
+                // formatWebTime（核验 P1/P2）
+                if dur > 60, dur.isFinite,
+                   dur <= 6 * 3600 {
+                    let safePos = pos.isFinite
+                        ? min(max(pos, 0), dur) : 0
+                    let rawRate = (body["rate"]
+                        as? NSNumber)?.doubleValue ?? 1
+                    onControlState(
+                        safePos, dur,
+                        (body["paused"] as? Bool)
+                            ?? (event == "pause"),
+                        rawRate.isFinite
+                            && rawRate >= 0.25
+                            && rawRate <= 4
+                            ? rawRate : 1)
                 }
                 noteWebProgress(
                     pos: pos, dur: dur,
@@ -5011,6 +5386,78 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             + ".querySelectorAll('iframe').length;"
             + "}catch(e){return 'probeErr';}})()"
 
+        /// 空 video 判定 JS（203）：可见 video
+        /// 全是空壳（ready=0/无时长/videoWidth=0/
+        /// currentTime~0/无 buffered）才回 empty；
+        /// 任一有数据回 has；大尺寸跨域 iframe
+        /// 播放器读不到内层回 iframe 豁免不切；
+        /// 密码框/异常回 skip。paused 不参与判定
+        private static let emptyVideoProbeJS: String =
+            "(function(){try{"
+            + "if(document.querySelector("
+            + "'input[type=\"password\"]'))"
+            + "return 'skip|pwd';"
+            + "var vids=[];"
+            + "function collect(doc){try{"
+            + "var vs=doc.querySelectorAll('video');"
+            + "for(var i=0;i<vs.length;i++)"
+            + "vids.push(vs[i]);}catch(e){}}"
+            + "collect(document);"
+            + "var frames=document"
+            + ".querySelectorAll('iframe');"
+            + "var crossBig=false;"
+            + "var vw0=window.innerWidth||1;"
+            + "var vh0=window.innerHeight||1;"
+            + "for(var f=0;f<frames.length;f++){"
+            + "var fr=frames[f];var r=fr"
+            + ".getBoundingClientRect();"
+            + "var big=r.width*r.height"
+            + ">0.5*vw0*vh0;"
+            + "try{if(fr.contentDocument)"
+            + "collect(fr.contentDocument);"
+            + "else if(big)crossBig=true;}"
+            + "catch(e){if(big)crossBig=true;}}"
+            + "var vis=[];"
+            + "for(var i=0;i<vids.length;i++){"
+            + "var v=vids[i];try{"
+            + "var rc=v.getBoundingClientRect();"
+            + "var st=getComputedStyle(v);"
+            + "if(rc.width>40&&rc.height>40"
+            + "&&st.display!=='none'"
+            + "&&st.visibility!=='hidden')"
+            + "vis.push(v);}catch(e){}}"
+            + "if(!vis.length)"
+            + "return 'none|f='+frames.length;"
+            + "for(var j=0;j<vis.length;j++){"
+            + "var x=vis[j];var buf=0;"
+            + "try{buf=x.buffered?x.buffered.length:0;}"
+            + "catch(e){}"
+            + "var has=(x.readyState>=1"
+            + "&&isFinite(x.duration)&&x.duration>0)"
+            + "||x.readyState>=2||x.videoWidth>0"
+            + "||x.currentTime>0.5||buf>0;"
+            + "if(has)return 'has|ready='"
+            + "+x.readyState+' dur='"
+            + "+(isFinite(x.duration)"
+            + "?Math.round(x.duration):-1)"
+            + "+' vw='+x.videoWidth;}"
+            + "for(var k=0;k<vis.length;k++){"
+            + "if(vis[k].currentSrc"
+            + "&&vis[k].networkState===2)"
+            + "return 'loading|v='+vis.length"
+            + "+' ready='+vis[k].readyState;}"
+            + "if(crossBig)"
+            + "return 'iframe|v='+vis.length;"
+            + "var v0=vis[0];"
+            + "return 'empty|v='+vis.length"
+            + "+' ready='+v0.readyState+' dur='"
+            + "+(isFinite(v0.duration)"
+            + "?Math.round(v0.duration):-1)"
+            + "+' vw='+v0.videoWidth+' ct='"
+            + "+(v0.currentTime||0).toFixed(1)"
+            + "+' net='+v0.networkState;"
+            + "}catch(e){return 'skip|err';}})()"
+
         func noteLoadStarted() {
             // 裸开每页只试一次（199）：新线/回退/
             // 手动刷新是新页面，hints 干预重新
@@ -5020,6 +5467,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             stallNotified = false
             noVideoProbeDone = false
             stallErrorDone = false
+            emptyVideoCandidate = false
+            emptyVideoProbeDone = false
+            emptyLoadingExtended = false
             loadStartedAt = Date()
             stallToken += 1
             let token: Int = stallToken
@@ -5051,6 +5501,15 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             scheduleStallProbe(token: token)
             scheduleStallError(token: token)
             scheduleWatchdogBackup(token: token)
+            // 空 video 双探（203）：8 秒探针只看
+            // 元素可见性，可见空壳（ready=0 无
+            // 时长）被误判有画面、爱奇艺 www 页
+            // 白等不切 lite。12 秒候选+16 秒落
+            // 锤，16 秒连元数据都没到才切下一线
+            scheduleEmptyVideoProbe(
+                token: token, delay: 12, confirm: false)
+            scheduleEmptyVideoProbe(
+                token: token, delay: 16, confirm: true)
         }
 
         /// 看守周期兜底（202）：三档一次性定时器
@@ -5078,6 +5537,10 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 }
                 if age >= 17, !stallNotified {
                     fireStallProbe(token: token)
+                }
+                if age >= 17, !emptyVideoProbeDone {
+                    fireEmptyVideoProbe(
+                        token: token, confirm: true)
                 }
                 if age >= 26, !stallErrorDone {
                     fireStallError(token: token)
@@ -5138,8 +5601,18 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             ) { [weak self] result, _ in
                 guard let self,
                       token == self.stallToken,
-                      !self.playingSeen,
-                      (result as? Bool) == false
+                      !self.playingSeen
+                else { return }
+                // 判定留痕（203）：旧版判有画面静默
+                // 放行，日记分不清没探还是探了放行；
+                // 空壳有画面假阳性靠空 video 双探
+                DiaryStore.shared.add(
+                    "无画面探针判定="
+                        + ((result as? Bool) == false
+                           ? "无画面" : "有可见元素")
+                        + " 平台="
+                        + (self.target?.accountId ?? ""))
+                guard (result as? Bool) == false
                 else { return }
                 if self.tryNextLine(
                     webView, token: "noVideo",
@@ -5151,6 +5624,119 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     // 出口（201）：置待手动，点重试
                     // 切线/直达官方页，不 reload
                     // 同一黑屏页
+                self.pendingManualFallback = true
+            }
+        }
+
+        private func scheduleEmptyVideoProbe(
+            token: Int, delay: Double, confirm: Bool
+        ) {
+            DispatchQueue.main.asyncAfter(
+                deadline: DispatchTime.now() + delay
+            ) { [self] in
+                fireEmptyVideoProbe(
+                    token: token, confirm: confirm)
+            }
+        }
+
+        /// 空 video 切线（203 爱奇艺 www 页
+        /// video=1 ready=0 dur=-1）：12 秒首探
+        /// 命中空壳只记候选，16 秒复探仍全空
+        /// 判无画面切下一线（lite 至少能播）；
+        /// 候选没记上（晚挂载/定时器漏档）复探
+        /// 命中先记候选再延 4 秒落锤，不误切
+        /// 刚挂载还在拉元数据的 video
+        private func fireEmptyVideoProbe(
+            token: Int, confirm: Bool
+        ) {
+            guard token == stallToken,
+                  !playingSeen, !dismantled,
+                  !emptyVideoProbeDone,
+                  !needsRelogin, let webView
+            else { return }
+            webView.evaluateJavaScript(
+                Self.emptyVideoProbeJS
+            ) { [weak self] (result: Any?, _: Error?) in
+                guard let self,
+                      token == self.stallToken,
+                      !self.playingSeen,
+                      !self.dismantled,
+                      !self.emptyVideoProbeDone,
+                      !self.capturePublished,
+                      let text = result as? String
+                else { return }
+                let verdict = text
+                    .split(separator: "|")
+                    .first.map(String.init) ?? ""
+                let platform =
+                    self.target?.accountId ?? ""
+                // 拉流中空壳（203 核验 P1）：慢缓冲/
+                // VIP 校验慢时 16 秒落锤会误切全段
+                // 线，延 8 秒一次，仍空才切；卡死
+                // 拉流 networkState 同样是 2，只延
+                // 一次不无限等
+                if verdict == "loading", confirm,
+                   self.emptyVideoCandidate,
+                   !self.emptyLoadingExtended {
+                    self.emptyLoadingExtended = true
+                    DiaryStore.shared.add(
+                        "空video拉流中延8秒 "
+                            + "\(String(text.prefix(80)))"
+                            + " 平台=\(platform)")
+                    self.scheduleEmptyVideoProbe(
+                        token: token, delay: 8,
+                        confirm: true)
+                    return
+                }
+                guard verdict == "empty"
+                        || verdict == "loading"
+                else {
+                    if confirm {
+                        self.emptyVideoProbeDone = true
+                    }
+                    if self.emptyVideoCandidate
+                        || confirm {
+                        DiaryStore.shared.add(
+                            "空video探针判定=\(verdict) "
+                                + "\(String(text.prefix(80)))"
+                                + " 平台=\(platform)"
+                                + " 不切线")
+                    }
+                    self.emptyVideoCandidate = false
+                    return
+                }
+                if !confirm {
+                    self.emptyVideoCandidate = true
+                    DiaryStore.shared.add(
+                        "空video候选 "
+                            + "\(String(text.prefix(80)))"
+                            + " 平台=\(platform)"
+                            + " 16秒复探仍空切下一线")
+                    return
+                }
+                if !self.emptyVideoCandidate {
+                    self.emptyVideoCandidate = true
+                    DiaryStore.shared.add(
+                        "空video复探命中无候选账 "
+                            + "\(String(text.prefix(80)))"
+                            + " 平台=\(platform)"
+                            + " 延4秒再落锤")
+                    self.scheduleEmptyVideoProbe(
+                        token: token, delay: 4,
+                        confirm: true)
+                    return
+                }
+                self.emptyVideoProbeDone = true
+                DiaryStore.shared.add(
+                    "空video确认无画面 "
+                        + "\(String(text.prefix(80)))"
+                        + " 平台=\(platform) 切下一线")
+                if self.tryNextLine(
+                    webView, token: "noVideo",
+                    reason: "当前线空video无画面") {
+                    return
+                }
+                self.bareUnhideRetry(webView)
                 self.pendingManualFallback = true
             }
         }

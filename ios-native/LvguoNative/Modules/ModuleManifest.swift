@@ -397,6 +397,11 @@ struct ModuleManifest: Equatable {
         "trialSegmentMarking", "playbackLines",
         "multiLineAggregation", "lineAggregation",
         "multiLinePlayback",
+        // 三源 1.0.5 声明（203 日记 #510 未知
+        // 能力）：pictureContract 出画面契约、
+        // fullSegmentGuard 全段守卫，宿主已按
+        // 线路表/预期时长消费，登记防刷屏
+        "pictureContract", "fullSegmentGuard",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
