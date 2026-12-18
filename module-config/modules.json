@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.0.0",
-      "description": "单家源分开适配",
+      "version": "1.0.1",
+      "description": "embed榜单修复",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "aba2e20b364e8b64d3fc0186dc466a202f06c1abb3f0b18af026457ed6dc2e6c",
-      "size": 73228
+      "sha256": "3196cada11c9de2fd3819326f1b091e9f88ff563f2e32407ceacc4390e7e74c1",
+      "size": 74660
     },
     {
       "id": "iqiyi",
