@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 444 // 444 CI诊断注解v3
-        versionName = "2.9.47"
+        versionCode = 446 // 446 CI诊断settings
+        versionName = "2.9.49"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -137,53 +137,4 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.mozilla:rhino:1.7.15")
     implementation("dev.chrisbanes.haze:haze:1.5.3")
-}
-
-// 443 临时诊断：失败任务与异常链打 ::error:: 注解。修好后删。
-println("::error::ciDiag v3 configuration reached")
-gradle.addListener(object : org.gradle.api.execution.TaskExecutionListener {
-    override fun beforeExecute(task: org.gradle.api.Task) {}
-    override fun afterExecute(task: org.gradle.api.Task, state: org.gradle.api.tasks.TaskState) {
-        val f = state.failure
-        if (f != null) {
-            var e: Throwable? = f
-            var depth = 0
-            while (e != null && depth < 6) {
-                println("::error::TASKFAIL " + task.path + " :: " + e.javaClass.name + " :: " + (e.message ?: "").replace("%", "%25").replace("\n", " | ").take(900))
-                e = e.cause; depth++
-            }
-        }
-    }
-})
-
-// 444 临时诊断v3：反射日志监听抓编译 e: 行。修好后删。
-try {
-    val lm = logging
-    val addM = lm.javaClass.methods.firstOrNull { it.name == "addOutputEventListener" }
-    println("::error::ciDiag v3 listener method=" + addM)
-    if (addM != null) {
-        val iface = addM.parameterTypes[0]
-        val proxy = java.lang.reflect.Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { _, method, args ->
-            if (method.name == "onOutput" && args != null && args.isNotEmpty()) {
-                val ev = args[0]
-                var msg = ""
-                try { msg = ev.javaClass.getMethod("getMessage").invoke(ev)?.toString() ?: "" } catch (t: Throwable) {}
-                if (msg.isEmpty()) {
-                    try {
-                        val spans = ev.javaClass.getMethod("getSpans").invoke(ev) as? Iterable<*>
-                        msg = spans?.joinToString("") { sp ->
-                            try { sp?.javaClass?.getMethod("getText")?.invoke(sp)?.toString() ?: "" } catch (t: Throwable) { "" }
-                        } ?: ""
-                    } catch (t: Throwable) {}
-                }
-                if (msg.contains("e: ") || msg.contains("error:") || msg.contains("Unresolved") || msg.contains("Cannot")) {
-                    println("::error::LOG " + msg.replace("%", "%25").replace("\n", " | ").take(900))
-                }
-            }
-            null
-        }
-        addM.invoke(lm, proxy)
-    }
-} catch (t: Throwable) {
-    println("::error::ciDiag v3 listener failed " + t)
 }
