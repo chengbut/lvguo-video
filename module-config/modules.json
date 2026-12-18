@@ -103,22 +103,22 @@
     {
       "id": "iqiyi",
       "name": "iqiyi",
-      "version": "1.0.5",
+      "version": "1.0.4",
       "description": "爱奇艺官方会员源：一端登录三端共用、VIP、一个设备位、官方历史收藏追剧",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/iqiyi.zip",
-      "sha256": "969e33c55545d09d126b7f24f1b39d61531d72f72797039f60c577679936073e",
-      "size": 87544
+      "sha256": "fba2157a99de2180eedf3484c3553d819448f1bef9bffc40c58245a760ae98a5",
+      "size": 82834
     },
     {
       "id": "youku",
       "name": "youku",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "description": "优酷官方会员源：一端登录三端共用、VIP、一个设备位、官方历史",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/youku.zip",
-      "sha256": "e8e693a7435a6c71b2e49d56646c473655261e82e7fc8c84bdfc19ba63064f2e",
-      "size": 78473
+      "sha256": "5b5dab49237d3bf7209b6d6c79866b28d44bbb7ee571c46ecd52e7193898ad76",
+      "size": 82929
     }
   ]
 }
