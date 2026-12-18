@@ -3408,7 +3408,7 @@ fun WebPlaybackScreen(
             // 433 长时长（>5分钟）进度=正片强证据：
             // JS playing漏报时宿主据此落正片态，
             // 广告短时长不冒充；暂停的正片也算已播
-            if (durSec > 300) {
+            if (durSec > 100) { // 437 209秒短正片也认正片
                 if (!paused && !playing) {
                     markPlaying()
                 } else {
@@ -3494,14 +3494,14 @@ fun WebPlaybackScreen(
                         markPlaying()
                     kind.contains("广告结束") -> {
                         adSeen = false
-                        if (durSec > 300 && !paused) {
+                        if (durSec > 100 && !paused) {
                             markPlaying()
                         }
                     }
                     kind.contains("贴片广告中") ||
                         kind.contains("广告playing") -> {
                         when {
-                            diagDur > 300 -> markPlaying()
+                            diagDur > 100 -> markPlaying()
                             everPlayed && !strongAd -> {
                                 // 弱证据不打断已播正片
                             }
@@ -5079,11 +5079,18 @@ private const val WEB_VIDEO_PICK_JS =
         "var a=r.width*r.height;" +
         "var dur=isFinite(vs[i].duration)?" +
         "vs[i].duration:0;var s=a;" +
+        // 437 MSE时长Infinity时认seekable尾+blob源
+        "try{if(!(dur>0)&&vs[i].seekable&&" +
+        "vs[i].seekable.length)dur=" +
+        "vs[i].seekable.end(vs[i].seekable.length-1);" +
+        "}catch(e){}" +
+        "try{if((vs[i].src||'').indexOf('blob:')===0)" +
+        "s+=500000000;}catch(e){}" +
         "if(vs[i].readyState>=2&&vs[i].videoWidth>0)" +
         "s+=100000000;" +
-        "if(dur>300)s+=1000000000+" +
+        "if(dur>100)s+=1000000000+" +
         "Math.min(dur,14400)*1000;" +
-        "else if(dur>0)s+=Math.min(dur,300)*100;" +
+        "else if(dur>0)s+=Math.min(dur,100)*100;" +
         "if(!vs[i].paused)s+=1000000;" +
         "if(s>best){best=s;v=vs[i];}}"
 private const val WEB_TOGGLE_JS =
@@ -5389,7 +5396,7 @@ function muteFrame(m,level){
       // 433 长正片豁免：>300秒任何证据都不静音
       // （该元素播的是正片不是贴片），>180秒弱
       // 证据（仅广告容器）不静音，防误判正片无声
-      if(m&&vs[i].duration>300)continue;
+      if(m&&vs[i].duration>100)continue;
       if(m&&level<2&&vs[i].duration>180)continue;
       vs[i].muted=m;
       if(m)vs[i].volume=0;
@@ -5411,7 +5418,7 @@ function muteFrame(m,level){
         if(fd){
           var fvs=fd.querySelectorAll('video,audio');
           for(var k=0;k<fvs.length;k++){
-            if(m&&fvs[k].duration>300)continue;
+            if(m&&fvs[k].duration>100)continue;
             if(m&&level<2&&fvs[k].duration>180)continue;
             fvs[k].muted=m;
             if(m)fvs[k].volume=0;
@@ -5627,16 +5634,30 @@ function collectVideos(doc,out,depth){
     }
   }catch(e){}
 }
+function effDur(v){
+  // 437 HTML5 MSE duration常Infinity：认seekable/
+  // buffered尾作有效时长，影院进度/正片判定不报0
+  try{
+    if(isFinite(v.duration)&&v.duration>0)return v.duration;
+    if(v.seekable&&v.seekable.length)
+      return v.seekable.end(v.seekable.length-1);
+    if(v.buffered&&v.buffered.length)
+      return v.buffered.end(v.buffered.length-1);
+  }catch(e){}
+  return 0;
+}
 function videoScore(v){
   // 433 与影院控件WEB_VIDEO_PICK_JS同一打分：
   // 时长>300秒正片最优先、其次有画面ready、
   // 未暂停、面积；广告短video不抢进度回报
   var r=v.getBoundingClientRect();
   var s=r.width*r.height;
-  var dur=isFinite(v.duration)?v.duration:0;
+  var dur=effDur(v);
   if(v.readyState>=2&&v.videoWidth>0)s+=100000000;
-  if(dur>300)s+=1000000000+Math.min(dur,14400)*1000;
-  else if(dur>0)s+=Math.min(dur,300)*100;
+  // 437 MSE blob源是正片强证据，209秒短正片>100优先
+  try{if((v.src||'').indexOf('blob:')===0)s+=500000000;}catch(e){}
+  if(dur>100)s+=1000000000+Math.min(dur,14400)*1000;
+  else if(dur>0)s+=Math.min(dur,100)*100;
   if(!v.paused)s+=1000000;
   return s;
 }
@@ -5830,17 +5851,17 @@ function bindVideo(v){
     v.setAttribute('playsinline','');
     v.addEventListener('playing',function(){
       if(state.video&&v!==state.video)return;
-      var dur=isFinite(v.duration)?v.duration:0;
+      var dur=effDur(v);
       // 419 广告 playing 不算正片：广告期只报诊断。
       // 433 dur>300是正片强证据：广告判定残留也
       // 立刻认正片补发playing（遮罩撤/影院栏显示）
-      if(state.adActive&&dur<=300){
+      if(state.adActive&&dur<=100){
         state.needPlayingNotify=true;
         notify('diag:广告playing dur='+
           Math.floor(dur));
         return;
       }
-      if(state.adActive&&dur>300){
+      if(state.adActive&&dur>100){
         state.adActive=false;state.adSince=0;
       }
       // 433 正片已稳定后短时长playing可能是中插
@@ -5870,7 +5891,7 @@ function bindVideo(v){
       if(now-lastTime<500)return;
       lastTime=now;
       notify('time:'+Math.floor(v.currentTime||0)+':'+
-        Math.floor(isFinite(v.duration)?v.duration:0)+
+        Math.floor(effDur(v))+
         ':'+(v.paused?'1':'0'));
     }
     v.addEventListener('timeupdate',reportTime);
@@ -6058,7 +6079,7 @@ function muteAll(m){
     var vs=document.querySelectorAll('video,audio');
     for(var i=0;i<vs.length;i++){
       // 433 >300秒元素播的是正片，广告误判不静音它
-      if(m&&vs[i].duration>300)continue;
+      if(m&&effDur(vs[i])>100)continue;
       vs[i].muted=m;
       if(m)vs[i].volume=0;
       else if(vs[i].volume===0)vs[i].volume=1;
@@ -6070,7 +6091,7 @@ function muteAll(m){
         if(fd){
           var fvs=fd.querySelectorAll('video,audio');
           for(var k=0;k<fvs.length;k++){
-            if(m&&fvs[k].duration>300)continue;
+            if(m&&effDur(fvs[k])>100)continue;
             fvs[k].muted=m;
             if(m)fvs[k].volume=0;
             else if(fvs[k].volume===0)fvs[k].volume=1;
@@ -6138,7 +6159,7 @@ function tick(){
     // 正片已稳定后只有强证据（跳过钮/倒计时文案）
     // 才遮罩静音，弱证据不打断正片。旧20秒强制
     // 正片会把真广告放声露脸再循环，改90秒上限
-    if(ai.ad&&isFinite(v.duration)&&v.duration>300)ai.ad=false;
+    if(ai.ad&&effDur(v)>100)ai.ad=false;
     if(ai.ad&&!ai.strong&&isFinite(v.duration)&&
       v.duration>180)ai.ad=false;
     if(ai.ad&&state.played&&!ai.strong)ai.ad=false;
