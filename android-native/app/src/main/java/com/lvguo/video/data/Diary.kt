@@ -127,9 +127,6 @@ object DiaryStore {
     val sequencedEntries: List<Entry>
         get() = synchronized(lock) { ring.toList() }
 
-    val fullText: String
-        get() = entries.joinToString("\n")
-
     fun add(message: String) {
         // 253 教训：首页 feed 失败只记「播放报错/CENC解密层失败/
         // 推荐流换源」，不落失败页标记，日记一直没上报、无从定位。

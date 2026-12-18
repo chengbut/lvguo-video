@@ -320,6 +320,22 @@ class DownloadStore(context: Context) {
 
     fun items(): List<UiDownloadItem> = synchronized(lock) { records.map { it.toUi() } }
 
+    /** 440 拆源迁移：整表变换记录键（文件不动），
+     *  变换后落盘+发布；无变化不写盘。 */
+    fun remapRecords(
+        transform: (DownloadRecord) -> DownloadRecord,
+    ): Int = synchronized(lock) {
+        val next = records.map(transform)
+            .distinctBy { it.id }.toMutableList()
+        val changed = next != records
+        if (changed) {
+            records = next
+            saveLocked()
+            publishLocked()
+        }
+        if (changed) next.size else 0
+    }
+
 
     /** 入队（同剧同集已有未完成/已完成记录时不重复建）。返回提示文案。 */
     fun enqueue(record: DownloadRecord): String {

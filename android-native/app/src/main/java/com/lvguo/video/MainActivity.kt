@@ -1697,6 +1697,8 @@ fun LvguoApp(
                         ) {
                         WebPlaybackScreen(
                             title = appState.webPlayTitle,
+                            moduleId = appState
+                                .webPlayModuleIdPublic,
                             platform = web.webPlatform
                                 .ifEmpty { "官方" },
                             url = web.webPlayUrl,

@@ -7,10 +7,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -161,6 +159,10 @@ data class UiModuleItem(
     val accounts: List<com.lvguo.video.module.ModuleAccountSlot> =
         emptyList(),
     val hasMultiAccount: Boolean = false,
+    /** 440 单账号源（爱优腾拆分后一家一源）。 */
+    val hasSingleAccount: Boolean = false,
+    /** 440 单账号 VIP 标签（已认会员才非空）。 */
+    val vipLabel: String = "",
     /** 375 continuousFeed=false 强制网格：收推荐流控件。 */
     val forcedGrid: Boolean = false,
 )
@@ -3874,6 +3876,19 @@ fun MineScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    // 440 单账号行 VIP 标签（已认会员
+                    // 才显，未知/非会员不猜不摆）
+                    if (currentModule.vipLabel.isNotEmpty()) {
+                        Text(
+                            currentModule.vipLabel,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme
+                                .primary,
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
                     // 328 只有红果/抖音等账号源显示登录+同步，
                     // 其他源隐藏。
                     if (currentModule.hasLogin) {

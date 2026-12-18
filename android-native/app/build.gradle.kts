@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 439 // 439 横版自动横屏未知画质回填+黑屏回退重建+分类空白选集0+P0全链路
-        versionName = "2.9.42"
+        versionCode = 440 // 440 爱优腾三家分开适配宿主+全软件精简删无用代码
+        versionName = "2.9.43"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

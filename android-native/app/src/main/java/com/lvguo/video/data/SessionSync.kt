@@ -330,11 +330,17 @@ class SessionSyncKeyStore(
         moduleId: String,
         slotId: String,
     ): Boolean = synchronized(LOCK) {
-        if (moduleId.isEmpty() || slotId.isEmpty()) {
+        // 440 默认本家：三新源空 slotId 默认 moduleId，
+        // 核验键 platform:platform 与单账号口径一致
+        val slot = slotId.ifEmpty {
+            if (moduleId in TRIPLE_PLATFORMS) moduleId
+            else ""
+        }
+        if (moduleId.isEmpty() || slot.isEmpty()) {
             return false
         }
         val keys = verifiedSlotKeysSnapshot().toMutableSet()
-        keys.add("$moduleId:$slotId")
+        keys.add("$moduleId:$slot")
         restoreVerifiedSlotKeys(keys)
     }
 
@@ -342,11 +348,15 @@ class SessionSyncKeyStore(
         moduleId: String,
         slotId: String,
     ): Boolean = synchronized(LOCK) {
-        if (moduleId.isEmpty() || slotId.isEmpty()) {
+        val slot = slotId.ifEmpty {
+            if (moduleId in TRIPLE_PLATFORMS) moduleId
+            else ""
+        }
+        if (moduleId.isEmpty() || slot.isEmpty()) {
             return false
         }
         val keys = verifiedSlotKeysSnapshot().toMutableSet()
-        keys.remove("$moduleId:$slotId")
+        keys.remove("$moduleId:$slot")
         restoreVerifiedSlotKeys(keys)
     }
 
@@ -356,6 +366,9 @@ class SessionSyncKeyStore(
     }
 
     companion object {
+        /** 440 爱优腾三平台（拆分后一家一源）。 */
+        val TRIPLE_PLATFORMS =
+            setOf("tencent", "iqiyi", "youku")
         private const val WRAP_ALIAS = "lvguo-session-sync-wrap"
 
         /** 跨实例互斥：认领/采纳/清账号不并发串槽。 */
@@ -546,17 +559,35 @@ object SessionSyncCrypto {
         platform: String,
         ciphertextB64: String,
         nonceB64: String,
-    ): JSONObject? =
-        decryptWithAad(
-            key, aad(moduleId, platform),
-            ciphertextB64, nonceB64,
-        ) ?: decryptWithAad(
-            // 旧安卓信封 AAD 兜底
+    ): JSONObject? {
+        // 440 解密候选集：本 moduleId 优先；三平台
+        // 共存期旧信封是 triple|platform、新源是
+        // platform|platform，任一端写的另一端都要解
+        // 得开（旧版只认本 moduleId，新源解不开旧
+        // 信封静默吞、迁移永远完不成）。加密仍只用
+        // 本 moduleId（见 encrypt），候选只放宽解密。
+        val candidates = LinkedHashSet<String>()
+        candidates.add(moduleId)
+        if (platform in
+            SessionSyncKeyStore.TRIPLE_PLATFORMS
+        ) {
+            candidates.add("triple")
+            candidates.add(platform)
+        }
+        for (candidate in candidates) {
+            decryptWithAad(
+                key, aad(candidate, platform),
+                ciphertextB64, nonceB64,
+            )?.let { return it }
+        }
+        // 旧安卓信封 AAD 兜底
+        return decryptWithAad(
             key,
             "lvguo-session|$platform"
                 .toByteArray(Charsets.UTF_8),
             ciphertextB64, nonceB64,
         )
+    }
 
     private fun decryptWithAad(
         key: ByteArray,
@@ -598,7 +629,38 @@ class SessionSyncCoordinator(
     private val getEnvelope: (platform: String) -> JSONObject?,
     private val localVersions: () -> Map<String, Pair<Long, Long>>,
     private val onImported: (JSONObject?) -> Unit,
+    /** 440 平台迁移是否完成（tripleSplitMigrated:
+     *  <platform>）：完成关 triple 该平台 pull/push
+     *  防 AAD 翻覆；三新源未迁移禁 push（尤其
+     *  freshTimestamp/空记录不推，防新身份占设备位
+     *  覆盖旧好会话）。缺省未迁移=旧行为。 */
+    private val isPlatformMigrated: (String) -> Boolean =
+        { false },
+    /** 440 三新源是否已装（迁移目标存在才关
+     *  triple 该平台；没装新源 triple 照常同步）。 */
+    private val isSplitInstalled: (String) -> Boolean =
+        { false },
 ) {
+    /** 440 该平台本协调器是否允许 pull/push。 */
+    private fun platformAllowed(platform: String): Boolean {
+        if (platform !in
+            SessionSyncKeyStore.TRIPLE_PLATFORMS
+        ) {
+            return true
+        }
+        return when {
+            // 新源：迁移完成前不 pull/push（迁移链
+            // 自己拉信封 import，不走协调器）
+            moduleId == platform ->
+                isPlatformMigrated(platform)
+            // triple：该平台已迁移且新源已装，关停
+            // 防两端 AAD 翻覆互盖
+            moduleId == "triple" ->
+                !(isPlatformMigrated(platform) &&
+                    isSplitInstalled(platform))
+            else -> true
+        }
+    }
     /** 最近一次拉取是否撞上异钥密文（本机密钥解不开
      *  服务端记录）：调用方据此提示在已登录端重新
      *  登录绿果账号对齐密钥，不再静默失败。 */
@@ -661,6 +723,18 @@ class SessionSyncCoordinator(
             val platform = record.optString("platform")
                 .ifEmpty { record.optString("accountId") }
             if (platform.isEmpty()) continue
+            // 440 未迁移新源/triple已迁移平台禁 push；
+            // 空记录（无 cookie 非墓碑）不推，防空会话
+            // 覆盖服务端好会话（freshTimestamp 同口径）
+            if (!platformAllowed(platform)) continue
+            if (!record.optBoolean("deleted") &&
+                record.optString("state") != "deleted" &&
+                record.optString("state") != "expired" &&
+                record.optString("cookie").isEmpty() &&
+                record.optLong("sessionVersion") <= 0L
+            ) {
+                continue
+            }
             if (!freshTimestamp &&
                 record.optLong("updatedAt") <=
                 (conflictRecordAt["$moduleId:$platform"]
@@ -787,6 +861,7 @@ class SessionSyncCoordinator(
                 ) {
                     continue
                 }
+                if (!platformAllowed(platform)) continue
                 val localVersion = local[platform]?.first ?: 0L
                 if (localVersion > 0L &&
                     localVersion >= meta.optLong("version")
@@ -822,6 +897,7 @@ class SessionSyncCoordinator(
             ) {
                 continue
             }
+            if (!platformAllowed(platform)) continue
             val remoteUpdated = meta.optLong("updatedAt")
             val remoteVersion = meta.optLong("version")
             val (localVersion, localUpdated) =

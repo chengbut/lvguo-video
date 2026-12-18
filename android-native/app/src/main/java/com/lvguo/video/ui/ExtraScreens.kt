@@ -19,6 +19,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
+import com.lvguo.video.playback.WebPlatformAdapter
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -970,10 +971,10 @@ fun LoginWebViewScreen(
     // 手机端不动。
     val loginHost = runCatching { Uri.parse(url).host }
         .getOrNull()?.lowercase() ?: ""
+    // 440 登录域判定读适配器（本家根域点边界）
     val tvDesktopLoginHost = isTv && userAgent.isEmpty() &&
-        listOf("qq.com", "iqiyi.com", "youku.com").any {
-            loginHost == it || loginHost.endsWith(".$it")
-        }
+        WebPlatformAdapter.platformOf(loginHost)
+            .isNotEmpty()
     val effectiveUa = userAgent.ifEmpty {
         if (tvDesktopLoginHost) {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
@@ -3214,6 +3215,9 @@ fun WebPlaybackScreen(
     title: String,
     platform: String,
     url: String,
+    // 440 适配器键：三新源 moduleId 直认，旧
+    // triple 按 platform 选本家（迁移期 shim）
+    moduleId: String = "",
     hints: com.lvguo.video.module.WebNativeHints? = null,
     fallbackUrl: String = "",
     route: String = "",
@@ -3302,6 +3306,19 @@ fun WebPlaybackScreen(
     }
     // 433 影院栏交互序号：点控件重置4秒自动隐藏计时
     var topBarNonce by remember { mutableIntStateOf(0) }
+    // 440 本家适配器：origin/cookie名/广告容器
+    // 选择器/截流 profile 全读它，不再三家并集
+    val adapter = remember(moduleId, platform, url) {
+        WebPlatformAdapter.forModule(
+            moduleId,
+            WebPlatformAdapter.platformOf(
+                platform,
+                runCatching {
+                    Uri.parse(url).host.orEmpty()
+                }.getOrNull().orEmpty(),
+            ),
+        )
+    }
     val effectiveBorderless =
         borderless || hints?.borderless == true ||
             route == "embed" || hints?.route == "embed"
@@ -3327,9 +3344,10 @@ fun WebPlaybackScreen(
     // 优先调已装 JS 的 kick(true) 复位重试，不整页重载
     val injectJs = remember(
         hints, effectiveBorderless, fellBack,
-        effectiveViewportWidth,
+        effectiveViewportWidth, adapter,
     ) {
-        WEB_STREAM_HOOK_JS + "\n;" + buildWebNativeInjectJs(
+        webStreamHookJs(adapter) + "\n;" +
+            buildWebNativeInjectJs(
             when {
                 // 433 回退原页优先藏边框：此前
                 // effectiveBorderless分支先命中，
@@ -3344,7 +3362,7 @@ fun WebPlaybackScreen(
                     )
                 else -> hints
             },
-            effectiveViewportWidth,
+            effectiveViewportWidth, adapter,
         ) + "\n;" + (hints?.injectScript ?: "")
     }
     val reinjectJs = remember(injectJs, hints) {
@@ -3446,9 +3464,19 @@ fun WebPlaybackScreen(
                     Uri.parse(obj.optString("base")).host
                         ?.lowercase()
                 }.getOrNull().orEmpty()
-                val baseOk = listOf(
-                    "qq.com", "iqiyi.com", "youku.com",
-                ).any { baseHost == it || baseHost.endsWith(".$it") }
+                // 440 来源校验只认本家根域；Generic
+                // 只认当前页同 host（hints/hosts 口径）
+                val baseOk = if (
+                    adapter.rootDomain.isNotEmpty()
+                ) {
+                    adapter.ownsHost(baseHost)
+                } else {
+                    baseHost.isNotEmpty() && baseHost ==
+                        runCatching {
+                            Uri.parse(currentUrl).host
+                                ?.lowercase()
+                        }.getOrNull().orEmpty()
+                }
                 val urlOk = streamUrl.isEmpty() ||
                     (streamUrl.startsWith("https://") &&
                         streamUrl.length < 4096 &&
@@ -4215,6 +4243,7 @@ fun WebPlaybackScreen(
                                                         isAllowedWebPopupHost(
                                                             uri.host,
                                                             currentHost,
+                                                            adapter,
                                                         )
                                                     ) {
                                                         wv.loadUrl(
@@ -4557,14 +4586,10 @@ fun WebPlaybackScreen(
                                         it.trim()
                                             .substringBefore("=")
                                     }.toSet()
-                                val keyNames = listOf(
-                                    "main_login",
-                                    "vqq_vuserid",
-                                    "vqq_access_token",
-                                    "vqq_vusession",
-                                    "P00001", "P00003",
-                                    "YKSSO", "cna",
-                                ).filter { it in names }
+                                // 440 关键名只查本家
+                                val keyNames = adapter
+                                    .cookieKeyNames
+                                    .filter { it in names }
                                 DiaryStore.add(
                                     "网页播放打开 平台=" +
                                         platform + " cookie条数=" +
@@ -4605,14 +4630,27 @@ fun WebPlaybackScreen(
                                         .WebViewCompat
                                         .addDocumentStartJavaScript(
                                             this,
-                                            WEB_STREAM_HOOK_JS,
-                                            // 421 origin 收窄三家域，
-                                            // 不进任意跨域 frame
-                                            setOf(
-                                                "https://*.qq.com",
-                                                "https://*.iqiyi.com",
-                                                "https://*.youku.com",
+                                            webStreamHookJs(
+                                                adapter,
                                             ),
+                                            // 440 origin 只收窄
+                                            // 本家域，不进任意
+                                            // 跨域 frame；Generic
+                                            // 无预置 origin 时
+                                            // 只进当前页 origin
+                                            adapter
+                                                .documentStartOrigins
+                                                .ifEmpty {
+                                                    setOf(
+                                                        "https://" +
+                                                            (runCatching {
+                                                                Uri.parse(
+                                                                    currentUrl,
+                                                                ).host
+                                                            }.getOrNull()
+                                                                ?: ""),
+                                                    )
+                                                },
                                         )
                                 }
                             }
@@ -5054,18 +5092,13 @@ private val WEB_AD_HOSTS = listOf(
 private fun isWebAdHost(host: String): Boolean =
     WEB_AD_HOSTS.any { host == it || host.endsWith(".$it") }
 
-/** window.open 弹窗放行域：与当前页同 host，或爱优腾域
- *  （qq.com/iqiyi.com/youku.com 及子域，后缀匹配防
- *  evilqq.com 这类仿冒）；其余一律拦截丢弃。 */
-private val WEB_POPUP_DOMAINS = listOf(
-    "qq.com",
-    "iqiyi.com",
-    "youku.com",
-)
-
+/** window.open 弹窗放行域：与当前页同 host，或本家
+ *  适配器根域（后缀匹配防 evilqq.com 仿冒）；其余
+ *  一律拦截丢弃。440 不再三家并集放行。 */
 private fun isAllowedWebPopupHost(
     targetHost: String?,
     currentHost: String?,
+    adapter: WebPlatformAdapter,
 ): Boolean {
     val target = targetHost?.lowercase()?.trimEnd('.')
     if (target.isNullOrEmpty()) return false
@@ -5073,9 +5106,7 @@ private fun isAllowedWebPopupHost(
     if (!current.isNullOrEmpty() && target == current) {
         return true
     }
-    return WEB_POPUP_DOMAINS.any {
-        target == it || target.endsWith(".$it")
-    }
+    return adapter.ownsHost(target)
 }
 
 /** TV 键桥 JS：找当前 video 播停/快进退/音量/百分比/字幕
@@ -5182,6 +5213,8 @@ private fun webPercentJs(percent: Int): String =
 private fun buildWebNativeInjectJs(
     hints: com.lvguo.video.module.WebNativeHints?,
     viewportWidth: Int = 0,
+    adapter: WebPlatformAdapter =
+        WebPlatformAdapter.generic(""),
 ): String {
     fun arr(values: List<String>): org.json.JSONArray {
         val out = org.json.JSONArray()
@@ -5206,6 +5239,12 @@ private fun buildWebNativeInjectJs(
         .put("video", arr(hints?.videoSelectors.orEmpty()))
         .put("close", arr(hints?.closeSelectors.orEmpty()))
         .put("fillCss", hints?.fillCss ?: "")
+        // 440 本家广告/容器选择器（+通用段在适配器内）
+        .put("adSelectors", arr(adapter.adSelectors))
+        .put(
+            "containerSelectors",
+            arr(adapter.containerSelectors),
+        )
         .put("hideChrome", hints?.hideChrome ?: true)
         .put("lockScroll", hints?.lockScroll ?: true)
         .put("viewportWidth", viewportWidth)
@@ -5245,12 +5284,36 @@ private fun buildWebNativeInjectJs(
  * 不重发取流接口防风控；广告守护递归静音本 frame
  * 全部 video/audio，事件重静音，哨兵不随 stopAll 停。
  */
+/** 440 截流 hook 按 profile 只装本家段：腾讯
+ *  getvinfo ul/fn/vkey、爱奇艺内嵌清单、优酷
+ *  m3u8_url 路径提示；广告选择器/api 提示读适配器。
+ *  __triplePlayDiag/__triplePlayInject 源仍写此名，
+ *  保留不改名（待源同步改名）。 */
+private fun webStreamHookJs(
+    adapter: WebPlatformAdapter,
+): String {
+    val adJson = org.json.JSONArray(
+        adapter.adSelectors,
+    ).toString()
+    val apiPattern = (adapter.apiPathHints +
+        listOf("playlist", "m3u8", "vod", "play",
+            "video", "stream"))
+        .distinct().joinToString("|") {
+            Regex.escape(it)
+        }
+    return WEB_STREAM_HOOK_JS
+        .replace("__LV_PROFILE__", adapter.streamProfile)
+        .replace("__LV_AD_SELECTORS__", adJson)
+        .replace("__LV_API_PATTERN__", apiPattern)
+}
+
 private const val WEB_STREAM_HOOK_JS = """
 (function(){
 try{
 if(window.__lvguoStreamHook)return;
 window.__lvguoStreamHook=true;
 var seen={},adMuted=false,adGone=0,mseDone=false,adStart=0,muteCool=0,adTextAt=0,adTextHit=false;
+var PROFILE='__LV_PROFILE__';
 function notify(k){try{var b=window.lvguoWebBridge;
 if(b&&b.onEvent)b.onEvent(k);}catch(e){}}
 function report(url,playlist){
@@ -5270,7 +5333,8 @@ function scan(raw){
   try{
     if(!raw||typeof raw!=='string')return;
     var t=clean(raw.length>3000000?raw.slice(0,3000000):raw);
-    var mi=t.indexOf('#EXTM3U');
+    // 爱奇艺内嵌清单段只装爱奇艺/generic
+    var mi=(PROFILE==='iqiyi'||PROFILE==='generic')?t.indexOf('#EXTM3U'):-1;
     if(mi>=0){
       var end=t.indexOf('#EXT-X-ENDLIST',mi);
       var pl=end>mi?t.slice(mi,end+15):t.slice(mi,mi+600000);
@@ -5288,8 +5352,9 @@ function scan(raw){
         }
       }
     }
-    // 腾讯 getvinfo：ul/fn/vkey 逐档同序配对拼主流，
-    // 多档时不拿第一档 ul 配别档 fn/vkey 拼错流
+    // 腾讯 getvinfo 段只装腾讯/generic：ul/fn/vkey
+    // 逐档同序配对拼主流，不拿第一档 ul 配别档
+    if(PROFILE!=='tencent'&&PROFILE!=='generic')return;
     var uls=[],fns=[],vks=[],mm;
     var reUl=/\"ul\"\s*:\s*\"([^\"]+)\"/g;
     while((mm=reUl.exec(t))&&uls.length<16)uls.push(mm[1]);
@@ -5311,7 +5376,7 @@ function relevant(u){
   var low=String(u||'').toLowerCase();
   // 分片/图片大响应不 clone 扫描，防拖垮播放与内存
   if(/\.(ts|m4s|m4a|aac|jpg|jpeg|png|webp|gif|woff2?)(\?|$)/.test(low))return false;
-  return /getvinfo|dash|ups|playlist|m3u8|vod|play|video|stream/.test(low);
+  return /__LV_API_PATTERN__/.test(low);
 }
 try{
   var origFetch=window.fetch;
@@ -5387,9 +5452,7 @@ try{
 function adHere(){
   try{
     var els=document.querySelectorAll(
-      '[class*="txp_ad"],[class*="ad-container"],'+
-      '[class*="preroll"],[class*="iqp-ad"],'+
-      '[class*="player-ad"],[class*="video-ad"]');
+      __LV_AD_SELECTORS__.join(','));
     var adVis=false;
     for(var i=0;i<els.length;i++){
       var r=els[i].getBoundingClientRect();
@@ -5557,13 +5620,9 @@ var playSels=safeSels(H.play);
 var qualitySels=safeSels(H.quality);
 var qualityItemSels=safeSels(H.qualityItems);
 var qualityLabels=H.qualityLabels||[];
-var fsSels=safeSels(H.fullscreen);
 var playerSels=safeSels(H.player);
 var videoSels=safeSels(H.video);
 var closeSels=safeSels(H.close);
-var GENERIC_HIDE_CSS=['header','footer','nav',
-  '[role="banner"]','[role="navigation"]',
-  '[role="contentinfo"]'];
 var GENERIC_HIDE_JS=[
   '[class*="header"]','[class*="Header"]',
   '[class*="footer"]','[class*="Footer"]',
@@ -5605,11 +5664,9 @@ function injectCss(){
       'opacity:1 !important;}';
     // 390 腾讯 txp 小窗：内层容器/iframe 按原始尺寸钉死
     // 缩在右下角，全部强制铺满并清 max 限制
-    css+='.txp_video_container,.txp_video,.txp_player,'+
-      '.main-player-wrapper,.main-player-container,'+
-      '.container-player,#player,.iqp-player,'+
-      '.iqp-player-video,#flashbox,.youku-player,'+
-      '#playerBox,.player-box,iframe'+
+    // 440 容器选择器读适配器本家段+通用段
+    var contSels=safeSels(H.containerSelectors);
+    if(contSels.length)css+=contSels.join(',')+
       '{width:100% !important;height:100% !important;'+
       'max-width:none !important;max-height:none !important;'+
       'margin:0 !important;}';
@@ -6105,12 +6162,13 @@ function adInfo(){
         }
       }
     }
+    // 440 广告选择器读适配器本家段+通用段，
+    // 补 ad_container/pre-roll/id 形态
     els=document.querySelectorAll(
-      '[class*="txp_ad"],[class*="ad-container"],'+
-      '[class*="ad_container"],[class*="preroll"],'+
-      '[class*="pre-roll"],[class*="iqp-ad"],'+
-      '[class*="player-ad"],[class*="video-ad"],'+
-      '[id*="ad-container"]');
+      safeSels(H.adSelectors).concat([
+        '[class*="ad_container"]',
+        '[class*="pre-roll"]',
+        '[id*="ad-container"]']).join(','));
     for(i=0;i<els.length;i++){
       if(visible(els[i])){adEl=els[i];break;}
     }

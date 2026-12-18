@@ -215,15 +215,6 @@ class HistoryStore(context: Context) {
         save()
     }
 
-    /** 多选取消收藏：逐条摘标记+逐条墓碑，不一键清空。 */
-    @Synchronized
-    fun unfavoriteMany(dramaIds: Collection<String>) {
-        val base = System.currentTimeMillis()
-        dramaIds.distinct().forEachIndexed { i, id ->
-            setFavorite(id, false, touch = true, at = base + i)
-        }
-    }
-
     /** 收藏一条尚不在历史里的剧（详情页收藏）：建条目并置收藏。 */
     @Synchronized
     fun favoriteEntry(entry: HistoryEntry) {

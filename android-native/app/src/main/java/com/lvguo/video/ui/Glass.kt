@@ -102,7 +102,6 @@ object LvSpace {
 object LvMotion {
     const val SHORT = 150
     const val MEDIUM = 250
-    const val LONG = 300
     const val INDICATOR = 350
     val enter = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
     val exit = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)

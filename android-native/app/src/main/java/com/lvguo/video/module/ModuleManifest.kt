@@ -56,6 +56,13 @@ data class ModuleManifest(
     /** 369 多账号槽位（manifest multiAccount:{accounts:[...]}
      *  或顶层 accounts，对齐 iOS ModuleAccountSlot）。 */
     val accountSlots: List<ModuleAccountSlot> = emptyList(),
+    /** 440 单账号声明（manifest account{accountId/platform/
+     *  cookieDomains/name}）：三新源一家一槽，accountId
+     *  默认本家 moduleId。空=未声明。 */
+    val singleAccountId: String = "",
+    val singleAccountPlatform: String = "",
+    val singleAccountName: String = "",
+    val singleAccountCookieDomains: List<String> = emptyList(),
     /** 375 源声明 continuousFeed=false 即不提供推荐流
      *  （网飞猫）：宿主强制网格、收掉推荐流控件。缺失
      *  （null）保持旧口径可选，避免误伤未声明的旧源。 */
@@ -70,24 +77,83 @@ data class ModuleManifest(
     val hasExternalPlayback: Boolean
         get() = "externalPlayback" in capabilities ||
             externalPlaybackEntry.isNotEmpty()
+    /** 440 单账号：能力声明或 account 单槽声明任一。 */
+    val hasSingleAccount: Boolean
+        get() = "singleAccount" in capabilities ||
+            singleAccountId.isNotEmpty() ||
+            singleAccountPlatform.isNotEmpty()
+    /** 440 多账号只认能力且槽位>1：单账号源兼容
+     *  accounts[1] 不再误判多账号（旧口径 size>1 单独
+     *  成立会把兼容槽位当多账号）。 */
     val hasMultiAccount: Boolean
-        get() = "multiAccount" in capabilities ||
+        get() = "multiAccount" in capabilities &&
             accountSlots.size > 1
+    /** 440 单账号槽位（manifest 声明合成，未登录态；
+     *  status 槽位合并时以 status 为准）。 */
+    val singleAccountSlot: ModuleAccountSlot?
+        get() = if (hasSingleAccount) {
+            ModuleAccountSlot(
+                id = singleAccountId.ifEmpty {
+                    singleAccountPlatform.ifEmpty { id }
+                },
+                name = singleAccountName.ifEmpty { name },
+                hosts = singleAccountCookieDomains,
+            )
+        } else {
+            null
+        }
+    /** 440 cookie 域优先序：loginPage 给的域 >
+     *  account.cookieDomains > manifest.hosts。退出清
+     *  cookie 与登录导出同口径。 */
+    fun cookieDomainsFor(
+        accountId: String,
+        loginPageDomains: List<String> = emptyList(),
+    ): List<String> {
+        if (loginPageDomains.isNotEmpty()) {
+            return loginPageDomains
+        }
+        val slot = accountSlots.firstOrNull {
+            it.id == accountId
+        }
+        if (slot != null && slot.hosts.isNotEmpty()) {
+            return slot.hosts
+        }
+        if (hasSingleAccount &&
+            singleAccountCookieDomains.isNotEmpty() &&
+            (accountId.isEmpty() ||
+                accountId == singleAccountId ||
+                accountId == singleAccountPlatform ||
+                accountId == id)
+        ) {
+            return singleAccountCookieDomains
+        }
+        // 平台槽位无域声明：按根域过滤 manifest.hosts，
+        // 绝不把另两家域一起清/导出
+        val root = when (accountId) {
+            "tencent" -> "qq.com"
+            "iqiyi" -> "iqiyi.com"
+            "youku" -> "youku.com"
+            else -> ""
+        }
+        if (root.isNotEmpty()) {
+            val filtered = hosts.filter { raw ->
+                val h = raw.trim().lowercase()
+                    .removePrefix("*.")
+                    .removePrefix(".")
+                h == root || h.endsWith(".$root")
+            }
+            if (filtered.isNotEmpty()) return filtered
+            return listOf(root)
+        }
+        return hosts
+    }
     /** 429 爱优腾1.1.7先认VIP：vipStatus只读源缓存。 */
     val hasVipStatus: Boolean
         get() = "vipStatus" in capabilities ||
             "memberStatus" in capabilities
-    val hasMemberPlayback: Boolean
-        get() = "memberPlayback" in capabilities ||
-            "originalPagePlayback" in capabilities ||
-            "officialPlaybackInfo" in capabilities
-    /** 433 爱优腾1.1.9 embed/无边框/试看标记能力认下并消费。 */
-    val hasEmbedPlayback: Boolean
-        get() = "embedPlayback" in capabilities
-    val hasBorderlessPlayback: Boolean
-        get() = "borderlessPlayback" in capabilities
-    val hasTrialMarking: Boolean
-        get() = "trialMarking" in capabilities
+    // 440 精简：hasMemberPlayback/hasEmbedPlayback/
+    // hasBorderlessPlayback/hasTrialMarking 零引用
+    // getter 已删，能力字符串仍在 KNOWN_CAPABILITIES
     val hasLoginEntry: Boolean get() = loginEntry.isNotEmpty()
     val hasHistorySyncEntry: Boolean get() = historySyncEntry.isNotEmpty()
 
@@ -150,6 +216,8 @@ data class ModuleManifest(
             "shortVideoMode", "comments",
             // 369 爱优腾源：官方App外部播放 + 多账号
             "externalPlayback", "multiAccount", "webPlayback",
+            // 440 三新源单账号能力
+            "singleAccount",
             // 429 爱优腾1.1.7全能力认下并消费，不再忽略
             "webNativeHints", "qrLoginHints", "sessionSync",
             "sharedDeviceSlot", "longLogin", "librarySync",
@@ -207,7 +275,37 @@ data class ModuleManifest(
                 accountSlots = ModuleAccountSlot.parseList(
                     dict.optJSONObject("multiAccount")
                         ?.opt("accounts") ?: dict.opt("accounts"),
+                ).ifEmpty {
+                    // 440 单账号 account{...} 合成单槽位，
+                    // 宿主各链（cookie域/槽位行/核验键）
+                    // 不必再分叉读 manifest 原始字段
+                    ModuleAccountSlot.parseSingleAccount(
+                        dict.optJSONObject("account"),
+                        ModuleJson.str(dict.opt("id")),
+                        ModuleJson.str(dict.opt("name")),
+                    )?.let { listOf(it) } ?: emptyList()
+                },
+                singleAccountId = ModuleJson.str(
+                    dict.optJSONObject("account")
+                        ?.opt("accountId"),
                 ),
+                singleAccountPlatform = ModuleJson.str(
+                    dict.optJSONObject("account")
+                        ?.opt("platform"),
+                ),
+                singleAccountName = ModuleJson.str(
+                    dict.optJSONObject("account")?.opt("name"),
+                ).ifEmpty {
+                    ModuleJson.str(
+                        dict.optJSONObject("account")
+                            ?.opt("label"),
+                    )
+                },
+                singleAccountCookieDomains =
+                    ModuleJson.stringArray(
+                        dict.optJSONObject("account")
+                            ?.opt("cookieDomains"),
+                    ).take(64),
                 continuousFeed = if (dict.opt("continuousFeed")
                     is Boolean
                 ) {
@@ -241,6 +339,10 @@ data class ModuleAccountSlot(
     val isVip: Boolean = false,
     val vipLabel: String = "",
     val vipExpiresAt: Long = 0L,
+    /** 440 登录证据（源 status hasLoginEvidence/
+     *  loginEvidence/evidence 任一真）：证据门认它，
+     *  单账号无昵称头像时不误降未登录。 */
+    val hasLoginEvidence: Boolean = false,
 ) {
     companion object {
         /** 429 会员字段统一解析：vip/member/vipStatus/
@@ -389,6 +491,42 @@ data class ModuleAccountSlot(
             return listOf(known, isVip, label, expires)
         }
 
+        /** 440 manifest account{accountId/platform/
+         *  cookieDomains/name} 解析为单槽位；id 缺省
+         *  platform、再缺省 moduleId（默认本家）。 */
+        fun parseSingleAccount(
+            account: JSONObject?,
+            moduleId: String,
+            moduleName: String,
+        ): ModuleAccountSlot? {
+            if (account == null) return null
+            val id = listOf(
+                "accountId", "platform", "id", "key",
+            ).firstNotNullOfOrNull { key ->
+                ModuleJson.str(account.opt(key))
+                    .takeIf { it.isNotBlank() }
+            } ?: moduleId.takeIf { it.isNotBlank() }
+                ?: return null
+            // slotCount>1 是多账号声明，不合成单槽
+            val slotCount = ModuleJson.int(
+                account.opt("slotCount"),
+            )
+            if (slotCount > 1) return null
+            return ModuleAccountSlot(
+                id = id,
+                name = listOf(
+                    "name", "label", "platformName",
+                ).firstNotNullOfOrNull { key ->
+                    ModuleJson.str(account.opt(key))
+                        .takeIf { it.isNotBlank() }
+                } ?: moduleName.ifEmpty { id },
+                hosts = ModuleJson.stringArray(
+                    account.opt("cookieDomains")
+                        ?: account.opt("hosts"),
+                ).take(64),
+            )
+        }
+
         fun parseList(value: Any?): List<ModuleAccountSlot> {
             val arr = value as? org.json.JSONArray ?: return emptyList()
             val seen = HashSet<String>()
@@ -508,6 +646,15 @@ data class ModuleAccountSlot(
                                     vip[2] as String
                                 } else "",
                                 vipExpiresAt = vip[3] as Long,
+                                hasLoginEvidence = listOf(
+                                    "hasLoginEvidence",
+                                    "loginEvidence",
+                                    "evidence",
+                                ).any { k ->
+                                    ModuleJson.bool(
+                                        entry.opt(k),
+                                    )
+                                },
                             )
                         }
                     }

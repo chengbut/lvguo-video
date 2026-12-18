@@ -33,6 +33,7 @@ import com.lvguo.video.ui.UiHistoryItem
 import com.lvguo.video.ui.UiModuleItem
 import com.lvguo.video.ui.UiSettings
 import com.lvguo.video.ui.UiVariant
+import com.lvguo.video.playback.WebPlatformAdapter
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -217,6 +218,416 @@ class AppState(context: Context) {
     val lvguoSync = LvguoSyncClient(appContext)
     /** 会话同步协调器（源契约 1.1.0）：宿主只加密/通道/
      * 注入，export/import 与裁决全在源 accountEntry。 */
+
+    // ---- 440 爱优腾拆三源迁移 ----
+    /** 三平台集（拆分后一家一源，旧 triple 共存）。 */
+    private val triplePlatforms =
+        setOf("tencent", "iqiyi", "youku")
+
+    /** 迁移标记逐平台幂等（settings 持久化）。 */
+    private fun isTripleSplitMigrated(
+        platform: String,
+    ): Boolean = settingsStore.getBoolean(
+        "tripleSplitMigrated:$platform",
+    )
+
+    private fun markTripleSplitMigrated(platform: String) {
+        settingsStore.put(
+            "tripleSplitMigrated:$platform", true,
+        )
+    }
+
+    /** 新源首次出现且未迁移=时序门关：status/
+     *  loginPage/catalog/登录入口先迁移 import 再
+     *  放行，防新源先生成新 deviceId 占设备位。 */
+    private fun splitMigrationPending(
+        moduleId: String,
+    ): Boolean = moduleId in triplePlatforms &&
+        !isTripleSplitMigrated(moduleId)
+
+    private val splitMigrationRunning =
+        java.util.Collections.synchronizedSet(
+            mutableSetOf<String>(),
+        )
+
+    /**
+     * 默认本家：空 accountId 对三新源默认 moduleId；
+     * 异平台 accountId 拒绝并记日记（回本家，不串台）；
+     * triple 迁移期按 accountId 认平台；其余原样归一。
+     */
+    private fun defaultAccountId(
+        moduleId: String,
+        rawAccountId: String,
+    ): String {
+        val normalized = normalizeWebPlatform(rawAccountId)
+        if (moduleId in triplePlatforms) {
+            if (normalized.isNotEmpty() &&
+                normalized != moduleId
+            ) {
+                DiaryStore.add(
+                    "异平台 accountId 拒绝：模块 $moduleId" +
+                        " 收到 $normalized，按本家处理",
+                )
+            }
+            return moduleId
+        }
+        return normalized.ifEmpty { rawAccountId }
+    }
+
+    /**
+     * 数据迁移（历史/收藏/追剧/下载/墓碑/水位/
+     * current）：纯函数变换整表落盘，幂等。任一新源
+     * 已装才变换对应平台条目？整表变换按平台段分
+     * 家，未装新源的平台条目变换后 source 指向未装
+     * 源会悬空——故只变换已装平台，其余保留 triple。
+     * 全部三家已装时全变换。current=triple 按最近
+     * triple 历史平台段对应新源，无历史 tencent
+     * 优先已装者；三家没装保留 triple 不悬空。
+     */
+    private fun migrateTripleSplitData() {
+        val installed = moduleStore.modules
+            .map { it.id }.toSet()
+        val targets = triplePlatforms intersect installed
+        if (targets.isEmpty()) return
+        fun keepOrMigrateHistory(
+            entry: HistoryEntry,
+        ): HistoryEntry {
+            val platform = TripleSplitMigration
+                .platformOfSourceId(entry.resolvedSourceId)
+            return if (entry.source == "triple" &&
+                platform in targets
+            ) {
+                TripleSplitMigration.migrateHistory(entry)
+            } else {
+                entry
+            }
+        }
+        val beforeHistory = historyStore.entries
+        val afterHistory = TripleSplitMigration
+            .migrateHistoryList(
+                beforeHistory.map(::keepOrMigrateHistory),
+            )
+        val tombstones = historyStore.tombstones
+        val favTombstones = historyStore.favoriteTombstones
+        fun migrateTombs(
+            map: Map<String, Long>,
+        ): Map<String, Long> = map.entries.associate {
+            (dramaId, at) ->
+            val platform = if (
+                dramaId.startsWith("triple:")
+            ) {
+                TripleSplitMigration.platformOfSourceId(
+                    dramaId.removePrefix("triple:"),
+                )
+            } else {
+                ""
+            }
+            val key = if (platform in targets) {
+                TripleSplitMigration
+                    .migrateDramaId(dramaId)
+            } else {
+                dramaId
+            }
+            key to at
+        }
+        val afterTombs = migrateTombs(tombstones)
+        val afterFavTombs = migrateTombs(favTombstones)
+        if (afterHistory != beforeHistory ||
+            afterTombs != tombstones ||
+            afterFavTombs != favTombstones
+        ) {
+            // 墓碑先并入再整表写回，replaceAll 的
+            // 墓碑过滤认新键；不给旧键留墓碑
+            historyStore.applyRemoteTombstones(
+                afterTombs, afterFavTombs,
+            )
+            historyStore.replaceAll(afterHistory)
+            DiaryStore.add(
+                "拆源数据迁移：历史/收藏变换 " +
+                    "${beforeHistory.size}→" +
+                    "${afterHistory.size} 条 平台=" +
+                    targets.joinToString(","),
+            )
+        }
+        val beforeFollows = followStore.entries
+        val afterFollows = TripleSplitMigration
+            .migrateFollowList(beforeFollows.map { entry ->
+                val platform = TripleSplitMigration
+                    .platformOfSourceId(entry.sourceId)
+                if (entry.source == "triple" &&
+                    platform !in targets
+                ) {
+                    entry.copy(
+                        alternates = entry.alternates.map {
+                            val altPlatform =
+                                TripleSplitMigration
+                                    .platformOfSourceId(
+                                        it.removePrefix(
+                                            "triple:",
+                                        ),
+                                    )
+                            if (altPlatform in targets) {
+                                TripleSplitMigration
+                                    .migrateDramaId(it)
+                            } else {
+                                it
+                            }
+                        },
+                    )
+                } else {
+                    TripleSplitMigration.migrateFollow(entry)
+                }
+            })
+        if (afterFollows != beforeFollows) {
+            followStore.replaceAll(afterFollows)
+            DiaryStore.add(
+                "拆源数据迁移：追剧变换 " +
+                    "${afterFollows.size} 条",
+            )
+        }
+        downloadStore.remapRecords { record ->
+            val platform = TripleSplitMigration
+                .platformOfSourceId(record.sourceId)
+            if (record.source == "triple" &&
+                platform in targets
+            ) {
+                TripleSplitMigration.migrateDownload(record)
+            } else {
+                record
+            }
+        }
+        // historyPushWatermark:<platform> 初始化=
+        // 旧 triple 水位（已初始化不覆盖，幂等）
+        val tripleWatermark = settingsStore.getString(
+            "historyPushWatermark:triple",
+        )
+        if (tripleWatermark.isNotEmpty()) {
+            for (platform in targets) {
+                if (settingsStore.getString(
+                        "historyPushWatermark:$platform",
+                    ).isEmpty()
+                ) {
+                    settingsStore.put(
+                        "historyPushWatermark:$platform",
+                        tripleWatermark,
+                    )
+                }
+            }
+        }
+        // current=triple → 最近 triple 历史平台段
+        // 对应新源；无历史 tencent 优先已装者
+        if (moduleStore.currentSourceId == "triple") {
+            val recentPlatform = beforeHistory
+                .filter { it.source == "triple" }
+                .sortedByDescending { it.updatedAt }
+                .firstNotNullOfOrNull { entry ->
+                    TripleSplitMigration
+                        .platformOfSourceId(
+                            entry.resolvedSourceId,
+                        ).takeIf { it in targets }
+                }
+            val next = recentPlatform
+                ?: listOf("tencent", "iqiyi", "youku")
+                    .firstOrNull { it in targets }
+            if (next != null) {
+                moduleStore.setCurrent(next)
+                DiaryStore.add(
+                    "拆源迁移：当前源 triple→$next",
+                )
+            }
+        }
+        lvguoSync.resetPushBaselineOnce("tripleSplit440")
+        publishHistory()
+        publishFollows()
+    }
+
+    /**
+     * 会话承接（后台线程）：拉 /sessions/{platform}
+     * 候选 AAD 解密 → 无则本机 triple exportSession
+     * 该平台记录 → importSession 采纳 deviceId →
+     * 验 status 写核验键 → 标记迁移完成放行。
+     * 比 sessionVersion/updatedAt 墓碑新者胜（两路
+     * 都有取新者，墓碑也承接不复活）。失败不标记、
+     * 可重试；无任何旧会话也标记完成（fresh 安装，
+     * 后续协调器 pull 候选 AAD 仍解得开旧信封）。
+     * 不整份复制 state 文件。
+     */
+    private fun migrateTripleSplitSessionBlocking(
+        platform: String,
+    ): Boolean {
+        if (platform !in triplePlatforms) return true
+        if (isTripleSplitMigrated(platform)) return true
+        if (!splitMigrationRunning.add(platform)) {
+            return isTripleSplitMigrated(platform)
+        }
+        try {
+            migrateTripleSplitData()
+            val candidates = ArrayList<JSONObject>()
+            var serverChecked = false
+            if (lvguoSync.isLoggedIn) {
+                val keyStore = SessionSyncKeyStore(
+                    appContext, lvguoSync.username,
+                )
+                val key = keyStore.read()
+                val envelope = runCatching {
+                    lvguoSync.sessionEnvelope(platform)
+                }.getOrNull()
+                if (envelope != null && key != null) {
+                    val record = SessionSyncCrypto.decrypt(
+                        key, platform, platform,
+                        envelope.optString("ciphertext"),
+                        envelope.optString("nonce"),
+                    )
+                    if (record != null) {
+                        candidates.add(record)
+                        serverChecked = true
+                    } else {
+                        DiaryStore.add(
+                            "拆源会话迁移：$platform 服务端" +
+                                "信封解不开（异钥/损坏），" +
+                                "本次不标记可重试",
+                        )
+                        return false
+                    }
+                } else if (envelope == null) {
+                    serverChecked = true
+                }
+            }
+            // 本机 triple export 该平台记录
+            if (moduleStore.modules.any { it.id == "triple" }) {
+                val tripleEngine =
+                    moduleStore.engineFor("triple")
+                val raw = runCatching {
+                    unwrapAccountEnvelope(
+                        tripleEngine?.accountEntry(
+                            "exportSession",
+                        ),
+                    ) as? JSONObject
+                }.getOrNull()
+                val records = raw?.optJSONArray("records")
+                if (records != null) {
+                    for (i in 0 until records.length()) {
+                        val record =
+                            records.optJSONObject(i)
+                                ?: continue
+                        val recordPlatform =
+                            normalizeWebPlatform(
+                                record.optString("platform"),
+                                record.optString("accountId"),
+                            )
+                        if (recordPlatform == platform) {
+                            candidates.add(record)
+                        }
+                    }
+                }
+            }
+            val winner = candidates.maxWithOrNull(
+                compareBy<JSONObject> {
+                    it.optLong("sessionVersion")
+                }.thenBy { it.optLong("updatedAt") },
+            )
+            if (winner != null) {
+                val engine = moduleStore.engineFor(platform)
+                    ?: return false
+                val payload = JSONObject().put(
+                    "records",
+                    JSONArray().put(winner),
+                )
+                val result = runCatching {
+                    unwrapAccountEnvelope(
+                        engine.accountEntry(
+                            "importSession", payload,
+                        ),
+                    ) as? JSONObject
+                }.getOrElse { e ->
+                    DiaryStore.add(
+                        "拆源会话迁移：$platform import" +
+                            "失败（${e.message}），可重试",
+                    )
+                    return false
+                }
+                val applied = result?.optJSONArray("results")
+                    ?.let { arr ->
+                        (0 until arr.length()).any { i ->
+                            arr.optJSONObject(i)
+                                ?.optBoolean("applied") == true
+                        }
+                    } ?: (result?.optBoolean("applied") == true)
+                DiaryStore.add(
+                    "拆源会话迁移：$platform 承接旧会话" +
+                        " applied=$applied" +
+                        " serverChecked=$serverChecked",
+                )
+                // 验 status 写核验键 platform:platform
+                if (applied &&
+                    verifyStatusBlocking(platform, platform)
+                ) {
+                    markSlotVerified(platform, platform)
+                }
+                injectImportedCookies(
+                    platform, overwrite = true,
+                    onlyPlatform = platform,
+                )
+            } else {
+                DiaryStore.add(
+                    "拆源会话迁移：$platform 无旧会话" +
+                        "（fresh），标记完成放行" +
+                        " serverChecked=$serverChecked",
+                )
+            }
+            markTripleSplitMigrated(platform)
+            accountRefreshAt.remove(platform)
+            return true
+        } finally {
+            splitMigrationRunning.remove(platform)
+        }
+    }
+
+    /** 时序门放行：后台跑迁移，完成后回调（主线程
+     *  调用方自行切）。已迁移直接回调。 */
+    private fun ensureSplitMigrated(
+        moduleId: String,
+        then: () -> Unit,
+    ) {
+        if (!splitMigrationPending(moduleId)) {
+            then()
+            return
+        }
+        DiaryStore.add(
+            "拆源时序门：$moduleId 先迁移后放行",
+        )
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                // 已有迁移在跑时等它落标记，不重复跑
+                var waited = 0
+                while (moduleId in splitMigrationRunning &&
+                    !isTripleSplitMigrated(moduleId) &&
+                    waited < 60
+                ) {
+                    Thread.sleep(500)
+                    waited++
+                }
+                if (isTripleSplitMigrated(moduleId)) {
+                    true
+                } else {
+                    runCatching {
+                        migrateTripleSplitSessionBlocking(
+                            moduleId,
+                        )
+                    }.getOrDefault(false)
+                }
+            }
+            if (ok) {
+                publishModules()
+                then()
+            } else {
+                homeLoading = false
+                message = "「$moduleId」会话迁移未完成，" +
+                    "请稍后重试（旧登录不会丢）"
+            }
+        }
+    }
+
     private fun sessionSyncFor(moduleId: String) =
         SessionSyncCoordinator(
             moduleId = moduleId,
@@ -273,39 +684,32 @@ class AppState(context: Context) {
                 injectImportedCookies(moduleId)
                 refreshAccountStatus(moduleId)
             },
+            // 440 共存期门控：新源未迁移禁协调器
+            // pull/push，triple 已迁移平台关停
+            isPlatformMigrated = { platform ->
+                isTripleSplitMigrated(platform)
+            },
+            isSplitInstalled = { platform ->
+                moduleStore.modules.any { it.id == platform }
+            },
         )
 
-    /** 433 平台归一：accountId/platform/中文名/域名四路
-     *  统一成规范 id（tencent/iqiyi/youku），认不出回空。
-     *  域名判定带点边界（evilqq.com 不冒充 qq.com）。 */
+    /** 440 平台归一：三新源 moduleId 直认（见
+     *  defaultAccountId），此处只剩旧 triple 迁移期
+     *  只读 shim（中文名/域名→规范 id，点边界在
+     *  适配器 ownsHost）。 */
     private fun normalizeWebPlatform(
         vararg raw: String,
-    ): String {
-        for (value in raw) {
-            val v = value.trim().lowercase()
-            if (v.isEmpty()) continue
-            when {
-                v in setOf("tencent", "iqiyi", "youku") ->
-                    return v
-                "腾讯" in value || v == "qq.com" ||
-                    v.endsWith(".qq.com") -> return "tencent"
-                "爱奇艺" in value || v == "iqiyi.com" ||
-                    v.endsWith(".iqiyi.com") -> return "iqiyi"
-                "优酷" in value || v == "youku.com" ||
-                    v.endsWith(".youku.com") -> return "youku"
-            }
-        }
-        return ""
-    }
+    ): String = WebPlatformAdapter.platformOf(*raw)
 
     /** 433 规范平台显示名（webPlatform 写回口径）。 */
     private fun webPlatformDisplayName(
         platformId: String,
-    ): String = when (platformId) {
-        "tencent" -> "腾讯视频"
-        "iqiyi" -> "爱奇艺"
-        "youku" -> "优酷"
-        else -> platformId
+    ): String = if (platformId in triplePlatforms) {
+        WebPlatformAdapter.forPlatform(platformId)
+            .displayName
+    } else {
+        platformId
     }
 
     /** import 采纳后把源会话 cookie 注入 WebView 免登。
@@ -355,12 +759,10 @@ class AppState(context: Context) {
                     ?.firstOrNull { it.id == platform }?.hosts
                     .orEmpty()
                 val allHosts = manifestFor(moduleId)?.hosts.orEmpty()
-                val token = when (platform) {
-                    "tencent" -> "qq.com"
-                    "iqiyi" -> "iqiyi.com"
-                    "youku" -> "youku.com"
-                    else -> platform
-                }
+                val adapter = WebPlatformAdapter
+                    .forModule(moduleId, platform)
+                val token = adapter.rootDomain
+                    .ifEmpty { platform }
                 val hosts = slotHosts.ifEmpty {
                     // 433 域名点边界：evilqq.com不算qq.com
                     allHosts.filter { rawHost ->
@@ -378,12 +780,8 @@ class AppState(context: Context) {
                 // 拿不到登录态，官方按未登录放贴片广告。
                 // 改带 Domain=.根域 Path=/ 注入，整站子域
                 // 都带会话；只注入已有 cookie，不探活。
-                val root = when (platform) {
-                    "tencent" -> "qq.com"
-                    "iqiyi" -> "iqiyi.com"
-                    "youku" -> "youku.com"
-                    else -> hosts.firstOrNull() ?: ""
-                }
+                val root = adapter.rootDomain
+                    .ifEmpty { hosts.firstOrNull() ?: "" }
                 // 源 webPlayback.cookieDomains 一并注入：
                 // 此前只记日志未消费，播放鉴权域不在
                 // manifest hosts 时会话进不了播放页
@@ -427,25 +825,10 @@ class AppState(context: Context) {
                 // cookie名已在正确域内自循环（腾讯页混
                 // P00001/P00003/cna）。注入跳过异家名，
                 // 并过期清掉WebView里已存的异家名。
-                val foreignNames = when (platform) {
-                    "tencent" -> setOf(
-                        "P00001", "P00003", "authcookie",
-                        "cna", "P_sck", "P_gck", "P_pck_rm",
-                        "disrd",
-                    )
-                    "iqiyi" -> setOf(
-                        "main_login", "vqq_vuserid",
-                        "vqq_access_token", "vqq_vusession",
-                        "cna", "P_sck", "P_gck", "P_pck_rm",
-                        "disrd",
-                    )
-                    "youku" -> setOf(
-                        "main_login", "vqq_vuserid",
-                        "vqq_access_token", "vqq_vusession",
-                        "P00001", "P00003", "authcookie",
-                    )
-                    else -> emptySet()
-                }
+                // 440 异家 cookie 名读适配器字段
+                // （原样搬 429 白名单，不改名集）
+                val foreignNames =
+                    adapter.foreignCookieNames
                 if (foreignNames.isNotEmpty()) {
                     val existing = manager.getCookie(
                         "https://$root/",
@@ -906,6 +1289,9 @@ class AppState(context: Context) {
     var webPlayTitle by mutableStateOf("")
         private set
     private var webPlayModuleId = ""
+    /** 440 网页播放适配器键（MainActivity 传屏）。 */
+    val webPlayModuleIdPublic: String
+        get() = webPlayModuleId
     // 439 当前请求集号：publish 验集号防同剧切集迟到串集
     private var playChapterRequest = -1
     private var webPlayAccountId = ""
@@ -1874,11 +2260,16 @@ class AppState(context: Context) {
         // 本机 cookie，不探活、不重复登录、不打官方接口，
         // cookie 值绝不进日记。回传后刷新该源三平台各自
         // 头像/昵称显示，shouldExport 时推会话同步最新。
-        val accountId = normalizeWebPlatform(
-            webPlayRequest?.webAccountId.orEmpty(),
-            webPlayAccountId,
-            webPlayRequest?.webPlatform.orEmpty(),
-        ).ifEmpty { webPlayAccountId }
+        // 440 默认本家：三新源空 accountId 默认
+        // moduleId，被动回传不丢
+        val accountId = defaultAccountId(
+            moduleId,
+            normalizeWebPlatform(
+                webPlayRequest?.webAccountId.orEmpty(),
+                webPlayAccountId,
+                webPlayRequest?.webPlatform.orEmpty(),
+            ).ifEmpty { webPlayAccountId },
+        )
         val domains = webPlayRequest?.webCookieDomains
             ?.ifEmpty { webPlayCookieDomains }
             ?: webPlayCookieDomains
@@ -1891,12 +2282,9 @@ class AppState(context: Context) {
                 // cookie 防污染：只读当前平台根域，源给的
                 // cookieDomains 含三家时不把别家 cookie
                 // 读回冒充本家回传（交叉污染源头）
-                val readRoot = when (accountId) {
-                    "tencent" -> "qq.com"
-                    "iqiyi" -> "iqiyi.com"
-                    "youku" -> "youku.com"
-                    else -> ""
-                }
+                val readRoot = WebPlatformAdapter
+                    .forModule(moduleId, accountId)
+                    .rootDomain
                 val hosts = domains.map {
                     it.removePrefix("*.").removePrefix(".")
                         .substringBefore("/").lowercase()
@@ -1991,11 +2379,21 @@ class AppState(context: Context) {
                     .ifEmpty { variant.webPlayUrl },
             ).host.orEmpty().lowercase()
         }.getOrNull().orEmpty()
-        val platform = normalizeWebPlatform(
-            variant.webAccountId,
-            variant.webPlatform,
-            pageHost,
-        )
+        // 440 moduleId 直认优先（当前网页源），
+        // 旧 triple 才走 accountId/中文名/域名 shim
+        val platform = if (
+            webPlayModuleId in triplePlatforms
+        ) {
+            defaultAccountId(
+                webPlayModuleId, variant.webAccountId,
+            )
+        } else {
+            normalizeWebPlatform(
+                variant.webAccountId,
+                variant.webPlatform,
+                pageHost,
+            )
+        }
         val normalized = if (platform.isNotEmpty()) {
             variant.copy(
                 webAccountId = platform,
@@ -2011,36 +2409,10 @@ class AppState(context: Context) {
         }
         val pageUrl = variant.webFallbackUrl
             .ifEmpty { variant.webPlayUrl }
-        val embed = when (platform) {
-            "tencent" -> (Regex(
-                "/cover/[A-Za-z0-9]+/([A-Za-z0-9]+)\\.html",
-            ).find(pageUrl)?.groupValues?.get(1)
-                ?: Regex("[?&]vid=([A-Za-z0-9]+)")
-                    .find(pageUrl)?.groupValues?.get(1))
-                ?.let {
-                    "https://v.qq.com/txp/iframe/" +
-                        "player.html?vid=" + it +
-                        "&autoplay=true&show1080p=1"
-                }
-            "youku" -> Regex(
-                "v_show/id_([A-Za-z0-9%=_-]+?)" +
-                    "(?:\\.html|\\?|#|$)",
-            ).find(pageUrl)?.groupValues?.get(1)?.let {
-                "https://player.youku.com/embed/" + it +
-                    "?autoplay=true"
-            }
-            "iqiyi" -> Regex(
-                "iqiyi\\.com/(v_[A-Za-z0-9]+)\\.html",
-            ).find(pageUrl)?.groupValues?.get(1)?.let {
-                "https://m.iqiyi.com/" + it + ".html"
-            }
-            else -> null
-        } ?: return normalized
-        val route = if (platform == "iqiyi") {
-            "lite"
-        } else {
-            "embed"
-        }
+        // 440 单家 embed 公式读适配器 deriveEmbed
+        val (embed, route) = WebPlatformAdapter
+            .forPlatform(platform).deriveEmbed(pageUrl)
+            ?: return normalized
         DiaryStore.add(
             "431 embed嵌入页先保证能播 平台=" + platform +
                 " route=" + route,
@@ -2309,7 +2681,8 @@ class AppState(context: Context) {
         get() = modules.firstOrNull { it.isCurrent }
             ?.let { displayModuleName(it.id, it.name) } ?: ""
 
-    /** 三平台改名爱优腾：id 不变，只改显示名。 */
+    /** 440 旧 triple 共存期显示名爱优腾；三新源
+     *  用 manifest 本家名（腾讯视频/爱奇艺/优酷）。 */
     private fun displayModuleName(id: String, name: String): String =
         if (id == "triple") "爱优腾" else name
 
@@ -2863,6 +3236,16 @@ class AppState(context: Context) {
             val needBootstrap = withContext(Dispatchers.IO) {
                 moduleStore.reload()
                 ensureCurrentModule()
+                // 440 拆源数据迁移先于首页/账号刷新：
+                // 历史/追剧/下载/current 按已装新源
+                // 变换（幂等），会话承接由时序门触发
+                runCatching { migrateTripleSplitData() }
+                    .onFailure {
+                        DiaryStore.add(
+                            "拆源数据迁移失败可重试：" +
+                                it.message,
+                        )
+                    }
                 val hasUsable = moduleStore.modules.any { it.isUsable }
                 if (hasUsable) {
                     settingsStore.put("moduleCatalogBootstrapped", true)
@@ -2957,7 +3340,8 @@ class AppState(context: Context) {
             manifest.capabilities.any {
                 it == "history" || it == "login" || it == "account" ||
                     it == "loginPage" || it == "sendCode" ||
-                    it == "multiAccount"
+                    it == "multiAccount" ||
+                    it == "singleAccount"
             })
 
     private fun historyLatched(moduleId: String): Boolean {
@@ -2994,7 +3378,8 @@ class AppState(context: Context) {
             manifest.capabilities.any {
                 it == "login" || it == "account" ||
                     it == "loginPage" || it == "sendCode" ||
-                    it == "cookieExport" || it == "multiAccount"
+                    it == "cookieExport" || it == "multiAccount" ||
+                    it == "singleAccount"
             })
 
     /** 登录进行中：唤起登录页/登录页打开/pullSession 确认中。 */
@@ -3074,8 +3459,26 @@ class AppState(context: Context) {
                 accounts = accountProfiles[m.id]?.accounts
                     ?.takeIf { it.isNotEmpty() }
                     ?: m.manifest?.accountSlots ?: emptyList(),
-                hasMultiAccount = m.manifest?.hasMultiAccount == true ||
-                    (accountProfiles[m.id]?.accounts?.size ?: 0) > 1,
+                // 440 多账号只认能力且槽位>1，单账号
+                // 兼容 accounts[1] 不误判
+                hasMultiAccount =
+                    m.manifest?.hasMultiAccount == true,
+                hasSingleAccount =
+                    m.manifest?.hasSingleAccount == true,
+                vipLabel = accountProfiles[m.id]?.accounts
+                    ?.firstOrNull {
+                        it.loggedIn && it.vipKnown && it.isVip
+                    }?.vipLabel?.ifBlank { "VIP" }
+                    ?: if (accountProfiles[m.id]?.accounts
+                            ?.any {
+                                it.loggedIn && it.vipKnown &&
+                                    it.isVip
+                            } == true
+                    ) {
+                        "VIP"
+                    } else {
+                        ""
+                    },
                 forcedGrid = m.manifest?.forcedGrid == true,
             )
         }
@@ -3273,6 +3676,16 @@ class AppState(context: Context) {
         // 等普通进入不传，走缓存秒开。非抖音源忽略此标记。
         userRefresh: Boolean = false,
     ) {
+        // 440 时序门：当前源是未迁移新源时先迁移
+        // import 再拉 catalog，防生成新 deviceId
+        val currentId = moduleStore.currentSourceId
+        if (splitMigrationPending(currentId)) {
+            homeLoading = true
+            ensureSplitMigrated(currentId) {
+                refreshHome(coldStart, userRefresh)
+            }
+            return
+        }
         // 364 冷却期内手动刷新不真打源：提示倒计时，
         // 到期闸门自动探活一次（防3秒刷4次空转）
         if (userRefresh) {
@@ -7817,24 +8230,28 @@ class AppState(context: Context) {
                 source = entry.source,
                 // 411 历史/收藏三平台区分：爱优腾条目
                 // sourceId 带平台前缀，胶囊标平台名
+                // 440 源名显示：新源显本家名，旧
+                // triple 条目按平台段显平台名，不再
+                // 「爱优腾 · 腾讯视频」拼接
                 sourceName = run {
-                    val base = moduleStore.modules
-                        .firstOrNull { it.id == entry.source }
-                        ?.name ?: entry.source
-                    val platform = entry.resolvedSourceId
-                        .substringBefore(':', "")
-                    val platformName = when (platform) {
-                        "tencent" -> "腾讯视频"
-                        "iqiyi" -> "爱奇艺"
-                        "youku" -> "优酷"
-                        else -> ""
-                    }
-                    if (platformName.isNotEmpty() &&
-                        base == "爱优腾"
-                    ) {
-                        "爱优腾 · $platformName"
-                    } else {
-                        base
+                    val platform = TripleSplitMigration
+                        .platformOfSourceId(
+                            entry.resolvedSourceId,
+                        )
+                    when {
+                        entry.source in triplePlatforms ->
+                            WebPlatformAdapter
+                                .forPlatform(entry.source)
+                                .displayName
+                        entry.source == "triple" &&
+                            platform.isNotEmpty() ->
+                            WebPlatformAdapter
+                                .forPlatform(platform)
+                                .displayName
+                        else -> moduleStore.modules
+                            .firstOrNull {
+                                it.id == entry.source
+                            }?.name ?: entry.source
                     }
                 },
                 episodeNumber = entry.episodeNumber,
@@ -8752,11 +9169,18 @@ class AppState(context: Context) {
         ) {
             return detailChapters
         }
-        // 1.1.4 爱优腾不补集：只出官方真实集数，缓存/
-        // 详情有几集就几集，不按总集数合成假集切过去
-        // 播到不存在的集。空集详情页提示重试（见
-        // DetailScreen 空选集卡）。
-        if (drama.source == "triple") {
+        // 1.1.4 不补集：只出官方真实集数。440 改
+        // 能力/适配器标志判定（webPlayback/
+        // externalPlayback 源与三新源同样不补集），
+        // 不再只认 source==triple
+        val noSyntheticEpisodes =
+            drama.source == "triple" ||
+                drama.source in triplePlatforms ||
+                manifestFor(drama.source)?.let {
+                    it.hasWebPlayback ||
+                        it.hasExternalPlayback
+                } == true
+        if (noSyntheticEpisodes) {
             return cached.ifEmpty {
                 if (detailDrama?.id == drama.id) {
                     detailChapters
@@ -8939,6 +9363,17 @@ class AppState(context: Context) {
             applyCurrentModuleHomeMode()
         }
         publishModules()
+        // 440 时序门：新源首次安装先迁移 import
+        // 再 refresh/probe，防新 deviceId 占设备位；
+        // 失败不标记，refreshAccountStatus 门控重试
+        if (splitMigrationPending(moduleId)) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    migrateTripleSplitSessionBlocking(moduleId)
+                }
+            }
+            publishModules()
+        }
         refreshAccountStatus(moduleId)
         // 安装后探活：把模块代码真正加载一遍，加载不了当场报原因
         // （此前只报「已安装」，进首页才看到空分类/取流失败）。
@@ -9599,6 +10034,36 @@ class AppState(context: Context) {
             message = "没有带登录入口的模块"
             return
         }
+        // 440 默认本家：三新源空/异平台 accountId
+        // 一律本家，登录/退出/核验键统一 platform
+        if (target.id in triplePlatforms &&
+            accountId != target.id
+        ) {
+            if (accountId.isNotEmpty()) {
+                DiaryStore.add(
+                    "异平台 accountId 拒绝：模块 " +
+                        "${target.id} 收到 $accountId，" +
+                        "按本家处理",
+                )
+            }
+            moduleAccountAction(
+                target, target.id,
+                accountName.ifEmpty { target.name },
+                forceWebPage, forceLogin,
+            )
+            return
+        }
+        // 440 时序门：未迁移新源先迁移再放行登录入口
+        if (splitMigrationPending(target.id)) {
+            message = "正在承接「${target.name}」旧登录…"
+            ensureSplitMigrated(target.id) {
+                moduleAccountAction(
+                    target, accountId, accountName,
+                    forceWebPage, forceLogin,
+                )
+            }
+            return
+        }
         val manifest = manifestFor(target.id)
         // 无账号能力模块（ai2048/taiav 等未导出
         // accountEntry）：不调任何账号入口、不刷失败日记；
@@ -9797,18 +10262,19 @@ class AppState(context: Context) {
                             qrHints = com.lvguo.video.module
                                 .QrLoginHints.parse(dict),
                             userAgent = loginUa,
+                            // 440 cookie 域优先序：
+                            // loginPage > account.
+                            // cookieDomains > hosts
                             cookieHosts = if (wantCookieExport) {
-                                ModuleJson.stringArray(
-                                    dict?.opt("cookieDomains")
-                                        ?: dict?.opt("cookieHosts"),
-                                ).takeIf { it.isNotEmpty() }
-                                    ?: manifest.accountSlots
-                                        .firstOrNull {
-                                            it.id == accountId
-                                        }?.hosts?.takeIf {
-                                            it.isNotEmpty()
-                                        }
-                                    ?: manifest.hosts
+                                manifest.cookieDomainsFor(
+                                    accountId,
+                                    ModuleJson.stringArray(
+                                        dict?.opt("cookieDomains")
+                                            ?: dict?.opt(
+                                                "cookieHosts",
+                                            ),
+                                    ),
+                                )
                             } else {
                                 emptyList()
                             },
@@ -10233,21 +10699,13 @@ class AppState(context: Context) {
                     if (manifest != null &&
                         "cookieExport" in manifest.capabilities
                     ) {
-                        val slotHosts = manifest.accountSlots
-                            .firstOrNull { it.id == accountId }
-                            ?.hosts?.takeIf { it.isNotEmpty() }
+                        // 440 退出清 cookie 同优先序
+                        // 口径（account.cookieDomains
+                        // > hosts，平台过滤不串家）
                         val cleared = clearWebViewCookies(
-                            slotHosts ?: if (accountId.isEmpty()) {
-                                manifest.hosts
-                            } else {
-                                // 无槽位域声明时按平台关键词
-                                // 过滤，绝不全清另两家
-                                manifest.hosts.filter { host ->
-                                    accountId in host ||
-                                        (accountId == "tencent" &&
-                                            "qq.com" in host)
-                                }
-                            },
+                            manifest.cookieDomainsFor(
+                                accountId,
+                            ),
                         )
                         DiaryStore.add(
                             "退出清 WebView cookie：模块 " +
@@ -10295,8 +10753,10 @@ class AppState(context: Context) {
         cookieHeader: String,
     ) {
         runCatching {
-            val accountId = normalizeWebPlatform(
-                rawAccountId,
+            // 440 默认本家：三新源空 accountId 默认
+            // moduleId，昵称头像 VIP 不再整份丢弃
+            val accountId = defaultAccountId(
+                moduleId, rawAccountId,
             )
             if (accountId.isEmpty()) return
             val profile = JSONObject(profileJson)
@@ -11310,13 +11770,19 @@ class AppState(context: Context) {
         ).getStringSet("keys", emptySet()) ?: emptySet()
 
     private fun markSlotVerified(moduleId: String, slotId: String) {
-        if (slotId.isEmpty()) return
+        // 440 默认本家：三新源空 slotId 默认
+        // moduleId，核验键 platform:platform
+        val slot = slotId.ifEmpty {
+            if (moduleId in triplePlatforms) moduleId
+            else ""
+        }
+        if (slot.isEmpty()) return
         val prefs = appContext.getSharedPreferences(
             "verified_account_slots", 0,
         )
         val keys = (prefs.getStringSet("keys", emptySet())
             ?: emptySet()).toMutableSet()
-        keys.add("$moduleId:$slotId")
+        keys.add("$moduleId:$slot")
         prefs.edit().putStringSet("keys", keys).apply()
     }
 
@@ -11326,25 +11792,36 @@ class AppState(context: Context) {
         )
         val keys = (prefs.getStringSet("keys", emptySet())
             ?: emptySet()).toMutableSet()
-        if (slotId.isEmpty()) {
+        // 440 默认本家同 mark；非三平台空 slotId
+        // 仍清该模块全部核验（退出整源口径不变）
+        val slot = slotId.ifEmpty {
+            if (moduleId in triplePlatforms) moduleId
+            else ""
+        }
+        if (slot.isEmpty()) {
             keys.removeAll { it.startsWith("$moduleId:") }
         } else {
-            keys.remove("$moduleId:$slotId")
+            keys.remove("$moduleId:$slot")
         }
         prefs.edit().putStringSet("keys", keys).apply()
     }
 
-    /** 多账号槽位证据门：无昵称无核验记录的已登录降级。 */
+    /** 440 证据门：多账号与单账号同口径——已登录
+     *  须有昵称/头像/hasLoginEvidence/核验键任一，
+     *  无证据降未登录（旧版 size<=1 直接放行，单
+     *  账号游客 cookie 假阳性漏过）。顶层 loggedIn
+     *  与槽位对齐在 refreshAccountStatus 发布处。 */
     private fun gateAccountSlots(
         moduleId: String,
         slots: List<ModuleAccountSlot>,
     ): List<ModuleAccountSlot> {
-        if (slots.size <= 1) return slots
+        if (slots.isEmpty()) return slots
         val verified = verifiedSlotKeys()
         return slots.map { slot ->
             if (slot.loggedIn &&
                 slot.accountName.isBlank() &&
                 slot.avatarUrl.isBlank() &&
+                !slot.hasLoginEvidence &&
                 "$moduleId:${slot.id}" !in verified
             ) {
                 slot.copy(
@@ -11401,9 +11878,11 @@ class AppState(context: Context) {
         moduleId: String,
         rawAccountId: String,
     ): ModuleAccountSlot? {
-        // 433 VIP链入口归一：中文名/域名口径也认平台
-        val accountId = normalizeWebPlatform(rawAccountId)
-            .ifEmpty { rawAccountId }
+        // 440 VIP 链默认本家：三新源空 accountId
+        // 默认 moduleId（parseVip 本身不改）
+        val accountId = defaultAccountId(
+            moduleId, rawAccountId,
+        )
         val manifest = manifestFor(moduleId) ?: return null
         if (!manifest.hasVipStatus || accountId.isEmpty()) {
             return null
@@ -11511,6 +11990,15 @@ class AppState(context: Context) {
         // 294：status 只问登录能力模块，纯历史模块未
         // 导出 accountEntry 会刷失败日记
         if (!hasLoginCapability(manifest)) return
+        // 440 时序门：新源未迁移不查 status（防生
+        // 成新 deviceId），先迁移 import 再刷新
+        if (splitMigrationPending(moduleId)) {
+            ensureSplitMigrated(moduleId) {
+                accountRefreshAt.remove(moduleId)
+                refreshAccountStatus(moduleId)
+            }
+            return
+        }
         val generation = (accountStatusGeneration[moduleId] ?: 0) + 1
         accountStatusGeneration[moduleId] = generation
         scope.launch {
@@ -11630,11 +12118,15 @@ class AppState(context: Context) {
                     )
                     profile.copy(
                         accounts = gatedAccounts,
-                        loggedIn = if (gatedAccounts.size > 1) {
+                        // 440 顶层与槽位对齐：有槽位只
+                        // 认槽位（单账号同口径），无槽位
+                        // 才认顶层
+                        loggedIn = if (
+                            gatedAccounts.isNotEmpty()
+                        ) {
                             gatedAccounts.any { it.loggedIn }
                         } else {
-                            profile.loggedIn ||
-                                gatedAccounts.any { it.loggedIn }
+                            profile.loggedIn
                         },
                         followingCount = if (
                             profile.followingCount > 0
@@ -11655,7 +12147,7 @@ class AppState(context: Context) {
                     val gated = gateAccountSlots(
                         moduleId, profile.accounts,
                     )
-                    if (gated.size > 1) {
+                    if (gated.isNotEmpty()) {
                         profile.copy(
                             accounts = gated,
                             loggedIn = gated.any { it.loggedIn },

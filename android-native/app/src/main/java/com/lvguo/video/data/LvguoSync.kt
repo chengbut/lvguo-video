@@ -317,11 +317,6 @@ object LvguoSyncMerge {
         return byKey.values.sortedByDescending { it.updatedAt }
     }
 
-    /** 按源分组（展示隔离/分源计数用），空源归 "" 组。 */
-    fun historyBySource(
-        records: List<SyncHistoryRecord>,
-    ): Map<String, List<SyncHistoryRecord>> =
-        records.filter { !it.deleted }.groupBy { it.source }
 }
 
 /**
@@ -504,6 +499,24 @@ class LvguoSyncClient(context: Context) {
      *  新账号拉下来的记录）；首登无基线全量汇入。 */
     private fun pushBaseline(): Long =
         prefs.getLong("pushBaseline:$username", 0L)
+
+    /** 440 拆源迁移后 pushBaseline 重置一次：本地
+     *  已变换为新键，全量重推新键（不给旧键墓碑，
+     *  服务端旧 triple 记录靠拉取规范化汇合）。
+     *  flag 幂等，只重置一次。 */
+    fun resetPushBaselineOnce(flag: String) {
+        if (username.isEmpty()) return
+        val key = "baselineReset:$flag:$username"
+        if (prefs.getBoolean(key, false)) return
+        prefs.edit()
+            .putLong("pushBaseline:$username", 0L)
+            .putBoolean(key, true)
+            .apply()
+        DiaryStore.add(
+            "绿果同步：拆源迁移后推送基线重置一次，" +
+                "全量重推新键",
+        )
+    }
 
     fun status(): LvguoSyncStatus =
         if (isLoggedIn) {
@@ -897,8 +910,14 @@ class LvguoSyncClient(context: Context) {
             val remoteFollows = ArrayList<SyncFollowRecord>()
             for (i in 0 until remote.length()) {
                 val r = remote.optJSONObject(i) ?: continue
-                val source = r.optString("source")
-                val sourceId = r.optString("dramaId")
+                // 440 拉取入账规范化：旧 triple 记录
+                // 按平台段归到新源，与本地新键汇合，
+                // 不再生成 triple 旧键条目
+                val (source, sourceId) =
+                    TripleSplitMigration.migrateSyncKey(
+                        r.optString("source"),
+                        r.optString("dramaId"),
+                    )
                 if (source.isEmpty() || sourceId.isEmpty()) continue
                 val key = "$source:$sourceId"
                 when (r.optString("kind")) {
@@ -958,7 +977,12 @@ class LvguoSyncClient(context: Context) {
                                 alternates = r.optString(
                                     "chapterId",
                                 ).split(",")
-                                    .filter { it.isNotEmpty() },
+                                    .filter { it.isNotEmpty() }
+                                    .map {
+                                        TripleSplitMigration
+                                            .migrateDramaId(it)
+                                    }
+                                    .distinct(),
                                 updatedAt = r.optLong("updatedAt"),
                                 deleted = deleted,
                             ),
