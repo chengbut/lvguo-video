@@ -176,7 +176,13 @@ struct WebPlaybackTarget: Identifiable {
     /// 截流开关：只爱优腾三平台、非需重登（页内
     /// 登录中途不许被切走）、调用方已接回调才装
     var captureEnabled: Bool {
-        ["tencent", "iqiyi", "youku"].contains(accountId)
+        // 204 调研结论：优酷网页流本就是分段下发，
+        // 整集 master 清单不一定在网页里出现，死等
+        // 截流切原生只会截到几分钟短段。优酷定版
+        // 留网页播全段+宿主自绘控件（203 底栏），
+        // 不再装截流；腾讯/爱奇艺 top-level 官方页
+        // 截流照常，验过整集主流才切原生
+        ["tencent", "iqiyi"].contains(accountId)
             && !needsRelogin
             && onCaptured != nil
     }
@@ -206,6 +212,7 @@ struct WebPlaybackTarget: Identifiable {
         let host = url.host?.lowercased() ?? ""
         if accountId == "iqiyi",
            routeText == "lite"
+               || routeText == "page"
                || host == "m.iqiyi.com",
            declared.contains("Windows NT")
                || declared.contains("Macintosh") {
@@ -266,6 +273,101 @@ struct WebPlaybackTarget: Identifiable {
                     + "，线路表忽略"
                     + " 平台=" + ext.accountId)
         }
+        // 204 调研定版（GitHub/网上核过）：腾讯/
+        // 爱奇艺 VIP 内容 embed 是分享外嵌壳，受限
+        // 剧集恒 400/只给试看，且 iOS ITP 拦跨站
+        // iframe 第三方 cookie，会话注入了服务端也
+        // 收不到、判未登录。唯一正路是官方页
+        // top-level 主框架直载（本视图 load 本就是
+        // 主框架，问题在源把 embed/lite 排主线）。
+        // 宿主在此归一：embed 线标不可播永不试，
+        // 主线是 embed/lite 时换官方页（fallback
+        // 或线路表 page 线）当首载，lite 留作切线
+        // 备选；无线可换才保留原主线不裸奔黑屏
+        let platformId = ext.accountId.isEmpty
+            ? (provider.manifest
+                .singleAccountSlot?.id ?? "")
+            : ext.accountId
+        var primaryURL = web
+        var primaryRoute = borderlessRoute
+        var primaryBorderless = borderless
+        var primaryFallback = routeAllowed
+            ? ext.fallbackURL : nil
+        var normalizedLines = gatedLines
+        if platformId == "tencent"
+            || platformId == "iqiyi" {
+            for index in normalizedLines.indices
+            where normalizedLines[index].route
+                == "embed" {
+                normalizedLines[index].playable = false
+            }
+            // page 线优先、lite 次之、其余垫后，
+            // 组内保持源 priority 顺序
+            let pageLines = normalizedLines.filter {
+                $0.route == "page"
+            }
+            let liteLines = normalizedLines.filter {
+                $0.route == "lite"
+            }
+            let otherLines = normalizedLines.filter {
+                $0.route != "page" && $0.route != "lite"
+            }
+            normalizedLines = pageLines + liteLines
+                + otherLines
+            if primaryRoute == "embed"
+                || primaryRoute == "lite" {
+                let pageLine = pageLines.first {
+                    $0.playable
+                }
+                if let fallback = primaryFallback {
+                    // lite 原主线留作切线备选：线路表
+                    // 里没有就补一条，www 页无数据时
+                    // 203 空 video 切线还能切回 m 页
+                    if primaryRoute == "lite",
+                       !normalizedLines.contains(
+                           where: { $0.url == web }) {
+                        normalizedLines.append(
+                            WebPlaybackLine(
+                                route: "lite", url: web,
+                                priority: 90,
+                                playable: true))
+                    }
+                    primaryURL = fallback
+                    primaryRoute = "page"
+                    primaryBorderless = false
+                    primaryFallback = nil
+                } else if let pageLine {
+                    primaryURL = pageLine.url
+                    primaryRoute = "page"
+                    primaryBorderless = false
+                }
+                if primaryRoute == "page" {
+                    DiaryStore.shared.add(
+                        "top-level官方页首载 平台="
+                            + platformId
+                            + " 原路线=" + borderlessRoute
+                            + " embed线已排除")
+                } else {
+                    // 无 fallback/无可播 page 线只能
+                    // 保留原主线：记日记分清是源没给
+                    // 官方页，不是归一没生效
+                    DiaryStore.shared.add(
+                        "top-level归一无官方页可换 平台="
+                            + platformId
+                            + " 保留路线=" + primaryRoute)
+                }
+            }
+        }
+        if (platformId == "tencent"
+            || platformId == "iqiyi"),
+           !routeAllowed,
+           ext.route == "embed"
+            || ext.route == "lite" {
+            DiaryStore.shared.add(
+                "top-level归一被能力门控拦 平台="
+                    + platformId
+                    + " 源路线=" + ext.route)
+        }
         let expectedAllowed =
             provider.manifest.hasExpectedDuration
         // 切线 hints（199）：主线无边框时旧版把
@@ -273,7 +375,7 @@ struct WebPlaybackTarget: Identifiable {
         // lite 线后藏边框无从做起。有可播非
         // embed 线时保留选择器，JS 按当前线
         // borderless 判定，embed 线仍不藏
-        let hasNonEmbedLine = gatedLines.contains {
+        let hasNonEmbedLine = normalizedLines.contains {
             $0.playable && $0.route != "embed"
                 && !$0.route.isEmpty
         }
@@ -289,16 +391,22 @@ struct WebPlaybackTarget: Identifiable {
         var gatedHints: WebNativeHints?
         if provider.manifest.hasWebNativeHints,
            var hints = ext.nativeHints {
-            if (borderless || hints.borderless),
+            // 204 首载已归一 page 时不许按旧 embed
+            // borderless 清藏边框选择器，官方页边框
+            // 要藏；只有真 embed 首载才清
+            if (primaryBorderless
+                || (hints.borderless
+                    && primaryRoute == "embed")),
                !hasNonEmbedLine {
                 hints.hideSelectors = []
                 hints.hideChrome = false
                 hints.closeSelectors = []
             }
             if hints.qualityLabels.isEmpty,
-               borderlessRoute == "embed"
+               primaryRoute == "page"
+                || borderlessRoute == "embed"
                 || borderlessRoute == "lite"
-                || gatedLines.contains(where: {
+                || normalizedLines.contains(where: {
                     $0.playable
                         && ($0.route == "embed"
                             || $0.route == "lite")
@@ -313,9 +421,13 @@ struct WebPlaybackTarget: Identifiable {
             }
             gatedHints = hints
         } else if routeAllowed,
-                  borderlessRoute == "embed"
+                  primaryRoute == "page"
+                    && (platformId == "tencent"
+                        || platformId == "iqiyi"
+                        || platformId == "youku")
+                    || borderlessRoute == "embed"
                     || borderlessRoute == "lite"
-                    || gatedLines.contains(where: {
+                    || normalizedLines.contains(where: {
                         $0.playable
                             && ($0.route == "embed"
                                 || $0.route == "lite")
@@ -328,15 +440,20 @@ struct WebPlaybackTarget: Identifiable {
                 ? (provider.manifest
                     .singleAccountSlot?.id ?? "")
                 : ext.accountId
-            hints.route = borderlessRoute
-            hints.borderless = borderless
+            hints.route = primaryRoute
+            hints.borderless = primaryBorderless
             hints.autoPlay = true
             hints.fullscreen = true
             hints.qualityLabels = fallbackQualityLabels
             gatedHints = hints
         }
+        if platformId == "tencent"
+            || platformId == "iqiyi" {
+            gatedHints?.route = primaryRoute
+            gatedHints?.borderless = primaryBorderless
+        }
         var target = WebPlaybackTarget(
-            url: web, title: title,
+            url: primaryURL, title: title,
             platform: ext.platform,
             moduleId: provider.manifest.id,
             appURL: ext.appURL,
@@ -356,14 +473,13 @@ struct WebPlaybackTarget: Identifiable {
             needsRelogin: ext.needsRelogin,
             userAgent: ext.userAgent,
             nativeHints: gatedHints,
-            fallbackURL: routeAllowed
-                ? ext.fallbackURL : nil,
-            route: borderlessRoute,
-            borderless: borderless,
+            fallbackURL: primaryFallback,
+            route: primaryRoute,
+            borderless: primaryBorderless,
             // 多线路/预期时长（199 能力门控）：
             // 未声明对应能力的源不认线路表/
             // 预期时长，调用方计划/历史时长兜底
-            lines: gatedLines,
+            lines: normalizedLines,
             minMainDuration: expectedAllowed
                 ? ext.minMainDuration : 0)
         target.expectedDuration = expectedAllowed
@@ -432,6 +548,13 @@ struct WebPlaybackTarget: Identifiable {
             }
             hints.borderless = true
             if hints.route.isEmpty { hints.route = route }
+        }
+        // 204 优酷定版网页播+宿主自绘控件：关
+        // hints 自动全屏，不进系统播放器抢走
+        // 快进/拖进度/倍速底栏；横屏由宿主
+        // wantsLandscape 请求，画面照样铺满
+        if accountId == "youku" {
+            hints.fullscreen = false
         }
         // 需重登（181）：登录入口/付费墙不能被
         // 铺满播放器盖住、边框不能藏、滚动不能
@@ -1652,6 +1775,14 @@ enum WebNativeHintsScript {
         if(!allowed)return;
         window.__lvguoHintsInject=1;
         try{
+        \(target.accountId == "youku"
+          ? "try{Element.prototype"
+            + ".requestFullscreen=function(){};"
+            + "if(window.HTMLVideoElement)"
+            + "HTMLVideoElement.prototype"
+            + ".webkitEnterFullscreen=function(){};"
+            + "}catch(e){}"
+          : "")
         \(script)
         }catch(e){}
         }catch(e){}})();
@@ -3719,6 +3850,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             effectiveHints == nil
             || target.captureEnabled
             || target.needsRelogin
+            // 204 优酷留页内播，宿主底栏控件才
+            // 在场；禁 inline 会被系统全屏接管
+            || target.accountId == "youku"
         configuration.allowsPictureInPictureMediaPlayback = true
         // 无感自动播放：不要求用户手势才出声出画
         configuration.mediaTypesRequiringUserActionForPlayback = []
@@ -4233,7 +4367,13 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 当正片写历史+当截流佐证抢切）一律
             // 只记试看时长，不进续播点/历史
             let trialSuspect: Bool
-            if trial, dur < Self.fullDurationFloor {
+            if target?.accountId == "youku", !trial {
+                // 204 优酷定版网页播：分段时长是正片
+                // 下发形态不是试看，进度必须落历史，
+                // 否则关页续播永远停在进页那一刻；
+                // 页内真试看标记仍走下面试看过滤
+                trialSuspect = false
+            } else if trial, dur < Self.fullDurationFloor {
                 // 页内试看标记 + 中短时长：即使与
                 // 预期容差内吻合也按试看（短集试看
                 // 不写历史、不作截流佐证）
@@ -4307,8 +4447,10 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // captureWebDuration 只存过试看过滤的
             // 正片时长；再卡一道上限，试看进度
             // 关页也不补写历史
-            guard captureWebDuration
-                    > Self.trialDurationCap,
+            guard captureWebDuration > 100,
+                  captureWebDuration
+                    > Self.trialDurationCap
+                    || target?.accountId == "youku",
                   captureWebPosition > 0,
                   let onWebProgress = target?.onWebProgress
             else { return }
