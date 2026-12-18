@@ -250,6 +250,33 @@ struct WebPlaybackTarget: Identifiable {
         let borderless =
             provider.manifest.hasBorderlessPlayback
             && ext.borderless
+        // 能力门控（199）：多线路双门——路线
+        // 放行且源声明 playbackLines/
+        // multiLineAggregation 才认线路表；
+        // 预期时长只认 expectedDuration 等声明
+        // （截流佐证与路线无关，不带路线门）。
+        // 旧版只按 routeAllowed 放行，未声明
+        // 能力的源给线路表/预期也照单全收
+        let linesAllowed = routeAllowed
+            && provider.manifest.hasPlaybackLines
+        let gatedLines = linesAllowed ? ext.lines : []
+        if !ext.lines.isEmpty, gatedLines.isEmpty {
+            DiaryStore.shared.add(
+                "多线路未放行：源能力/路线未声明"
+                    + "，线路表忽略"
+                    + " 平台=" + ext.accountId)
+        }
+        let expectedAllowed =
+            provider.manifest.hasExpectedDuration
+        // 切线 hints（199）：主线无边框时旧版把
+        // hide/close/hideChrome 清空，切到 page/
+        // lite 线后藏边框无从做起。有可播非
+        // embed 线时保留选择器，JS 按当前线
+        // borderless 判定，embed 线仍不藏
+        let hasNonEmbedLine = gatedLines.contains {
+            $0.playable && $0.route != "embed"
+                && !$0.route.isEmpty
+        }
         // 最高清兜底标签（189）：源 hints 没给
         // qualityLabels 时 embed 内选档脚本直接
         // 收工、停在默认 720P；宿主补通用档位序
@@ -262,14 +289,20 @@ struct WebPlaybackTarget: Identifiable {
         var gatedHints: WebNativeHints?
         if provider.manifest.hasWebNativeHints,
            var hints = ext.nativeHints {
-            if borderless || hints.borderless {
+            if (borderless || hints.borderless),
+               !hasNonEmbedLine {
                 hints.hideSelectors = []
                 hints.hideChrome = false
                 hints.closeSelectors = []
             }
             if hints.qualityLabels.isEmpty,
                borderlessRoute == "embed"
-                || borderlessRoute == "lite" {
+                || borderlessRoute == "lite"
+                || gatedLines.contains(where: {
+                    $0.playable
+                        && ($0.route == "embed"
+                            || $0.route == "lite")
+                }) {
                 hints.qualityLabels =
                     fallbackQualityLabels
             }
@@ -281,7 +314,12 @@ struct WebPlaybackTarget: Identifiable {
             gatedHints = hints
         } else if routeAllowed,
                   borderlessRoute == "embed"
-                    || borderlessRoute == "lite" {
+                    || borderlessRoute == "lite"
+                    || gatedLines.contains(where: {
+                        $0.playable
+                            && ($0.route == "embed"
+                                || $0.route == "lite")
+                    }) {
             // 源给了 embed 路线却没给 hints：合成
             // 最小原生化（自动播放/最高清/全屏，
             // 不藏元素），embed 不裸奔默认档
@@ -322,12 +360,14 @@ struct WebPlaybackTarget: Identifiable {
                 ? ext.fallbackURL : nil,
             route: borderlessRoute,
             borderless: borderless,
-            // 多线路/预期时长（198）：路线未放行
-            // 的源不认线路表（防串路线），预期
-            // 时长只作截流佐证照常认
-            lines: routeAllowed ? ext.lines : [],
-            minMainDuration: ext.minMainDuration)
-        target.expectedDuration = ext.expectedDuration
+            // 多线路/预期时长（199 能力门控）：
+            // 未声明对应能力的源不认线路表/
+            // 预期时长，调用方计划/历史时长兜底
+            lines: gatedLines,
+            minMainDuration: expectedAllowed
+                ? ext.minMainDuration : 0)
+        target.expectedDuration = expectedAllowed
+            ? ext.expectedDuration : 0
         return target
     }
 
@@ -361,9 +401,19 @@ struct WebPlaybackTarget: Identifiable {
             }
         }
         if borderless || hints.borderless {
-            hints.hideSelectors = []
-            hints.hideChrome = false
-            hints.closeSelectors = []
+            // 有可播非 embed 线时保留藏边框选择器
+            // （199 切线 hints 更新），JS 按当前
+            // 线判定 borderless，embed 线不藏、
+            // page/lite 线照常藏
+            let hasNonEmbedLine = lines.contains {
+                $0.playable && $0.route != "embed"
+                    && !$0.route.isEmpty
+            }
+            if !hasNonEmbedLine {
+                hints.hideSelectors = []
+                hints.hideChrome = false
+                hints.closeSelectors = []
+            }
             hints.borderless = true
             if hints.route.isEmpty { hints.route = route }
         }
@@ -458,6 +508,14 @@ enum WebNativeHintsScript {
             for: target.accountId) {
             hosts.insert(domain)
         }
+        // 多线路主机一并放行（199）：切线后
+        // hints 脚本要在新线页面继续生效，
+        // 只认主线/回退主机时异子域线整段不注入
+        for line in target.lines {
+            if let host = line.url.host {
+                hosts.insert(host.lowercased())
+            }
+        }
         // allowedHosts 认 target/fallback 主机+
         // 本平台官方根域（回退跨子域重定向）；
         // JS 侧登录/付费页守卫（密码框/passport
@@ -502,6 +560,30 @@ enum WebNativeHintsScript {
             "platform": target.accountId,
             "targetHost": target.url.host?.lowercased() ?? "",
             "targetPath": target.url.path,
+            // 线路表（199 切线 hints 更新）：JS 按
+            // 当前 URL 匹配所在线，route/borderless
+            // 跟线走，不再按初始线生成后一成不变
+            // （腾讯 embed→page 仍按 embed 安全
+            // 模式不点中央/不全屏就是旧残余）。
+            // route 未声明的线 borderless 沿用主线
+            // 判定，不擅自放宽 embed 安全模式
+            "lines": target.lines.map { line in
+                [
+                    "host": line.url.host?
+                        .lowercased() ?? "",
+                    "path": line.url.path(percentEncoded: true),
+                    "query": line.url.query(
+                        percentEncoded: true) ?? "",
+                    "route": line.route,
+                    "playable": line.playable,
+                    "borderless": line.route == "embed"
+                        ? true
+                        : (line.route.isEmpty
+                            ? (hints.borderless
+                                || target.borderless)
+                            : false),
+                ] as [String: Any]
+            },
         ]
         guard let data = try? JSONSerialization.data(
             withJSONObject: payload),
@@ -539,10 +621,171 @@ enum WebNativeHintsScript {
         // 有仍停在主路线才算无边框；一离开主路
         // 线（回退/重定向）即按官方页自动播/
         // 铺满/全屏，截流 hook 本就全 frame 在场
-        var B=!!H.borderless&&!onFallback
-          &&(onMainRoute
-            ||(H.platform==='tencent'
-              &&H.route==='embed'));
+        // 切线 hints 更新（199）：按当前 URL
+        // 匹配线路表（host+path，query 精确
+        // 优先），route/borderless 跟当前线；
+        // 匹配不上（官方重定向改址）回落初始
+        // 判定，宿主 didCommit/didFinish 还会
+        // 经 __lvguoSetLine 按切线状态纠正
+        var ROUTE=H.route||'';
+        var curLine=null,looseLines=[];
+        (H.lines||[]).forEach(function(l){
+          if(l.playable===false)return;
+          if(host!==l.host
+             ||location.pathname!==l.path)return;
+          var q=l.query?('?'+l.query):'';
+          if((location.search||'')===q)curLine=l;
+          else looseLines.push(l);});
+        // query 对不上只认同 host+path 且
+        // route/borderless 全一致的宽松匹配，
+        // 同路径多线靠 query 区分时不乱认，
+        // 交宿主 __lvguoSetLine 纠正
+        if(!curLine&&looseLines.length
+           &&looseLines.every(function(l){
+             return l.route===looseLines[0].route
+               &&!!l.borderless
+                 ===!!looseLines[0].borderless;}))
+          curLine=looseLines[0];
+        if(curLine&&curLine.route)ROUTE=curLine.route;
+        // 官方重定向改址（199 核验 P1）：落点
+        // 不在表内时 ROUTE 也要跟上——爱奇艺
+        // lite 重定向到 www 官方页还顶 lite
+        // 名，fillCss 不跳过会顶偏半屏（196）；
+        // embed 重定向到官方播放页路径
+        // （腾讯 /x/、优酷 /v_show/）按 page。
+        // 腾讯 embed 在 txp 内重定向仍保安全
+        // 模式（191/196 定口径，不放宽）
+        if(!curLine&&!onMainRoute){
+          if(ROUTE==='lite'
+             &&host!==H.targetHost)ROUTE='page';
+          else if(ROUTE==='embed'
+             &&(location.pathname.indexOf('/x/')===0
+               ||location.pathname
+                 .indexOf('/v_show/')===0))
+            ROUTE='page';
+        }
+        var B=curLine?!!curLine.borderless
+          :(!!H.borderless&&!onFallback
+            &&(onMainRoute
+              ||(H.platform==='tencent'
+                &&ROUTE==='embed')));
+        window.__lvguoSetLine=function(route,bl){
+          if(route)ROUTE=route;
+          B=!!bl;
+          // observer/fs 闩锁对账（199 核验
+          // P1）：embed→page 纠正后要装
+          // observer 藏晚挂载边框、清 fsDone
+          // 闩锁才能自动全屏；page→embed
+          // 纠正后卸 observer 防 txp 重排
+          // 循环（191 #487）
+          try{
+            if(B&&H.platform!=='youku')
+              stopObserver();
+            else if(!window.__lvguoBare)
+              startObserver();
+          }catch(e){}
+          if(!fsWasIn)fsDone=false;
+          try{applyCSS();}catch(e){}
+          try{tryPlay();}catch(e){}
+        };
+        function startObserver(){
+          if(observer||window.__lvguoBare)return;
+          try{
+            observer=new MutationObserver(function(){
+              if(obsTimer)return;
+              obsTimer=setTimeout(function(){
+                obsTimer=null;applyCSS();},300);
+            });
+            observer.observe(
+              document.documentElement,
+              {childList:true,subtree:true});
+          }catch(e){}
+        }
+        function stopObserver(){
+          if(observer)try{observer.disconnect();}
+          catch(e){}
+          observer=null;
+          if(obsTimer){clearTimeout(obsTimer);
+            obsTimer=null;}
+        }
+        // 裸开撤干净（199）：宿主 inline 干预
+        // 逐个记原值（fixed/inset/z-index/
+        // 尺寸/背景/display 等），裸开时逐个
+        // 还原官方原样，不只删样式表+display，
+        // 也不误伤官方自己的 inline 样式
+        var touched=[],touchedMap=new WeakMap();
+        var touchedClass=[];
+        var longhands={
+          'background':['background-color',
+            'background-image','background-position',
+            'background-size','background-repeat'],
+          'margin':['margin-top','margin-right',
+            'margin-bottom','margin-left'],
+          'padding':['padding-top','padding-right',
+            'padding-bottom','padding-left'],
+          'border':['border-width','border-style',
+            'border-color'],
+          'inset':['top','right','bottom','left']};
+        function recordImp(el,prop){
+          try{
+            if(!el||!el.style)return;
+            var m=touchedMap.get(el);
+            if(!m){m={};touchedMap.set(el,m);}
+            if(!(prop in m)){
+              m[prop]=[el.style
+                  .getPropertyValue(prop),
+                el.style.getPropertyPriority(prop)];
+              touched.push([el,prop]);}
+          }catch(e){}}
+        function setImp(el,prop,val){
+          try{
+            if(!el||!el.style)return;
+            // 简写先记长写原值（199 核验 P2）：
+            // 裸开 removeProperty(简写) 会连带
+            // 删官方 inline 长写，逆序还原时
+            // 长写在简写之后恢复不被吞
+            (longhands[prop]||[]).forEach(
+              function(lp){recordImp(el,lp);});
+            recordImp(el,prop);
+            el.style.setProperty(prop,val,'important');
+          }catch(e){}}
+        function touchClass(el){
+          try{
+            for(var i=0;i<touchedClass.length;i++)
+              if(touchedClass[i][0]===el)return;
+            touchedClass.push([el,el.className]);
+          }catch(e){}}
+        window.__lvguoRestoreBare=function(){
+          window.__lvguoBare=1;
+          ['lvguo-fill-css','lvguo-generic-fill']
+          .forEach(function(id){
+            var el=document.getElementById(id);
+            if(el)el.remove();});
+          for(var i=touched.length-1;i>=0;i--){
+            try{
+              var el=touched[i][0],prop=touched[i][1];
+              var orig=touchedMap.get(el)[prop];
+              if(orig[0])el.style.setProperty(
+                prop,orig[0],orig[1]||'');
+              else el.style.removeProperty(prop);
+            }catch(e){}}
+          touched=[];touchedMap=new WeakMap();
+          touchedClass.forEach(function(pair){
+            try{
+              // 合并还原不整串覆盖（199 核验
+              // P2）：官方 touch 后新增的 class
+              // 保留，只补回被剥的 mini 等类名
+              var cur=String(pair[0].className||'')
+                .split(/\s+/).filter(Boolean);
+              String(pair[1]||'').split(/\s+/)
+              .forEach(function(c){
+                if(c&&cur.indexOf(c)<0)cur.push(c);});
+              pair[0].className=cur.join(' ');
+            }catch(e){}});
+          touchedClass=[];
+          if(observer)try{observer.disconnect();}
+          catch(e){}
+        };
         function report(ev,detail){try{
           window.webkit.messageHandlers.lvguoNativeHints
             .postMessage({event:ev,
@@ -643,19 +886,13 @@ enum WebNativeHintsScript {
                 var r=fr.getBoundingClientRect();
                 if(r.width>40&&r.height>40){
                   if(H.platform==='youku'){
-                    fr.style.setProperty(
-                      'position','fixed','important');
-                    fr.style.setProperty(
-                      'inset','0','important');
-                    fr.style.setProperty(
-                      'z-index','2147483000','important');
+                    setImp(fr,'position','fixed');
+                    setImp(fr,'inset','0');
+                    setImp(fr,'z-index','2147483000');
                   }
-                  fr.style.setProperty(
-                    'width','100%','important');
-                  fr.style.setProperty(
-                    'height','100%','important');
-                  fr.style.setProperty(
-                    'border','0','important');
+                  setImp(fr,'width','100%');
+                  setImp(fr,'height','100%');
+                  setImp(fr,'border','0');
                 }
               });
             var v=videoEl();
@@ -669,17 +906,15 @@ enum WebNativeHintsScript {
                   if(typeof n.className==='string'
                      &&/mini|small|float|pip|corner/i
                        .test(n.className)){
+                    touchClass(n);
                     n.className=n.className.replace(
                       /\S*(mini|small|float|pip|corner)\S*/gi,
                       '');
                   }
                 }catch(e){}
-                n.style.setProperty(
-                  'max-width','none','important');
-                n.style.setProperty(
-                  'max-height','none','important');
-                n.style.setProperty(
-                  'transform','none','important');
+                setImp(n,'max-width','none');
+                setImp(n,'max-height','none');
+                setImp(n,'transform','none');
                 // 优酷 embed 铺满（196 截图）：播放器
                 // 容器按桌面尺寸缩在画面中央、上下
                 // 大黑边且网页控件外露。优酷/爱奇艺
@@ -687,18 +922,12 @@ enum WebNativeHintsScript {
                 // 腾讯 embed 安全模式不加此干预
                 if(H.platform==='youku'
                    ||(H.platform==='iqiyi'&&!B)){
-                  n.style.setProperty(
-                    'position','fixed','important');
-                  n.style.setProperty(
-                    'inset','0','important');
-                  n.style.setProperty(
-                    'width','100vw','important');
-                  n.style.setProperty(
-                    'height','100dvh','important');
-                  n.style.setProperty(
-                    'margin','0','important');
-                  n.style.setProperty(
-                    'background','#000','important');
+                  setImp(n,'position','fixed');
+                  setImp(n,'inset','0');
+                  setImp(n,'width','100vw');
+                  setImp(n,'height','100dvh');
+                  setImp(n,'margin','0');
+                  setImp(n,'background','#000');
                 }
                 n=n.parentElement;
               }
@@ -740,23 +969,23 @@ enum WebNativeHintsScript {
           // 页再套会把画面顶偏半屏；官方页只用
           // 通用铺满，embed 主路线照常认源表
           if(!(H.platform==='iqiyi'&&!B
-             &&H.route!=='lite'))
+             &&ROUTE!=='lite'))
             applyFillCss();
           fillGeneric();
           // inline style 逐元素设，不拼样式表文本
           // （防选择器 CSS 注入）；藏之前跳过视频
           // 本体/含视频的容器，防误藏成黑屏
           try{
-            document.documentElement.style
-              .setProperty('background','#000','important');
+            setImp(document.documentElement,
+              'background','#000');
             if(document.body){
-              var bs=document.body.style;
-              bs.setProperty('background','#000','important');
+              setImp(document.body,
+                'background','#000');
               if(!B){
-                bs.setProperty('margin','0','important');
-                bs.setProperty('padding','0','important');}
-              if(H.lockScroll)bs.setProperty(
-                'overflow','hidden','important');}
+                setImp(document.body,'margin','0');
+                setImp(document.body,'padding','0');}
+              if(H.lockScroll)setImp(document.body,
+                'overflow','hidden');}
           }catch(e){}
           if(H.hideChrome&&!B){
           // 197 先保证能播：官方页播放器常晚挂载
@@ -793,12 +1022,12 @@ enum WebNativeHintsScript {
                 // 已藏恢复：播放器晚挂载进先前被
                 // 藏的容器，清掉 display:none，
                 // 不然保护只防新藏、黑屏照旧
-                if(el.style.display==='none')
-                  el.style.removeProperty('display');
+                if(el.style.display==='none'){
+                  recordImp(el,'display');
+                  el.style.removeProperty('display');}
                 return;
               }
-              el.style.setProperty(
-                'display','none','important');
+              setImp(el,'display','none');
             }catch(e){}});}
           // 同安卓 390 真机结论：embed 也要铺满
           // ——txp 内层容器按原始尺寸钉死缩在
@@ -807,27 +1036,22 @@ enum WebNativeHintsScript {
           if(H.hideChrome||H.fullscreen||B)
           q(H.playerSelectors).forEach(function(el){
             try{
-              var st=el.style;
-              st.setProperty('position','fixed','important');
-              st.setProperty('inset','0','important');
-              st.setProperty('width','100%','important');
-              st.setProperty('height','100%','important');
-              st.setProperty('max-width','none','important');
-              st.setProperty('max-height','none','important');
-              st.setProperty('z-index','2147483000','important');
-              st.setProperty('background','#000','important');
+              setImp(el,'position','fixed');
+              setImp(el,'inset','0');
+              setImp(el,'width','100%');
+              setImp(el,'height','100%');
+              setImp(el,'max-width','none');
+              setImp(el,'max-height','none');
+              setImp(el,'z-index','2147483000');
+              setImp(el,'background','#000');
             }catch(e){}});
           q(H.videoSelectors).forEach(function(el){
             try{
               if(el.tagName!=='VIDEO')return;
-              el.style.setProperty(
-                'width','100%','important');
-              el.style.setProperty(
-                'height','100%','important');
-              el.style.setProperty(
-                'object-fit','contain','important');
-              el.style.setProperty(
-                'background','#000','important');
+              setImp(el,'width','100%');
+              setImp(el,'height','100%');
+              setImp(el,'object-fit','contain');
+              setImp(el,'background','#000');
             }catch(e){}});
         }
         var wasPlaying=false,userPaused=false;
@@ -874,6 +1098,7 @@ enum WebNativeHintsScript {
           return null;
         }
         function closePopups(){
+          if(window.__lvguoBare)return;
           if(B||H.needsRelogin||tick>30)return;
           var players=q(H.playerSelectors);
           q(H.closeSelectors).forEach(function(el){
@@ -1092,6 +1317,7 @@ enum WebNativeHintsScript {
           return false;
         }
         function tryQuality(){
+          if(window.__lvguoBare)return;
           if(loginPage())return;
           // 开播稳定 6 秒后才选清（191 #487）：
           // 旧版 tick6/15 未播就点清晰度菜单，
@@ -1174,6 +1400,7 @@ enum WebNativeHintsScript {
             else if(fsWasIn)fsDone=true;
           });
         function tryFullscreen(){
+          if(window.__lvguoBare)return;
           if(loginPage())return;
           // embed 不自动进系统/网页全屏（191
           // #487）：embed 已 fixed 铺满就是全
@@ -1261,15 +1488,8 @@ enum WebNativeHintsScript {
         // 观察器+applyCSS 改样式形成重排
         // 循环；embed 铺满靠 fillCss 静态表
         // +前几轮 applyCSS，不需要观察器
-        if(!B||H.platform==='youku')try{
-          observer=new MutationObserver(function(){
-            if(obsTimer)return;
-            obsTimer=setTimeout(function(){
-              obsTimer=null;applyCSS();},300);
-          });
-          observer.observe(document.documentElement,
-            {childList:true,subtree:true});
-        }catch(e){}
+        if(!B||H.platform==='youku')
+          startObserver();
         var tick=0;
         var timer=setInterval(function(){
           tick++;
@@ -3294,6 +3514,13 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         /// （每线只试一次串行）、裸开兜底已试
         private var triedLineURLs = Set<String>()
         private var bareRetryTried = false
+        /// 切线后 hints 纠正（199）：切到某线/
+        /// 回退官方页后记当前线 route，页面
+        /// 重定向改址匹配不上线路表时，宿主在
+        /// didCommit/didFinish 经 __lvguoSetLine
+        /// 把 JS 的 route/borderless 纠到当前线；
+        /// nil=仍在主线，JS 自行判定不干预
+        private var hintsLineRoute: String? = nil
         private var lineSwitching = false
         /// 主路线已首次加载完成：之后的页内导航
         /// （登录/选集/付费墙）失败不再 yank 回
@@ -4219,6 +4446,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         private func loadFallbackPage(
             _ webView: WKWebView, url: URL
         ) {
+            // 回退官方页即 page 线（199）：route
+            // 与 hints 判定同步更新，不再顶着
+            // embed 路线名播官方页
+            route = "page"
+            hintsLineRoute = "page"
             if target?.accountId == "iqiyi" {
                 currentUserAgent =
                     ModuleHostBridge.defaultUserAgent
@@ -4302,6 +4534,20 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             pendingManualFallback = false
             route = next.route.isEmpty
                 ? route : next.route
+            // 切线 hints 更新（199）：记当前线
+            // route 供 didCommit/didFinish 纠正
+            // JS；线 route 未声明且切的是回退
+            // 官方页按 page，未声明又非回退不
+            // 干预（JS 线路表匹配/主线判定兜底，
+            // 不擅自放宽 embed 安全模式）
+            hintsLineRoute = !next.route.isEmpty
+                ? next.route
+                : (fallbackURL != nil
+                    && next.url == fallbackURL
+                    ? "page" : nil)
+            if hintsLineRoute == "page" {
+                route = "page"
+            }
             watchdogToken += 1
             resetCapture()
             autoplayInjected = false
@@ -4343,8 +4589,19 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 "内嵌网页播放无画面，裸开兜底撤"
                     + "藏边框干预先出画面 平台="
                     + (target?.accountId ?? ""))
+            // 锁滚动一并撤（199 裸开撤干净）：
+            // 官方页原样呈现要能滚到播放器
+            webView.scrollView.isScrollEnabled = true
+            webView.scrollView.bounces = true
             webView.evaluateJavaScript(
                 "(function(){try{"
+                    // 优先走 hints 脚本的逐项还原
+                    // （199）：fixed/inset/z-index/
+                    // 尺寸/背景/display/class 逐个
+                    // 还原官方原值；脚本不在场才走
+                    // 下面粗粒度清理兜底
+                    + "if(window.__lvguoRestoreBare)"
+                    + "window.__lvguoRestoreBare();"
                     + "window.__lvguoBare=1;"
                     + "['lvguo-fill-css',"
                     + "'lvguo-generic-fill']"
@@ -4352,6 +4609,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     + "var el=document"
                     + ".getElementById(id);"
                     + "if(el)el.remove();});"
+                    // 粗粒度清理只在还原函数不在场
+                    // 时做（199）：还原已逐项恢复
+                    // 官方原值，再全页删 display/
+                    // overflow 会误伤官方自己的隐藏
+                    + "if(!window.__lvguoRestoreBare){"
                     + "document.querySelectorAll('*')"
                     + ".forEach(function(el){try{"
                     + "if(el.style"
@@ -4363,6 +4625,19 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     + ".removeProperty('overflow');}"
                     + "document.documentElement.style"
                     + ".removeProperty('overflow');"
+                    + "document.querySelectorAll('"
+                    + "video,iframe,canvas,"
+                    + "[class*=\"player\"],"
+                    + "[class*=\"txp\"],"
+                    + "[class*=\"iqp\"]')"
+                    + ".forEach(function(el){try{"
+                    + "['position','inset','z-index',"
+                    + "'width','height','max-width',"
+                    + "'max-height','transform',"
+                    + "'margin','background']"
+                    + ".forEach(function(pr){"
+                    + "el.style.removeProperty(pr);});"
+                    + "}catch(e){}});}"
                     + "var cands=document"
                     + ".querySelectorAll("
                     + "'.txp_btn_play,"
@@ -4511,6 +4786,10 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         }
 
         func noteLoadStarted() {
+            // 裸开每页只试一次（199）：新线/回退/
+            // 手动刷新是新页面，hints 干预重新
+            // 在场，裸开资格随新加载重置
+            bareRetryTried = false
             playingSeen = false
             stallNotified = false
             loadStartedAt = Date()
@@ -4950,10 +5229,73 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             onLoading(true)
         }
 
+        /// 切线 hints 纠正（199）：切线/回退后
+        /// 页面可能重定向改址，JS 线路表匹配
+        /// 不上仍按初始线判定（embed→page 还
+        /// 按 embed 安全模式）。宿主按切线状态
+        /// 经 __lvguoSetLine 纠正 route/
+        /// borderless，JS 随即重跑 applyCSS/
+        /// tryPlay；仍在主线不干预
+        private func applyHintsLineState(
+            _ webView: WKWebView,
+            retry: Bool = false
+        ) {
+            guard hasNativeHints,
+                  let lineRoute = hintsLineRoute,
+                  // route 白名单再验（199 核验）：
+                  // 拼 JS 前只认三值，来源变化不破
+                  ["embed", "lite", "page"]
+                      .contains(lineRoute),
+                  // 页内导航到平台外页面不强制旧
+                  // 线判定（199 核验 P2）
+                  let host = webView.url?.host?
+                      .lowercased(),
+                  WebStreamCapture.domains(
+                      for: target?.accountId ?? "")
+                      .contains(where: {
+                          host == $0
+                              || host.hasSuffix(
+                                  "." + $0)
+                      })
+            else { return }
+            let borderless = lineRoute == "embed"
+            webView.evaluateJavaScript(
+                "if(window.__lvguoSetLine)"
+                    + "window.__lvguoSetLine('"
+                    + lineRoute + "',"
+                    + (borderless ? "true" : "false")
+                    + ");",
+                completionHandler: nil)
+            // 延迟重试一次（199 核验 P1）：
+            // didCommit 时 user script 可能未
+            // 定义 SetLine、SPA 晚挂载也要对账；
+            // 线状态已变/已拆除不重试
+            if retry {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 1.2
+                ) { [weak self, weak webView] in
+                    guard let self, let webView,
+                          !self.dismantled,
+                          self.hintsLineRoute
+                              == lineRoute
+                    else { return }
+                    self.applyHintsLineState(webView)
+                }
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didCommit navigation: WKNavigation!
+        ) {
+            applyHintsLineState(webView)
+        }
+
         func webView(
             _ webView: WKWebView,
             didFinish navigation: WKNavigation!
         ) {
+            applyHintsLineState(webView, retry: true)
             onLoading(false)
             onError(nil)
             DiaryStore.shared.add(
