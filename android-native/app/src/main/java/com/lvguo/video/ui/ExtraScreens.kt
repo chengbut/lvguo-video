@@ -3305,6 +3305,17 @@ fun WebPlaybackScreen(
     val effectiveBorderless =
         borderless || hints?.borderless == true ||
             route == "embed" || hints?.route == "embed"
+    // 438 对齐 TV 1.0.38：embed/lite 按屏宽排版
+    // （device-width），不吃源 1280 视口整页缩放；
+    // 1280 只留原页 route=page
+    val effectiveViewportWidth =
+        if (route in setOf("embed", "lite") ||
+            hints?.route in setOf("embed", "lite")
+        ) {
+            0
+        } else {
+            viewportWidth
+        }
     var customView by remember {
         mutableStateOf<android.view.View?>(null)
     }
@@ -3314,7 +3325,8 @@ fun WebPlaybackScreen(
     // hints 经 org.json 编码嵌入 JS（防选择器注入）；重注入脚本
     // 优先调已装 JS 的 kick(true) 复位重试，不整页重载
     val injectJs = remember(
-        hints, effectiveBorderless, fellBack, viewportWidth,
+        hints, effectiveBorderless, fellBack,
+        effectiveViewportWidth,
     ) {
         WEB_STREAM_HOOK_JS + "\n;" + buildWebNativeInjectJs(
             when {
@@ -3331,7 +3343,7 @@ fun WebPlaybackScreen(
                     )
                 else -> hints
             },
-            viewportWidth,
+            effectiveViewportWidth,
         ) + "\n;" + (hints?.injectScript ?: "")
     }
     val reinjectJs = remember(injectJs, hints) {
@@ -3646,36 +3658,14 @@ fun WebPlaybackScreen(
             }
         }
     }
-    // 431 广告期不切原页：embed 广告由原生遮罩盖住
-    // +JS 静音等正片（playing 只认正片，遮罩广告期
-    // 不撤），切原页只会再看一轮广告。广告超 45 秒
-    // 仍无正片才回退原页一次，不循环切换
-    LaunchedEffect(adSeen, currentUrl) {
-        if (adSeen && !fellBack &&
-            route in setOf("embed", "lite") &&
-            fallbackUrl.isNotEmpty() &&
-            fallbackUrl != currentUrl
-        ) {
-            kotlinx.coroutines.delay(45_000L)
-            // 433 正片已播过绝不因广告计时回退重开
-            // （#481正片闪现后被打回原页再看广告循环）；
-            // 回退只限正片从未开始
-            if (everPlayed) {
-                DiaryStore.add(
-                    "网页播放正片已播广告超45秒不回退 平台=" +
-                        platform + " route=" +
-                        route.ifEmpty { hints?.route ?: "" },
-                )
-            } else if (!playing && !fellBack) {
-                DiaryStore.add(
-                    "网页播放广告超45秒回退原页 平台=" +
-                        platform + " route=" +
-                        route.ifEmpty { hints?.route ?: "" },
-                )
-                switchToFallback("广告超时")
-            }
-        }
-    }
+    // 438 对齐 TV 1.0.38 成功路线：删 431 的
+    // 「广告等满45秒再回退原页」。#492 实证 dur=71
+    // 贴片熬不过45秒，回退 reload 原页又发一轮
+    // 15/34秒广告，94秒才正片。TV 版没有广告计时
+    // 回退，只有下方 9 秒未播卡死兜底切原页一次
+    // （广告期不豁免），原页认 VIP 出正片。
+    // 正片已播后 switchToFallback 仍被 everPlayed
+    // 守卫，绝不打断正片重开。
     BackHandler {
         val cb = customCallback
         if (customView != null && cb != null) {
@@ -3756,15 +3746,12 @@ fun WebPlaybackScreen(
             val elapsed = now - startedAt
             val progressStuck = loadProgress >= 50 &&
                 now - progressStuckSince >= 6000L
-            // 431 广告期不是卡死：遮罩静音等正片，
-            // 不按超时切原页；embed 出画面给足 20 秒
-            val stallLimit =
-                if (route in setOf("embed", "lite")) {
-                    20_000L
-                } else {
-                    9_000L
-                }
-            if (!adSeen && !fellBack && !everPlayed &&
+            // 438 对齐 TV 1.0.38：主路线 9 秒未播
+            // （playing 只认正片，广告期不豁免）即切
+            // 原页一次。431 的 embed 20 秒+广告豁免+
+            // 45 秒广告回退把一轮贴片拖成两轮（#492）
+            val stallLimit = 9_000L
+            if (!fellBack && !everPlayed &&
                 fallbackUrl.isNotEmpty() &&
                 (elapsed >= stallLimit || progressStuck)
             ) {
@@ -3777,7 +3764,7 @@ fun WebPlaybackScreen(
                     return@LaunchedEffect
                 }
             }
-            if (elapsed >= 16000L && !adSeen) {
+            if (elapsed >= 16000L) {
                 stalled = true
                 if (!autoReinjected) {
                     autoReinjected = true
@@ -4009,9 +3996,9 @@ fun WebPlaybackScreen(
                             // 开wide+overview按1280排版
                             // 整页适配屏宽（桌面UA同口径）
                             settings.useWideViewPort =
-                                viewportWidth >= 800
+                                effectiveViewportWidth >= 800
                             settings.loadWithOverviewMode =
-                                viewportWidth >= 800
+                                effectiveViewportWidth >= 800
                             settings.setSupportZoom(true)
                             settings.builtInZoomControls = true
                             settings.displayZoomControls = false
@@ -4636,7 +4623,7 @@ fun WebPlaybackScreen(
             // 界面与官方加载页，只显原生标题/集数/单圈，
             // 和其他源一样；出画面（playing）才撤，卡住/
             // 出错撤下露出网页可操作
-            if (!playing && !paused && !stalled &&
+            if (!playing && !paused && !stalled && !adSeen &&
                 loadError.isEmpty() && !renderGone
             ) {
                 Box(

@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 437 // 437 影院MSE有效时长209短正片认正片+436发布门控
-        versionName = "2.9.40"
+        versionCode = 438 // 438 对齐TV1.0.38成功路线 embed广告9秒切原页
+        versionName = "2.9.41"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
