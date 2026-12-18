@@ -113,12 +113,12 @@
     {
       "id": "youku",
       "name": "youku",
-      "version": "1.0.8",
+      "version": "1.0.9",
       "description": "优酷官方会员源：一端登录三端共用、VIP、一个设备位、官方历史",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/youku.zip",
-      "sha256": "eabc7caadfc9fa4d8b35c4f6dda9cf8359f8d9af78e869d40589f0b6c100e291",
-      "size": 93864
+      "sha256": "d2c6e50e39b8fd2b4904a589a66b3faf04315fbfeae562ec07f65c505e155f67",
+      "size": 100589
     }
   ]
 }
