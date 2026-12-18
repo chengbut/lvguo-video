@@ -2071,35 +2071,75 @@ struct ExternalPlayback: Equatable {
         }
         // 预期时长（源 1.0.3 expectedDurationSec/
         // streamInfo/mainStream）：逐份候选认第一
-        // 个正值，封顶 6 小时防脏数据钉死判定
+        // 个正值，封顶 6 小时防脏数据钉死判定。
+        // 202 优酷无预期佐证：源字段名/单位漂移
+        // 时旧版只认整数秒两键，浮点串/毫秒值/
+        // durationSec 别名全漏，预期到不了宿主。
+        // 现认浮点与数字串，>6 小时且 <=6 小时
+        // 毫秒数按毫秒折秒，别名与源 core 口径
+        // 对齐（duration/playDuration 等）
         func durationValue(_ dict: [String: Any],
                            _ keys: [String]) -> Double {
             for key in keys {
-                let value = Double(JSON.dictInt(dict[key]))
+                var value = 0.0
+                if let number = dict[key] as? NSNumber {
+                    value = number.doubleValue
+                } else if let text = dict[key] as? String {
+                    value = Double(text.trimmingCharacters(
+                        in: .whitespaces)) ?? 0
+                }
+                if key.hasSuffix("Ms") {
+                    value /= 1000
+                } else if value > 21600,
+                          value <= 21_600_000 {
+                    value /= 1000
+                }
                 if value > 0, value <= 21600 {
                     return value
                 }
             }
             return 0
         }
+        // 强键优先（202 核验）：通用 duration
+        // 别名可能是分段值，先扫全部 dict 的
+        // expected 强键，再退通用别名
+        let strongExpectedKeys = [
+            "expectedDurationSec", "expectedDuration",
+            "expectedDurationMs",
+        ]
+        let expectedKeys = strongExpectedKeys + [
+            "durationSec", "duration",
+            "playDuration", "videoDuration",
+            "lengthSec", "durationMs",
+        ]
+        for source in dicts
+        where ext.expectedDuration == 0 {
+            ext.expectedDuration = durationValue(
+                source, strongExpectedKeys)
+            if ext.expectedDuration == 0,
+               let info = source["streamInfo"]
+                   as? [String: Any] {
+                ext.expectedDuration = durationValue(
+                    info, strongExpectedKeys)
+            }
+        }
         for source in dicts {
             if ext.expectedDuration == 0 {
                 ext.expectedDuration = durationValue(
-                    source,
-                    ["expectedDurationSec",
-                     "expectedDuration"])
+                    source, expectedKeys)
             }
             if let info = source["streamInfo"]
                 as? [String: Any] {
                 if ext.expectedDuration == 0 {
                     ext.expectedDuration = durationValue(
-                        info,
-                        ["expectedDurationSec",
-                         "durationSec"])
+                        info, expectedKeys)
                 }
                 if ext.minMainDuration == 0 {
                     ext.minMainDuration = durationValue(
-                        info, ["minMainDurationSec"])
+                        info, ["minMainDurationSec",
+                               "minMainDuration",
+                               "acceptDurationSecAtLeast",
+                               "minDurationSec"])
                 }
             }
             if ext.minMainDuration == 0,
@@ -2108,7 +2148,12 @@ struct ExternalPlayback: Equatable {
                 ext.minMainDuration = durationValue(
                     main,
                     ["acceptDurationSecAtLeast",
-                     "minDurationSec"])
+                     "minDurationSec",
+                     "minMainDurationSec"])
+                if ext.expectedDuration == 0 {
+                    ext.expectedDuration = durationValue(
+                        main, expectedKeys)
+                }
             }
             if ext.expectedDuration > 0,
                ext.minMainDuration > 0 { break }
@@ -2188,7 +2233,7 @@ struct ExternalPlayback: Equatable {
                     line.userAgent = JSON.nativeText(
                         raw["userAgent"])
                     line.expectedDuration = durationValue(
-                        raw, ["expectedDurationSec"])
+                        raw, expectedKeys)
                     let switchRaw = JSON.dictStringArray(
                         raw["switchOn"])
                     line.switchOn = (switchRaw.isEmpty

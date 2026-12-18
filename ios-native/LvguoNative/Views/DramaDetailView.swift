@@ -2343,15 +2343,20 @@ struct DramaDetailView: View {
         let old = historyStore.entry(forDramaId: drama.id)
         // 源预期时长（198）可信时不被计划/历史
         // 覆盖：源 chapter 真值优先于文案估算
+        // 202：只认 >420 可信预期。计划/历史
+        // 时长可能是分段值（优酷 196 秒），旧版
+        // 拿它覆盖源预期后 effectiveExpected
+        // 判不可信归零，截流报无预期佐证。逐个
+        // 候选取第一个 >420，都不可信留 0
         if target.expectedDuration <= 420 {
-        target.expectedDuration =
-            Double(plan.durationMs) / 1000 > 100
-            ? Double(plan.durationMs) / 1000
-            : ((old?.episodeIndex == index
-                && (old?.duration ?? 0) > 100)
-               ? (old?.duration ?? 0)
-               : WebPlaybackTarget.parseDurationText(
-                   drama.durationText))
+            let planDur = Double(plan.durationMs) / 1000
+            let histDur = old?.episodeIndex == index
+                ? (old?.duration ?? 0) : 0
+            let textDur = WebPlaybackTarget
+                .parseDurationText(drama.durationText)
+            target.expectedDuration =
+                [planDur, histDur, textDur]
+                    .first { $0 > 420 } ?? 0
         }
         // 网页进度回写历史（181）：截不到留网页
         // 播时进度也进历史，关页续播不丢

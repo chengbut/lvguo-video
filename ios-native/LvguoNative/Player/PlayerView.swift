@@ -4991,7 +4991,7 @@ struct PlayerPage: View {
             // 清晰度入口（181）：竖屏旧版只有倍速+
             // 全屏，清晰度藏在设置面板里——与横屏
             // 同口径常显当前画质点开二级面板
-            if !activeRequest.variants.isEmpty {
+            if showsQualityEntry {
                 Button {
                     openSecondaryPanel(.quality)
                 } label: {
@@ -5213,7 +5213,7 @@ struct PlayerPage: View {
             // 清晰度常显（2.3.5）：单变体也显示当前画
             // 质；旧版 variants.count > 1 才显示，多数
             // 单变体视频控制栏上根本看不到画质调节
-            if !activeRequest.variants.isEmpty {
+            if showsQualityEntry {
                 Button {
                     openSecondaryPanel(.quality)
                 } label: {
@@ -5280,6 +5280,16 @@ struct PlayerPage: View {
     /// activeRequest 可能还停在旧档
     private var qualityRequest: PlaybackRequest {
         engine.currentRequest ?? activeRequest
+    }
+
+    /// 清晰度入口是否显示（该显示都显示）：按引擎
+    /// 实际请求判定——门控/恢复改选变体后页面
+    /// activeRequest 可能还停在旧档（旧版入口随
+    /// 页面请求显隐，改选后入口会消失或画质不对）；
+    /// 单变体但计划声明了画质也显示当前档
+    private var showsQualityEntry: Bool {
+        let current = qualityRequest
+        return !current.variants.isEmpty || current.quality > 0
     }
 
     private var qualityLabel: String {
@@ -5658,6 +5668,25 @@ struct QualityDisplayOption: Identifiable {
 func qualityDisplayOptions(
     for request: PlaybackRequest
 ) -> [QualityDisplayOption] {
+    // variants 空但计划声明了画质（入口按
+    // quality > 0 显示）：面板至少出当前档
+    // 一行，不许点开是空面板。当前档按请求
+    // 本体合成，选中态为真，点按判重跳过
+    if request.variants.isEmpty, request.quality > 0 {
+        var current = PlaybackVariant()
+        current.quality = request.quality
+        current.url = request.url
+        current.backupUrls = request.backupUrls
+        current.playlistText = request.playlistText
+        current.headers = request.headers
+        current.decryptionKeyHex = request.decryptionKeyHex
+        return [QualityDisplayOption(
+            variant: current,
+            title: current.label,
+            isCurrent: true,
+            id: "current#\(request.quality)"
+        )]
+    }
     let sorted = request.variants.sorted {
         $0.quality > $1.quality
     }

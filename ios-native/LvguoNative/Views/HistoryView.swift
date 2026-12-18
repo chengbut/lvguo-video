@@ -553,15 +553,18 @@ struct HistoryView: View {
         target.historyStart = start
         // 源预期时长（198）可信时不被计划/历史
         // 覆盖：源 chapter 真值优先于文案估算
+        // 202 同详情页：只认 >420 可信预期，
+        // 历史分段时长不冒充预期（优酷续播
+        // 入口预期被 196 秒分段污染归零）
         if target.expectedDuration <= 420 {
-        target.expectedDuration =
-            Double(plan.durationMs) / 1000 > 100
-            ? Double(plan.durationMs) / 1000
-            : (entry.episodeIndex == index
-                   && entry.duration > 100
-               ? entry.duration
-               : WebPlaybackTarget.parseDurationText(
-                   drama.durationText))
+            let planDur = Double(plan.durationMs) / 1000
+            let histDur = entry.episodeIndex == index
+                ? entry.duration : 0
+            let textDur = WebPlaybackTarget
+                .parseDurationText(drama.durationText)
+            target.expectedDuration =
+                [planDur, histDur, textDur]
+                    .first { $0 > 420 } ?? 0
         }
         target.onWebProgress = { [self] position, duration in
             guard settings.recordHistory else { return }

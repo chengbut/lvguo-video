@@ -368,6 +368,22 @@ struct WebPlaybackTarget: Identifiable {
                 ? ext.minMainDuration : 0)
         target.expectedDuration = expectedAllowed
             ? ext.expectedDuration : 0
+        // 202 预期时长留痕：优酷截流报无预期
+        // 佐证时分不清源没给/能力门控拦/调用方
+        // 覆盖，进页先记一笔（只记秒数不记地址）
+        if ["tencent", "iqiyi", "youku"]
+            .contains(target.accountId) {
+            DiaryStore.shared.add(
+                "网页播放预期时长 平台="
+                    + target.accountId
+                    + " 源预期="
+                    + "\(Int(ext.expectedDuration))秒"
+                    + " 门控后="
+                    + "\(Int(target.expectedDuration))秒"
+                    + " 主流门槛="
+                    + "\(Int(target.minMainDuration))秒"
+                    + " 线路=\(target.lines.count)")
+        }
         return target
     }
 
@@ -2471,7 +2487,12 @@ function report(url,playlist){
     // 长度，同长不同档/不同集清单被误吞
     var key=(url||'')+'|'+(playlist
       ?playlist.length+':'+hashText(playlist):0);
-    if(seen[key])return;seen[key]=1;
+    // 202 同址清单长大可重报：30 秒内去重，
+    // 过后重报给宿主重验整集主流（优酷分段
+    // 清单同址推进，旧版一址只报一次）
+    var nowMs=Date.now();
+    if(seen[key]&&nowMs-seen[key]<30000)return;
+    seen[key]=nowMs;
     var pd=posDur();
     window.webkit.messageHandlers.lvguoStream.postMessage(
       {url:url||'',playlist:playlist||'',
@@ -2818,6 +2839,21 @@ try{
     }catch(err){}
   });
 }catch(e){}
+// 202 周期重扫主流（15 秒）：官方取流响应
+// 可能赶在 hook 装好前发出、或同址清单随分段
+// 长大，靠 video src 与资源表重报（report 内
+// 30 秒去重，宿主验流封顶，不刷官方）
+setInterval(function(){
+  try{
+    document.querySelectorAll('video')
+      .forEach(scanVideoSrc);
+    if(window.performance&&
+       performance.getEntriesByType){
+      performance.getEntriesByType('resource')
+        .forEach(function(e){scan(e.name);});
+    }
+  }catch(e){}
+},15000);
 var lastTimePos=-1;
 setInterval(function(){
   try{
@@ -3621,7 +3657,18 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         var target: WebPlaybackTarget?
         private var capturedCandidates:
             [CapturedStreamCandidate] = []
-        private var captureSeen = Set<String>()
+        /// 去重键 -> 上次验流时刻（202）：优酷
+        /// 同址清单随分段推进长大，旧版一址只验
+        /// 一次，196 秒短流验过后整集主流同址
+        /// 再到被去重吞掉。30 秒后同键可重验
+        private var captureSeen: [String: Date] = [:]
+        private var captureVerifyCount = 0
+        private var captureCapLogged = false
+        /// 同键重验次数（202 核验）：周期重扫每
+        /// 30 秒重报同址，单键封顶重验 3 次防
+        /// 验流反复打官方+烧穿总封顶
+        private var captureKeyVerifyCounts:
+            [String: Int] = [:]
         private var capturePublished = false
         private var capturePublishToken = 0
         private var captureWebPosition = 0.0
@@ -3645,6 +3692,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         private var lastProgressPos = -1.0
         private var lastProgressAt = Date.distantPast
         private var stallNotified = false
+        /// 看守触发账本（202 腾讯看守沉默）：
+        /// 三档看守各自记已触发，周期兜底据此
+        /// 补触发漏掉的档位，不重复摆错误
+        private var noVideoProbeDone = false
+        private var stallErrorDone = false
         /// 同址刚切过原生又回来=原生播不好，3 分钟
         /// 内留网页兜底不循环横跳（同安卓 421）；
         /// 只存地址哈希+时刻，不存完整 URL
@@ -3901,7 +3953,10 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                    dur, reference: captureWebDuration),
                pos < 15, !capturePublished {
                 capturedCandidates = []
-                captureSeen = []
+                captureSeen = [:]
+                captureVerifyCount = 0
+                captureCapLogged = false
+                captureKeyVerifyCounts = [:]
                 captureFirstAt = nil
                 capturePublishToken += 1
             }
@@ -4017,7 +4072,10 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         private func resetCapture() {
             capturePublishToken += 1
             capturedCandidates = []
-            captureSeen = []
+            captureSeen = [:]
+            captureVerifyCount = 0
+            captureCapLogged = false
+            captureKeyVerifyCounts = [:]
             captureFirstAt = nil
             captureRejectLogged = false
             // 发布标记一并清（旧版不清：切过原生
@@ -4122,9 +4180,31 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     .map { String(format: "%02x", $0) }
                     .joined()
             let key = rawURL + "|" + playlistHash
-            guard captureSeen.count < 64,
-                  captureSeen.insert(key).inserted
-            else { return }
+            // 202 去重重验+上限：同键 30 秒内不重
+            // 验（防验流刷官方），过后可重验同址
+            // 长大的清单；总验流封顶 160 次防分段
+            // 清单灌爆，触顶记日记不静默吞主流
+            let now = Date()
+            if let last = captureSeen[key],
+               now.timeIntervalSince(last) < 30 {
+                return
+            }
+            if (captureKeyVerifyCounts[key] ?? 0) >= 3 {
+                return
+            }
+            guard captureVerifyCount < 160 else {
+                if !captureCapLogged {
+                    captureCapLogged = true
+                    DiaryStore.shared.add(
+                        "截流验流触顶160次，留网页播放"
+                            + " 平台=" + target.accountId)
+                }
+                return
+            }
+            captureSeen[key] = now
+            captureVerifyCount += 1
+            captureKeyVerifyCounts[key] =
+                (captureKeyVerifyCounts[key] ?? 0) + 1
             if let streamURL,
                let at = Self.capturePublishedAt[
                    Self.captureHash(streamURL)],
@@ -4938,9 +5018,19 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             bareRetryTried = false
             playingSeen = false
             stallNotified = false
+            noVideoProbeDone = false
+            stallErrorDone = false
             loadStartedAt = Date()
             stallToken += 1
             let token: Int = stallToken
+            // 看守装载留痕（202）：日记 #508 腾讯
+            // 33 秒看守全程无记录，分不清没装/
+            // 装了没触发。装载先记一笔，下轮对账
+            DiaryStore.shared.add(
+                "网页播放看守已装 平台="
+                    + (target?.accountId ?? "")
+                    + " 路线="
+                    + (route.isEmpty ? "主" : route))
             // 192 去掉 9 秒未播自动回退官方页：
             // embed 慢启动/广告/缓冲 9 秒未播不是
             // 被拦证据，自动再打一次官方页等于同
@@ -4960,25 +5050,77 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             scheduleNoVideoProbe(token: token)
             scheduleStallProbe(token: token)
             scheduleStallError(token: token)
+            scheduleWatchdogBackup(token: token)
+        }
+
+        /// 看守周期兜底（202）：三档一次性定时器
+        /// 任一因令牌被顶/协调器弱引用失效/主队
+        /// 列延迟没触发时，每 4 秒对账补触发，
+        /// 44 秒封顶。强引用协调器到兜底结束，
+        /// 拆除后只停不摆错误。腾讯不出画面时
+        /// 8 秒切线/裸开、16 秒探针、25 秒重试
+        /// 出口必达其一，不再全程沉默
+        private func scheduleWatchdogBackup(token: Int) {
+            DispatchQueue.main.asyncAfter(
+                deadline: DispatchTime.now() + 4
+            ) { [self] in
+                guard token == stallToken,
+                      !dismantled, !playingSeen
+                else { return }
+                let age = Date()
+                    .timeIntervalSince(loadStartedAt)
+                if age >= 9, !noVideoProbeDone {
+                    DiaryStore.shared.add(
+                        "网页播放看守兜底补触发无画面探针"
+                            + " 平台="
+                            + (target?.accountId ?? ""))
+                    fireNoVideoProbe(token: token)
+                }
+                if age >= 17, !stallNotified {
+                    fireStallProbe(token: token)
+                }
+                if age >= 26, !stallErrorDone {
+                    fireStallError(token: token)
+                }
+                if age < 44 {
+                    scheduleWatchdogBackup(token: token)
+                }
+            }
         }
 
         private func scheduleNoVideoProbe(token: Int) {
+            // 强引用到触发（202）：弱引用协调器被
+            // SwiftUI 重建释放时看守静默失效
             DispatchQueue.main.asyncAfter(
                 deadline: DispatchTime.now() + 8
-            ) { [weak self] in
-                guard let self,
-                      token == self.stallToken,
-                      !self.playingSeen,
-                      !self.needsRelogin,
-                      let webView = self.webView
-                else { return }
+            ) { [self] in
+                fireNoVideoProbe(token: token)
+            }
+        }
+
+        private func fireNoVideoProbe(token: Int) {
+            guard token == stallToken,
+                  !playingSeen, !dismantled,
+                  !noVideoProbeDone
+            else { return }
+            noVideoProbeDone = true
+            guard !needsRelogin,
+                  let webView
+            else {
+                DiaryStore.shared.add(
+                    "网页播放无画面探针跳过 平台="
+                        + (target?.accountId ?? "")
+                        + (needsRelogin
+                           ? " 需重登" : " 无webView"))
+                return
+            }
                 // 201 腾讯/爱奇艺播放器出不来：有
                 // video/iframe 但不可见（0 尺寸/被
                 // 藏）也算无画面，旧版只查存在就放
                 // 过，裸开/切线永远不触发、黑屏干等
-                webView.evaluateJavaScript(
-                    "(function(){try{"
-                        + "if(document.querySelector("
+            webView.evaluateJavaScript(
+                "(function(){try{"
+                    + "if(document.querySelector("
                         + "'input[type=\"password\"]'))"
                         + "return true;"
                         + "var els=document"
@@ -4993,41 +5135,45 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                         + "return true;}"
                         + "return false;}catch(e){"
                         + "return true;}})()"
-                ) { result, _ in
-                    guard token == self.stallToken,
-                          !self.playingSeen,
-                          (result as? Bool) == false
-                    else { return }
-                    if self.tryNextLine(
-                        webView, token: "noVideo",
-                        reason: "当前线无画面") {
-                        return
-                    }
-                    self.bareUnhideRetry(webView)
+            ) { [weak self] result, _ in
+                guard let self,
+                      token == self.stallToken,
+                      !self.playingSeen,
+                      (result as? Bool) == false
+                else { return }
+                if self.tryNextLine(
+                    webView, token: "noVideo",
+                    reason: "当前线无画面") {
+                    return
+                }
+                self.bareUnhideRetry(webView)
                     // 裸开后仍无画面时手动重试要有
                     // 出口（201）：置待手动，点重试
                     // 切线/直达官方页，不 reload
                     // 同一黑屏页
-                    self.pendingManualFallback = true
-                }
+                self.pendingManualFallback = true
             }
         }
 
         private func scheduleStallProbe(token: Int) {
             DispatchQueue.main.asyncAfter(
                 deadline: DispatchTime.now() + 16
-            ) { [weak self] in
-                guard let self,
-                      token == self.stallToken,
-                      !self.playingSeen,
-                      !self.stallNotified
-                else { return }
-                self.stallNotified = true
-                DiaryStore.shared.add(
-                    "内嵌网页播放16秒未开始播放，"
-                        + "唤出顶栏给刷新/官方App出口")
-                self.onLoading(false)
-                self.onStalled()
+            ) { [self] in
+                fireStallProbe(token: token)
+            }
+        }
+
+        private func fireStallProbe(token: Int) {
+            guard token == stallToken,
+                  !playingSeen, !dismantled,
+                  !stallNotified
+            else { return }
+            stallNotified = true
+            DiaryStore.shared.add(
+                "内嵌网页播放16秒未开始播放，"
+                    + "唤出顶栏给刷新/官方App出口")
+            onLoading(false)
+            onStalled()
                 // 卡点探针（197）：只记结构计数，
                 // 不读页面文案/不回传内容——video
                 // 几个、readyState、paused、播放
@@ -5035,40 +5181,45 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 // 不播时分得清无 video 没点起来、
                 // 有 video 没数据、还是被藏边框
                 // 藏掉，下轮不用猜
-                let probeJS: String = Self.stallProbeJS
-                self.webView?.evaluateJavaScript(
-                    probeJS
-                ) { (result: Any?, _: Error?) in
-                    guard token == self.stallToken,
-                          let text = result as? String
-                    else { return }
-                    let platform: String =
-                        self.target?.accountId ?? ""
-                    let routeName: String =
-                        self.route.isEmpty ? "主" : self.route
-                    DiaryStore.shared.add(
-                        "内嵌网页播放卡点探针：\(String(text.prefix(120))) 平台=\(platform) 路线=\(routeName)")
-                }
+            let probeJS: String = Self.stallProbeJS
+            webView?.evaluateJavaScript(
+                probeJS
+            ) { [weak self] (result: Any?, _: Error?) in
+                guard let self,
+                      token == self.stallToken,
+                      let text = result as? String
+                else { return }
+                let platform: String =
+                    self.target?.accountId ?? ""
+                let routeName: String =
+                    self.route.isEmpty ? "主" : self.route
+                DiaryStore.shared.add(
+                    "内嵌网页播放卡点探针：\(String(text.prefix(120))) 平台=\(platform) 路线=\(routeName)")
             }
         }
 
         private func scheduleStallError(token: Int) {
             DispatchQueue.main.asyncAfter(
                 deadline: DispatchTime.now() + 25
-            ) { [weak self] in
-                guard let self,
-                      token == self.stallToken,
-                      !self.playingSeen,
-                      !self.needsRelogin
-                else { return }
-                DiaryStore.shared.add(
-                    "内嵌网页播放25秒未开始播放，"
-                        + "摆重试/继续等待")
-                self.onLoading(false)
-                self.onError(
-                    "页面长时间没有开始播放，"
-                        + "可重试或继续等待。")
+            ) { [self] in
+                fireStallError(token: token)
             }
+        }
+
+        private func fireStallError(token: Int) {
+            guard token == stallToken,
+                  !playingSeen, !dismantled,
+                  !stallErrorDone
+            else { return }
+            stallErrorDone = true
+            guard !needsRelogin else { return }
+            DiaryStore.shared.add(
+                "内嵌网页播放25秒未开始播放，"
+                    + "摆重试/继续等待")
+            onLoading(false)
+            onError(
+                "页面长时间没有开始播放，"
+                    + "可重试或继续等待。")
         }
 
         init(onLoading: @escaping (Bool) -> Void,
@@ -5497,6 +5648,20 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 "内嵌网页播放页加载完成："
                     + "\(webView.url?.host ?? "?")"
                     + "\(webView.url?.path ?? "")")
+            // 看守补装（202 腾讯不出画面）：页面
+            // 加载完成却未播、且本轮看守已过期
+            // （装载距今 >44 秒兜底已收工或从未
+            // 装过），重新装一轮看守。SPA 页内
+            // 跳转 didFinish 且看守在跑时不重装，
+            // 不把 8/16/25 秒窗口无限推后
+            if !playingSeen, !dismantled,
+               Date().timeIntervalSince(loadStartedAt)
+                   > 44 {
+                DiaryStore.shared.add(
+                    "网页播放看守补装 平台="
+                        + (target?.accountId ?? ""))
+                noteLoadStarted()
+            }
             // 自动播放兜底只注入一次：SPA 多次
             // didFinish 叠 interval 会把用户暂停又
             // 抢播起来

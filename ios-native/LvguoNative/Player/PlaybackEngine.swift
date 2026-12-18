@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CommonCrypto
 import Foundation
 import UIKit
 import UniformTypeIdentifiers
@@ -73,8 +74,10 @@ struct PlaybackRequest {
     /// 计划声明的时长（秒，模块 durationMs）：用于识别「提前结束」
     var expectedDuration: Double = 0
     /// 当前所选变体自带的 CENC 密钥（hex；只在内存
-    /// 流转，绝不进日记/失败页）：有值时加密流固定
-    /// 走软件内核并经 FFmpeg decryption_key 传入
+    /// 流转，绝不进日记/失败页）：有值时优先系统
+    /// 内核——经资源代理本地解密转明文喂 AVPlayer
+    /// （见 CENCResourceDecryptor），失败才回软件
+    /// 内核并经 FFmpeg decryption_key 传入
     var decryptionKeyHex: String = ""
     /// 软解兜底标记（2.2.18）：链内解码停滞重建耗尽后改
     /// FFmpeg 软解重开。withVariant 按值复制保留本标记，
@@ -256,7 +259,70 @@ enum Host403MemoryStore {
     }
 }
 
+/// CENC 系统内核解密失败记忆（2026-12-18 主人定
+/// 红果优先系统播放器）：解密准备判定不支持
+/// （saiz/saio 无 senc、fMP4、方案未知）或解密后
+/// 仍被系统内核格式拒收时，按「来源+画质」记一
+/// 小时（只在内存、不落盘），期间同档直走软件内
+/// 核，不再每集先撞一轮注定失败的系统尝试；网络
+/// 类失败不记（节点抖动不该钉死系统路线），系统
+/// 内核真播成功即清。换画质档不互毒（各档容器
+/// 布局可能不同）
+enum CENCSystemFailureMemory {
+    private static let lock = NSLock()
+    private static var recordedAt: [String: Date] = [:]
+    private static let ttl: TimeInterval = 3600
+
+    private static func key(for request: PlaybackRequest) -> String {
+        let source = request.sourceId.isEmpty
+            ? (request.url?.host ?? "") : request.sourceId
+        return "\(source)|\(request.quality)"
+    }
+
+    static func shouldBypassSystem(for request: PlaybackRequest) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = key(for: request)
+        guard let at = recordedAt[key] else { return false }
+        if Date().timeIntervalSince(at) > ttl {
+            recordedAt[key] = nil
+            return false
+        }
+        return true
+    }
+
+    static func record(for request: PlaybackRequest) {
+        lock.lock()
+        recordedAt[key(for: request)] = Date()
+        if recordedAt.count > 128 {
+            let now = Date()
+            recordedAt = recordedAt.filter {
+                now.timeIntervalSince($0.value) <= ttl
+            }
+        }
+        lock.unlock()
+    }
+
+    static func clear(for request: PlaybackRequest) {
+        lock.lock()
+        recordedAt[key(for: request)] = nil
+        lock.unlock()
+    }
+}
+
 extension PlaybackRequest {
+    /// 是否可走「系统内核 + 资源代理本地解密」路线：
+    /// 带 CENC 密钥的远端直链文件（非播放列表文本、
+    /// 非 .m3u8、非本地文件）。HLS 的 EXT-X-KEY 与
+    /// 本地加密文件不在此列，照旧走软件内核
+    var isCENCDecryptableRoute: Bool {
+        guard !decryptionKeyHex.isEmpty, !isLocal,
+              playlistText == nil, let url else { return false }
+        guard url.scheme == "http" || url.scheme == "https"
+        else { return false }
+        return url.pathExtension.lowercased() != "m3u8"
+    }
+
     /// 备用线路候选全集：请求自带 + 当前变体自带
     /// （两处同源去重保序），排除当前地址本身
     var backupCandidates: [URL] {
@@ -351,6 +417,13 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         var baseURL: URL?
         var headers: [String: String]
         var playlistText: String?
+        /// CENC 密钥（hex；只在内存流转）：非空时本
+        /// 条目的根媒体文件经本地解密转明文再喂
+        /// AVPlayer（等长变换，见 CENCResourceDecryptor）
+        var decryptionKeyHex: String = ""
+        /// 来源模块 id：解密准备的 moov 拉取按它取
+        /// 单独代理设置（与正式取流同口径）
+        var sourceId: String = ""
     }
 
     /// 整表加载（播放列表）：先下完、改写地址、再整表回给播放器，
@@ -390,6 +463,15 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         var cacheBuffer: Data?
         var cacheURL: URL?
         var cacheContentType = ""
+        /// CENC 解密变换会话（带密钥根文件才有）：
+        /// 逐块等长解密，CBC 链状态按本请求连续性
+        /// 维护；nil = 原样直通
+        var decryptSession: CENCTransformSession?
+        /// 下一待回字节的绝对文件偏移（解密变换的
+        /// 定位基准）：从 requestedFrom 起、每回一
+        /// 块推进 chunk 长度。嗅探缓冲整段回放时
+        /// 同样从此偏移起算，不错位
+        var nextRespondOffset: Int64 = 0
     }
 
     /// 分片内存缓存（网飞猫长片 seek 无感）：长片
@@ -447,6 +529,11 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
     private var containers: [String: String] = [:]
     /// 分片成功计数（按 key）：日志采样，避免刷满日记
     private var segmentOKCounts: [String: Int] = [:]
+    /// CENC 解密器登记（资源 key → 解密器）：同条
+    /// 目的并行 Range 请求共用一份 moov 解析与样本
+    /// 表；unregister/shutdown 随条目一并清掉，密钥
+    /// 只活在条目与解密器的内存里
+    private var decryptors: [String: CENCResourceDecryptor] = [:]
     /// 内容信息 UTI 日志去重（按资源 key + 路径种类，
     /// 每种只记一行：contentInformation 实际填了什么 UTI
     /// 是 Cannot Open 排查的关键证据，不能靠猜）
@@ -531,6 +618,14 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         return key
     }
 
+    /// 某条目解密器的不支持原因（引擎失败记账用）
+    func cencUnsupportedReason(for key: String) -> String? {
+        lock.lock()
+        let decryptor = decryptors[key]
+        lock.unlock()
+        return decryptor?.unsupportedReason
+    }
+
     /// 显式新装载复活（关停迟到回调修复）：shutdown 后
     /// 引擎被 load() 复用时清关停旗，会话在 session
     /// getter 里按需重建；旧登记表已在 shutdown 清空，
@@ -559,6 +654,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             }
         }
         entries.removeValue(forKey: key)
+        decryptors.removeValue(forKey: key)
         roles.removeValue(forKey: key)
         containers.removeValue(forKey: key)
         segmentTimelines.removeValue(forKey: key)
@@ -593,6 +689,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         segmentCacheBytes = 0
         segmentTimelines.removeAll()
         entries.removeAll()
+        decryptors.removeAll()
         roles.removeAll()
         containers.removeAll()
         let session = sessionStorage
@@ -834,8 +931,12 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         lock.lock()
         let role = roles[key]?[url.absoluteString]
         lock.unlock()
+        // 带密钥条目不入分片缓存：缓存回放口不做
+        // 解密变换，密文/明文混存必串（根媒体文件
+        // 本就无分片角色，此为双保险）
         let cacheable = (role == "分片" || role == "子资源")
             && requestedFrom == 0 && requestedLength == 0
+            && entry.decryptionKeyHex.isEmpty
         // 正式取段最高优先级，压过预取/影子抢带宽
         task.priority = URLSessionTask.highPriority
         lock.lock()
@@ -848,16 +949,61 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             ))
             return
         }
+        // CENC 本地解密（红果优先系统播放器）：带
+        // 密钥条目的根媒体文件请求挂解密会话，逐块
+        // 等长转明文；子资源（理论上渐进 MP4 没有）
+        // 不变换。解密器按资源 key 共用一份，moov
+        // 解析未就绪时本任务先不 resume——数据一旦
+        // 流进来就必须能定位样本，准备完成（或判定
+        // 明文/不支持转直通）再放行，不攒缓冲
+        var decryptor: CENCResourceDecryptor?
+        var decryptSession: CENCTransformSession?
+        let isDecryptRoot = isRootRequest(url, entry: entry)
+            || (entry.baseURL?.path.isEmpty == true
+                && url.path == "/")
+        if !entry.decryptionKeyHex.isEmpty, isDecryptRoot {
+            // 外层 lock 已持有（202 核验 P0）：
+            // NSLock 不可重入，内层再 lock 必死锁
+            if let existing = decryptors[key] {
+                decryptor = existing
+            } else {
+                let created = CENCResourceDecryptor(
+                    url: realURL, headers: entry.headers,
+                    sourceId: entry.sourceId,
+                    decryptionKeyHex: entry.decryptionKeyHex
+                )
+                decryptors[key] = created
+                decryptor = created
+            }
+            decryptSession = decryptor?.makeSession()
+        }
         activeTasks[task.taskIdentifier] = task
         pending[task.taskIdentifier] = StreamingState(
             request: loadingRequest, entry: entry, key: key,
             requestedFrom: requestedFrom,
             requestedLength: requestedLength,
             cacheBuffer: cacheable ? Data() : nil,
-            cacheURL: cacheable ? realURL : nil
+            cacheURL: cacheable ? realURL : nil,
+            decryptSession: decryptSession,
+            nextRespondOffset: requestedFrom
         )
         lock.unlock()
-        task.resume()
+        if let decryptor, !decryptor.isReady {
+            let taskId = task.taskIdentifier
+            decryptor.prepare { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let stillPending =
+                    self.pending[taskId]?.request === loadingRequest
+                    && !self.isShutdown
+                self.lock.unlock()
+                // 已被取消/关停摘表的任务不复活（取消
+                // 侧已同步 cancel，见 didCancel/shutdown）
+                if stillPending { task.resume() }
+            }
+        } else {
+            task.resume()
+        }
     }
 
     private func startWholeLoad(
@@ -1162,7 +1308,19 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         let isDisguised = mappedID == nil
             || mappedID == "public.data"
             || (mappedID?.hasPrefix("dyn.") ?? false)
-        if isSegmentRole, isDisguised {
+        if state.decryptSession != nil, isDisguised {
+            // 解密根文件伪装 mime 纠正：octet-stream
+            // 一类映射 public.data 时 AVPlayer 在自定
+            // 义 scheme 下认不出 MP4（同分片 -12881
+            // 口径），按 mp4 UTI 填
+            let corrected = UTType(filenameExtension: "mp4")?
+                .identifier ?? "public.mpeg-4"
+            info.contentType = corrected
+            logContentTypeOnce(
+                key: state.key, kind: "|cenc",
+                line: "内容信息：UTI \(corrected)（CENC 解密文件伪装 mime 纠正，源 Content-Type \(contentType.isEmpty ? "无" : contentType)）"
+            )
+        } else if isSegmentRole, isDisguised {
             let corrected = container == "fMP4"
                 ? (UTType(filenameExtension: "mp4")?.identifier
                     ?? "public.mpeg-4")
@@ -1203,7 +1361,11 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         // 200 skip 对齐本就实现了随机访问；源站缺
         // Accept-Ranges 时填 false，AVPlayer 探针后
         // 无从续取直接 -12881（日记 #373 网飞猫）
-        if isSegmentRole || http.statusCode == 206 {
+        // 解密根文件同理：Range 透传 + 等长变换本就
+        // 支持随机访问，源站缺 Accept-Ranges 不许
+        // 把 seek 能力声明没了
+        if isSegmentRole || http.statusCode == 206
+            || state.decryptSession != nil {
             byteRangeSupported = true
         }
         if length >= 0 { info.contentLength = length }
@@ -1356,7 +1518,50 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             }
         }
         if !chunk.isEmpty, let dataRequest = state.request.dataRequest {
-            dataRequest.respond(with: chunk)
+            // CENC 等长解密变换（带密钥根文件）：偏移
+            // 按 nextRespondOffset 定位样本，长度不变、
+            // contentLength 与 Range 口径全不受影响。
+            // 本块喂满请求长度即 final：CBC 扣住的
+            // 尾块一并交付，尾落加密块中段如实失败
+            let isFinalChunk = cappedFull
+                || (state.requestedLength > 0
+                    && state.respondedBytes
+                        + Int64(chunk.count)
+                        >= Int64(state.requestedLength))
+            let outgoing = transformChunk(
+                chunk, state: &state, final: isFinalChunk
+            )
+            if let reason = state.decryptSession?.failureReason {
+                // 变换如实失败（CBC seek 落样本中段
+                // 等）：不回密文花屏，本请求带错收
+                // 尾，AVPlayer 失败后引擎回软件内核
+                lock.lock()
+                let claimed = pending.removeValue(
+                    forKey: dataTask.taskIdentifier
+                )?.request === state.request
+                activeTasks.removeValue(
+                    forKey: dataTask.taskIdentifier
+                )
+                lock.unlock()
+                DiaryStore.shared.add(
+                    "CENC 本地解密变换失败：\(reason)，本请求如实失败回软件内核"
+                )
+                if claimed {
+                    dataTask.cancel()
+                    state.request.finishLoading(with: NSError(
+                        domain: "LvguoPlayback", code: -6,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: reason
+                        ]
+                    ))
+                }
+                return
+            }
+            // CBC 尾块扣留时 outgoing 可短于 chunk
+            // 甚至为空：下一块拼齐补回，总长不变
+            if !outgoing.isEmpty {
+                dataRequest.respond(with: outgoing)
+            }
             state.respondedBytes += Int64(chunk.count)
         }
         if cappedFull,
@@ -1369,6 +1574,27 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             activeTasks.removeValue(forKey: dataTask.taskIdentifier)
             lock.unlock()
             if claimed {
+                // 兜底交付扣住的 CBC 尾块（正常
+                // final 变换已交付，此处多为空）
+                let flushed = flushTransform(state: &state)
+                if let reason = state.decryptSession?
+                    .failureReason {
+                    DiaryStore.shared.add(
+                        "CENC 本地解密变换失败：\(reason)，本请求如实失败回软件内核"
+                    )
+                    dataTask.cancel()
+                    state.request.finishLoading(with: NSError(
+                        domain: "LvguoPlayback", code: -6,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: reason
+                        ]
+                    ))
+                    return
+                }
+                if !flushed.isEmpty {
+                    state.request.dataRequest?
+                        .respond(with: flushed)
+                }
                 dataTask.cancel()
                 state.request.finishLoading()
             }
@@ -1445,8 +1671,46 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
                 chunk = chunk.subdata(in: Int(drop)..<chunk.count)
             }
             if !chunk.isEmpty {
-                loadingRequest.dataRequest?.respond(with: chunk)
+                var mutableState = state
+                let outgoing = transformChunk(
+                    chunk, state: &mutableState, final: true
+                )
+                if let reason = mutableState.decryptSession?
+                    .failureReason {
+                    DiaryStore.shared.add(
+                        "CENC 本地解密变换失败：\(reason)，本请求如实失败回软件内核"
+                    )
+                    loadingRequest.finishLoading(with: NSError(
+                        domain: "LvguoPlayback", code: -6,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: reason
+                        ]
+                    ))
+                    return
+                }
+                if !outgoing.isEmpty {
+                    loadingRequest.dataRequest?
+                        .respond(with: outgoing)
+                }
             }
+        }
+        // 请求收尾交付扣住的 CBC 尾块：尾落加密
+        // 块中段（文件截断/Range 尾）如实带错收
+        // 尾，不把密文尾巴喂给播放器花屏
+        var flushState = state
+        let flushed = flushTransform(state: &flushState)
+        if let reason = flushState.decryptSession?.failureReason {
+            DiaryStore.shared.add(
+                "CENC 本地解密变换失败：\(reason)，本请求如实失败回软件内核"
+            )
+            loadingRequest.finishLoading(with: NSError(
+                domain: "LvguoPlayback", code: -6,
+                userInfo: [NSLocalizedDescriptionKey: reason]
+            ))
+            return
+        }
+        if !flushed.isEmpty {
+            loadingRequest.dataRequest?.respond(with: flushed)
         }
         // 整段分片收齐入缓存（seek 回放/预取命中同口径）
         if let buffer = state.cacheBuffer, let cacheURL = state.cacheURL,
@@ -1459,6 +1723,36 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         }
         logStreamingCompletion(state, response: task.response)
         loadingRequest.finishLoading()
+    }
+
+    /// CENC 解密变换一口：无解密会话原样返回；有
+    /// 会话按绝对偏移等长变换并推进偏移记账。两处
+    /// respond（流式块/嗅探尾块）共用，偏移口径一致
+    private func transformChunk(
+        _ chunk: Data, state: inout StreamingState,
+        final: Bool = false
+    ) -> Data {
+        guard let session = state.decryptSession else {
+            state.nextRespondOffset += Int64(chunk.count)
+            return chunk
+        }
+        let offset = state.nextRespondOffset
+        state.nextRespondOffset += Int64(chunk.count)
+        return session.transform(
+            chunk, at: offset, final: final
+        )
+    }
+
+    /// 交付解密会话扣住的 CBC 尾块（请求收尾
+    /// 用）：无会话/无尾块回空；失败看会话
+    /// failureReason
+    private func flushTransform(
+        state: inout StreamingState
+    ) -> Data {
+        guard let session = state.decryptSession else {
+            return Data()
+        }
+        return session.flushHeldTail()
     }
 
     /// 流式子请求完成日志：分片只记首个与每 25 个，
@@ -1764,6 +2058,1829 @@ extension Data {
             .replacingOccurrences(of: "_", with: "/")
         while value.count % 4 != 0 { value += "=" }
         self.init(base64Encoded: value)
+    }
+}
+
+// MARK: - CENC 本地解密代理（红果优先系统播放器）
+
+/// 宿主资源代理本地解密：带 CENC 密钥的渐进 MP4
+/// 不再固定走软件内核——资源代理把加密流在本地
+/// 等长转成明文再喂 AVPlayer，系统播放器界面
+/// （画质/时长/进度/选集）与硬解全保留，失败由
+/// 引擎恢复链回软件内核（FFmpeg decryption_key
+/// 原路不动）。
+///
+/// 等长变换是关键：样本原地解密（长度不变），
+/// moov 只改四字节类型名——encv/enca 改回 frma
+/// 原始格式（无 frma 时视频 avc1/hvc1 按 avcC/
+/// hvcC 判定、音频 mp4a），sinf/senc/saio/saiz/
+/// seig 的 sgpd/sbgp/pssh 改名 free。文件总长、
+/// stco/co64 偏移、contentLength、Range 口径全部
+/// 不变，AVPlayer 的随机访问与 seek 不受影响，
+/// 也不必重建 moov/修正偏移（重建版见红果研究
+/// 仓 decryptMp4Buffer，本实现是其流式等长版）。
+///
+/// 方案覆盖 ISO CENC 四方案：cenc/cens 走
+/// AES-128-CTR（计数器 = IV 补零到 16 字节 +
+/// 块序号大端累加，红果实测形态为 8 字节 nonce
+/// + 64 位块计数、无子样本整样本加密），
+/// cbc1/cbcs 走 AES-128-CBC（含图案与常量 IV）。
+/// senc 在 stbl 的渐进布局才支持；saiz/saio 无
+/// senc、fMP4（moof/traf senc）、方案未知一律
+/// 判定不支持转直通——AVPlayer 打不开后引擎回
+/// 软件内核，行为不比旧版差，日记写明原因。
+/// 密钥只在内存流转，绝不进日记/失败页。
+final class CENCResourceDecryptor {
+
+    enum Mode {
+        case preparing
+        /// 已判定明文（带密钥但容器无加密轨）：直通
+        case plaintext
+        /// 已判定不支持本地解密：直通，靠失败回软件
+        case unsupported(String)
+        case ready
+    }
+
+    struct TrackCrypto {
+        var scheme: String = "cenc"
+        var ivSize: Int = 8
+        var cryptBlocks: Int = 0
+        var skipBlocks: Int = 0
+        var constantIV: [UInt8] = []
+    }
+
+    struct Sample {
+        var start: Int64
+        var end: Int64
+        var track: Int
+        var iv: [UInt8]
+        /// 子样本 (明文字节, 密文字节) 序列表；
+        /// 空 = 整样本加密
+        var subsamples: [(clear: Int, encrypted: Int)]
+    }
+
+    struct Patch {
+        var offset: Int64
+        var bytes: [UInt8]
+    }
+
+    private let url: URL
+    private let headers: [String: String]
+    private let sourceId: String
+    private let key: [UInt8]
+    private let lock = NSLock()
+    private var mode: Mode = .preparing
+    private var started = false
+    private var waiters: [() -> Void] = []
+    private var patches: [Patch] = []
+    private var samples: [Sample] = []
+    private var tracks: [TrackCrypto] = []
+    /// 运行期变换失败原因（CBC seek 落样本中段
+    /// 无法续链等）：与 mode 分开记——mode 仍为
+    /// ready 时翻成 unsupported 会让并行请求改走
+    /// 密文直通花屏；只记原因供引擎失败记账
+    /// （cencUnsupportedReason），变换侧逐请求
+    /// 如实失败
+    private var runtimeFailureReason: String?
+    private var totalLength: Int64 = -1
+    private var fetcher: CENCRangeFetcher?
+
+    init(
+        url: URL, headers: [String: String],
+        sourceId: String, decryptionKeyHex: String
+    ) {
+        self.url = url
+        self.headers = headers
+        self.sourceId = sourceId
+        self.key = Self.hexBytes(decryptionKeyHex)
+    }
+
+    var isReady: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if case .preparing = mode { return false }
+        return true
+    }
+
+    func makeSession() -> CENCTransformSession {
+        CENCTransformSession(decryptor: self)
+    }
+
+    /// 不支持原因（已判定不支持时有值）：引擎据此
+    /// 区分确定性不支持（记失败记忆）与网络拉取
+    /// 失败（不记，一次抖动不 bench 系统路线）
+    var unsupportedReason: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let runtimeFailureReason {
+            return runtimeFailureReason
+        }
+        if case .unsupported(let reason) = mode {
+            return reason
+        }
+        return nil
+    }
+
+    /// 记运行期变换失败（只记首个）：引擎据此
+    /// 判定确定性不支持、记失败记忆，不论系统
+    /// 侧失败形态是格式拒收、超时还是停滞
+    func noteRuntimeFailure(_ reason: String) {
+        lock.lock()
+        if runtimeFailureReason == nil {
+            runtimeFailureReason = reason
+        }
+        lock.unlock()
+    }
+
+    /// 准备（moov 拉取 + 解析）：并发调用只跑一
+    /// 轮，其余挂 waiter；已落定立即回调。回调在
+    /// 拉取完成线程触发，调用方只做 resume 任务
+    /// 这类线程安全动作
+    func prepare(completion: @escaping () -> Void) {
+        lock.lock()
+        if case .preparing = mode {
+            waiters.append(completion)
+            let shouldStart = !started
+            started = true
+            lock.unlock()
+            if shouldStart { beginPrepare() }
+            return
+        }
+        lock.unlock()
+        completion()
+    }
+
+    private func finish(_ newMode: Mode, diary: String) {
+        lock.lock()
+        mode = newMode
+        let pending = waiters
+        waiters.removeAll()
+        fetcher = nil
+        lock.unlock()
+        DiaryStore.shared.add(diary)
+        for waiter in pending { waiter() }
+    }
+
+    /// 变换快照（COW 数组拷贝便宜）：逐块取一份，
+    /// 避免与准备线程的写入竞态
+    func snapshot() -> (
+        mode: Mode, key: [UInt8], patches: [Patch],
+        samples: [Sample], tracks: [TrackCrypto]
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (mode, key, patches, samples, tracks)
+    }
+
+    // MARK: moov 拉取
+
+    private static let headFetchBytes: Int64 = 1_048_576
+    private static let moovFetchCap: Int64 = 33_554_432
+    private static let maxBoxSteps = 64
+
+    private func beginPrepare() {
+        guard key.count == 16 else {
+            finish(
+                .unsupported("密钥长度异常"),
+                diary: "CENC 本地解密：密钥长度异常，不支持本地解密，直通后失败回软件内核"
+            )
+            return
+        }
+        let fetcher = CENCRangeFetcher(
+            url: url, headers: headers, sourceId: sourceId
+        )
+        lock.lock()
+        self.fetcher = fetcher
+        lock.unlock()
+        // 先拉头部 1MB：faststart 文件 moov 多半整
+        // 段在内，一次往返即完成准备；moov 在尾部
+        // 时按盒子链步进定位（与结构探针同口径）
+        fetcher.fetch(
+            start: 0, end: Self.headFetchBytes - 1,
+            earlyStop: { data in
+                Self.headDecisionReady([UInt8](data))
+            }
+        ) { [weak self] data, status, total in
+            guard let self else { return }
+            self.noteTotal(total)
+            guard let data, status == 200 || status == 206,
+                  data.count >= 8 else {
+                self.finish(
+                    .unsupported("头部拉取失败"),
+                    diary: "CENC 本地解密：头部拉取失败（状态 \(status)），直通后失败回软件内核"
+                )
+                return
+            }
+            self.walkHead(data)
+        }
+    }
+
+    private func noteTotal(_ total: Int64) {
+        guard total > 0 else { return }
+        lock.lock()
+        totalLength = total
+        lock.unlock()
+    }
+
+    private var knownTotal: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalLength
+    }
+
+    /// 头部拉取早停判定：已到字节足够定位 moov
+    /// （moov 已出现、或步进撞上跨缓冲大盒子）就
+    /// 停，不等满 1MB——准备耗时直接吃首帧看门
+    /// 狗的 8 秒，慢线下等满头部会误杀系统路线
+    private static func headDecisionReady(_ bytes: [UInt8]) -> Bool {
+        var cursor = 0
+        var steps = 0
+        while cursor + 8 <= bytes.count, steps < maxBoxSteps {
+            steps += 1
+            guard let box = readBoxHeader(
+                bytes, at: cursor, base: 0, limit: bytes.count
+            ) else { return true }
+            if box.type == "moov" || box.size <= 0 { return true }
+            // 盒子 size 可为近 Int64.max 的脏值：
+            // 先比剩余再加，防加法溢出崩溃
+            if box.size > Int64(bytes.count - cursor) {
+                return true
+            }
+            cursor += Int(box.size)
+        }
+        return steps >= maxBoxSteps
+    }
+
+    /// 头部缓冲内步进顶层盒子：moov 整段在内直接
+    /// 解析；moov 跨出缓冲按其偏移整段拉；步进撞
+    /// 上跨缓冲的大盒子（mdat 在前）转盒头步进
+    private func walkHead(_ data: Data) {
+        let bytes = [UInt8](data)
+        var cursor = 0
+        var steps = 0
+        while cursor + 8 <= bytes.count, steps < Self.maxBoxSteps {
+            steps += 1
+            let box = Self.readBoxHeader(
+                bytes, at: cursor, base: 0, limit: bytes.count
+            )
+            guard let box else { break }
+            if box.type == "moov" {
+                if box.size > 0,
+                   box.size <= Int64(bytes.count - cursor) {
+                    let moovSize = Int(box.size)
+                    parseMoov(
+                        Array(bytes[cursor..<(cursor + moovSize)]),
+                        moovStart: Int64(cursor)
+                    )
+                } else {
+                    fetchMoov(start: Int64(cursor), size: box.size)
+                }
+                return
+            }
+            if box.size <= 0 { break }
+            // 脏 size 近 Int64.max 时 Int64(cursor)
+            // + box.size 直接溢出崩溃：先判越界，
+            // 步进偏移用 reporting 加法，溢出判
+            // 不支持回软件内核
+            if box.size > Int64(bytes.count - cursor) {
+                let next = Int64(cursor)
+                    .addingReportingOverflow(box.size)
+                if next.overflow {
+                    finish(
+                        .unsupported("盒子偏移溢出"),
+                        diary: "CENC 本地解密：顶层盒子偏移溢出，不支持本地解密，直通后失败回软件内核"
+                    )
+                    return
+                }
+                stepBoxes(from: next.partialValue, steps: steps)
+                return
+            }
+            cursor += Int(box.size)
+        }
+        finish(
+            .unsupported("moov 未定位"),
+            diary: "CENC 本地解密：头部步进未找到 moov，直通后失败回软件内核"
+        )
+    }
+
+    /// 盒头步进：每次只拉 16 字节盒头，按 size 跳
+    /// 下一个，直到 moov 或文件尾（结构探针同法）
+    private func stepBoxes(from offset: Int64, steps: Int) {
+        // 偏移近 Int64.max 时 offset + 15 /
+        // offset + box.size 都会溢出崩溃，先挡
+        if offset < 0 || offset > Int64.max - 16 {
+            finish(
+                .unsupported("盒子偏移溢出"),
+                diary: "CENC 本地解密：盒子步进偏移溢出，不支持本地解密，直通后失败回软件内核"
+            )
+            return
+        }
+        if steps >= Self.maxBoxSteps {
+            finish(
+                .unsupported("moov 未定位"),
+                diary: "CENC 本地解密：盒子步进超限未找到 moov，直通后失败回软件内核"
+            )
+            return
+        }
+        let total = knownTotal
+        if total > 0, offset >= total {
+            finish(
+                .unsupported("moov 未定位"),
+                diary: "CENC 本地解密：步进到文件尾未找到 moov，直通后失败回软件内核"
+            )
+            return
+        }
+        lock.lock()
+        let fetcher = self.fetcher
+        lock.unlock()
+        guard let fetcher else { return }
+        fetcher.fetch(start: offset, end: offset + 15) {
+            [weak self] data, status, total in
+            guard let self else { return }
+            self.noteTotal(total)
+            guard let data, status == 206, data.count >= 8 else {
+                self.finish(
+                    .unsupported("盒头拉取失败"),
+                    diary: "CENC 本地解密：盒头拉取失败（偏移 \(offset)，状态 \(status)），直通后失败回软件内核"
+                )
+                return
+            }
+            let bytes = [UInt8](data)
+            guard let box = Self.readBoxHeader(
+                bytes, at: 0, base: offset, limit: bytes.count
+            ) else {
+                self.finish(
+                    .unsupported("盒头异常"),
+                    diary: "CENC 本地解密：盒头异常（偏移 \(offset)），直通后失败回软件内核"
+                )
+                return
+            }
+            if box.type == "moov" {
+                self.fetchMoov(start: offset, size: box.size)
+                return
+            }
+            if box.size <= 0 {
+                self.finish(
+                    .unsupported("moov 未定位"),
+                    diary: "CENC 本地解密：\(box.type) 盒延伸到文件尾，其后无 moov，直通后失败回软件内核"
+                )
+                return
+            }
+            let next = offset.addingReportingOverflow(box.size)
+            if next.overflow {
+                self.finish(
+                    .unsupported("盒子偏移溢出"),
+                    diary: "CENC 本地解密：盒子步进偏移溢出，不支持本地解密，直通后失败回软件内核"
+                )
+                return
+            }
+            self.stepBoxes(
+                from: next.partialValue, steps: steps + 1
+            )
+        }
+    }
+
+    private func fetchMoov(start: Int64, size: Int64) {
+        if start < 0 || start > Int64.max - Self.moovFetchCap {
+            finish(
+                .unsupported("盒子偏移溢出"),
+                diary: "CENC 本地解密：moov 偏移溢出，不支持本地解密，直通后失败回软件内核"
+            )
+            return
+        }
+        var fetchSize = size
+        if fetchSize <= 0 {
+            let total = knownTotal
+            fetchSize = total > start
+                ? total - start : Self.moovFetchCap
+        }
+        guard fetchSize <= Self.moovFetchCap else {
+            finish(
+                .unsupported("moov 过大"),
+                diary: "CENC 本地解密：moov 大小 \(fetchSize) 超上限，直通后失败回软件内核"
+            )
+            return
+        }
+        lock.lock()
+        let fetcher = self.fetcher
+        lock.unlock()
+        guard let fetcher else { return }
+        fetcher.fetch(start: start, end: start + fetchSize - 1) {
+            [weak self] data, status, total in
+            guard let self else { return }
+            self.noteTotal(total)
+            guard let data, status == 206 || status == 200,
+                  data.count >= 8 else {
+                self.finish(
+                    .unsupported("moov 拉取失败"),
+                    diary: "CENC 本地解密：moov 拉取失败（状态 \(status)），直通后失败回软件内核"
+                )
+                return
+            }
+            self.parseMoov([UInt8](data), moovStart: start)
+        }
+    }
+
+    // MARK: moov 解析
+
+    struct BoxHeader {
+        var type: String
+        var start: Int64
+        var size: Int64
+        var header: Int
+    }
+
+    /// 读盒头：bytes 是窗口字节，at 是窗口内下标，
+    /// base 是窗口首字节的绝对偏移。size=0（延伸
+    /// 到文件尾）回 size 0 由调用方定夺；尺寸异常
+    /// 回 nil。largesize 超 Int64 按异常处理
+    static func readBoxHeader(
+        _ bytes: [UInt8], at: Int, base: Int64, limit: Int
+    ) -> BoxHeader? {
+        // at 可为脏大值：先比界再加，防 at + 8
+        // 溢出；base + at 同理 reporting
+        let bound = min(limit, bytes.count)
+        guard at >= 0, bound >= 8, at <= bound - 8
+        else { return nil }
+        let rawSize = u32(bytes, at)
+        let type = typeName(bytes, at + 4)
+        guard !type.isEmpty else { return nil }
+        var size = Int64(rawSize)
+        var header = 8
+        if rawSize == 1 {
+            guard bound >= 16, at <= bound - 16 else { return nil }
+            let large = u64(bytes, at + 8)
+            guard large <= UInt64(Int64.max) else { return nil }
+            size = Int64(large)
+            header = 16
+        }
+        if size != 0, size < Int64(header) { return nil }
+        let start = base.addingReportingOverflow(Int64(at))
+        guard !start.overflow else { return nil }
+        return BoxHeader(
+            type: type, start: start.partialValue,
+            size: size, header: header
+        )
+    }
+
+    /// 扫描窗口 [from, to) 内的子盒子（窗口下标
+    /// 口径，base 为窗口首字节绝对偏移）；截断盒
+    /// 以窗口剩余为界收尾
+    static func scanBoxes(
+        _ bytes: [UInt8], from: Int, to: Int, base: Int64
+    ) -> [BoxHeader] {
+        var boxes: [BoxHeader] = []
+        var cursor = from
+        let limit = min(to, bytes.count)
+        guard cursor >= 0, limit >= 8 else { return boxes }
+        while cursor <= limit - 8 {
+            guard let box = readBoxHeader(
+                bytes, at: cursor, base: base, limit: limit
+            ) else { break }
+            let available = Int64(limit - cursor)
+            var size = box.size
+            if size == 0 || size > available {
+                size = available
+                boxes.append(BoxHeader(
+                    type: box.type, start: box.start,
+                    size: size, header: box.header
+                ))
+                break
+            }
+            boxes.append(box)
+            cursor += Int(size)
+        }
+        return boxes
+    }
+
+    static func u16(_ bytes: [UInt8], _ offset: Int) -> Int {
+        guard offset >= 0, offset + 2 <= bytes.count else { return 0 }
+        return Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
+    }
+
+    static func u32(_ bytes: [UInt8], _ offset: Int) -> Int {
+        guard offset >= 0, offset + 4 <= bytes.count else { return 0 }
+        var value = 0
+        for index in 0..<4 {
+            value = value << 8 | Int(bytes[offset + index])
+        }
+        return value
+    }
+
+    static func u64(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
+        let hi = UInt64(u32(bytes, offset))
+        let lo = UInt64(u32(bytes, offset + 4))
+        return hi << 32 | lo
+    }
+
+    static func typeName(_ bytes: [UInt8], _ offset: Int) -> String {
+        guard offset >= 0, offset + 4 <= bytes.count else { return "" }
+        let slice = bytes[offset..<(offset + 4)]
+        guard slice.allSatisfy({ $0 >= 0x20 && $0 < 0x7F })
+        else { return "" }
+        return String(bytes: slice, encoding: .ascii) ?? ""
+    }
+
+    static func hexBytes(_ hex: String) -> [UInt8] {
+        let chars = Array(hex.utf8)
+        guard chars.count % 2 == 0 else { return [] }
+        var out: [UInt8] = []
+        out.reserveCapacity(chars.count / 2)
+        var index = 0
+        while index < chars.count {
+            guard let hi = hexValue(chars[index]),
+                  let lo = hexValue(chars[index + 1])
+            else { return [] }
+            out.append(hi << 4 | lo)
+            index += 2
+        }
+        return out
+    }
+
+    private static func hexValue(_ char: UInt8) -> UInt8? {
+        switch char {
+        case 48...57: return char - 48
+        case 97...102: return char - 87
+        case 65...70: return char - 55
+        default: return nil
+        }
+    }
+
+    /// 解析 moov：逐轨判定加密/方案、建样本表与
+    /// 等长补丁。任一加密轨不支持（无 senc、方案
+    /// 未知、IV 缺失、样本表异常）整文件判定不
+    /// 支持——半解密的流喂给 AVPlayer 只会更难查，
+    /// 不如直通失败回软件内核
+    private func parseMoov(_ bytes: [UInt8], moovStart: Int64) {
+        guard bytes.count >= 8,
+              let moov = Self.readBoxHeader(
+                  bytes, at: 0, base: moovStart, limit: bytes.count
+              ),
+              moov.type == "moov" else {
+            finish(
+                .unsupported("moov 解析失败"),
+                diary: "CENC 本地解密：moov 解析失败，直通后失败回软件内核"
+            )
+            return
+        }
+        let moovEnd = moov.size > 0
+            && moov.size <= Int64(bytes.count)
+            ? Int(moov.size) : bytes.count
+        var newPatches: [Patch] = []
+        var newSamples: [Sample] = []
+        var newTracks: [TrackCrypto] = []
+        var encryptedTracks = 0
+        var schemeSummary: [String] = []
+        let children = Self.scanBoxes(
+            bytes, from: moov.header, to: moovEnd, base: moovStart
+        )
+        for child in children where child.type == "pssh" {
+            newPatches.append(Patch(
+                offset: child.start + 4,
+                bytes: Array("free".utf8)
+            ))
+        }
+        for trak in children where trak.type == "trak" {
+            let parsed = parseTrack(
+                bytes, trak: trak, moovStart: moovStart,
+                trackIndex: newTracks.count
+            )
+            switch parsed {
+            case .plain(let trackPatches):
+                newPatches.append(contentsOf: trackPatches)
+            case .encrypted(let crypto, let trackSamples, let trackPatches):
+                encryptedTracks += 1
+                schemeSummary.append(crypto.scheme)
+                newTracks.append(crypto)
+                newSamples.append(contentsOf: trackSamples)
+                newPatches.append(contentsOf: trackPatches)
+            case .unsupported(let reason):
+                finish(
+                    .unsupported(reason),
+                    diary: "CENC 本地解密：\(reason)，直通后失败回软件内核"
+                )
+                return
+            }
+        }
+        if encryptedTracks == 0 {
+            // 明文判定不许丢补丁：残留 encv/enca、
+            // pssh、senc/saio/saiz、sinf 等标记时
+            // 补丁（改回 avc1/mp4a、加密盒改
+            // free）必须照样应用，否则 AVPlayer
+            // 按加密轨处理明文样本。补丁先落表再
+            // 落定 plaintext，transform 在
+            // plaintext 态同样应用补丁
+            lock.lock()
+            patches = newPatches
+            samples = []
+            tracks = []
+            lock.unlock()
+            finish(
+                .plaintext,
+                diary: newPatches.isEmpty
+                    ? "CENC 本地解密：带密钥计划实为明文容器，系统内核直开（无须解密）"
+                    : "CENC 本地解密：带密钥计划实为明文容器，残留加密标记补丁 \(newPatches.count) 处已应用（条目改回原始格式、加密盒改 free），系统内核直开"
+            )
+            return
+        }
+        newSamples.sort { $0.start < $1.start }
+        lock.lock()
+        patches = newPatches
+        samples = newSamples
+        tracks = newTracks
+        lock.unlock()
+        let schemes = Array(Set(schemeSummary)).sorted()
+            .joined(separator: "/")
+        finish(
+            .ready,
+            diary: "CENC 本地解密就绪：方案 \(schemes) · 加密轨 \(encryptedTracks) · 样本 \(newSamples.count)，等长转明文喂系统内核"
+        )
+    }
+
+    private enum TrackParse {
+        case plain([Patch])
+        case encrypted(TrackCrypto, [Sample], [Patch])
+        case unsupported(String)
+    }
+
+    private func parseTrack(
+        _ bytes: [UInt8], trak: BoxHeader,
+        moovStart: Int64, trackIndex: Int
+    ) -> TrackParse {
+        let trakAt = Int(trak.start - moovStart)
+        let trakEnd = trakAt + Int(trak.size)
+        let trakChildren = Self.scanBoxes(
+            bytes, from: trakAt + trak.header, to: trakEnd,
+            base: moovStart
+        )
+        guard let mdia = trakChildren.first(where: { $0.type == "mdia" })
+        else { return .plain([]) }
+        let mdiaAt = Int(mdia.start - moovStart)
+        let mdiaChildren = Self.scanBoxes(
+            bytes, from: mdiaAt + mdia.header,
+            to: mdiaAt + Int(mdia.size), base: moovStart
+        )
+        var handler = ""
+        if let hdlr = mdiaChildren.first(where: { $0.type == "hdlr" }) {
+            let at = Int(hdlr.start - moovStart) + hdlr.header + 8
+            handler = Self.typeName(bytes, at)
+        }
+        guard let minf = mdiaChildren.first(where: { $0.type == "minf" }),
+              let stbl = Self.scanBoxes(
+                  bytes,
+                  from: Int(minf.start - moovStart) + minf.header,
+                  to: Int(minf.start - moovStart) + Int(minf.size),
+                  base: moovStart
+              ).first(where: { $0.type == "stbl" })
+        else { return .plain([]) }
+        let stblAt = Int(stbl.start - moovStart)
+        let stblChildren = Self.scanBoxes(
+            bytes, from: stblAt + stbl.header,
+            to: stblAt + Int(stbl.size), base: moovStart
+        )
+        func child(_ type: String) -> BoxHeader? {
+            stblChildren.first { $0.type == type }
+        }
+        // stsd 首条目：编码类型 + sinf 子树
+        var patches: [Patch] = []
+        var entryType = ""
+        var scheme = ""
+        var crypto = TrackCrypto()
+        var hasSinf = false
+        var isProtected = true
+        if let stsd = child("stsd") {
+            let stsdAt = Int(stsd.start - moovStart)
+            let entryAt = stsdAt + stsd.header + 8
+            if entryAt + 8 <= bytes.count {
+                let entrySize = Self.u32(bytes, entryAt)
+                entryType = Self.typeName(bytes, entryAt + 4)
+                let fixedHeader = handler == "soun" ? 36 : 86
+                if entrySize > fixedHeader,
+                   entryAt + entrySize <= bytes.count {
+                    let entryChildren = Self.scanBoxes(
+                        bytes, from: entryAt + fixedHeader,
+                        to: entryAt + entrySize, base: moovStart
+                    )
+                    let names = entryChildren.map(\.type)
+                    var originalFormat = ""
+                    if let sinf = entryChildren.first(
+                        where: { $0.type == "sinf" }
+                    ) {
+                        hasSinf = true
+                        let parsed = parseSinf(
+                            bytes, sinf: sinf, moovStart: moovStart
+                        )
+                        scheme = parsed.scheme
+                        crypto = parsed.crypto
+                        isProtected = parsed.isProtected
+                        originalFormat = parsed.originalFormat
+                        patches.append(Patch(
+                            offset: sinf.start + 4,
+                            bytes: Array("free".utf8)
+                        ))
+                    }
+                    // 条目类型改回原始格式（等长四字节）：
+                    // encv/enca 无 sinf 也要改（frma 缺失
+                    // 按 avcC/hvcC 判定，音频 mp4a）；frma
+                    // 本身写 encv/enca 的脏数据同样兜底
+                    if entryType == "encv" || entryType == "enca"
+                        || hasSinf {
+                        let fallback: String
+                        if handler == "soun" {
+                            fallback = "mp4a"
+                        } else if names.contains("hvcC"),
+                                  !names.contains("avcC") {
+                            fallback = "hvc1"
+                        } else {
+                            fallback = "avc1"
+                        }
+                        let usable = originalFormat.count == 4
+                            && originalFormat != "encv"
+                            && originalFormat != "enca"
+                        let restored = usable
+                            ? originalFormat : fallback
+                        patches.append(Patch(
+                            offset: moovStart + Int64(entryAt + 4),
+                            bytes: Array(restored.utf8)
+                        ))
+                    }
+                } else if entryType == "encv"
+                    || entryType == "enca" {
+                    // 条目尺寸脏/截断读不到子盒子时
+                    // encv/enca 本身也要改回（音频
+                    // mp4a、视频默认 avc1），不许残留
+                    // 加密条目名喂给系统内核
+                    patches.append(Patch(
+                        offset: moovStart + Int64(entryAt + 4),
+                        bytes: Array(
+                            (handler == "soun" ? "mp4a" : "avc1")
+                                .utf8
+                        )
+                    ))
+                }
+            }
+        }
+        let senc = child("senc")
+        let encryptedEntry = entryType == "encv" || entryType == "enca"
+        // 加密判定认 encv/enca 条目或 sinf；只有
+        // senc 残留（条目已是 avc1/mp4a、无 sinf）
+        // 是明文轨的残留标记，只清盒不解密——旧
+        // 口径把 senc 单独存在也当加密轨，会拿
+        // 密钥去解明文样本解出花屏
+        let isEncrypted = isProtected
+            && (encryptedEntry || hasSinf)
+        // 加密标记盒等长改名 free（明文轨也清：
+        // senc 残留会让 AVPlayer 按加密轨处理）
+        for type in ["senc", "saio", "saiz"] {
+            if let box = child(type) {
+                patches.append(Patch(
+                    offset: box.start + 4,
+                    bytes: Array("free".utf8)
+                ))
+            }
+        }
+        for type in ["sgpd", "sbgp"] {
+            if let box = child(type) {
+                let at = Int(box.start - moovStart) + box.header + 4
+                if Self.typeName(bytes, at) == "seig" {
+                    patches.append(Patch(
+                        offset: box.start + 4,
+                        bytes: Array("free".utf8)
+                    ))
+                }
+            }
+        }
+        guard isEncrypted else { return .plain(patches) }
+        if scheme.isEmpty { scheme = "cenc" }
+        guard ["cenc", "cens", "cbc1", "cbcs"].contains(scheme)
+        else {
+            return .unsupported("加密方案 \(scheme) 不支持本地解密")
+        }
+        crypto.scheme = scheme
+        guard let senc else {
+            let layout = child("saiz") != nil || child("saio") != nil
+                ? "saiz/saio 布局无 senc" : "加密轨无 senc"
+            return .unsupported(layout)
+        }
+        if crypto.ivSize == 0, crypto.constantIV.isEmpty {
+            return .unsupported("tenc 无每样本 IV 也无常量 IV")
+        }
+        if crypto.ivSize != 0, crypto.ivSize != 8, crypto.ivSize != 16 {
+            return .unsupported("每样本 IV 大小 \(crypto.ivSize) 不支持")
+        }
+        // CBC 链 IV 必须整块 16 字节：8 字节每
+        // 样本 IV 的 cbc1/cbcs 解不了，如实判不
+        // 支持，不许变换时静默留密文花屏
+        if scheme == "cbc1" || scheme == "cbcs",
+           crypto.ivSize != 0, crypto.ivSize != 16 {
+            return .unsupported(
+                "CBC 每样本 IV 大小 \(crypto.ivSize) 不支持"
+            )
+        }
+        // 样本表：stsz 大小 + stsc 每块样本数 +
+        // stco/co64 块偏移，逐样本算绝对偏移
+        guard let sizes = sampleSizes(bytes, stbl: stblChildren, moovStart: moovStart),
+              let offsets = sampleOffsets(
+                  bytes, stbl: stblChildren,
+                  moovStart: moovStart, sizes: sizes
+              ) else {
+            return .unsupported("样本表解析失败")
+        }
+        guard let entries = sencEntries(
+            bytes, senc: senc, moovStart: moovStart,
+            ivSize: crypto.ivSize
+        ) else {
+            return .unsupported("senc 解析失败")
+        }
+        guard entries.count == sizes.count else {
+            return .unsupported(
+                "senc 样本数 \(entries.count) 与样本表 \(sizes.count) 不一致"
+            )
+        }
+        let total = knownTotal
+        var trackSamples: [Sample] = []
+        trackSamples.reserveCapacity(sizes.count)
+        for index in sizes.indices {
+            let size = Int64(sizes[index])
+            let start = offsets[index]
+            if size <= 0 { continue }
+            // co64 偏移可近 Int64.max：start + size
+            // 先 reporting，溢出判不支持不崩溃
+            let end = start.addingReportingOverflow(size)
+            if start < 0 || end.overflow
+                || (total > 0 && end.partialValue > total) {
+                return .unsupported("样本偏移越界")
+            }
+            trackSamples.append(Sample(
+                start: start, end: end.partialValue,
+                track: trackIndex,
+                iv: entries[index].iv,
+                subsamples: entries[index].subsamples
+            ))
+        }
+        return .encrypted(crypto, trackSamples, patches)
+    }
+
+    /// sinf 子树：frma 原始格式、schm 方案、
+    /// schi→tenc 图案/IV 大小/常量 IV。
+    /// tenc 布局：FullBox(4) + reserved(1) +
+    /// v1 图案字节(高四位 crypt/低四位 skip)或
+    /// v0 reserved(1) + isProtected(1) +
+    /// Per_Sample_IV_Size(1) + KID(16) +
+    /// [IV 大小为 0 时常量 IV 大小(1)+常量 IV]；
+    /// KID 值不取、不落盘
+    private func parseSinf(
+        _ bytes: [UInt8], sinf: BoxHeader, moovStart: Int64
+    ) -> (
+        originalFormat: String, scheme: String,
+        crypto: TrackCrypto, isProtected: Bool
+    ) {
+        var result = (
+            originalFormat: "", scheme: "",
+            crypto: TrackCrypto(), isProtected: true
+        )
+        let sinfAt = Int(sinf.start - moovStart)
+        let children = Self.scanBoxes(
+            bytes, from: sinfAt + sinf.header,
+            to: sinfAt + Int(sinf.size), base: moovStart
+        )
+        if let frma = children.first(where: { $0.type == "frma" }) {
+            let at = Int(frma.start - moovStart) + frma.header
+            result.originalFormat = Self.typeName(bytes, at)
+        }
+        if let schm = children.first(where: { $0.type == "schm" }) {
+            let at = Int(schm.start - moovStart) + schm.header + 4
+            result.scheme = Self.typeName(bytes, at)
+        }
+        guard let schi = children.first(where: { $0.type == "schi" })
+        else { return result }
+        let schiAt = Int(schi.start - moovStart)
+        let schiChildren = Self.scanBoxes(
+            bytes, from: schiAt + schi.header,
+            to: schiAt + Int(schi.size), base: moovStart
+        )
+        guard let tenc = schiChildren.first(where: { $0.type == "tenc" })
+        else { return result }
+        let content = Int(tenc.start - moovStart) + tenc.header
+        guard content + 8 <= bytes.count else { return result }
+        let version = Int(bytes[content])
+        if version == 1 {
+            let pattern = bytes[content + 5]
+            result.crypto.cryptBlocks = Int(pattern >> 4)
+            result.crypto.skipBlocks = Int(pattern & 0x0F)
+        }
+        result.isProtected = bytes[content + 6] != 0
+        result.crypto.ivSize = Int(bytes[content + 7])
+        if result.crypto.ivSize == 0 {
+            let constantAt = content + 8 + 16
+            if constantAt < bytes.count {
+                let constantSize = Int(bytes[constantAt])
+                let start = constantAt + 1
+                if constantSize == 16,
+                   start + constantSize <= bytes.count {
+                    result.crypto.constantIV =
+                        Array(bytes[start..<(start + constantSize)])
+                }
+            }
+        }
+        return result
+    }
+
+    private func sampleSizes(
+        _ bytes: [UInt8], stbl: [BoxHeader], moovStart: Int64
+    ) -> [Int]? {
+        guard let stsz = stbl.first(where: { $0.type == "stsz" })
+        else { return nil }
+        let at = Int(stsz.start - moovStart) + stsz.header
+        guard at + 12 <= bytes.count else { return nil }
+        let fixedSize = Self.u32(bytes, at + 4)
+        let count = Self.u32(bytes, at + 8)
+        guard count >= 0, count <= 2_000_000 else { return nil }
+        if fixedSize > 0 {
+            return [Int](repeating: fixedSize, count: count)
+        }
+        guard at + 12 + count * 4 <= bytes.count else { return nil }
+        var sizes: [Int] = []
+        sizes.reserveCapacity(count)
+        for index in 0..<count {
+            sizes.append(Self.u32(bytes, at + 12 + index * 4))
+        }
+        return sizes
+    }
+
+    private func sampleOffsets(
+        _ bytes: [UInt8], stbl: [BoxHeader],
+        moovStart: Int64, sizes: [Int]
+    ) -> [Int64]? {
+        // 块偏移表（stco 32 位 / co64 64 位）
+        var chunkOffsets: [Int64] = []
+        if let stco = stbl.first(where: { $0.type == "stco" }) {
+            let at = Int(stco.start - moovStart) + stco.header
+            guard at + 8 <= bytes.count else { return nil }
+            let count = Self.u32(bytes, at + 4)
+            guard count >= 0, count <= 2_000_000,
+                  at + 8 + count * 4 <= bytes.count else { return nil }
+            for index in 0..<count {
+                chunkOffsets.append(
+                    Int64(Self.u32(bytes, at + 8 + index * 4))
+                )
+            }
+        } else if let co64 = stbl.first(where: { $0.type == "co64" }) {
+            let at = Int(co64.start - moovStart) + co64.header
+            guard at + 8 <= bytes.count else { return nil }
+            let count = Self.u32(bytes, at + 4)
+            guard count >= 0, count <= 2_000_000,
+                  at + 8 + count * 8 <= bytes.count else { return nil }
+            for index in 0..<count {
+                let value = Self.u64(bytes, at + 8 + index * 8)
+                guard value <= UInt64(Int64.max) else { return nil }
+                chunkOffsets.append(Int64(value))
+            }
+        } else {
+            return nil
+        }
+        // stsc：(首块号, 每块样本数) 分段表
+        guard let stsc = stbl.first(where: { $0.type == "stsc" })
+        else { return nil }
+        let stscAt = Int(stsc.start - moovStart) + stsc.header
+        guard stscAt + 8 <= bytes.count else { return nil }
+        let entryCount = Self.u32(bytes, stscAt + 4)
+        guard entryCount > 0, entryCount <= 100_000,
+              stscAt + 8 + entryCount * 12 <= bytes.count
+        else { return nil }
+        var segments: [(firstChunk: Int, perChunk: Int)] = []
+        for index in 0..<entryCount {
+            let at = stscAt + 8 + index * 12
+            segments.append((
+                firstChunk: Self.u32(bytes, at),
+                perChunk: Self.u32(bytes, at + 4)
+            ))
+        }
+        var offsets: [Int64] = []
+        offsets.reserveCapacity(sizes.count)
+        var sampleIndex = 0
+        for chunkIndex in chunkOffsets.indices {
+            let chunkNumber = chunkIndex + 1
+            var perChunk = 1
+            for segment in segments where segment.firstChunk <= chunkNumber {
+                perChunk = segment.perChunk
+            }
+            var offset = chunkOffsets[chunkIndex]
+            var placed = 0
+            while placed < perChunk, sampleIndex < sizes.count {
+                offsets.append(offset)
+                // 块内样本偏移累加同样防溢出：溢出
+                // 整表判解析失败回软件内核
+                let next = offset.addingReportingOverflow(
+                    Int64(sizes[sampleIndex])
+                )
+                if next.overflow { return nil }
+                offset = next.partialValue
+                sampleIndex += 1
+                placed += 1
+            }
+            if sampleIndex >= sizes.count { break }
+        }
+        guard offsets.count == sizes.count else { return nil }
+        return offsets
+    }
+
+    /// senc 条目：FullBox(4，flags 低位 0x2 = 带子
+    /// 样本表) + sample_count(4) + 逐样本 IV +
+    /// [subsample_count(2) + (clear(2), encrypted(4))*]
+    private func sencEntries(
+        _ bytes: [UInt8], senc: BoxHeader,
+        moovStart: Int64, ivSize: Int
+    ) -> [(iv: [UInt8], subsamples: [(clear: Int, encrypted: Int)])]? {
+        let at = Int(senc.start - moovStart) + senc.header
+        let boxEnd = Int(senc.start - moovStart) + Int(senc.size)
+        guard at + 8 <= min(boxEnd, bytes.count) else { return nil }
+        let flags = Self.u32(bytes, at) & 0x00FF_FFFF
+        let hasSubsamples = flags & 0x000002 != 0
+        let count = Self.u32(bytes, at + 4)
+        guard count >= 0, count <= 2_000_000 else { return nil }
+        var cursor = at + 8
+        var entries: [(
+            iv: [UInt8],
+            subsamples: [(clear: Int, encrypted: Int)]
+        )] = []
+        entries.reserveCapacity(count)
+        for _ in 0..<count {
+            guard cursor + ivSize <= min(boxEnd, bytes.count)
+            else { return nil }
+            let iv = ivSize > 0
+                ? Array(bytes[cursor..<(cursor + ivSize)]) : []
+            cursor += ivSize
+            var subsamples: [(clear: Int, encrypted: Int)] = []
+            if hasSubsamples {
+                guard cursor + 2 <= min(boxEnd, bytes.count)
+                else { return nil }
+                let subCount = Self.u16(bytes, cursor)
+                cursor += 2
+                guard cursor + subCount * 6 <= min(boxEnd, bytes.count)
+                else { return nil }
+                for _ in 0..<subCount {
+                    let clear = Self.u16(bytes, cursor)
+                    let encrypted = Self.u32(bytes, cursor + 2)
+                    subsamples.append((clear, encrypted))
+                    cursor += 6
+                }
+            }
+            entries.append((iv, subsamples))
+        }
+        return entries
+    }
+}
+
+/// 解密准备的 Range 拉取器：委托式累积并封顶
+/// （服务器无视 Range 回 200 全量时到顶即停，
+/// 不把整文件收进内存，与结构探针同口径）。
+/// 一次只跑一个拉取，准备流程串行使用
+final class CENCRangeFetcher: NSObject, URLSessionDataDelegate {
+    private let url: URL
+    private let headers: [String: String]
+    private let sourceId: String
+    private var session: URLSession?
+    private var received = Data()
+    private var cap = 0
+    private var status = 0
+    private var total: Int64 = -1
+    private var capReached = false
+    private var earlyStop: ((Data) -> Bool)?
+    private var completion: ((Data?, Int, Int64) -> Void)?
+
+    init(url: URL, headers: [String: String], sourceId: String) {
+        self.url = url
+        self.headers = headers
+        self.sourceId = sourceId
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
+
+    func fetch(
+        start: Int64, end: Int64,
+        earlyStop: ((Data) -> Bool)? = nil,
+        completion: @escaping (Data?, Int, Int64) -> Void
+    ) {
+        self.completion = completion
+        self.earlyStop = earlyStop
+        received = Data()
+        status = 0
+        capReached = false
+        // end - start + 1 在脏偏移下可溢出/超
+        // Int：先验界，异常按拉取失败交付（调用
+        // 方已在步进层把溢出判为不支持，此为兜底）
+        guard start >= 0, end >= start,
+              end - start < 67_108_864 else {
+            self.completion = nil
+            self.earlyStop = nil
+            completion(nil, 0, -1)
+            return
+        }
+        cap = Int(end - start + 1)
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
+        request.setValue(
+            "bytes=\(start)-\(end)", forHTTPHeaderField: "Range"
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        ProxySettings.configure(
+            configuration,
+            effective: ProxySettings.effective(
+                forModule: sourceId.isEmpty ? nil : sourceId
+            )
+        )
+        let session = URLSession(
+            configuration: configuration, delegate: self,
+            delegateQueue: nil
+        )
+        self.session = session
+        session.dataTask(with: request).resume()
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let http = response as? HTTPURLResponse {
+            status = http.statusCode
+            if let range = http.value(forHTTPHeaderField: "Content-Range"),
+               let last = range.split(separator: "/").last,
+               let value = Int64(last) {
+                total = value
+            } else if http.statusCode == 200,
+                      http.expectedContentLength > 0 {
+                total = http.expectedContentLength
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        if received.count < cap {
+            received.append(data.prefix(cap - received.count))
+        }
+        // 到顶或早停判定成立都按成功交付已到字节
+        // （capReached 在完成回调里作成功标记）
+        if received.count >= cap || earlyStop?(received) == true {
+            capReached = true
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        let completion = self.completion
+        self.completion = nil
+        earlyStop = nil
+        session.finishTasksAndInvalidate()
+        if self.session === session { self.session = nil }
+        if error != nil, !capReached {
+            completion?(nil, status, total)
+        } else {
+            completion?(received, status, total)
+        }
+    }
+}
+
+/// 逐请求解密变换会话：CTR 随机访问（任意
+/// Range 起点都能定位块序号）；CBC 靠连续性
+/// 记账——本请求内顺序流到的样本续上链。
+/// CBC 跨块边界：块尾不足 16 字节的尾部密文
+/// 先扣住不回给播放器（已回的字节收不回，
+/// 留密文就是花屏），与下一块拼齐整块再解；
+/// 请求尾（Range 尾/文件尾）落在加密块中段、
+/// 或 seek 新请求落样本中段（上一密文块不在
+/// 手里、链 IV 无从得知）一律如实记失败原因
+/// 并让本请求失败，引擎回软件内核——不许留
+/// 密文假装解对。明文态（残留加密标记）同样
+/// 应用等长补丁，只是不解样本
+final class CENCTransformSession {
+    private let decryptor: CENCResourceDecryptor
+    /// CBC 续链键：样本起点 + 密文区间起点
+    /// （子样本多区间各自起链，互不串扰）
+    private struct ChainKey: Hashable {
+        var sampleStart: Int64
+        var rangeStart: Int
+    }
+    /// CBC 续链：键 → (下一样本内偏移, 下一 IV)
+    private var cbcChain: [ChainKey: (nextOffset: Int, iv: [UInt8])] = [:]
+    /// 跨块扣住的 CBC 尾部密文（绝对偏移 +
+    /// 原始字节，未变换）：下一块拼齐再处理，
+    /// 请求收尾时 flushHeldTail 交付/如实失败
+    private var heldTail: (offset: Int64, bytes: [UInt8])?
+    /// 本会话变换失败原因（seek 落样本中段等）：
+    /// 非 nil 时加载侧不回数据、finishLoading
+    /// 带错，引擎据解密器记账回软件内核
+    private(set) var failureReason: String?
+
+    init(decryptor: CENCResourceDecryptor) {
+        self.decryptor = decryptor
+    }
+
+    private func noteFailure(_ reason: String) {
+        guard failureReason == nil else { return }
+        failureReason = reason
+        decryptor.noteRuntimeFailure(reason)
+    }
+
+    /// 变换一块：final = 本请求不会再有后续
+    /// 字节（Range 尾/文件尾），此时不扣尾块，
+    /// 尾落在加密块中段如实失败
+    func transform(
+        _ data: Data, at offset: Int64, final: Bool = false
+    ) -> Data {
+        if failureReason != nil { return Data() }
+        var combined = [UInt8](data)
+        var chunkStart = offset
+        if let held = heldTail {
+            heldTail = nil
+            let heldEnd = held.offset
+                .addingReportingOverflow(Int64(held.bytes.count))
+            if heldEnd.overflow
+                || offset != heldEnd.partialValue {
+                // 扣住的尾块与新块不连续（不该发生
+                // 在逐请求顺序流里）：尾块无处交付，
+                // 如实失败不拼错位字节
+                noteFailure("CBC 跨块续链偏移不连续")
+                return Data()
+            }
+            combined = held.bytes + combined
+            chunkStart = held.offset
+        }
+        if combined.isEmpty { return Data() }
+        let snap = decryptor.snapshot()
+        let isReady: Bool
+        switch snap.mode {
+        case .ready:
+            isReady = true
+        case .plaintext:
+            // 明文态只应用补丁（残留 encv/pssh/
+            // senc 等），样本表为空不解密
+            isReady = false
+        case .preparing, .unsupported:
+            return Data(combined)
+        }
+        guard chunkStart >= 0,
+              chunkStart <= Int64.max - Int64(combined.count)
+        else {
+            noteFailure("CENC 变换偏移溢出")
+            return Data()
+        }
+        let chunkEnd = chunkStart + Int64(combined.count)
+        // CBC 尾块扣留：块尾落在加密区间中段且
+        // 不足整块时，尾部密文扣住等下一块拼齐；
+        // 样本/区间真尾的余数是规范明文，不扣
+        var hold = 0
+        if isReady, !final {
+            hold = cbcHoldback(
+                samples: snap.samples, tracks: snap.tracks,
+                chunkStart: chunkStart, chunkEnd: chunkEnd
+            )
+        }
+        let processCount = combined.count - hold
+        if hold > 0 {
+            heldTail = (
+                offset: chunkStart + Int64(processCount),
+                bytes: Array(combined[processCount...])
+            )
+        }
+        var bytes = Array(combined[..<processCount])
+        let processEnd = chunkStart + Int64(processCount)
+        for patch in snap.patches {
+            let patchEndRaw = patch.offset
+                .addingReportingOverflow(
+                    Int64(patch.bytes.count)
+                )
+            let patchEnd = patchEndRaw.overflow
+                ? Int64.max : patchEndRaw.partialValue
+            guard patch.offset >= 0,
+                  patch.offset < processEnd,
+                  patchEnd > chunkStart
+            else { continue }
+            let from = max(patch.offset, chunkStart)
+            let to = min(patchEnd, processEnd)
+            var position = from
+            while position < to {
+                bytes[Int(position - chunkStart)] =
+                    patch.bytes[Int(position - patch.offset)]
+                position += 1
+            }
+        }
+        if isReady {
+            // 样本二分定位：先找起点 <= chunkStart
+            // 的最后一个样本（可能跨界），再向后扫
+            var index = Self.firstSampleIndex(
+                snap.samples, chunkStart: chunkStart
+            )
+            while index < snap.samples.count {
+                let sample = snap.samples[index]
+                if sample.start >= processEnd { break }
+                if sample.end > chunkStart,
+                   snap.tracks.indices.contains(sample.track) {
+                    decryptSamplePortion(
+                        &bytes, chunkStart: chunkStart,
+                        chunkEnd: processEnd,
+                        sample: sample,
+                        crypto: snap.tracks[sample.track],
+                        key: snap.key, isFinal: final
+                    )
+                    if failureReason != nil {
+                        heldTail = nil
+                        return Data()
+                    }
+                }
+                index += 1
+            }
+        }
+        return Data(bytes)
+    }
+
+    /// 请求收尾交付扣住的尾块：按 final 变换，
+    /// 尾落在加密块中段时 failureReason 置位、
+    /// 回空数据，加载侧带错收尾
+    func flushHeldTail() -> Data {
+        guard let held = heldTail else { return Data() }
+        heldTail = nil
+        return transform(
+            Data(held.bytes), at: held.offset, final: true
+        )
+    }
+
+    /// 本块尾需要扣住的 CBC 尾部密文字节数：
+    /// 块尾落在某 CBC 加密区间中段（非区间真
+    /// 尾、非 cbcs 明文图案段）时，扣住不足一
+    /// 整块的余数；其余情况 0
+    private func cbcHoldback(
+        samples: [CENCResourceDecryptor.Sample],
+        tracks: [CENCResourceDecryptor.TrackCrypto],
+        chunkStart: Int64, chunkEnd: Int64
+    ) -> Int {
+        var hold = 0
+        var index = Self.firstSampleIndex(
+            samples, chunkStart: chunkStart
+        )
+        while index < samples.count {
+            let sample = samples[index]
+            if sample.start >= chunkEnd { break }
+            defer { index += 1 }
+            guard sample.end > chunkStart,
+                  tracks.indices.contains(sample.track)
+            else { continue }
+            let crypto = tracks[sample.track]
+            guard crypto.scheme == "cbc1"
+                || crypto.scheme == "cbcs"
+            else { continue }
+            guard sample.end > sample.start else { continue }
+            let sampleSize = sample.end - sample.start
+            for range in Self.encryptedRanges(sample) {
+                // 区间须完整落在样本内才谈扣尾；
+                // 子样本表脏到区间越样本时不扣，
+                // 变换侧按重叠部分处理/失败
+                guard range.start >= 0,
+                      Int64(range.start) < sampleSize,
+                      Int64(range.end) <= sampleSize,
+                      range.end > range.start
+                else { continue }
+                let rangeStart = sample.start
+                    + Int64(range.start)
+                let rangeEnd = sample.start + Int64(range.end)
+                guard rangeStart < chunkEnd,
+                      chunkEnd < rangeEnd
+                else { continue }
+                let inRange = Int(chunkEnd - rangeStart)
+                let remainder: Int
+                if crypto.scheme == "cbcs",
+                   crypto.cryptBlocks > 0,
+                   crypto.skipBlocks > 0 {
+                    let cryptBytes = crypto.cryptBlocks * 16
+                    let cycle = cryptBytes
+                        + crypto.skipBlocks * 16
+                    let phase = inRange % cycle
+                    remainder = phase > 0 && phase < cryptBytes
+                        ? phase % 16 : 0
+                } else {
+                    remainder = inRange % 16
+                }
+                hold = max(hold, remainder)
+            }
+        }
+        return min(hold, Int(chunkEnd - chunkStart))
+    }
+
+    /// 样本的密文区间表（样本内偏移）：无子样
+    /// 本表 = 整样本密文；有表逐段切 clear/
+    /// encrypted，streamBase 为密文流累计位置
+    /// （CTR 块序号定位用）
+    private static func encryptedRanges(
+        _ sample: CENCResourceDecryptor.Sample
+    ) -> [(start: Int, end: Int, streamBase: Int)] {
+        let sampleSize = Int(
+            max(0, min(sample.end - sample.start, Int64(Int.max)))
+        )
+        if sample.subsamples.isEmpty {
+            return [(0, sampleSize, 0)]
+        }
+        var ranges: [(start: Int, end: Int, streamBase: Int)] = []
+        var position = 0
+        var streamBase = 0
+        for sub in sample.subsamples {
+            let rangeStart = position + sub.clear
+            let rangeEnd = rangeStart + sub.encrypted
+            if sub.encrypted > 0 {
+                ranges.append((rangeStart, rangeEnd, streamBase))
+            }
+            streamBase += sub.encrypted
+            position = rangeEnd
+        }
+        return ranges
+    }
+
+    private static func firstSampleIndex(
+        _ samples: [CENCResourceDecryptor.Sample],
+        chunkStart: Int64
+    ) -> Int {
+        var low = 0
+        var high = samples.count
+        while low < high {
+            let mid = (low + high) / 2
+            if samples[mid].start <= chunkStart {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return max(0, low - 1)
+    }
+
+    /// 解密一个样本与本块重叠的部分：按子样本表
+    /// 切出密文区间（无子样本表 = 整样本密文），
+    /// 逐区间按方案解密
+    private func decryptSamplePortion(
+        _ bytes: inout [UInt8], chunkStart: Int64,
+        chunkEnd: Int64,
+        sample: CENCResourceDecryptor.Sample,
+        crypto: CENCResourceDecryptor.TrackCrypto,
+        key: [UInt8], isFinal: Bool
+    ) {
+        guard sample.end > sample.start,
+              sample.end - sample.start <= Int64(Int.max)
+        else {
+            noteFailure("CENC 样本偏移异常")
+            return
+        }
+        let portionStart = Int(
+            max(sample.start, chunkStart) - sample.start
+        )
+        let portionEnd = Int(
+            min(sample.end, chunkEnd) - sample.start
+        )
+        guard portionStart < portionEnd else { return }
+        let iv = sample.iv.isEmpty ? crypto.constantIV : sample.iv
+        for range in Self.encryptedRanges(sample) {
+            let overlapStart = max(range.start, portionStart)
+            let overlapEnd = min(range.end, portionEnd)
+            guard overlapStart < overlapEnd else { continue }
+            switch crypto.scheme {
+            case "cenc":
+                let streamPos = range.streamBase
+                    + (overlapStart - range.start)
+                ctrDecrypt(
+                    &bytes, chunkStart: chunkStart,
+                    sampleStart: sample.start,
+                    from: overlapStart, to: overlapEnd,
+                    streamPos: streamPos, iv: iv, key: key
+                )
+            case "cens":
+                patternCTRDecrypt(
+                    &bytes, chunkStart: chunkStart,
+                    sample: sample, range: range,
+                    overlapStart: overlapStart,
+                    overlapEnd: overlapEnd,
+                    crypto: crypto, iv: iv, key: key
+                )
+            case "cbc1", "cbcs":
+                cbcDecrypt(
+                    &bytes, chunkStart: chunkStart,
+                    sample: sample, range: range,
+                    overlapStart: overlapStart,
+                    overlapEnd: overlapEnd,
+                    crypto: crypto, iv: iv, key: key,
+                    isFinal: isFinal
+                )
+            default:
+                break
+            }
+            if failureReason != nil { return }
+        }
+    }
+
+    /// AES-CTR 解密样本内 [from, to)：密钥流块序号
+    /// 由密文流位置定位，计数器 = IV 补零 16 字节
+    /// 后加块序号（128 位大端）。红果 8 字节 nonce
+    /// 时即 nonce || 64 位块计数，与实测形态一致
+    private func ctrDecrypt(
+        _ bytes: inout [UInt8], chunkStart: Int64,
+        sampleStart: Int64, from: Int, to: Int,
+        streamPos: Int, iv: [UInt8], key: [UInt8]
+    ) {
+        let length = to - from
+        guard length > 0 else { return }
+        var iv16 = [UInt8](repeating: 0, count: 16)
+        for index in 0..<min(iv.count, 16) {
+            iv16[index] = iv[index]
+        }
+        let firstBlock = streamPos / 16
+        let blockOffset = streamPos % 16
+        let blockCount = (blockOffset + length + 15) / 16
+        var counters = [UInt8](
+            repeating: 0, count: blockCount * 16
+        )
+        for block in 0..<blockCount {
+            var counter = iv16
+            var carry = firstBlock + block
+            var position = 15
+            while carry > 0, position >= 0 {
+                let sum = Int(counter[position]) + (carry & 0xFF)
+                counter[position] = UInt8(sum & 0xFF)
+                carry = (carry >> 8) + (sum >> 8)
+                position -= 1
+            }
+            counters.replaceSubrange(
+                (block * 16)..<(block * 16 + 16), with: counter
+            )
+        }
+        guard let keystream = Self.aesECBEncrypt(
+            key: key, data: counters
+        ) else {
+            noteFailure("CTR 解密失败")
+            return
+        }
+        let base = Int(sampleStart - chunkStart)
+        for index in 0..<length {
+            bytes[base + from + index] ^=
+                keystream[blockOffset + index]
+        }
+    }
+
+    /// cens 图案 CTR：每周期 cryptBlocks 块加密、
+    /// skipBlocks 块明文，图案在每个密文区间内
+    /// 重置；密钥流只被加密块消耗
+    private func patternCTRDecrypt(
+        _ bytes: inout [UInt8], chunkStart: Int64,
+        sample: CENCResourceDecryptor.Sample,
+        range: (start: Int, end: Int, streamBase: Int),
+        overlapStart: Int, overlapEnd: Int,
+        crypto: CENCResourceDecryptor.TrackCrypto,
+        iv: [UInt8], key: [UInt8]
+    ) {
+        let cryptBytes = crypto.cryptBlocks * 16
+        let skipBytes = crypto.skipBlocks * 16
+        if cryptBytes <= 0 || skipBytes <= 0 {
+            let streamPos = range.streamBase
+                + (overlapStart - range.start)
+            ctrDecrypt(
+                &bytes, chunkStart: chunkStart,
+                sampleStart: sample.start,
+                from: overlapStart, to: overlapEnd,
+                streamPos: streamPos, iv: iv, key: key
+            )
+            return
+        }
+        let cycle = cryptBytes + skipBytes
+        var position = overlapStart
+        while position < overlapEnd {
+            let inRange = position - range.start
+            let phase = inRange % cycle
+            if phase >= cryptBytes {
+                position += min(cycle - phase, overlapEnd - position)
+                continue
+            }
+            let segmentEnd = min(
+                position + (cryptBytes - phase), overlapEnd
+            )
+            let fullCycles = inRange / cycle
+            let cryptBefore = fullCycles * cryptBytes + phase
+            ctrDecrypt(
+                &bytes, chunkStart: chunkStart,
+                sampleStart: sample.start,
+                from: position, to: segmentEnd,
+                streamPos: range.streamBase + cryptBefore,
+                iv: iv, key: key
+            )
+            position = segmentEnd
+        }
+    }
+
+    /// cbc1/cbcs 解密：整块 CBC，区间真尾不足
+    /// 一块留明文（规范口径）；cbcs 图案的明文
+    /// 块不进链。链 IV 取值：区间起点用样本
+    /// IV，本请求顺序续到的位置用记账 IV（跨
+    /// 块尾块已由扣留拼齐，续到位置必在块边
+    /// 界）。seek 落样本中段（无记账链）或请求
+    /// 尾落加密块中段：如实记失败，不留密文
+    private func cbcDecrypt(
+        _ bytes: inout [UInt8], chunkStart: Int64,
+        sample: CENCResourceDecryptor.Sample,
+        range: (start: Int, end: Int, streamBase: Int),
+        overlapStart: Int, overlapEnd: Int,
+        crypto: CENCResourceDecryptor.TrackCrypto,
+        iv: [UInt8], key: [UInt8], isFinal: Bool
+    ) {
+        let chainKey = ChainKey(
+            sampleStart: sample.start, rangeStart: range.start
+        )
+        var chainIV: [UInt8]?
+        if overlapStart == range.start {
+            chainIV = iv
+        } else if let chain = cbcChain[chainKey],
+                  chain.nextOffset == overlapStart {
+            chainIV = chain.iv
+        }
+        let base = Int(sample.start - chunkStart)
+        let cryptBytes = crypto.scheme == "cbcs"
+            ? crypto.cryptBlocks * 16 : 0
+        let skipBytes = crypto.scheme == "cbcs"
+            ? crypto.skipBlocks * 16 : 0
+        var position = overlapStart
+        while position < overlapEnd {
+            var segmentEnd = overlapEnd
+            if cryptBytes > 0, skipBytes > 0 {
+                let inRange = position - range.start
+                let cycle = cryptBytes + skipBytes
+                let phase = inRange % cycle
+                if phase >= cryptBytes {
+                    position += min(
+                        cycle - phase, overlapEnd - position
+                    )
+                    continue
+                }
+                segmentEnd = min(
+                    position + (cryptBytes - phase), overlapEnd
+                )
+            }
+            let blockBytes = (segmentEnd - position) / 16 * 16
+            if blockBytes <= 0 {
+                // 不足一块：区间真尾是规范明文尾，
+                // 无链也可直通；其余是请求尾/seek
+                // 落在加密块中段，解不了如实失败
+                if segmentEnd == range.end {
+                    cbcChain[chainKey] = nil
+                    return
+                }
+                noteFailure(
+                    isFinal
+                        ? "CBC 请求尾落在加密块中段无法续链"
+                        : "CBC seek 落在样本中段无法续链"
+                )
+                cbcChain[chainKey] = nil
+                return
+            }
+            guard let currentIV = chainIV,
+                  currentIV.count == 16 else {
+                // seek 落样本中段：上一密文块不在
+                // 手里，链 IV 无从得知。留密文只会
+                // 花屏且不报错，如实失败回软件
+                noteFailure("CBC seek 落在样本中段无法续链")
+                cbcChain[chainKey] = nil
+                return
+            }
+            let cipherStart = base + position
+            guard cipherStart >= 0,
+                  cipherStart + blockBytes <= bytes.count
+            else {
+                noteFailure("CBC 样本偏移异常")
+                cbcChain[chainKey] = nil
+                return
+            }
+            let cipher = Array(
+                bytes[cipherStart..<(cipherStart + blockBytes)]
+            )
+            guard let plain = Self.aesCBCDecrypt(
+                key: key, iv: currentIV, data: cipher
+            ), plain.count == blockBytes else {
+                noteFailure("CBC 解密失败")
+                cbcChain[chainKey] = nil
+                return
+            }
+            bytes.replaceSubrange(
+                cipherStart..<(cipherStart + blockBytes), with: plain
+            )
+            chainIV = Array(cipher.suffix(16))
+            position += blockBytes
+            if position < segmentEnd {
+                // 整块后余数：区间真尾留明文收链；
+                // 非真尾说明请求尾落块中段（跨块
+                // 扣留本应避免，非 final 出现即
+                // 续链已断），如实失败
+                if segmentEnd == range.end {
+                    cbcChain[chainKey] = nil
+                    return
+                }
+                noteFailure(
+                    isFinal
+                        ? "CBC 请求尾落在加密块中段无法续链"
+                        : "CBC 跨块续链断裂"
+                )
+                cbcChain[chainKey] = nil
+                return
+            }
+        }
+        // 顺序续链记账：下一块从 overlapEnd 续，
+        // IV 为上一密文块。整段只有图案明文段
+        // 且无链时不记账，后续加密段会如实失败
+        if let chainIV {
+            if cbcChain.count > 4096 {
+                cbcChain.removeAll()
+            }
+            cbcChain[chainKey] = (overlapEnd, chainIV)
+        } else {
+            cbcChain[chainKey] = nil
+        }
+    }
+
+    private static func aesECBEncrypt(
+        key: [UInt8], data: [UInt8]
+    ) -> [UInt8]? {
+        aesCrypt(
+            operation: CCOperation(kCCEncrypt),
+            options: CCOptions(kCCOptionECBMode),
+            key: key, iv: nil, data: data
+        )
+    }
+
+    private static func aesCBCDecrypt(
+        key: [UInt8], iv: [UInt8], data: [UInt8]
+    ) -> [UInt8]? {
+        aesCrypt(
+            operation: CCOperation(kCCDecrypt),
+            options: CCOptions(0),
+            key: key, iv: iv, data: data
+        )
+    }
+
+    private static func aesCrypt(
+        operation: CCOperation, options: CCOptions,
+        key: [UInt8], iv: [UInt8]?, data: [UInt8]
+    ) -> [UInt8]? {
+        guard key.count == 16, !data.isEmpty,
+              data.count % 16 == 0 else { return nil }
+        var output = [UInt8](repeating: 0, count: data.count)
+        var outputLength = 0
+        let status: CCCryptorStatus = output.withUnsafeMutableBytes {
+            outputPointer in
+            data.withUnsafeBytes { dataPointer in
+                key.withUnsafeBytes { keyPointer in
+                    if let iv {
+                        return iv.withUnsafeBytes { ivPointer in
+                            CCCrypt(
+                                operation,
+                                CCAlgorithm(kCCAlgorithmAES),
+                                options,
+                                keyPointer.baseAddress, key.count,
+                                ivPointer.baseAddress,
+                                dataPointer.baseAddress, data.count,
+                                outputPointer.baseAddress, data.count,
+                                &outputLength
+                            )
+                        }
+                    }
+                    return CCCrypt(
+                        operation,
+                        CCAlgorithm(kCCAlgorithmAES),
+                        options,
+                        keyPointer.baseAddress, key.count,
+                        nil,
+                        dataPointer.baseAddress, data.count,
+                        outputPointer.baseAddress, data.count,
+                        &outputLength
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess, outputLength == data.count
+        else { return nil }
+        return output
     }
 }
 
@@ -2665,8 +4782,10 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
             if let tenc = schiChildren.first(where: { $0.type == "tenc" }) {
                 result.hasTenc = true
                 let content = tenc.start - baseOffset + tenc.header
-                let version = content < bytes.count ? Int(bytes[content]) : 0
-                let kidAt = content + (version == 1 ? 8 : 7)
+                // tenc 两版 KID 同在 content+8（v1 图案
+                // 字节与 v0 reserved 各占 1 字节，旧版
+                // v0 按 +7 读错一位）
+                let kidAt = content + 8
                 if kidAt + 16 <= bytes.count {
                     result.hasDefaultKID = bytes[kidAt..<(kidAt + 16)]
                         .contains { $0 != 0 }
@@ -3261,6 +5380,11 @@ final class PlaybackEngine: ObservableObject {
             && !pipSwapFellBack
             && currentRequest?.playlistText == nil
             && currentRequest?.url != nil
+            // 带密钥解密条目绝不切直连：直连拿到的是
+            // 密文，系统内核打不开；小窗沿用资源代理
+            // 条目（自定义 scheme 小窗不可用是已知
+            // 残余，播放优先于小窗）
+            && !(currentRequest?.isCENCDecryptableRoute ?? false)
             // IP 字面量 https 直连必死于证书校验
             // （网飞猫配套）：不切直连，小窗沿用
             // 资源代理条目（同播放列表文本计划）
@@ -3901,8 +6025,13 @@ final class PlaybackEngine: ObservableObject {
         softwareSeekSerial += 1
         outroFired = false
         progressTick = 0
-        currentTime = 0
-        duration = 0
+        // 时长/位置先行显示（该显示都显示）：计划
+        // 声明时长与续播点先落界面，控件一进页就
+        // 有总时长与进度，不等条目就绪后 tick 才填
+        // （旧版加载期恒显 0:00 / 0:00）；真实时长
+        // 到达后 tick/软件进度照常覆盖校正
+        currentTime = pendingStartPosition
+        duration = sanitizedSeconds(request.expectedDuration)
         bufferedPosition = 0
         presentationSize = .zero
         lastPosition = 0
@@ -4174,7 +6303,8 @@ final class PlaybackEngine: ObservableObject {
     }
 
     /// 双内核自动路由（178 定版一律自动，193 精简
-    /// 删强制档）：带密钥固定软件内核；有来源记忆先
+    /// 删强制档）：带密钥远端直链优先系统内核本地
+    /// 解密（失败回软件，见函数内）；有来源记忆先
     /// 用记忆的内核；没记忆先走系统内核，探针分流
     /// 与失败换内核在后续环节处理。只有播放列表文
     /// 本、没有地址的计划进不了软件内核（KSPlayer
@@ -4183,17 +6313,40 @@ final class PlaybackEngine: ObservableObject {
     /// 一落定，内核记忆按它所属来源记）
     private func openWithRouting(_ request: PlaybackRequest, generation: Int) {
         currentRequest = request
+        // 红果优先系统播放器（2026-12-18 主人定）：
+        // 带 CENC 密钥的远端直链先走系统内核，资源
+        // 代理本地解密等长转明文喂 AVPlayer（见
+        // CENCResourceDecryptor）；打开/首帧/播放
+        // 失败由恢复链回软件内核带钥打开（密钥经
+        // FFmpeg decryption_key 传入，见
+        // SoftwarePlayerSurface.makeOptions）。优先
+        // 级高于内核记忆——旧记忆多是「加密流只能
+        // 软件」的历史结论，不许压过系统优先；只有
+        // 本会话已实证解密路线不通（失败记忆）才
+        // 直走软件，不再每集先撞一轮
+        if request.isCENCDecryptableRoute {
+            if CENCSystemFailureMemory.shouldBypassSystem(
+                for: request
+            ) {
+                DiaryStore.shared.add(
+                    "路由：计划自带密钥，本会话系统内核解密路线已实证不通（失败记忆期内），直走软件内核"
+                )
+                startSoftwareKernel(request, generation: generation)
+            } else {
+                DiaryStore.shared.add(
+                    "路由：计划自带密钥，优先系统内核（资源代理本地解密转明文，失败回软件内核）"
+                )
+                installAVPlayer(request, generation: generation)
+            }
+            return
+        }
         let hasKey = !request.decryptionKeyHex.isEmpty
             && request.url != nil && !request.isLocal
-        // 计划自带密钥（修复轮 10）：系统内核没有
-        // CENC 解密口，带密钥的计划固定走软件内核
-        // （密钥经 FFmpeg decryption_key 传入，见
-        // SoftwarePlayerSurface.makeOptions）——优先
-        // 级高于内核记忆，与老版「密钥随所选变体、
-        // 播放器必带钥打开」同一条链路
         if hasKey {
+            // 带密钥但非直链文件（播放列表/本地）：
+            // 本地解密路线不覆盖，照旧软件内核带钥
             DiaryStore.shared.add(
-                "路由：计划自带密钥，加密流固定走软件内核（系统内核无 CENC 解密口）"
+                "路由：计划自带密钥但非远端直链文件，走软件内核带钥打开"
             )
             startSoftwareKernel(request, generation: generation)
             return
@@ -4425,12 +6578,17 @@ final class PlaybackEngine: ObservableObject {
         )
     }
 
-    /// 影子选核预测：与 openWithRouting 同口径（密
-    /// 钥固定软件、来源记忆优先、默认系统），只算
-    /// 不落副作用
+    /// 影子选核预测：与 openWithRouting 同口径（带
+    /// 密钥直链优先系统本地解密、失败记忆期内软件、
+    /// 来源记忆优先、默认系统），只算不落副作用
     private func predictedShadowKernel(
         for request: PlaybackRequest
     ) -> PlaybackKernel? {
+        if request.isCENCDecryptableRoute {
+            return CENCSystemFailureMemory.shouldBypassSystem(
+                for: request
+            ) ? .software : .avplayer
+        }
         let hasKey = !request.decryptionKeyHex.isEmpty
             && request.url != nil && !request.isLocal
         if hasKey { return .software }
@@ -4541,15 +6699,20 @@ final class PlaybackEngine: ObservableObject {
         // 反而能播——代理失败记忆命中时不再强制代理，
         // 直连优先（直连再败由失败分支落软件内核）
         let ipLiteralHTTPS = IPLiteralTLS.isIPLiteralHTTPS(request.url)
+        // 带密钥解密路线必须走资源代理（本地解密在
+        // 代理层做）：无凭据头也强制代理，直连拿到
+        // 的是密文、系统内核打不开
+        let decryptable = request.isCENCDecryptableRoute
         let needsProxy = !request.headers.isEmpty
             || request.playlistText != nil
             || ipLiteralHTTPS
+            || decryptable
         // 代理 -12881 失败记忆兜底：同来源/主机近期被
         // 代理拒收过且有直链地址时，直接带头直连，省掉
         // 先失败一轮；只有播放列表文本的计划没有直链可
         // 走，仍走代理（记忆 24 小时过期、代理成功即清，
         // 见 ProxyFailureMemoryStore）
-        if needsProxy, request.playlistText == nil,
+        if needsProxy, request.playlistText == nil, !decryptable,
            let url = request.url, !request.isLocal,
            ProxyFailureMemoryStore.shouldSkipProxy(for: request) {
             DiaryStore.shared.add(
@@ -4567,7 +6730,10 @@ final class PlaybackEngine: ObservableObject {
                 PlaybackResourceLoader.Entry(
                     baseURL: request.url,
                     headers: request.headers,
-                    playlistText: request.playlistText
+                    playlistText: request.playlistText,
+                    decryptionKeyHex: decryptable
+                        ? request.decryptionKeyHex : "",
+                    sourceId: request.sourceId
                 ), sourceId: request.sourceId
             )
             let assetURL: URL
@@ -5171,12 +7337,11 @@ final class PlaybackEngine: ObservableObject {
                 decide(nil, false)
                 return
             }
-            // 所选变体自带密钥（修复轮 10）：不改选，
-            // 按原计划打开——路由层会固定走软件内核
-            // 并把密钥经 decryption_key 传入（老版同
-            // 一条链路：选流规则决定选哪条，密钥随
-            // 所选变体走）。明文优先只是所选无密钥时
-            // 的兜底，排在它后面
+            // 所选变体自带密钥：不改选，按原计划打开
+            // ——路由层优先系统内核本地解密、失败回
+            // 软件内核带钥。等齐结论的明文改选只服务
+            // 所选无密钥；带密钥时明文优先只认缓存
+            // 结论（见函数尾），不为找明文等探针
             if selected.hasKey {
                 decide(nil, false)
                 return
@@ -5200,6 +7365,9 @@ final class PlaybackEngine: ObservableObject {
                     "变体 #\(selected.number) \(selected.label) 为加密流，改选明文变体 #\(plaintext.number) \(plaintext.label)"
                 )
                 var switched = request.withVariant(variant)
+                // 明文改选剥密钥（同缓存改选口径）：
+                // 变体自带密钥不许把明文拖回解密路线
+                switched.decryptionKeyHex = ""
                 if self.currentTime > 1 {
                     switched.startPosition = self.currentTime
                 }
@@ -5295,13 +7463,64 @@ final class PlaybackEngine: ObservableObject {
         // 探针结论的分支语义不变：403 定性走实播失
         // 败记账（chainHTTP403Hosts），不经门控结
         // 论；「全部加密不可解」在 evaluate 里本就
-        // 排在 hasKey 分支之后、hasKey 时永不成立；
-        // 明文/带钥改选只服务所选无密钥的情况
+        // 排在 hasKey 分支之后、hasKey 时永不成立。
+        // 明文优先（红果优先系统播放器）：不等探针
+        // 的前提下，只用已缓存结论改选——缓存已知
+        // 有不低于所选画质的明文变体时改选明文
+        // （系统内核直开、免解密）；明文档更低时保
+        // 所选画质走本地解密，不为明文降画质。所选
+        // 本身缓存判定明文时剥掉密钥按明文直开
+        // （恢复小窗直连资格、不挂解密代理）
         if selected.hasKey {
-            DiaryStore.shared.add(
-                "变体审计：所选变体 #\(selected.number) \(selected.label) 自带密钥，不等探针结论先行打开（其余审计转后台）"
-            )
-            decide(nil, false)
+            var cachedPlaintext: VariantAuditTarget?
+            for target in targets where Self.isHTTP(target.url) {
+                guard target.variant != nil,
+                      target.quality >= selected.quality,
+                      let url = target.url,
+                      let verdict = Self.cachedVariantVerdict(
+                          for: url.absoluteString
+                      ),
+                      case .plaintext = verdict
+                else { continue }
+                if let current = cachedPlaintext {
+                    if target.quality > current.quality
+                        || (target.quality == current.quality
+                            && target.number < current.number) {
+                        cachedPlaintext = target
+                    }
+                } else {
+                    cachedPlaintext = target
+                }
+            }
+            if let plaintext = cachedPlaintext,
+               let variant = plaintext.variant,
+               !plaintext.isSelected {
+                DiaryStore.shared.add(
+                    "变体审计：缓存已知明文变体 #\(plaintext.number) \(plaintext.label) 不低于所选画质，改选明文系统内核直开"
+                )
+                var switched = request.withVariant(variant)
+                // 缓存判定明文改选必须剥密钥：变体
+                // 自带密钥会被 withVariant 带过来，
+                // 不剥就仍挂解密代理走 CENC 路线，
+                // 明文直开与小窗直连资格都落空
+                switched.decryptionKeyHex = ""
+                if currentTime > 1 {
+                    switched.startPosition = currentTime
+                }
+                decide(switched, false)
+            } else if cachedPlaintext?.isSelected == true {
+                DiaryStore.shared.add(
+                    "变体审计：所选变体缓存判定明文，剥密钥按明文系统内核直开"
+                )
+                var plain = request
+                plain.decryptionKeyHex = ""
+                decide(plain, false)
+            } else {
+                DiaryStore.shared.add(
+                    "变体审计：所选变体 #\(selected.number) \(selected.label) 自带密钥，不等探针结论先行打开（其余审计转后台）"
+                )
+                decide(nil, false)
+            }
         } else if Self.hostGateBypass(for: selected.url) {
             // 主机明文记忆命中：不等探针先行打开，
             // 探针照常后台跑完回写（若这集真加密，
@@ -5446,6 +7665,20 @@ final class PlaybackEngine: ObservableObject {
                     let formatFatal = Self.isFormatFatalError(
                         item.error.map { $0 as NSError }
                     ) || self.failureIsFormatFatal
+                    // 带密钥系统解密尝试失败（红果优先
+                    // 系统播放器）：直连兜底拿到的是密
+                    // 文、必然同错，不走；直接回软件内
+                    // 核带钥打开。格式类拒收记解密失败
+                    // 记忆（本会话同档不再先撞系统），
+                    // 不记内核负记忆毒害同源明文变体；
+                    // 403 除外——那是节点拒绝，留给恢复
+                    // 链换备用线路/变体（见 helper）
+                    if self.fallbackToSoftwareAfterCENCSystemFailure(
+                        raw: raw, formatFatal: formatFatal,
+                        generation: generation
+                    ) {
+                        return
+                    }
                     if formatFatal {
                         self.chainFormatFatal = true
                         // 负记忆：-11829/-12848 类拒收后该
@@ -5471,7 +7704,8 @@ final class PlaybackEngine: ObservableObject {
                     }
                     if self.currentLoadUsedProxy, !self.triedDirectFallback,
                        let request = self.currentRequest,
-                       request.url != nil, !request.isLocal {
+                       request.url != nil, !request.isLocal,
+                       !request.isCENCDecryptableRoute {
                         // IP 字面量 https 也试直连：日记 #373
                         // 代理分片 -12881 循环换线不出画，
                         // 136 前直连能播；证书真不过时直连
@@ -6339,6 +8573,53 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
+    /// 带密钥系统解密尝试失败回软件内核（红果优
+    /// 先系统播放器）：条目打开失败、首帧超时、播
+    /// 放停滞等一切系统侧失败汇到这里，一链只回一
+    /// 次（triedSoftwareThisChain 把关，软件再败
+    /// 走既有恢复链，不回环）。严格 403 不回——节
+    /// 点拒绝换内核同址照样 403，留给恢复链换备
+    /// 用线路/变体；格式类拒收记解密失败记忆，
+    /// 网络类不记。返回是否已接管
+    private func fallbackToSoftwareAfterCENCSystemFailure(
+        raw: String, formatFatal: Bool, generation: Int
+    ) -> Bool {
+        guard activeKernel == .avplayer,
+              !triedSoftwareThisChain,
+              let request = currentRequest,
+              request.isCENCDecryptableRoute,
+              !Self.failureLooksLikeHTTP403Strict(raw)
+        else { return false }
+        // 失败记忆口径：解密器已判定确定性不支
+        // 持（cencUnsupportedReason 非 nil 且非
+        // 拉取失败，含 CBC seek 无法续链等运行
+        // 期失败）时，不论系统侧失败形态是格式
+        // 拒收、首帧超时还是停滞都记——旧口径只
+        // 在 formatFatal 时记，超时/停滞形态每
+        // 集都要先撞一轮注定失败的系统尝试。拉
+        // 取失败是节点抖动不记，下一集照常先试；
+        // 无判定原因时沿旧口径：格式拒收才记
+        let reason = loaderKey.flatMap {
+            resourceLoader.cencUnsupportedReason(for: $0)
+        }
+        if let reason {
+            if !reason.contains("拉取失败") {
+                CENCSystemFailureMemory.record(for: request)
+            }
+        } else if formatFatal {
+            CENCSystemFailureMemory.record(for: request)
+        }
+        DiaryStore.shared.add(
+            "路由：系统内核本地解密尝试失败，回软件内核带钥打开：\(raw)"
+        )
+        var routed = request
+        if currentTime > 1 {
+            routed.startPosition = currentTime
+        }
+        startSoftwareKernel(routed, generation: generation)
+        return true
+    }
+
     /// 软件内核失败后换系统内核同计划再试（表面随
     /// activeKernel 翻转被播放页 dismantle）
     private func swapToAVPlayerAfterSoftwareFailure() {
@@ -6814,6 +9095,15 @@ final class PlaybackEngine: ObservableObject {
                   softwareControl?.kernelIsPresented() ?? false else { return }
         }
         chainSuccessRecorded = true
+        // 系统内核解密真播成功：清解密失败记忆，
+        // 后续集数继续系统优先（记忆只惩罚实证
+        // 不通，不许成功后还绕开系统路线）
+        if kernel == .avplayer, request.isCENCDecryptableRoute {
+            CENCSystemFailureMemory.clear(for: request)
+            DiaryStore.shared.add(
+                "路由：系统内核本地解密播成功，已清解密失败记忆"
+            )
+        }
         // 分片已真推进（位置越过起始点）：代理 -12881
         // 失败记忆到此才清，HLS 播放列表 ready 不清
         if kernel == .avplayer, currentLoadUsedProxy,
@@ -6843,7 +9133,14 @@ final class PlaybackEngine: ObservableObject {
         chainStartedAt = Date()
         chainSuspendedTotal = 0
         chainSuspendedSince = nil
-        if KernelMemoryStore.shared.record(kernel, for: request) {
+        // 带密钥流软件播成功不记内核记忆：那只证明
+        // 加密流软件能解，不证明同源明文也要软件；
+        // 记了会毒害明文变体的系统优先。系统解密
+        // 成功照常记（同源后续直走系统）
+        let skipKernelMemory = kernel == .software
+            && request.isCENCDecryptableRoute
+        if !skipKernelMemory,
+           KernelMemoryStore.shared.record(kernel, for: request) {
             DiaryStore.shared.add(
                 "路由：\(kernel.displayName)播成功，已记住（来源 \(KernelMemoryStore.displaySource(forKey: KernelMemoryStore.key(for: request)))）"
             )
@@ -6866,6 +9163,9 @@ final class PlaybackEngine: ObservableObject {
             ? "凭据头 无"
             : "凭据头 \(request.headers.keys.sorted().joined(separator: "/"))")
         if request.isLocal { parts.append("本地文件") }
+        parts.append(
+            request.decryptionKeyHex.isEmpty ? "密钥 无" : "密钥 有"
+        )
         if request.expectedDuration > 0 {
             parts.append("声明时长 \(safeSecondsInt(request.expectedDuration))s")
         }
@@ -8212,6 +10512,21 @@ final class PlaybackEngine: ObservableObject {
                     chainHTTP403Hosts.insert(host)
                 }
             }
+        }
+        // 带密钥系统解密尝试失败回软件（红果优先
+        // 系统播放器）：首帧超时/加载超时/停滞/播
+        // 到尾失败等汇到恢复链入口的系统侧失败，
+        // 先回软件内核带钥同计划再试，不烧恢复预
+        // 算换变体——变体同为加密流，换档救不了系
+        // 统解密本身。变体排除记账已在上方落账，
+        // 软件再败时恢复轮换仍跳过本变体。403 与
+        // 已试软件的情形 helper 内放行回既有链
+        if fallbackToSoftwareAfterCENCSystemFailure(
+            raw: raw,
+            formatFatal: formatFatal || failureIsFormatFatal,
+            generation: generation ?? loadGeneration
+        ) {
+            return
         }
         // 回环打开失败豁免（2.2.7 修复 3）：本次打开
         // 走本机回环代理、失败又是打开类（连不上、

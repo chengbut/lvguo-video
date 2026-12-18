@@ -166,6 +166,10 @@ struct ModuleManifest: Equatable {
         capabilities.contains("playbackLines")
             || capabilities.contains("multiLineAggregation")
             || capabilities.contains("lineAggregation")
+            // 三源 1.0.3 实际声明名（202 日记
+            // #508 未知能力）：与 playbackLines
+            // 同义，登记后线路表门控才认
+            || capabilities.contains("multiLinePlayback")
     }
     var hasSingleAccount: Bool {
         capabilities.contains("singleAccount")
@@ -392,6 +396,7 @@ struct ModuleManifest: Equatable {
         "expectedDuration", "mainStreamSelection",
         "trialSegmentMarking", "playbackLines",
         "multiLineAggregation", "lineAggregation",
+        "multiLinePlayback",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
