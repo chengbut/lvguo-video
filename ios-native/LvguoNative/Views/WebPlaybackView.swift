@@ -574,7 +574,13 @@ enum WebNativeHintsScript {
                   'transform','none','important');
                 n=n.parentElement;
               }
-              if(Date.now()-lastResizeAt>1500){
+              // embed 不发合成 resize（191 日记
+              // #487 腾讯 embed 加载完约 1.7 秒
+              // EXC_BREAKPOINT 闪退）：txp 按合成
+              // resize 反复重排播放器是高危干预，
+              // embed 本身铺满不需要；原页小窗
+              // 展开仍发
+              if(!B&&Date.now()-lastResizeAt>1500){
                 lastResizeAt=Date.now();
                 window.dispatchEvent(
                   new Event('resize'));
@@ -649,8 +655,10 @@ enum WebNativeHintsScript {
         }
         var wasPlaying=false,userPaused=false;
         var qualityClickAt=0,playingReported=false;
+        var playingAt=0;
         document.addEventListener('playing',function(){
           wasPlaying=true;userPaused=false;
+          if(!playingAt)playingAt=Date.now();
           if(!playingReported){
             playingReported=true;
             report('playing','');
@@ -718,6 +726,11 @@ enum WebNativeHintsScript {
               lastPlayClickAt=Date.now();
               return;
             }
+            // embed 不合成点中央（191 #487）：
+            // txp 中央合成 pointer/touch 序列
+            // 可能触发手势层异常；embed 靠
+            // v.play()+官方播放钮+源 injectScript
+            if(B)return;
             // 同安卓 390：选择器全 miss 点播放器
             // 中央（大播放钮/封面层常只认中央点按）
             var box=q(H.playerSelectors)
@@ -836,6 +849,13 @@ enum WebNativeHintsScript {
           return false;
         }
         function tryQuality(){
+          // 开播稳定 6 秒后才选清（191 #487）：
+          // 旧版 tick6/15 未播就点清晰度菜单，
+          // 腾讯 embed 加载完约 1.7 秒闪退正落
+          // 在这个窗口；先给截流切原生窗口，
+          // 截不到再选最高清，画质不丢
+          if(!wasPlaying||!playingAt
+             ||Date.now()-playingAt<6000)return;
           // 轮次只数真点了菜单的尝试（181）：旧
           // 版每 400ms 空转也计数，12 轮 5 秒就
           // 收工，菜单晚挂载永远选不上；改 90
@@ -910,6 +930,13 @@ enum WebNativeHintsScript {
             else if(fsWasIn)fsDone=true;
           });
         function tryFullscreen(){
+          // embed 不自动进系统/网页全屏（191
+          // #487）：embed 已 fixed 铺满就是全
+          // 屏画面，webkitEnterFullscreen 走
+          // UI 进程全屏控制器是闪退高危路径；
+          // 真播放器靠截流切原生，用户也可点
+          // 官方全屏钮。原页/lite 照常
+          if(B){fsDone=true;return;}
           if(!H.fullscreen||fsDone||userPaused)return;
           if(tick<(H.fsDelayTicks||0))return;
           if(!qualityDone&&qualityRounds<2)return;
@@ -983,7 +1010,12 @@ enum WebNativeHintsScript {
             report('applied',
               'hide='+q(H.hideSelectors).length);});
         var obsTimer=null,observer=null;
-        try{
+        // embed 不装 MutationObserver（191
+        // #487）：txp 播放器 DOM 高频变动，
+        // 观察器+applyCSS 改样式形成重排
+        // 循环；embed 铺满靠 fillCss 静态表
+        // +前几轮 applyCSS，不需要观察器
+        if(!B)try{
           observer=new MutationObserver(function(){
             if(obsTimer)return;
             obsTimer=setTimeout(function(){
@@ -1001,13 +1033,16 @@ enum WebNativeHintsScript {
           // 全屏/补播，不再每 400ms 全页 applyCSS
           var slow=tick>75;
           if(slow&&tick%5!==0)return;
-          if(!slow){applyCSS();closePopups();}
+          // embed 只前 10 轮 applyCSS（191
+          // #487）：铺满定型后不再每 400ms
+          // 改 txp 播放器样式防重排循环
+          if(!slow&&(!B||tick<=10)){
+            applyCSS();closePopups();}
           tryPlay();
           // 同安卓 390 节奏：400ms 轮询，一播就
           // 选最高清（不等固定秒数），选完/试满
           // 2 轮即全屏，加载快不干等
           if(wasPlaying)tryQuality();
-          else if(tick===6||tick===15)tryQuality();
           if(wasPlaying)tryFullscreen();
           if((qualityDone&&fsDone&&tick>75)
              ||tick>=450){clearInterval(timer);
@@ -2894,6 +2929,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         /// 原页，只有空白看守还能触发回退
         private var mainRouteFinished = false
         private var watchdogToken = 0
+        /// WebContent 进程终止恢复只试一次
+        /// （191 #487 兜底）：防终止-重载循环
+        private var contentProcessRecovered = false
         weak var webView: WKWebView?
         var loadedToken = 0
         var autoplayInjected = false
@@ -4149,6 +4187,43 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             """
             webView.evaluateJavaScript(
                 script, completionHandler: nil)
+        }
+
+        /// WebContent 进程终止兜底（191 日记
+        /// #487）：记日记留痕，有原页回退切原
+        /// 页，没有重载一次；只恢复一次防循环。
+        /// 注：#487 是 UI 进程 EXC_BREAKPOINT
+        /// 整应用重启，此回调未必能接住，主修
+        /// 在 embed 安全模式去高危干预
+        func webViewWebContentProcessDidTerminate(
+            _ webView: WKWebView
+        ) {
+            DiaryStore.shared.add(
+                "内嵌网页播放 WebContent 进程终止，"
+                    + "路线\(route.isEmpty ? "主" : route)"
+                    + " 平台=\(target?.accountId ?? "")")
+            guard !contentProcessRecovered,
+                  !dismantled else {
+                onLoading(false)
+                onStalled()
+                onError("官方播放页异常退出，可重试或打开官方 App。")
+                return
+            }
+            contentProcessRecovered = true
+            if tryFallback(
+                webView, reason: "WebContent进程终止",
+                fromWatchdog: true) {
+                return
+            }
+            resetCapture()
+            noteLoadStarted()
+            onError(nil)
+            onLoading(true)
+            if webView.url != nil {
+                webView.reload()
+            } else if let target {
+                webView.load(URLRequest(url: target.url))
+            }
         }
 
         func webView(
