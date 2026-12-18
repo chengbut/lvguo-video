@@ -558,6 +558,7 @@ class LvguoSyncClient(context: Context) {
             // 密钥信封：密码只在本机派生包裹密钥拉/传
             // 同步密钥，重新登录即三端同密钥（iOS 168）
             syncKeyEnvelope(password)
+            Unit
         }
     }
 
@@ -580,6 +581,7 @@ class LvguoSyncClient(context: Context) {
             }
             saveAuth(r.json)
             syncKeyEnvelope(password)
+            Unit
         }
     }
 
