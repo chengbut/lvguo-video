@@ -287,24 +287,11 @@ class AppState(context: Context) {
             .map { it.id }.toSet()
         val targets = triplePlatforms intersect installed
         if (targets.isEmpty()) return
-        fun keepOrMigrateHistory(
-            entry: HistoryEntry,
-        ): HistoryEntry {
-            val platform = TripleSplitMigration
-                .platformOfSourceId(entry.resolvedSourceId)
-            return if (entry.source == "triple" &&
-                platform in targets
-            ) {
-                TripleSplitMigration.migrateHistory(entry)
-            } else {
-                entry
-            }
-        }
         val beforeHistory = historyStore.entries
+        // 只变换已装平台：未装平台保留 triple，
+        // 不悬空到未装源（整表二次变换同口径）
         val afterHistory = TripleSplitMigration
-            .migrateHistoryList(
-                beforeHistory.map(::keepOrMigrateHistory),
-            )
+            .migrateHistoryList(beforeHistory, targets)
         val tombstones = historyStore.tombstones
         val favTombstones = historyStore.favoriteTombstones
         fun migrateTombs(
@@ -349,33 +336,7 @@ class AppState(context: Context) {
         }
         val beforeFollows = followStore.entries
         val afterFollows = TripleSplitMigration
-            .migrateFollowList(beforeFollows.map { entry ->
-                val platform = TripleSplitMigration
-                    .platformOfSourceId(entry.sourceId)
-                if (entry.source == "triple" &&
-                    platform !in targets
-                ) {
-                    entry.copy(
-                        alternates = entry.alternates.map {
-                            val altPlatform =
-                                TripleSplitMigration
-                                    .platformOfSourceId(
-                                        it.removePrefix(
-                                            "triple:",
-                                        ),
-                                    )
-                            if (altPlatform in targets) {
-                                TripleSplitMigration
-                                    .migrateDramaId(it)
-                            } else {
-                                it
-                            }
-                        },
-                    )
-                } else {
-                    TripleSplitMigration.migrateFollow(entry)
-                }
-            })
+            .migrateFollowList(beforeFollows, targets)
         if (afterFollows != beforeFollows) {
             followStore.replaceAll(afterFollows)
             DiaryStore.add(
@@ -467,28 +428,40 @@ class AppState(context: Context) {
                     appContext, lvguoSync.username,
                 )
                 val key = keyStore.read()
-                val envelope = runCatching {
-                    lvguoSync.sessionEnvelope(platform)
-                }.getOrNull()
-                if (envelope != null && key != null) {
-                    val record = SessionSyncCrypto.decrypt(
-                        key, platform, platform,
-                        envelope.optString("ciphertext"),
-                        envelope.optString("nonce"),
-                    )
-                    if (record != null) {
-                        candidates.add(record)
-                        serverChecked = true
-                    } else {
+                val (code, envelope) = lvguoSync
+                    .sessionEnvelopeWithStatus(platform)
+                when {
+                    code == 404 -> serverChecked = true
+                    code == 200 && envelope != null &&
+                        key != null -> {
+                        val record = SessionSyncCrypto.decrypt(
+                            key, platform, platform,
+                            envelope.optString("ciphertext"),
+                            envelope.optString("nonce"),
+                        )
+                        if (record != null) {
+                            candidates.add(record)
+                            serverChecked = true
+                        } else {
+                            DiaryStore.add(
+                                "拆源会话迁移：$platform 服务端" +
+                                    "信封解不开（异钥/损坏），" +
+                                    "本次不标记可重试",
+                            )
+                            return false
+                        }
+                    }
+                    else -> {
+                        // 断网/401/5xx/无密钥=未核实，
+                        // 不许当无会话误标完成丢旧登录
                         DiaryStore.add(
                             "拆源会话迁移：$platform 服务端" +
-                                "信封解不开（异钥/损坏），" +
+                                "未核实 code=$code" +
+                                " hasKey=${key != null}，" +
                                 "本次不标记可重试",
                         )
                         return false
                     }
-                } else if (envelope == null) {
-                    serverChecked = true
                 }
             }
             // 本机 triple export 该平台记录
@@ -519,53 +492,72 @@ class AppState(context: Context) {
                     }
                 }
             }
-            val winner = candidates.maxWithOrNull(
-                compareBy<JSONObject> {
-                    it.optLong("sessionVersion")
-                }.thenBy { it.optLong("updatedAt") },
-            )
-            if (winner != null) {
+            if (candidates.isNotEmpty()) {
                 val engine = moduleStore.engineFor(platform)
                     ?: return false
-                val payload = JSONObject().put(
-                    "records",
-                    JSONArray().put(winner),
+                // 候选按新旧逐个试：高版本失效记录
+                // 被拒时，低版本 active 还能承接，
+                // 不只试 winner 一条就丢旧登录
+                val sorted = candidates.sortedWith(
+                    compareByDescending<JSONObject> {
+                        it.optLong("sessionVersion")
+                    }.thenByDescending {
+                        it.optLong("updatedAt")
+                    },
                 )
-                val result = runCatching {
-                    unwrapAccountEnvelope(
-                        engine.accountEntry(
-                            "importSession", payload,
-                        ),
-                    ) as? JSONObject
-                }.getOrElse { e ->
-                    DiaryStore.add(
-                        "拆源会话迁移：$platform import" +
-                            "失败（${e.message}），可重试",
+                var applied = false
+                for (candidate in sorted) {
+                    val payload = JSONObject().put(
+                        "records",
+                        JSONArray().put(candidate),
                     )
-                    return false
+                    val result = runCatching {
+                        unwrapAccountEnvelope(
+                            engine.accountEntry(
+                                "importSession", payload,
+                            ),
+                        ) as? JSONObject
+                    }.getOrElse { e ->
+                        DiaryStore.add(
+                            "拆源会话迁移：$platform import" +
+                                "失败（${e.message}），可重试",
+                        )
+                        return false
+                    }
+                    applied = result?.optJSONArray("results")
+                        ?.let { arr ->
+                            (0 until arr.length()).any { i ->
+                                arr.optJSONObject(i)
+                                    ?.optBoolean("applied") == true
+                            }
+                        } ?: (result?.optBoolean("applied") == true)
+                    if (applied) break
                 }
-                val applied = result?.optJSONArray("results")
-                    ?.let { arr ->
-                        (0 until arr.length()).any { i ->
-                            arr.optJSONObject(i)
-                                ?.optBoolean("applied") == true
-                        }
-                    } ?: (result?.optBoolean("applied") == true)
                 DiaryStore.add(
                     "拆源会话迁移：$platform 承接旧会话" +
                         " applied=$applied" +
                         " serverChecked=$serverChecked",
                 )
-                // 验 status 写核验键 platform:platform
-                if (applied &&
-                    verifyStatusBlocking(platform, platform)
+                if (!applied &&
+                    !verifyStatusBlocking(platform, platform)
                 ) {
+                    // 未采纳且本机也未登录：不标记、
+                    // 不注入，保留重试门防新身份占位
+                    DiaryStore.add(
+                        "拆源会话迁移：$platform 未采纳" +
+                            "旧会话，本次不标记可重试",
+                    )
+                    return false
+                }
+                if (verifyStatusBlocking(platform, platform)) {
                     markSlotVerified(platform, platform)
                 }
-                injectImportedCookies(
-                    platform, overwrite = true,
-                    onlyPlatform = platform,
-                )
+                if (applied) {
+                    injectImportedCookies(
+                        platform, overwrite = true,
+                        onlyPlatform = platform,
+                    )
+                }
             } else {
                 DiaryStore.add(
                     "拆源会话迁移：$platform 无旧会话" +
@@ -889,9 +881,62 @@ class AppState(context: Context) {
         }
     }
 
+    /**
+     * 换绿果账号/退出隔离：清本机爱优腾源会话与
+     * WebView cookie，不推墓碑（服务端旧账号记录
+     * 保留，其他端不受影响；同账号重登 pull 恢复）。
+     * 防旧账号 VIP 会话推到新账号或继续注入播放。
+     */
+    private fun clearLocalSourceSessionsForAccountSwitch() {
+        val ids = listOf("triple") + triplePlatforms
+        for (id in ids) {
+            if (moduleStore.modules.none { it.id == id }) {
+                continue
+            }
+            runCatching {
+                val engine = moduleStore.engineFor(id)
+                val payloads = if (id == "triple") {
+                    triplePlatforms.map { platform ->
+                        JSONObject()
+                            .put("accountId", platform)
+                            .put("platform", platform)
+                    }
+                } else {
+                    listOf(JSONObject())
+                }
+                payloads.forEach { payload ->
+                    runCatching {
+                        engine?.accountEntry("logout", payload)
+                    }
+                }
+            }
+            runCatching {
+                val manifest = manifestFor(id)
+                if (manifest != null) {
+                    val domains = if (id == "triple") {
+                        triplePlatforms.flatMap {
+                            manifest.cookieDomainsFor(it)
+                        }
+                    } else {
+                        manifest.cookieDomainsFor(id)
+                    }
+                    clearWebViewCookies(domains.distinct())
+                }
+            }
+            accountProfiles.remove(id)
+            accountKeepAliveAt.remove(id)
+        }
+        DiaryStore.add(
+            "绿果账号切换/退出：已清本机爱优腾源会话",
+        )
+        publishModules()
+    }
+
     /** shouldExport 后后台推会话（含退出墓碑 PUT）。 */
     fun pushSessionSync(moduleId: String) {
         if (!lvguoSync.isLoggedIn) return
+        // 未迁移新源不推：先承接旧身份，防新身份占位
+        if (splitMigrationPending(moduleId)) return
         scope.launch(Dispatchers.IO) {
             runCatching { sessionSyncFor(moduleId).pushExported() }
         }
@@ -926,6 +971,18 @@ class AppState(context: Context) {
             var keyMismatch = false
             for (module in modules) {
                 if (!hasAccountCapability(manifestFor(module.id))) {
+                    continue
+                }
+                // 未迁移新源先承接旧会话再进协调器：
+                // 协调器 localVersions/export 会调源
+                // status 生成新 deviceId 占设备位
+                if (splitMigrationPending(module.id) &&
+                    !runCatching {
+                        migrateTripleSplitSessionBlocking(
+                            module.id,
+                        )
+                    }.getOrDefault(false)
+                ) {
                     continue
                 }
                 runCatching {
@@ -970,7 +1027,7 @@ class AppState(context: Context) {
                 for (module in modules) {
                     if (!hasAccountCapability(
                             manifestFor(module.id),
-                        )
+                        ) || splitMigrationPending(module.id)
                     ) {
                         continue
                     }
@@ -1278,6 +1335,14 @@ class AppState(context: Context) {
     /** 440 网页播放适配器键（MainActivity 传屏）。 */
     val webPlayModuleIdPublic: String
         get() = webPlayModuleId
+
+    /** 关闭网页播放：清平台状态防跨源串台。 */
+    fun closeWebPlay() {
+        webPlayRequest = null
+        webPlayModuleId = ""
+        webPlayAccountId = ""
+        webPlayCookieDomains = emptyList()
+    }
     // 439 当前请求集号：publish 验集号防同剧切集迟到串集
     private var playChapterRequest = -1
     private var webPlayAccountId = ""
@@ -1579,7 +1644,8 @@ class AppState(context: Context) {
             hdrs.putIfAbsent(
                 "User-Agent",
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-                    "AppleWebKit/537.36 Chrome/120 Safari/537.36",
+                    "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                    "Chrome/120.0.0.0 Safari/537.36",
             )
             // 420 验总时长滤贴片/分片：HLS 清单 EXTINF
             // 求和（master 无 EXTINF 认主流）、DASH
@@ -2351,7 +2417,10 @@ class AppState(context: Context) {
     /** 431 原页反推嵌入播放页（源 1.1.4 公式）：
      *  腾讯 txp iframe、优酷 player embed、爱奇艺 m 站
      *  lite；已是 embed/lite 或反推不出保持原样。 */
-    private fun embedVariantOf(variant: UiVariant): UiVariant {
+    private fun embedVariantOf(
+        variant: UiVariant,
+        moduleId: String = "",
+    ): UiVariant {
         // 432 根因：webPlatform 是中文名（腾讯视频），
         // 431 只认 tencent 致 embed 反推永不触发；
         // accountId 优先+中文名+域名三重归一。
@@ -2365,13 +2434,13 @@ class AppState(context: Context) {
                     .ifEmpty { variant.webPlayUrl },
             ).host.orEmpty().lowercase()
         }.getOrNull().orEmpty()
-        // 440 moduleId 直认优先（当前网页源），
-        // 旧 triple 才走 accountId/中文名/域名 shim
-        val platform = if (
-            webPlayModuleId in triplePlatforms
-        ) {
+        // 440 当前 moduleId 直认优先（显式传参，
+        // 不读全局旧 webPlayModuleId 防跨源串平台
+        // 致本家 cookie 整家跳过），旧 triple 才
+        // 走 accountId/中文名/域名 shim
+        val platform = if (moduleId in triplePlatforms) {
             defaultAccountId(
-                webPlayModuleId, variant.webAccountId,
+                moduleId, variant.webAccountId,
             )
         } else {
             normalizeWebPlatform(
@@ -2438,7 +2507,7 @@ class AppState(context: Context) {
             // 原页，宿主按 1.1.4 同款公式从原页反推
             // embed/lite（纯字符串零请求），原页留作
             // fallback；截流只作增强，不挡 embed 画面。
-            val effective = embedVariantOf(variant)
+            val effective = embedVariantOf(variant, moduleId)
             // 433 试看标记如实提示：会员集VIP未认可能
             // 试看/广告，不假称免广告；VIP已认广告仍
             // 可能播（源adMayPlay）只进日记不打扰
@@ -2670,7 +2739,14 @@ class AppState(context: Context) {
     /** 440 旧 triple 共存期显示名爱优腾；三新源
      *  用 manifest 本家名（腾讯视频/爱奇艺/优酷）。 */
     private fun displayModuleName(id: String, name: String): String =
-        if (id == "triple") "爱优腾" else name
+        when (id) {
+            "triple" -> "爱优腾"
+            // catalog 名仍是英文 id，商店/胶囊显本家名
+            "tencent" -> "腾讯视频"
+            "iqiyi" -> "爱奇艺"
+            "youku" -> "优酷"
+            else -> name
+        }
 
     val currentSourceId: String
         get() = modules.firstOrNull { it.isCurrent }?.id ?: ""
@@ -3070,6 +3146,9 @@ class AppState(context: Context) {
         loaded = true
         coldStartAt = System.currentTimeMillis()
         DiaryStore.init(appContext)
+        lvguoSync.onAccountSwitch = {
+            clearLocalSourceSessionsForAccountSwitch()
+        }
         // 8.12：未知能力安装留痕（ModuleStore 不直接依赖 data 层）
         moduleStore.diaryNote = { DiaryStore.add(it) }
         publishFollows()
@@ -3487,7 +3566,11 @@ class AppState(context: Context) {
         moduleCatalog = catalogModules.map { module ->
             val installedVersion = installed[module.id]
             CatalogModuleItem(
-                module = module,
+                module = module.copy(
+                    name = displayModuleName(
+                        module.id, module.name,
+                    ),
+                ),
                 installedVersion = installedVersion ?: "",
                 state = ModuleCatalog.stateFor(
                     module, installedVersion,
@@ -9512,6 +9595,48 @@ class AppState(context: Context) {
                             isBootstrap = false,
                             isAutoUpdate = true,
                         )
+                    }
+                }
+                // 拆源上线：已装旧 triple 的存量设备
+                // 自动装齐三新源并逐平台迁移，一端登录
+                // 三端共用；一次性标记，装齐后落标记，
+                // 用户日后主动卸载不复活。失败下次拉
+                // 索引重试（安装中/已装跳过）。
+                if (!settingsStore.getBoolean(
+                        "tripleSplitAutoInstalled",
+                    )
+                ) {
+                    val installedIds = moduleStore.modules
+                        .map { it.id }.toSet()
+                    if ("triple" in installedIds) {
+                        val missing = list.filter {
+                            it.id in triplePlatforms &&
+                                it.id !in installedIds &&
+                                it.id !in catalogInstallingIds
+                        }
+                        if (missing.isEmpty() &&
+                            triplePlatforms.all {
+                                it in installedIds
+                            }
+                        ) {
+                            settingsStore.put(
+                                "tripleSplitAutoInstalled",
+                                true,
+                            )
+                        } else {
+                            missing.forEach { module ->
+                                DiaryStore.add(
+                                    "拆源自动安装：" +
+                                        module.id + " " +
+                                        module.version,
+                                )
+                                installCatalogModule(
+                                    module,
+                                    isBootstrap = false,
+                                    isAutoUpdate = true,
+                                )
+                            }
+                        }
                     }
                 }
                 if (autoInstallDefault) {

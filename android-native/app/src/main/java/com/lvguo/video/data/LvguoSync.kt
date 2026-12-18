@@ -478,6 +478,11 @@ class LvguoSyncClient(context: Context) {
             else -> r.json.optString("error").ifEmpty { fallback }
         }
 
+    /** 换绿果账号/退出时清本机源会话（AppState 接）：
+     *  防旧账号 VIP 会话被推到新账号/继续注入播放。
+     *  同账号重登不触发，靠服务端信封恢复。 */
+    var onAccountSwitch: (() -> Unit)? = null
+
     private fun saveAuth(json: JSONObject) {
         val newName = json.optString("username")
         val previousName = username
@@ -494,6 +499,7 @@ class LvguoSyncClient(context: Context) {
             DiaryStore.add(
                 "绿果账号切换：已清旧账号同步密钥与核验标记",
             )
+            runCatching { onAccountSwitch?.invoke() }
             if (newName.isNotEmpty()) {
                 prefs.edit().putLong(
                     "pushBaseline:$newName",
@@ -620,6 +626,7 @@ class LvguoSyncClient(context: Context) {
     fun logout() {
         val name = username
         writeToken("")
+        runCatching { onAccountSwitch?.invoke() }
         // 退出隔离：清本账号同步密钥/信封标记/重推
         // 标记与全部核验标记，下一个账号不串钥、不
         // 继承已核验假登录；重新登录靠信封/分发恢复
@@ -1076,10 +1083,18 @@ class LvguoSyncClient(context: Context) {
         if (r.code == 200) r.json.optJSONArray("sessions") else null
     }.getOrNull()
 
-    fun sessionEnvelope(platform: String): JSONObject? = runCatching {
+    fun sessionEnvelope(platform: String): JSONObject? =
+        sessionEnvelopeWithStatus(platform).second
+
+    /** 带状态码版：404=服务端真无记录，0/401/5xx=
+     *  未核实。拆源迁移靠它区分，不把断网当无会话
+     *  误标迁移完成丢旧登录。 */
+    fun sessionEnvelopeWithStatus(
+        platform: String,
+    ): Pair<Int, JSONObject?> = runCatching {
         val r = http("GET", "/sessions/$platform", auth = true)
-        if (r.code == 200) r.json else null
-    }.getOrNull()
+        r.code to if (r.code == 200) r.json else null
+    }.getOrDefault(0 to null)
 
     // ---- 服务端密钥信封 /session-key（iOS 168 同格式）：
     // 只传密码包裹的密文，服务端不解密、不回显明文 ----

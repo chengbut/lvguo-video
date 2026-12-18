@@ -1697,10 +1697,10 @@ fun LvguoApp(
                             route = web.webRoute,
                             borderless = web.webBorderless,
                             onClose = {
-                                appState.webPlayRequest = null
+                                appState.closeWebPlay()
                             },
                             onOpenOfficialApp = {
-                                appState.webPlayRequest = null
+                                appState.closeWebPlay()
                                 appState.externalPlayRequest = web
                             },
                             onSessionRefreshed = {
@@ -2535,10 +2535,9 @@ fun LvguoApp(
                             onDeleteAllData = {
                                 appState.deleteAllData()
                             },
-                            // TV 切源隔离：追剧只显示当前源
-                            follows = if (isTv) appState.follows.filter {
-                                it.source == appState.currentSourceId
-                            } else appState.follows,
+                            // 追剧跨源合并（历史/收藏才按源
+                            // 隔离），三家追剧一页看全带源标
+                            follows = appState.follows,
                             onCheckFollows = {
                                 appState.checkFollowUpdates(force = true)
                             },
@@ -2818,7 +2817,7 @@ fun LvguoApp(
                           showResources = false
                           showDiagnostics = false
                           // 418 切tab必清网页播放黑层，防收藏页全黑只底栏
-                          appState.webPlayRequest = null
+                          appState.closeWebPlay()
                       }
                   },
               ) { scaleFor ->
@@ -2882,7 +2881,7 @@ fun LvguoApp(
                                   tab = t; detailDrama = null
                                   showResources = false
                                   showDiagnostics = false
-                                  appState.webPlayRequest = null
+                                  appState.closeWebPlay()
                               }
                               .padding(vertical = 3.dp),
                           horizontalAlignment = Alignment.CenterHorizontally,

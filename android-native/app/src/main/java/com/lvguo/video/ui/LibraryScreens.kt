@@ -225,6 +225,25 @@ data class UiSettings(
 )
 
 /** iOS 截图同款浅灰大卡底色（亮 #E9E9EE 量级、暗提一档保层次）。 */
+/** 追剧跨源合并源标：新源本家名，旧 triple
+ *  按 sourceId 平台段显平台名。 */
+private fun followSourceLabel(
+    entry: com.lvguo.video.data.FollowEntry,
+): String {
+    val platform = if (entry.source == "triple") {
+        entry.sourceId.substringBefore(':', "")
+    } else {
+        entry.source
+    }
+    return when (platform) {
+        "tencent" -> "腾讯视频"
+        "iqiyi" -> "爱奇艺"
+        "youku" -> "优酷"
+        "triple" -> "爱优腾"
+        else -> platform
+    }
+}
+
 @Composable
 private fun iosCardColor(): Color =
     MaterialTheme.colorScheme.onSurface.copy(
@@ -1032,8 +1051,9 @@ fun HistoryScreen(
             val emptyActionLabel = when {
                 !isTv -> null
                 onSyncHistory != null -> "同步历史"
-                items.isEmpty() -> "暂无记录"
-                else -> null
+                // 当前源过滤为空（其他源有记录）也要
+                // 焦点锚点，三家拆开后某平台无收藏常见
+                else -> "暂无记录"
             }
             Box(Modifier.fillMaxSize()) {
                 EmptyState(
@@ -1740,13 +1760,14 @@ private fun FollowListContent(
                 } else {
                     ""
                 }) + entry.title.ifBlank { "未命名" },
-                when {
-                    hasUpdate ->
-                        "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
-                    entry.latestEpisodes > 0 ->
-                        "共 ${entry.latestEpisodes} 集，暂无更新"
-                    else -> "等待检查更新"
-                },
+                "【" + followSourceLabel(entry) + "】" +
+                    when {
+                        hasUpdate ->
+                            "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
+                        entry.latestEpisodes > 0 ->
+                            "共 ${entry.latestEpisodes} 集，暂无更新"
+                        else -> "等待检查更新"
+                    },
                 modifier = if (entry.dramaId == followFocusTarget) {
                     Modifier.onFocusChanged {
                         if (it.hasFocus) followFocusTarget = null
@@ -4353,6 +4374,35 @@ fun MineScreen(
         // 326 我的页头像昵称对齐 iOS：第一行头像+昵称+
         // 当前源，第二行源名+同步历史+登录/退出。
         if (isTv) sourceAccountCard()
+        // 拆三源后 TV 我的页三家同显：当前源在上卡，
+        // 另两家各一行头像昵称/VIP/登录退出，不用
+        // 切源才看得到登录态（一端登录三端共用）
+        if (isTv) {
+            modules.filter {
+                it.id in setOf("tencent", "iqiyi", "youku") &&
+                    it.id != currentModule?.id
+            }.forEach { m ->
+                androidx.compose.runtime.key(m.id) {
+                    ValueRow(
+                        m.name + when {
+                            m.accountName.isNotBlank() ->
+                                " · " + m.accountName
+                            m.accountLoggedIn -> " · 已登录"
+                            else -> " · 未登录"
+                        } + if (m.vipLabel.isNotEmpty()) {
+                            " · " + m.vipLabel
+                        } else {
+                            ""
+                        },
+                        if (m.accountLoggedIn) {
+                            "已登录（一端登录三端共用），点按退出"
+                        } else {
+                            "未登录，点按扫码登录"
+                        },
+                    ) { onModuleLogin(m) }
+                }
+            }
+        }
         // 378 多账号行并入上方账号卡（见卡内紧凑单行），
         // 不再单独摆一张卡占半屏
         // 386 顺序：1我的设备 2我的资源（用户定）

@@ -46,19 +46,26 @@ data class WebPlatformAdapter(
     fun deriveEmbed(pageUrl: String): Pair<String, String>? =
         when (platform) {
             "tencent" -> (Regex(
-                "/cover/[A-Za-z0-9]+/([A-Za-z0-9]+)\\.html",
+                "/cover/[A-Za-z0-9_-]+/([A-Za-z0-9_-]+)\\.html",
             ).find(pageUrl)?.groupValues?.get(1)
-                ?: Regex("[?&]vid=([A-Za-z0-9]+)")
+                ?: Regex(
+                    "/x/page/([A-Za-z0-9_-]+)\\.html",
+                ).find(pageUrl)?.groupValues?.get(1)
+                ?: Regex("[?&]vid=([A-Za-z0-9_-]+)")
                     .find(pageUrl)?.groupValues?.get(1))
                 ?.let {
                     "https://v.qq.com/txp/iframe/" +
                         "player.html?vid=" + it +
                         "&autoplay=true&show1080p=1" to "embed"
                 }
-            "youku" -> Regex(
-                "v_show/id_([A-Za-z0-9%=_-]+?)" +
-                    "(?:\\.html|\\?|#|$)",
-            ).find(pageUrl)?.groupValues?.get(1)?.let {
+            "youku" -> (Regex(
+                "player\\.youku\\.com/embed/" +
+                    "([A-Za-z0-9%=_-]+)",
+            ).find(pageUrl)?.groupValues?.get(1)
+                ?: Regex(
+                    "v_show/id_([A-Za-z0-9%=_-]+?)" +
+                        "(?:\\.html|\\?|#|$)",
+                ).find(pageUrl)?.groupValues?.get(1))?.let {
                 "https://player.youku.com/embed/" + it +
                     "?autoplay=true" to "embed"
             }
@@ -97,7 +104,7 @@ data class WebPlatformAdapter(
             rootDomain = "qq.com",
             allowedOrigins = listOf("https://*.qq.com"),
             cookieKeyNames = listOf(
-                "main_login", "vqq_vuserid",
+                "main_login", "vqq_vuserid", "vqq_openid",
                 "vqq_access_token", "vqq_vusession",
             ),
             // 原样搬 429 白名单，不改名集
@@ -123,7 +130,9 @@ data class WebPlatformAdapter(
             displayName = "爱奇艺",
             rootDomain = "iqiyi.com",
             allowedOrigins = listOf("https://*.iqiyi.com"),
-            cookieKeyNames = listOf("P00001", "P00003"),
+            cookieKeyNames = listOf(
+                "P00001", "P00003", "authcookie",
+            ),
             foreignCookieNames = setOf(
                 "main_login", "vqq_vuserid",
                 "vqq_access_token", "vqq_vusession",
@@ -146,7 +155,9 @@ data class WebPlatformAdapter(
             displayName = "优酷",
             rootDomain = "youku.com",
             allowedOrigins = listOf("https://*.youku.com"),
-            cookieKeyNames = listOf("YKSSO", "cna"),
+            cookieKeyNames = listOf(
+                "P_sck", "disrd", "P_gck", "P_pck_rm",
+            ),
             foreignCookieNames = setOf(
                 "main_login", "vqq_vuserid",
                 "vqq_access_token", "vqq_vusession",

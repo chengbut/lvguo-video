@@ -24,21 +24,33 @@ object TripleSplitMigration {
         }
     }
 
-    /** 旧 dramaId（triple:<platform>:<raw>）→ 新键；非旧键原样。 */
-    fun migrateDramaId(dramaId: String): String {
+    /** 旧 dramaId（triple:<platform>:<raw>）→ 新键；
+     *  非旧键或平台不在 targets（新源未装）原样，
+     *  防条目悬空到未装源看起来像数据丢失。 */
+    fun migrateDramaId(
+        dramaId: String,
+        targets: Set<String> = PLATFORMS,
+    ): String {
         if (!dramaId.startsWith("triple:")) return dramaId
         val sourceId = dramaId.removePrefix("triple:")
         val platform = platformOfSourceId(sourceId)
-        if (platform.isEmpty()) return dramaId
+        if (platform.isEmpty() || platform !in targets) {
+            return dramaId
+        }
         return "$platform:$sourceId"
     }
 
     /** 历史/收藏一条变换；非 triple 或平台段不明原样。 */
-    fun migrateHistory(entry: HistoryEntry): HistoryEntry {
+    fun migrateHistory(
+        entry: HistoryEntry,
+        targets: Set<String> = PLATFORMS,
+    ): HistoryEntry {
         if (entry.source != "triple") return entry
         val sourceId = entry.resolvedSourceId
         val platform = platformOfSourceId(sourceId)
-        if (platform.isEmpty()) return entry
+        if (platform.isEmpty() || platform !in targets) {
+            return entry
+        }
         return entry.copy(
             dramaId = "$platform:$sourceId",
             source = platform,
@@ -71,16 +83,19 @@ object TripleSplitMigration {
             title = winner.title.ifEmpty { loser.title },
             coverURL = winner.coverURL
                 .ifEmpty { loser.coverURL },
+            // 收藏取 OR：新条目未收藏不许盖掉旧收藏
+            favorite = a.favorite || b.favorite,
         )
     }
 
     /** 整表变换+合并（幂等，顺序按 updatedAt 降序）。 */
     fun migrateHistoryList(
         entries: List<HistoryEntry>,
+        targets: Set<String> = PLATFORMS,
     ): List<HistoryEntry> {
         val byKey = LinkedHashMap<String, HistoryEntry>()
         for (entry in entries) {
-            val migrated = migrateHistory(entry)
+            val migrated = migrateHistory(entry, targets)
             val cur = byKey[migrated.dramaId]
             byKey[migrated.dramaId] = if (cur == null) {
                 migrated
@@ -95,19 +110,23 @@ object TripleSplitMigration {
     /** 墓碑表变换（deletedAt 原样，新旧同键取新者）。 */
     fun migrateTombstones(
         tombstones: Map<String, Long>,
+        targets: Set<String> = PLATFORMS,
     ): Map<String, Long> {
         val out = LinkedHashMap<String, Long>()
         for ((dramaId, deletedAt) in tombstones) {
-            val key = migrateDramaId(dramaId)
+            val key = migrateDramaId(dramaId, targets)
             out[key] = maxOf(out[key] ?: 0L, deletedAt)
         }
         return out
     }
 
     /** 追剧主源/alternates 同变换。 */
-    fun migrateFollow(entry: FollowEntry): FollowEntry {
+    fun migrateFollow(
+        entry: FollowEntry,
+        targets: Set<String> = PLATFORMS,
+    ): FollowEntry {
         val alternates = entry.alternates
-            .map { migrateDramaId(it) }.distinct()
+            .map { migrateDramaId(it, targets) }.distinct()
         if (entry.source != "triple") {
             return if (alternates == entry.alternates) {
                 entry
@@ -119,7 +138,7 @@ object TripleSplitMigration {
             entry.dramaId.removePrefix("triple:")
         }
         val platform = platformOfSourceId(sourceId)
-        if (platform.isEmpty()) {
+        if (platform.isEmpty() || platform !in targets) {
             return entry.copy(alternates = alternates)
         }
         val dramaId = "$platform:$sourceId"
@@ -134,10 +153,11 @@ object TripleSplitMigration {
 
     fun migrateFollowList(
         entries: List<FollowEntry>,
+        targets: Set<String> = PLATFORMS,
     ): List<FollowEntry> {
         val byKey = LinkedHashMap<String, FollowEntry>()
         for (entry in entries) {
-            val migrated = migrateFollow(entry)
+            val migrated = migrateFollow(entry, targets)
             val cur = byKey[migrated.dramaId]
             byKey[migrated.dramaId] = when {
                 cur == null -> migrated
