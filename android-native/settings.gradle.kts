@@ -3,43 +3,47 @@ dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_P
 rootProject.name = "lvguo-android"
 include(":app")
 
-// 446 临时诊断：日志监听抓编译 e: 行打 ::error:: 注解。修好后删。
-println("::error::ciDiag settings reached")
+// 447 临时诊断：嵌套编译抓 e: 行打 ::error:: 注解。修好后删。
+println("::error::ciDiag nested settings reached")
 gradle.beforeProject {
     val proj = this
-    try {
-        val lm = proj.logging
-        val addM = lm.javaClass.methods.firstOrNull { it.name == "addOutputEventListener" }
-        println("::error::ciDiag listener method=" + addM)
-        if (addM != null) {
-            val iface = addM.parameterTypes[0]
-            val handler = object : java.lang.reflect.InvocationHandler {
-                override fun invoke(proxy: Any?, method: java.lang.reflect.Method, args: Array<out Any>?): Any? {
-                    if (method.name == "onOutput" && args != null && args.isNotEmpty()) {
-                        val ev = args[0]
-                        var msg = ""
-                        try { msg = ev.javaClass.getMethod("getMessage").invoke(ev)?.toString() ?: "" } catch (t: Throwable) {}
-                        if (msg.isEmpty()) {
-                            try {
-                                val spans = ev.javaClass.getMethod("getSpans").invoke(ev) as? Iterable<*>
-                                val sb = StringBuilder()
-                                if (spans != null) for (sp in spans) {
-                                    try { sb.append(sp?.javaClass?.getMethod("getText")?.invoke(sp)?.toString() ?: "") } catch (t: Throwable) {}
-                                }
-                                msg = sb.toString()
-                            } catch (t: Throwable) {}
-                        }
-                        if (msg.contains("e: ") || msg.contains("error:") || msg.contains("Unresolved") || msg.contains("Cannot")) {
-                            println("::error::LOG " + msg.replace("%", "%25").replace("\n", " | ").take(900))
-                        }
+    if (proj.name == "app") {
+        val diag = proj.tasks.register("ciDiag") {
+            doLast {
+                val src = proj.rootProject.projectDir
+                val dstRoot = java.io.File("/tmp/lvguo-diag")
+                dstRoot.deleteRecursively()
+                val dst = java.io.File(dstRoot, "android-native")
+                src.walkTopDown().forEach { f ->
+                    val rel = f.relativeTo(src).path
+                    if (!rel.startsWith("app/build") && !rel.startsWith(".gradle")) {
+                        val out = java.io.File(dst, rel)
+                        if (f.isDirectory) out.mkdirs() else { out.parentFile.mkdirs(); f.copyTo(out, true) }
                     }
-                    return null
+                }
+                val ciSrc = java.io.File(src.parentFile, "ci")
+                if (ciSrc.exists()) ciSrc.copyRecursively(java.io.File(dstRoot, "ci"), true)
+                val sf = java.io.File(dst, "settings.gradle.kts")
+                sf.writeText(sf.readText().substringBefore("// 447 临时诊断"))
+                val pb = ProcessBuilder("gradle", ":app:compilePhoneDebugKotlin", "--console=plain")
+                pb.directory(dst)
+                pb.redirectErrorStream(true)
+                val proc = pb.start()
+                val lines = proc.inputStream.bufferedReader().readLines()
+                val code = proc.waitFor()
+                println("::error::ciDiag nested exit=" + code + " lines=" + lines.size)
+                var shown = 0
+                for (line in lines) {
+                    if ((line.startsWith("e: ") || line.contains("error:")) && shown < 40) {
+                        println("::error::NEST " + line.replace("%", "%25").take(900))
+                        shown++
+                    }
+                }
+                if (code != 0 && shown == 0) {
+                    for (line in lines.takeLast(25)) println("::error::TAIL " + line.replace("%", "%25").take(900))
                 }
             }
-            val proxy = java.lang.reflect.Proxy.newProxyInstance(iface.classLoader, arrayOf(iface), handler)
-            addM.invoke(lm, proxy)
         }
-    } catch (t: Throwable) {
-        println("::error::ciDiag listener failed " + t)
+        proj.tasks.matching { it.name == "assemblePhoneDebug" || it.name == "assembleTvDebug" }.configureEach { dependsOn(diag) }
     }
 }
