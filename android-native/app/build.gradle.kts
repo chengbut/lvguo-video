@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 441 // 441 修CI编译错误dirSize
-        versionName = "2.9.44"
+        versionCode = 443 // 443 CI诊断注解v2
+        versionName = "2.9.46"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -138,3 +138,20 @@ dependencies {
     implementation("org.mozilla:rhino:1.7.15")
     implementation("dev.chrisbanes.haze:haze:1.5.3")
 }
+
+// 443 临时诊断：失败任务与异常链打 ::error:: 注解。修好后删。
+println("::error::ciDiag v2 configuration reached")
+gradle.addListener(object : org.gradle.api.execution.TaskExecutionListener {
+    override fun beforeExecute(task: org.gradle.api.Task) {}
+    override fun afterExecute(task: org.gradle.api.Task, state: org.gradle.api.tasks.TaskState) {
+        val f = state.failure
+        if (f != null) {
+            var e: Throwable? = f
+            var depth = 0
+            while (e != null && depth < 6) {
+                println("::error::TASKFAIL " + task.path + " :: " + e.javaClass.name + " :: " + (e.message ?: "").replace("%", "%25").replace("\n", " | ").take(900))
+                e = e.cause; depth++
+            }
+        }
+    }
+})
