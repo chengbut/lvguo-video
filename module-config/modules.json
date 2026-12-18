@@ -73,12 +73,12 @@
     {
       "id": "triple",
       "name": "triple",
-      "version": "1.2.0",
-      "description": "爱优腾源：embed加载契约免广告，优酷VIP头像历史修复",
+      "version": "1.2.1",
+      "description": "爱优腾源：榜单缓存兜底，退避不整平台连坐",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "1d6f80cf72161c40d1135c403b8ca0a3bdeff17f660c0b0e165ece4148eee279",
-      "size": 109633
+      "sha256": "e0143b4767a8eb8fe405fe2c5a9bd17add8a5801a8f8ba9a72f9ae9aafc7233c",
+      "size": 112367
     },
     {
       "id": "adult3",
