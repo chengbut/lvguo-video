@@ -183,10 +183,27 @@ struct WebPlaybackTarget: Identifiable {
         let fingerprintUA = hints?.deviceFingerprint?
             .userAgent ?? hints?
             .sessionWarmDeviceFingerprint?.userAgent ?? ""
-        if !fingerprintUA.isEmpty { return fingerprintUA }
-        return userAgent.isEmpty
-            ? ModuleHostBridge.defaultUserAgent
-            : userAgent
+        let declared = !fingerprintUA.isEmpty
+            ? fingerprintUA
+            : (userAgent.isEmpty
+                ? ModuleHostBridge.defaultUserAgent
+                : userAgent)
+        // 爱奇艺 lite/m 站纠偏（196 截图）：源指纹
+        // 常给桌面 UA，m 页按桌面宽排版再被 fill
+        // fixed 顶偏成半屏空白。lite/m 主机只认
+        // 移动 UA；embed 桌面契约不动，会话 cookie
+        // 同库不因 UA 切换丢登录
+        let routeText = route.isEmpty
+            ? (hints?.route ?? "") : route
+        let host = url.host?.lowercased() ?? ""
+        if accountId == "iqiyi",
+           routeText == "lite"
+               || host == "m.iqiyi.com",
+           declared.contains("Windows NT")
+               || declared.contains("Macintosh") {
+            return ModuleHostBridge.defaultUserAgent
+        }
+        return declared
     }
 
     /// 生效 hints：平台与账号槽位对不上时整段不认
@@ -417,11 +434,19 @@ enum WebNativeHintsScript {
         if let host = target.fallbackURL?.host {
             hosts.insert(host.lowercased())
         }
-        // allowedHosts 只认 target/fallback 主机
-        // 及子域（JS 侧 endsWith 子域判定）：cookie
-        // 域名/sessionWarm 域名不再放行 hints 注
-        // 入，防选择器脚本跑到同平台其他子站；
-        // 导航放行不动，官方页子域资源不受影响
+        // 196 官方页回退常跨子域重定向（www→m/
+        // v→m）：只认 target/fallback 精确主机时
+        // hints 在官方页整段不注入，自动播/铺满
+        // 全丢。按当前平台补官方根域，JS 侧仍
+        // 只认本平台域，不串台
+        for domain in WebStreamCapture.domains(
+            for: target.accountId) {
+            hosts.insert(domain)
+        }
+        // allowedHosts 认 target/fallback 主机+
+        // 本平台官方根域（回退跨子域重定向）；
+        // JS 侧登录/付费页守卫（密码框/passport
+        // 路径）挡铺满/点按，防盖登录入口
         let payload: [String: Any] = [
             "allowedHosts": Array(hosts).sorted(),
             "hideSelectors": hints.hideSelectors,
@@ -459,6 +484,9 @@ enum WebNativeHintsScript {
             "fsDelayTicks": target.captureEnabled ? 25 : 0,
             "fallbackHost": target.fallbackURL?.host ?? "",
             "fallbackPath": target.fallbackURL?.path ?? "",
+            "platform": target.accountId,
+            "targetHost": target.url.host?.lowercased() ?? "",
+            "targetPath": target.url.path,
         ]
         guard let data = try? JSONSerialization.data(
             withJSONObject: payload),
@@ -483,9 +511,23 @@ enum WebNativeHintsScript {
         // 播放器 fixed 铺满盖住边框（源 embed 路线
         // hideSelectors 已置空，藏边框无从做起，
         // 靠播放器铺满达到只剩画面）
-        var B=!!H.borderless&&!(H.fallbackHost
+        var onMainRoute=!H.targetHost
+          ||(host===H.targetHost
+            &&location.pathname===H.targetPath);
+        var onFallback=!!(H.fallbackHost
           &&host===H.fallbackHost
           &&location.pathname===H.fallbackPath);
+        // 196：回退官方页常重定向改 path，旧判定
+        // 只认 fallback 精确 path，重定向后仍按
+        // embed 安全模式：不点中央、不全屏、少
+        // applyCSS，官方页长时间黑屏不播。现只
+        // 有仍停在主路线才算无边框；一离开主路
+        // 线（回退/重定向）即按官方页自动播/
+        // 铺满/全屏，截流 hook 本就全 frame 在场
+        var B=!!H.borderless&&!onFallback
+          &&(onMainRoute
+            ||(H.platform==='tencent'
+              &&H.route==='embed'));
         function report(ev,detail){try{
           window.webkit.messageHandlers.lvguoNativeHints
             .postMessage({event:ev,
@@ -563,7 +605,10 @@ enum WebNativeHintsScript {
               +'.txp_video_container,.txp_video,'
               +'.txp_player,.main-player-wrapper,'
               +'.main-player-container,.container-player,'
-              +'#player{width:100%!important;'
+              +'#player,.youku-player,.youku-player-container,'
+              +'.player-container,.player-wrap,.iqp-player,'
+              +'.iqp-player-container,.m-player,.video-player'
+              +'{width:100%!important;'
               +'height:100%!important;'
               +'max-width:none!important;'
               +'max-height:none!important;'
@@ -582,6 +627,14 @@ enum WebNativeHintsScript {
               .forEach(function(fr){
                 var r=fr.getBoundingClientRect();
                 if(r.width>40&&r.height>40){
+                  if(H.platform==='youku'){
+                    fr.style.setProperty(
+                      'position','fixed','important');
+                    fr.style.setProperty(
+                      'inset','0','important');
+                    fr.style.setProperty(
+                      'z-index','2147483000','important');
+                  }
                   fr.style.setProperty(
                     'width','100%','important');
                   fr.style.setProperty(
@@ -612,6 +665,26 @@ enum WebNativeHintsScript {
                   'max-height','none','important');
                 n.style.setProperty(
                   'transform','none','important');
+                // 优酷 embed 铺满（196 截图）：播放器
+                // 容器按桌面尺寸缩在画面中央、上下
+                // 大黑边且网页控件外露。优酷/爱奇艺
+                // 官方页把 video 祖先链钉满视口；
+                // 腾讯 embed 安全模式不加此干预
+                if(H.platform==='youku'
+                   ||(H.platform==='iqiyi'&&!B)){
+                  n.style.setProperty(
+                    'position','fixed','important');
+                  n.style.setProperty(
+                    'inset','0','important');
+                  n.style.setProperty(
+                    'width','100vw','important');
+                  n.style.setProperty(
+                    'height','100dvh','important');
+                  n.style.setProperty(
+                    'margin','0','important');
+                  n.style.setProperty(
+                    'background','#000','important');
+                }
                 n=n.parentElement;
               }
               // embed 不发合成 resize（191 日记
@@ -628,14 +701,28 @@ enum WebNativeHintsScript {
             }
           }catch(e){}
         }
+        function loginPage(){
+          return /login|passport|pay|vip.*open/i
+              .test(location.pathname)
+            ||!!document.querySelector(
+              'input[type="password"]');}
         function applyCSS(){
+          if(loginPage())return;
           // 需重登/源关掉原生化时不铺满不藏边框
           // （181）：登录入口与付费墙要能点能滚；
           // 无边框 embed 照常铺满防缩角落
           if(H.needsRelogin)return;
           if(!H.hideChrome&&!H.lockScroll
-             &&!H.fullscreen&&!B)return;
-          applyFillCss();
+             &&!H.fullscreen&&!B
+             &&H.platform!=='youku'
+             &&H.platform!=='iqiyi')return;
+          // 爱奇艺 fill 纠偏（196）：源 fillCss 多
+          // 按桌面 embed 容器写死偏移，回退官方
+          // 页再套会把画面顶偏半屏；官方页只用
+          // 通用铺满，embed 主路线照常认源表
+          if(!(H.platform==='iqiyi'&&!B
+             &&H.route!=='lite'))
+            applyFillCss();
           fillGeneric();
           // inline style 逐元素设，不拼样式表文本
           // （防选择器 CSS 注入）；藏之前跳过视频
@@ -752,7 +839,7 @@ enum WebNativeHintsScript {
         }
         var playClicks=0,lastPlayClickAt=0;
         function tryPlay(){
-          if(!H.autoPlay||userPaused)return;
+          if(!H.autoPlay||userPaused||loginPage())return;
           var v=videoEl();if(!v)return;
           if(!v.paused&&!v.ended)return;
           try{var pr=v.play();
@@ -770,7 +857,7 @@ enum WebNativeHintsScript {
             // txp 中央合成 pointer/touch 序列
             // 可能触发手势层异常；embed 靠
             // v.play()+官方播放钮+源 injectScript
-            if(B)return;
+            if(B&&H.platform==='tencent')return;
             // 同安卓 390：选择器全 miss 点播放器
             // 中央（大播放钮/封面层常只认中央点按）
             var box=q(H.playerSelectors)
@@ -889,6 +976,7 @@ enum WebNativeHintsScript {
           return false;
         }
         function tryQuality(){
+          if(loginPage())return;
           // 开播稳定 6 秒后才选清（191 #487）：
           // 旧版 tick6/15 未播就点清晰度菜单，
           // 腾讯 embed 加载完约 1.7 秒闪退正落
@@ -970,13 +1058,15 @@ enum WebNativeHintsScript {
             else if(fsWasIn)fsDone=true;
           });
         function tryFullscreen(){
+          if(loginPage())return;
           // embed 不自动进系统/网页全屏（191
           // #487）：embed 已 fixed 铺满就是全
           // 屏画面，webkitEnterFullscreen 走
           // UI 进程全屏控制器是闪退高危路径；
           // 真播放器靠截流切原生，用户也可点
           // 官方全屏钮。原页/lite 照常
-          if(B){fsDone=true;return;}
+          if(B&&H.platform!=='youku'){
+            fsDone=true;return;}
           if(!H.fullscreen||fsDone||userPaused)return;
           if(tick<(H.fsDelayTicks||0))return;
           if(!qualityDone&&qualityRounds<2)return;
@@ -1055,7 +1145,7 @@ enum WebNativeHintsScript {
         // 观察器+applyCSS 改样式形成重排
         // 循环；embed 铺满靠 fillCss 静态表
         // +前几轮 applyCSS，不需要观察器
-        if(!B)try{
+        if(!B||H.platform==='youku')try{
           observer=new MutationObserver(function(){
             if(obsTimer)return;
             obsTimer=setTimeout(function(){
@@ -1076,7 +1166,8 @@ enum WebNativeHintsScript {
           // embed 只前 10 轮 applyCSS（191
           // #487）：铺满定型后不再每 400ms
           // 改 txp 播放器样式防重排循环
-          if(!slow&&(!B||tick<=10)){
+          if(!slow&&(!B||tick<=10
+             ||H.platform==='youku')){
             applyCSS();closePopups();}
           tryPlay();
           // 同安卓 390 节奏：400ms 轮询，一播就
@@ -1123,6 +1214,10 @@ enum WebNativeHintsScript {
         }
         if let host = target.fallbackURL?.host {
             hosts.insert(host.lowercased())
+        }
+        for domain in WebStreamCapture.domains(
+            for: target.accountId) {
+            hosts.insert(domain)
         }
         guard !hosts.isEmpty,
               let data = try? JSONSerialization.data(
@@ -2919,6 +3014,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             if uiView.url != nil {
                 uiView.reload()
             } else {
+                uiView.customUserAgent =
+                    target.effectiveUserAgent
                 uiView.load(URLRequest(url: target.url))
             }
         }
@@ -2987,6 +3084,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         var loadedToken = 0
         var autoplayInjected = false
         var hasNativeHints = false
+        /// 当前页实际 UA（196）：爱奇艺回退官方
+        /// 页切移动 UA 后，截流验流/本地播放头
+        /// 必须跟当前页一致，不拿桌面指纹头去
+        /// 拉移动页签出的流
+        private var currentUserAgent = ""
         private var blockedSchemeLogged = false
         private var hintEventsLogged = Set<String>()
         /// 截流目标与状态（179）：候选池/去重集/
@@ -3447,7 +3549,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             let referer = webView?.url ?? target.url
             // 验流/本地播放请求头 UA 与网页同一
             // 指纹 UA，会话指纹不分叉
-            let userAgent = target.effectiveUserAgent
+            let userAgent = currentUserAgent.isEmpty
+                ? target.effectiveUserAgent
+                : currentUserAgent
             let moduleId = target.moduleId
             Task { [weak self] in
                 var headers = [
@@ -3817,6 +3921,27 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             noteLoadStarted()
         }
 
+        /// 打开回退官方页统一入口（196）：爱奇艺
+        /// 官方页切移动 UA（桌面 UA+fill 把画面
+        /// 顶偏半屏空白），其余平台保持指纹 UA
+        /// 认 VIP；截流 hook 是 document-start
+        /// 全 frame 用户脚本，导航后自动重装，
+        /// 这里只清候选池不关截流。自动播由
+        /// hints 脚本（官方根域已放行）+ didFinish
+        /// 通用补播双路承接
+        private func loadFallbackPage(
+            _ webView: WKWebView, url: URL
+        ) {
+            if target?.accountId == "iqiyi" {
+                currentUserAgent =
+                    ModuleHostBridge.defaultUserAgent
+                webView.customUserAgent =
+                    currentUserAgent
+            }
+            autoplayInjected = false
+            webView.load(URLRequest(url: url))
+        }
+
         /// 手动重试直达官方页（195）：待手动回退
         /// 置位时用户点重试/刷新即打开官方页，
         /// 绕过回退冷却（冷却只防自动反复打招
@@ -3846,7 +3971,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             onError(nil)
             onLoading(true)
             onFallback()
-            webView.load(URLRequest(url: fallback))
+            loadFallbackPage(webView, url: fallback)
             return true
         }
 
@@ -3872,6 +3997,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         ) {
             guard !initialLoadStarted else { return }
             initialLoadStarted = true
+            currentUserAgent = target.effectiveUserAgent
+            webView.customUserAgent = currentUserAgent
             let needsSession = ["tencent", "iqiyi",
                                 "youku"]
                 .contains(target.accountId)
@@ -4190,7 +4317,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             onError(nil)
             onLoading(true)
             onFallback()
-            webView.load(URLRequest(url: fallback))
+            loadFallbackPage(webView, url: fallback)
             return true
         }
 
@@ -4239,6 +4366,13 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                let scheme = url.scheme?.lowercased(),
                scheme == "http" || scheme == "https",
                mainFrameHostAllowed(url.host) {
+                if target?.accountId == "iqiyi",
+                   url.host?.contains("iqiyi.com") == true {
+                    currentUserAgent =
+                        ModuleHostBridge.defaultUserAgent
+                    webView.customUserAgent =
+                        currentUserAgent
+                }
                 webView.load(URLRequest(url: url))
             }
             return nil
@@ -4369,7 +4503,13 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             if !fallbackTried {
                 mainRouteFinished = true
             }
-            guard !hasNativeHints,
+            // 196 回退官方页自动播：有 hints 时旧版
+            // 只靠 hints 脚本，官方页重定向/选择器
+            // 全 miss 就黑屏等点。回退页额外注入
+            // 通用补播（只补 play，不点控件不改
+            // 结构，播起来即停），截流照常等主流
+            guard !hasNativeHints || fallbackTried,
+                  !needsRelogin,
                   !autoplayInjected else { return }
             autoplayInjected = true
             // 自动播放兜底：官方页播放器就绪后对
@@ -4377,15 +4517,21 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 短间隔重试几次等播放器挂载，不点页面
             // 控件、不改页面结构
             let script = """
-            (function(){var n=0;var t=setInterval(function(){\
+            (function(){var n=0,was=false;
+            var t=setInterval(function(){\
             var vs=document.querySelectorAll('video');\
-            var playing=false;\
-            vs.forEach(function(v){if(!v.paused&&!v.ended)\
-            {playing=true;}});\
-            if(playing||++n>20){clearInterval(t);return;}\
-            vs.forEach(function(v){try{var p=v.play();\
+            var best=null,area=-1;\
+            vs.forEach(function(v){\
+            var r=v.getBoundingClientRect();\
+            var a=r.width*r.height;\
+            if(a>area){area=a;best=v;}});\
+            if(!best){if(++n>20)clearInterval(t);return;}\
+            if(!best.paused&&!best.ended){was=true;}\
+            if(was&&best.paused){clearInterval(t);return;}\
+            if(++n>20){clearInterval(t);return;}\
+            try{var p=best.play();\
             if(p&&p.catch){p.catch(function(){});}}\
-            catch(e){}});},500);})();
+            catch(e){}},500);})();
             """
             webView.evaluateJavaScript(
                 script, completionHandler: nil)

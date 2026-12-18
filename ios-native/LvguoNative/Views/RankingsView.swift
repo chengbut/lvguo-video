@@ -315,6 +315,19 @@ struct RankingsView: View {
                 loading = false
             }
         }
+        // 冷却期停刷（196）：重试/切回不打源，
+        // 显缓存旧榜+剩余秒数
+        let cooling = PageDataCache
+            .cooldownRemaining(key: cacheKey)
+        if cooling > 0 {
+            errorText = "源请求冷却中，约\(cooling)秒后"
+                + "可刷新（期间显示缓存）"
+            DiaryStore.shared.add(
+                "榜单冷却期停刷："
+                    + "\(provider.manifest.id)/\(rankingId)"
+                    + " 剩\(cooling)秒，显缓存不打源")
+            return
+        }
         do {
             let result = try await provider.rankingPage(
                 rankingId: rankingId, page: 1
@@ -328,6 +341,9 @@ struct RankingsView: View {
                 // 摆警告横幅，绝不拿空结果覆盖缓存
                 // 整页空白；警告记日记留痕
                 if !result.warning.isEmpty {
+                    PageDataCache.noteCooldown(
+                        key: cacheKey,
+                        warning: result.warning)
                     errorText = result.warning
                     DiaryStore.shared.add(
                         "榜单刷新回空保留缓存："
@@ -338,11 +354,16 @@ struct RankingsView: View {
                 return
             }
             items = fresh
+            if result.warning.isEmpty {
+                PageDataCache.clearCooldown(key: cacheKey)
+            }
             hasMore = result.hasMore
             PageDataCache.storeList(
                 key: cacheKey, items: items, hasMore: hasMore
             )
             if !result.warning.isEmpty {
+                PageDataCache.noteCooldown(
+                    key: cacheKey, warning: result.warning)
                 errorText = result.warning
                 DiaryStore.shared.add(
                     "榜单警告：\(provider.manifest.id)/"
@@ -367,7 +388,12 @@ struct RankingsView: View {
     private func loadNextPage() async {
         let rankingId = selectedRankingId
         guard hasMore, !loadingMore, !loading,
-              !rankingId.isEmpty else { return }
+              !rankingId.isEmpty,
+              PageDataCache.cooldownRemaining(
+                  key: PageDataCache.rankingKey(
+                      moduleId: provider.manifest.id,
+                      ranking: rankingId)) == 0
+        else { return }
         let generation = firstPageGeneration
         loadingMore = true
         defer {
@@ -382,10 +408,18 @@ struct RankingsView: View {
             )
             guard generation == firstPageGeneration,
                   rankingId == selectedRankingId else { return }
+            if !result.warning.isEmpty {
+                PageDataCache.noteCooldown(
+                    key: PageDataCache.rankingKey(
+                        moduleId: provider.manifest.id,
+                        ranking: rankingId),
+                    warning: result.warning)
+            }
             page += 1
             items = HomeView.deduped(items + result.items)
             hasMore = result.hasMore
-            errorText = nil
+            errorText = result.warning.isEmpty
+                ? nil : result.warning
         } catch {
             guard generation == firstPageGeneration,
                   !HomeView.isCancellation(error) else { return }

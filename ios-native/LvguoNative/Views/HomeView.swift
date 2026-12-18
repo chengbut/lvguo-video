@@ -1205,6 +1205,15 @@ struct HomeView: View {
     private func refreshCategories() async {
         guard let provider = store.currentProvider() else { return }
         let moduleId = provider.manifest.id
+        // 冷却期停刷（196）：当前分类在退避冷却
+        // 时分类表也不打源，保留缓存分类
+        if !selectedCategory.isEmpty,
+           PageDataCache.cooldownRemaining(
+               key: PageDataCache.catalogKey(
+                   moduleId: moduleId,
+                   category: selectedCategory)) > 0 {
+            return
+        }
         do {
             let fresh = try await provider.categories(
                 timeout: Self.homeCallTimeout
@@ -1319,6 +1328,34 @@ struct HomeView: View {
         loading = true
         errorText = nil
         defer { if generation == firstPageGeneration { loading = false } }
+        // 冷却期停刷（196 爱奇艺风云榜截图）：
+        // 源说暂停约73秒，宿主下拉/重试/切回/
+        // 冷启动都不再打，只显缓存/落盘旧榜+
+        // 剩余秒数；到期下一次进页自动放行
+        let cacheKey = PageDataCache.catalogKey(
+            moduleId: provider.manifest.id,
+            category: category)
+        let cooling = PageDataCache
+            .cooldownRemaining(key: cacheKey)
+        if cooling > 0 {
+            if items.isEmpty,
+               let stale = PageDataCache
+                   .staleList(key: cacheKey),
+               !stale.items.isEmpty {
+                items = Self.deduped(stale.items)
+                itemsModuleId = provider.manifest.id
+                page = max(1, stale.page)
+                hasMore = stale.hasMore
+                prefetchCovers()
+            }
+            errorText = "源请求冷却中，约\(cooling)秒后"
+                + "可刷新（期间显示缓存）"
+            DiaryStore.shared.add(
+                "首页分类冷却期停刷："
+                    + "\(provider.manifest.id)/\(category)"
+                    + " 剩\(cooling)秒，显缓存不打源")
+            return
+        }
         do {
             let result = try await provider.catalogPage(
                 page: 1, category: category,
@@ -1350,6 +1387,8 @@ struct HomeView: View {
             // （旧版首页警告不记日记，查不到原因）
             if result.items.isEmpty,
                !result.warning.isEmpty {
+                PageDataCache.noteCooldown(
+                    key: cacheKey, warning: result.warning)
                 errorText = result.warning
                 if !items.isEmpty,
                    itemsModuleId == provider.manifest.id {
@@ -1392,6 +1431,15 @@ struct HomeView: View {
                         + "\(category)")
             }
             items = Self.deduped(result.items)
+            if result.warning.isEmpty {
+                PageDataCache.clearCooldown(key: cacheKey)
+            } else {
+                // 警告带冷却先记账再填满/预拉（196
+                // 核验）：旧版记账在填满之后，冷却
+                // 期先把第2/3页和预拉全打完
+                PageDataCache.noteCooldown(
+                    key: cacheKey, warning: result.warning)
+            }
             // 换批成功通知推荐流整池重置到新批；旧批
             // 预拉的下一页作废，防新旧批拼接
             if refresh { feedRefreshGeneration += 1 }
@@ -1618,6 +1666,13 @@ struct HomeView: View {
             }
             // 预拉失败/空页：落到下面直拉一次
         }
+        // 冷却期不续拉（196）
+        if PageDataCache.cooldownRemaining(
+            key: PageDataCache.catalogKey(
+                moduleId: provider.manifest.id,
+                category: category)) > 0 {
+            return false
+        }
         do {
             let result = try await provider.catalogPage(
                 page: next, category: category,
@@ -1629,9 +1684,19 @@ struct HomeView: View {
             guard generation == firstPageGeneration,
                   selectedCategory == category,
                   itemsModuleId == provider.manifest.id else { return false }
+            if !result.warning.isEmpty {
+                PageDataCache.noteCooldown(
+                    key: PageDataCache.catalogKey(
+                        moduleId: provider.manifest.id,
+                        category: category),
+                    warning: result.warning)
+            }
             items = Self.deduped(items + result.items)
             page = next
             hasMore = result.hasMore
+            if !result.warning.isEmpty {
+                loadMoreErrorText = result.warning
+            }
             prefetchCovers()
             loadingMore = false
             schedulePrefetchNextPage()
@@ -1669,6 +1734,12 @@ struct HomeView: View {
               !provider.manifest.noPrefetch else { return }
         let category = selectedCategory
         let next = page + 1
+        // 冷却期不预拉下一页（196）
+        guard PageDataCache.cooldownRemaining(
+            key: PageDataCache.catalogKey(
+                moduleId: provider.manifest.id,
+                category: category)) == 0
+        else { return }
         guard !(prefetchedNextCategory == category
             && prefetchedNextPage == next
             && !prefetchedNextItems.isEmpty) else { return }
@@ -1700,7 +1771,12 @@ struct HomeView: View {
             guard store.currentSourceId == moduleId,
                   selectedCategory == category,
                   generation == firstPageGeneration,
-                  page + 1 == next, hasMore else { return }
+                  page + 1 == next, hasMore,
+                  PageDataCache.cooldownRemaining(
+                      key: PageDataCache.catalogKey(
+                          moduleId: moduleId,
+                          category: category)) == 0
+            else { return }
             if let result = try? await provider.catalogPage(
                 page: next, category: category,
                 timeout: Self.homeCallTimeout
@@ -1708,6 +1784,13 @@ struct HomeView: View {
                generation == firstPageGeneration,
                page + 1 == next,
                store.currentSourceId == moduleId {
+                if !result.warning.isEmpty {
+                    PageDataCache.noteCooldown(
+                        key: PageDataCache.catalogKey(
+                            moduleId: moduleId,
+                            category: category),
+                        warning: result.warning)
+                }
                 prefetchedNextCategory = category
                 prefetchedNextPage = next
                 prefetchedNextItems = Self.deduped(result.items)
@@ -1898,6 +1981,10 @@ struct HomeView: View {
                         moduleId: moduleId, category: $0
                     )
                 ) == nil
+                    && PageDataCache.cooldownRemaining(
+                        key: PageDataCache.catalogKey(
+                            moduleId: moduleId,
+                            category: $0)) == 0
             }
         guard !neighbors.isEmpty else { return }
         Task { @MainActor in
@@ -1906,6 +1993,12 @@ struct HomeView: View {
                 guard store.currentSourceId == moduleId,
                       selectedCategory == current,
                       !loading, !loadingMore else { return }
+                if PageDataCache.cooldownRemaining(
+                    key: PageDataCache.catalogKey(
+                        moduleId: moduleId,
+                        category: neighbor)) > 0 {
+                    continue
+                }
                 if let result = try? await provider.catalogPage(
                     page: 1, category: neighbor,
                     timeout: Self.homeCallTimeout
@@ -1913,6 +2006,11 @@ struct HomeView: View {
                     // 预拉回空+警告记日记（195），
                     // storeList 本就拒空不污染缓存
                     if !result.warning.isEmpty {
+                        PageDataCache.noteCooldown(
+                            key: PageDataCache.catalogKey(
+                                moduleId: moduleId,
+                                category: neighbor),
+                            warning: result.warning)
                         DiaryStore.shared.add(
                             "首页相邻分类预拉警告："
                                 + "\(moduleId)/\(neighbor) "
@@ -2129,6 +2227,14 @@ enum PageDataCache {
         where key.hasPrefix("pageCacheStale|" + prefix) {
             UserDefaults.standard.removeObject(forKey: key)
         }
+        var cooldowns = UserDefaults.standard.dictionary(
+            forKey: "pageCacheCooldown")
+            as? [String: Double] ?? [:]
+        cooldowns = cooldowns.filter {
+            !$0.key.hasPrefix(prefix)
+        }
+        UserDefaults.standard.set(
+            cooldowns, forKey: "pageCacheCooldown")
         lists = lists.filter { !$0.key.hasPrefix(prefix) }
         details = details.filter { !$0.key.hasPrefix(prefix) }
         suggestions = suggestions.filter {
@@ -2143,6 +2249,8 @@ enum PageDataCache {
         lists = [:]
         details = [:]
         suggestions = [:]
+        UserDefaults.standard.removeObject(
+            forKey: "pageCacheCooldown")
         // 落盘旧榜同清（195）：设置页清缓存后冷
         // 启动不许再顶旧榜/旧分类
         for key in UserDefaults.standard
@@ -2190,10 +2298,133 @@ enum PageDataCache {
     }
 
     static func list(key: String) -> ListEntry? {
-        guard let entry = lists[key],
-              Date().timeIntervalSince(entry.savedAt) < ttl
-        else { return nil }
-        return entry
+        for candidate in migratedKeys(for: key) {
+            if let entry = lists[candidate],
+               Date().timeIntervalSince(entry.savedAt) < ttl {
+                if candidate != key {
+                    lists[key] = entry
+                }
+                return entry
+            }
+        }
+        return nil
+    }
+
+    /// 冷却账本（196）：源警告说退避冷却约 N
+    /// 秒，宿主就真停刷 N 秒——旧版只摆红字，
+    /// 下拉/重点击/切回/预拉照常打，冷却被
+    /// 反复刷新续命。按缓存键落盘，跨进页/
+    /// 冷启动生效；到期自动放行，成功落盘清账
+    static func noteCooldown(key: String, warning: String) {
+        guard warning.contains("冷却")
+                || warning.contains("退避")
+                || warning.contains("暂停请求")
+                || warning.contains("暂停该类")
+        else { return }
+        var seconds = 60.0
+        func number(before unit: String) -> Double {
+            guard let range = warning.range(of: unit)
+            else { return 0 }
+            let head = warning[..<range.lowerBound]
+            let digits = head.reversed().prefix {
+                $0.isNumber || $0 == "."
+            }.reversed()
+            return Double(String(digits)) ?? 0
+        }
+        let parsed = number(before: "分钟") * 60
+            + (warning.contains("分钟")
+                ? 0 : number(before: "分") * 60)
+            + number(before: "秒")
+        if parsed > 0 {
+            seconds = min(max(parsed, 5), 3600)
+        }
+        var dict = UserDefaults.standard.dictionary(
+            forKey: "pageCacheCooldown")
+            as? [String: Double] ?? [:]
+        // cat/rank/triple/单源同榜冷却互通（196
+        // 核验）：迁移候选键全记，任一入口记的
+        // 冷却另一入口都看得见；只延长不缩短
+        let until = Date().timeIntervalSince1970 + seconds
+        for candidate in migratedKeys(for: key) {
+            dict[candidate] = max(
+                dict[candidate] ?? 0, until)
+        }
+        UserDefaults.standard.set(
+            dict, forKey: "pageCacheCooldown")
+    }
+
+    static func cooldownRemaining(key: String) -> Int {
+        let dict = UserDefaults.standard.dictionary(
+            forKey: "pageCacheCooldown")
+            as? [String: Double] ?? [:]
+        let until = migratedKeys(for: key)
+            .compactMap { dict[$0] }.max() ?? 0
+        let remain = until - Date().timeIntervalSince1970
+        return remain > 0 ? Int(remain.rounded(.up)) : 0
+    }
+
+    static func clearCooldown(key: String) {
+        var dict = UserDefaults.standard.dictionary(
+            forKey: "pageCacheCooldown")
+            as? [String: Double] ?? [:]
+        var changed = false
+        for candidate in migratedKeys(for: key) {
+            if dict.removeValue(forKey: candidate) != nil {
+                changed = true
+            }
+        }
+        if changed {
+            UserDefaults.standard.set(
+                dict, forKey: "pageCacheCooldown")
+        }
+    }
+
+    /// 缓存键迁移候选（196 三源拆分）：旧
+    /// triple 的分类/榜单缓存迁到单源键——
+    /// module triple→tencent/iqiyi/youku，
+    /// 分类 iqiyi:rank↔rank、cat↔rank 互认。
+    /// 只读迁移不删旧键，triple 共存仍可用
+    static func migratedKeys(for key: String) -> [String] {
+        var out = [key]
+        let parts = key.split(
+            separator: "|", maxSplits: 2,
+            omittingEmptySubsequences: false)
+            .map(String.init)
+        guard parts.count == 3 else { return out }
+        let moduleId = parts[0]
+        let kind = parts[1]
+        let name = parts[2]
+        guard ["tencent", "iqiyi", "youku"]
+            .contains(moduleId),
+              kind == "cat" || kind == "rank"
+        else { return out }
+        var names = [name]
+        if name.hasPrefix(moduleId + ":") {
+            names.append(String(
+                name.dropFirst(moduleId.count + 1)))
+        } else {
+            names.append(moduleId + ":" + name)
+        }
+        let isRankName = ["rank", moduleId + ":rank",
+                          "风云榜"].contains(name)
+        if isRankName {
+            names += ["rank", moduleId + ":rank",
+                      "风云榜"]
+        }
+        for legacyModule in [moduleId, "triple"] {
+            for legacyKind in isRankName
+                ? [kind, kind == "cat" ? "rank" : "cat"]
+                : [kind] {
+                for legacyName in names {
+                    let candidate = legacyModule + "|"
+                        + legacyKind + "|" + legacyName
+                    if !out.contains(candidate) {
+                        out.append(candidate)
+                    }
+                }
+            }
+        }
+        return out
     }
     /// 落盘旧榜兜底（192 榜单页/195 首页分类）：
     /// 第一页成功即落盘最小字段，冷启动/源冷却
@@ -2201,6 +2432,28 @@ enum PageDataCache {
     /// invalidate 同步清。只认 rank/cat 两类键，
     /// 搜索/详情不落盘防膨胀
     static func staleList(key: String) -> ListEntry? {
+        for candidate in migratedKeys(for: key) {
+            if let entry = decodeStaleList(key: candidate) {
+                if candidate != key,
+                   let data = UserDefaults.standard.data(
+                       forKey: "pageCacheStale|" + candidate) {
+                    // 迁到新键落盘，下次直读；旧键保留
+                    UserDefaults.standard.set(
+                        data,
+                        forKey: "pageCacheStale|" + key)
+                    DiaryStore.shared.add(
+                        "页面缓存键迁移：" + candidate
+                            + " → " + key)
+                }
+                return entry
+            }
+        }
+        return nil
+    }
+
+    private static func decodeStaleList(
+        key: String
+    ) -> ListEntry? {
         guard key.contains("|rank|")
                 || key.contains("|cat|"),
               let data = UserDefaults.standard.data(
