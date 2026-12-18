@@ -113,12 +113,12 @@
     {
       "id": "youku",
       "name": "youku",
-      "version": "1.0.1",
-      "description": "embed榜单修复",
+      "version": "1.0.2",
+      "description": "embed lite榜单hints修复",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/youku.zip",
-      "sha256": "6e37a29daeffe4c8fe6fe2012407bfc101d7e6b034f7582e4fe37aca423da2b1",
-      "size": 72969
+      "sha256": "ce3a2eff478cf1b9028ef15df8ded559967f0962b281d6fc99cb80fda767d69c",
+      "size": 73794
     }
   ]
 }
