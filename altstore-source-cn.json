@@ -16,10 +16,10 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "190",
+          "buildVersion": "191",
           "date": "2026-12-18",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned.ipa",
-          "localizedDescription": "2.7.0(190)：爱优腾密钥自动对齐恢复免登、断会话拉取/推送循环、解密失败分类不误报未对齐（含189 embed认VIP最高清、截流切本地播放器）；真机未验",
+          "localizedDescription": "2.7.0(191)：腾讯embed闪退修复（选清晰度延后6秒、embed安全模式、WebContent终止回退一次；含190密钥自动对齐、断会话循环）；真机未验",
           "size": 15874043,
           "version": "2.7.0"
         },
