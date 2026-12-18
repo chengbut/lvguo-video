@@ -2017,6 +2017,12 @@ enum PageDataCache {
     /// 源重拉；只清内存，不打网络
     static func invalidate(moduleId: String) {
         let prefix = moduleId + "|"
+        // 落盘旧榜同清（192），新源不顶旧榜
+        for key in UserDefaults.standard
+            .dictionaryRepresentation().keys
+        where key.hasPrefix("pageCacheStale|" + prefix) {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         lists = lists.filter { !$0.key.hasPrefix(prefix) }
         details = details.filter { !$0.key.hasPrefix(prefix) }
         suggestions = suggestions.filter {
@@ -2076,11 +2082,86 @@ enum PageDataCache {
         else { return nil }
         return entry
     }
+    /// 落盘旧榜兜底（192）：榜单第一页成功即落盘
+    /// 最小字段，冷启动/源冷却失败时读旧榜上屏
+    /// 不空白；7 天过期，源更新 invalidate 同步清
+    static func staleList(key: String) -> ListEntry? {
+        guard key.contains("|rank|"),
+              let data = UserDefaults.standard.data(
+                  forKey: "pageCacheStale|" + key),
+              let dict = (try? JSONSerialization
+                  .jsonObject(with: data))
+                  as? [String: Any],
+              let saved = dict["savedAt"] as? Double,
+              Date().timeIntervalSince1970 - saved
+                  < 7 * 24 * 3600,
+              let raw = dict["items"] as? [[String: Any]]
+        else { return nil }
+        let items = raw.map { row -> DramaItem in
+            var item = DramaItem()
+            item.id = JSON.dictString(row["id"])
+            item.source = JSON.dictString(row["source"])
+            item.sourceId = JSON.dictString(row["sourceId"])
+            item.platform = JSON.dictString(row["platform"])
+            item.title = JSON.dictString(row["title"])
+            item.desc = JSON.dictString(row["desc"])
+            item.coverURL = JSON.dictString(row["coverURL"])
+            item.totalEpisodes = JSON.dictInt(
+                row["totalEpisodes"])
+            item.actors = JSON.dictStringArray(row["actors"])
+            item.year = JSON.dictString(row["year"])
+            item.typeName = JSON.dictString(row["typeName"])
+            item.durationText = JSON.dictString(
+                row["durationText"])
+            item.ratingText = JSON.dictString(
+                row["ratingText"])
+            item.tags = JSON.dictStringArray(row["tags"])
+            return item
+        }.filter { !$0.title.isEmpty }
+        guard !items.isEmpty else { return nil }
+        return ListEntry(
+            items: items,
+            hasMore: JSON.dictBool(dict["hasMore"]),
+            savedAt: Date(timeIntervalSince1970: saved))
+    }
+
+    private static func persistStaleList(
+        key: String, items: [DramaItem], hasMore: Bool
+    ) {
+        guard key.contains("|rank|") else { return }
+        let rows: [[String: Any]] = items.prefix(60).map {
+            [
+                "id": $0.id, "source": $0.source,
+                "sourceId": $0.sourceId,
+                "platform": $0.platform,
+                "title": $0.title, "desc": $0.desc,
+                "coverURL": $0.coverURL,
+                "totalEpisodes": $0.totalEpisodes,
+                "actors": $0.actors, "year": $0.year,
+                "typeName": $0.typeName,
+                "durationText": $0.durationText,
+                "ratingText": $0.ratingText,
+                "tags": $0.tags,
+            ]
+        }
+        let dict: [String: Any] = [
+            "savedAt": Date().timeIntervalSince1970,
+            "hasMore": hasMore, "items": rows,
+        ]
+        if let data = try? JSONSerialization.data(
+            withJSONObject: dict) {
+            UserDefaults.standard.set(
+                data, forKey: "pageCacheStale|" + key)
+        }
+    }
+
     static func storeList(
         key: String, items: [DramaItem], hasMore: Bool,
         page: Int = 1
     ) {
         guard !items.isEmpty else { return }
+        persistStaleList(
+            key: key, items: items, hasMore: hasMore)
         lists[key] = ListEntry(
             items: items, hasMore: hasMore,
             savedAt: Date(), page: max(1, page)

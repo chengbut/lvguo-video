@@ -14,7 +14,23 @@ import Network
 /// 各模块互相隔离（不同 UUID 不同库），退出登录
 /// 时整库清空（ModuleLoginSessionBox.clearForLogout）
 enum ModuleWebDataStore {
+    /// 实例缓存（192）：同一模块恒用同一
+    /// WKWebsiteDataStore 实例。旧版每次调用新建
+    /// 实例，登录/注入/播放各拿各的，cookie 落盘
+    /// 与回读跨实例不一致表现为「存不住」每轮
+    /// 重注入；缓存后全链共用一个库对象
+    private static var cache: [String: WKWebsiteDataStore] = [:]
+    private static let cacheLock = NSLock()
+
     static func store(for moduleId: String) -> WKWebsiteDataStore {
+        cacheLock.lock()
+        if let hit = cache[moduleId] {
+            cacheLock.unlock()
+            hit.proxyConfigurations = ProxySettings
+                .webProxyConfigurations(moduleId: moduleId)
+            return hit
+        }
+        cacheLock.unlock()
         let digest = SHA256.hash(
             data: Data("lvguo-webstore-\(moduleId)".utf8))
         var bytes = Array(digest.prefix(16))
@@ -33,6 +49,9 @@ enum ModuleWebDataStore {
         // auto/direct 空数组跟系统（WKWebView 不吃 URLSession 代理）
         store.proxyConfigurations = ProxySettings
             .webProxyConfigurations(moduleId: moduleId)
+        cacheLock.lock()
+        cache[moduleId] = store
+        cacheLock.unlock()
         return store
     }
 
@@ -2976,6 +2995,16 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             guard !playingSeen else { return }
             playingSeen = true
             stallNotified = false
+            // 真播起来清回退冷却（192）：官方已放
+            // 行，后续集失败可正常回退一次
+            var dict = UserDefaults.standard.dictionary(
+                forKey: "webFallbackCooldown")
+                as? [String: Double] ?? [:]
+            if dict.removeValue(
+                forKey: fallbackCooldownKey) != nil {
+                UserDefaults.standard.set(
+                    dict, forKey: "webFallbackCooldown")
+            }
             DiaryStore.shared.add(
                 "内嵌网页播放已开始："
                     + "\(route.isEmpty ? "主" : route)路线"
@@ -3821,19 +3850,14 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             loadStartedAt = Date()
             stallToken += 1
             let token = stallToken
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 9
-            ) { [weak self] in
-                guard let self,
-                      token == self.stallToken,
-                      !self.playingSeen,
-                      !self.needsRelogin,
-                      let webView = self.webView
-                else { return }
-                _ = self.tryFallback(
-                    webView, reason: "9秒未开始播放",
-                    fromWatchdog: true)
-            }
+            // 192 去掉 9 秒未播自动回退官方页：
+            // embed 慢启动/广告/缓冲 9 秒未播不是
+            // 被拦证据，自动再打一次官方页等于同
+            // 集双倍请求自己招风控（日记 #490 优
+            // 酷一分钟三载后跳 punish 验证页）。
+            // 回退只留确定失败：导航失败/HTTP>=400/
+            // 官方错误页/加载完无视频元素，且受
+            // 10 分钟冷却门控（见 tryFallback）
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 16
             ) { [weak self] in
@@ -3957,6 +3981,26 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             if scheme == "http" || scheme == "https" {
                 let isMainFrame = navigationAction
                     .targetFrame?.isMainFrame ?? true
+                // 官方风控验证页（192 日记 #490 优酷
+                // _____tmd_____/punish）：识别即停，
+                // 不加载验证页、不再自动回退反复打，
+                // 记 30 分钟冷却摆手动出口
+                if isMainFrame, let url,
+                   url.path.contains("_____tmd_____")
+                    || url.path.contains("/punish") {
+                    markFallbackCooldown(seconds: 1800)
+                    DiaryStore.shared.add(
+                        "内嵌网页播放：命中官方风控验证页"
+                            + "（\(url.host ?? "?")），"
+                            + "暂停自动重试 30 分钟")
+                    onLoading(false)
+                    onStalled()
+                    onError(
+                        "官方验证拦截，已暂停自动重试，"
+                            + "可稍后重试或打开官方 App。")
+                    decisionHandler(.cancel)
+                    return
+                }
                 if isMainFrame,
                    !mainFrameHostAllowed(url?.host) {
                     if !blockedSchemeLogged {
@@ -3984,10 +4028,42 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             decisionHandler(.cancel)
         }
 
+        /// 回退冷却账本（192）：同模块+平台 10 分
+        /// 钟内只自动回退官方页一次，跨集/跨进页
+        /// 生效（落盘）；命中官方 punish 验证页记
+        /// 30 分钟。冷却内不再自动打官方页，摆手
+        /// 动重试出口，用户点重试才再打
+        private var fallbackCooldownKey: String {
+            (target?.moduleId ?? "") + "|"
+                + (target?.accountId ?? route)
+        }
+
+        private func fallbackCoolingDown() -> Bool {
+            let dict = UserDefaults.standard.dictionary(
+                forKey: "webFallbackCooldown")
+                as? [String: Double] ?? [:]
+            guard let until = dict[fallbackCooldownKey]
+            else { return false }
+            return Date().timeIntervalSince1970 < until
+        }
+
+        private func markFallbackCooldown(
+            seconds: TimeInterval
+        ) {
+            var dict = UserDefaults.standard.dictionary(
+                forKey: "webFallbackCooldown")
+                as? [String: Double] ?? [:]
+            dict[fallbackCooldownKey] = Date()
+                .timeIntervalSince1970 + seconds
+            UserDefaults.standard.set(
+                dict, forKey: "webFallbackCooldown")
+        }
+
         /// 主路线失败回退原官方播放页：导航失败、
         /// 主框架 HTTP>=400、或 embed/lite 加载完
         /// 15 秒仍无 video 元素（被拦/空白播放器）
-        /// 时触发；只一次，回退页失败不再跳
+        /// 时触发；只一次，回退页失败不再跳；
+        /// 192 加跨进页冷却，防反复打官方招风控
         @discardableResult
         private func tryFallback(
             _ webView: WKWebView, reason: String,
@@ -3998,7 +4074,20 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                   fromWatchdog || !mainRouteFinished,
                   webView.url != fallback
             else { return false }
+            if fallbackCoolingDown() {
+                DiaryStore.shared.add(
+                    "内嵌网页播放：\(route.isEmpty ? "主" : route)"
+                        + "路线\(reason)，回退冷却中不自动"
+                        + "打官方页，摆手动重试")
+                onLoading(false)
+                onStalled()
+                onError(
+                    "官方页面暂时不可用，可稍后重试"
+                        + "或打开官方 App。")
+                return false
+            }
             fallbackTried = true
+            markFallbackCooldown(seconds: 600)
             watchdogToken += 1
             resetCapture()
             autoplayInjected = false
@@ -4025,6 +4114,25 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             decidePolicyFor navigationResponse: WKNavigationResponse,
             decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
         ) {
+            // 重定向落 punish 验证页（192）：响应
+            // 阶段拦下停打，记 30 分钟冷却
+            if navigationResponse.isForMainFrame,
+               let respURL = navigationResponse.response.url,
+               respURL.path.contains("_____tmd_____")
+                || respURL.path.contains("/punish") {
+                markFallbackCooldown(seconds: 1800)
+                DiaryStore.shared.add(
+                    "内嵌网页播放：重定向命中官方风控"
+                        + "验证页（\(respURL.host ?? "?")），"
+                        + "暂停自动重试 30 分钟")
+                onLoading(false)
+                onStalled()
+                onError(
+                    "官方验证拦截，已暂停自动重试，"
+                        + "可稍后重试或打开官方 App。")
+                decisionHandler(.cancel)
+                return
+            }
             if navigationResponse.isForMainFrame,
                let http = navigationResponse.response
                    as? HTTPURLResponse,

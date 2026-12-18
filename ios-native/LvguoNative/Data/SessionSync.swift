@@ -815,7 +815,17 @@ final class SessionSyncCoordinator: ObservableObject {
                         cookie.domain, declared: domains)
                 }
                 .map(\.name))
-            return names.isSubset(of: existing)
+            // 比例判定（192）：源记录含上百 cookie
+            // 名，注入时域外/空值条目本就进不了库，
+            // 旧版要求全名齐全恒假，每次启动/回前
+            // 台整组删了重注（日记 525/120/156 条
+            // 反复注入），官方看着像新会话招风控。
+            // 缺失 ≤2 个或在位 ≥80% 即会话在位不
+            // 重注；真被清库在位接近 0 照常恢复
+            let present = names.intersection(existing).count
+            let missing = names.count - present
+            return missing <= 2
+                || Double(present) >= Double(names.count) * 0.8
         }
         // 无名核对（墓碑清后验残留）：域树内任一
         // cookie（含空值/过期）都算没清净

@@ -290,7 +290,9 @@ struct RankingsView: View {
         // 复位防新榜「加载更多」一直转圈禁用
         loadingMore = false
         // 缓存先行：切回已看榜单秒显，后台刷新替换；
-        // 未命中清旧榜走骨架
+        // 内存缓存未命中再读落盘旧榜（192：冷启动
+        // 源冷却/失败时有旧榜兜底，不整页空白）；
+        // 都未命中才清旧榜走骨架
         let cacheKey = PageDataCache.rankingKey(
             moduleId: provider.manifest.id, ranking: rankingId
         )
@@ -298,6 +300,10 @@ struct RankingsView: View {
            !cached.items.isEmpty {
             items = cached.items
             hasMore = cached.hasMore
+        } else if let stale = PageDataCache.staleList(
+            key: cacheKey), !stale.items.isEmpty {
+            items = stale.items
+            hasMore = stale.hasMore
         } else {
             items = []
             hasMore = false
@@ -315,20 +321,42 @@ struct RankingsView: View {
             )
             guard generation == firstPageGeneration,
                   rankingId == selectedRankingId else { return }
-            items = HomeView.deduped(result.items)
+            let fresh = HomeView.deduped(result.items)
+            if fresh.isEmpty, !items.isEmpty {
+                // 源冷却/失败回空列表+警告（192 日记
+                // #490 爱奇艺榜单）：保留缓存旧榜只
+                // 摆警告横幅，绝不拿空结果覆盖缓存
+                // 整页空白；警告记日记留痕
+                if !result.warning.isEmpty {
+                    errorText = result.warning
+                    DiaryStore.shared.add(
+                        "榜单刷新回空保留缓存："
+                            + "\(provider.manifest.id)/"
+                            + "\(rankingId) "
+                            + result.warning)
+                }
+                return
+            }
+            items = fresh
             hasMore = result.hasMore
             PageDataCache.storeList(
                 key: cacheKey, items: items, hasMore: hasMore
             )
-            if !result.warning.isEmpty, items.isEmpty {
+            if !result.warning.isEmpty {
                 errorText = result.warning
+                DiaryStore.shared.add(
+                    "榜单警告：\(provider.manifest.id)/"
+                        + "\(rankingId) " + result.warning)
             }
         } catch {
             guard generation == firstPageGeneration,
                   !HomeView.isCancellation(error) else { return }
-            if items.isEmpty {
-                errorText = "\(error)"
-            }
+            // 有缓存旧榜也摆横幅+记日记（192：旧版
+            // 只在空条目时报，失败原因日记查不到）
+            errorText = "\(error)"
+            DiaryStore.shared.add(
+                "榜单加载失败：\(provider.manifest.id)/"
+                    + "\(rankingId) \(error)")
         }
     }
 
