@@ -1,0 +1,53 @@
+name: Temp Replace iOS 204 Release Asset
+on:
+  push:
+    branches:
+      - temp-replace-ios-204
+    paths:
+      - .github/workflows/temp-replace-ios-204.yml
+permissions:
+  contents: write
+  actions: read
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download iOS 204 artifact, extract IPA, replace only target release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          head_sha=$(gh api "repos/$REPO/actions/runs/50302245197" --jq '.head_sha')
+          echo "iOS 204 run head_sha=$head_sha"
+          test "$head_sha" = "4445cf8b4924bf86cfdcc84f19a3bc1db0789594"
+          artifact_id=""
+          for i in $(seq 1 90); do
+            run_status=$(gh api "repos/$REPO/actions/runs/50302245197" --jq '.status')
+            run_conclusion=$(gh api "repos/$REPO/actions/runs/50302245197" --jq '.conclusion // empty')
+            macos15_conclusion=$(gh api "repos/$REPO/actions/runs/50302245197/jobs" --jq '[.jobs[] | select(.name == "build (macos-15)")] | sort_by(.id) | last | .conclusion // empty')
+            artifact_id=$(gh api "repos/$REPO/actions/runs/50302245197/artifacts" --jq '[.artifacts[] | select(.name == "lvguo-native-ios-unsigned" and .expired == false)] | sort_by(.id) | .[0].id // empty')
+            echo "attempt=$i run_status=$run_status run_conclusion=$run_conclusion macos15_conclusion=$macos15_conclusion artifact_id=$artifact_id"
+            if [ -n "$artifact_id" ] && { [ "$macos15_conclusion" = "success" ] || [ "$run_status" = "completed" ]; }; then
+              break
+            fi
+            if [ "$run_status" = "completed" ] && [ -z "$artifact_id" ]; then
+              echo "iOS 204 build completed without artifact"
+              exit 1
+            fi
+            sleep 20
+          done
+          test -n "$artifact_id"
+          echo "Using earliest artifact_id=$artifact_id from run 50302245197"
+          gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > artifact.zip
+          unzip -o artifact.zip
+          ls -lh
+          test -f lvguo-native-unsigned.ipa
+          python3 -c "import zipfile, plistlib; z = zipfile.ZipFile('lvguo-native-unsigned.ipa'); names = [n for n in z.namelist() if n.startswith('Payload/') and n.endswith('.app/Info.plist')]; print(names); assert names; d = plistlib.loads(z.read(names[0])); print('CFBundleShortVersionString=', d.get('CFBundleShortVersionString')); print('CFBundleVersion=', d.get('CFBundleVersion')); assert str(d.get('CFBundleVersion')) == '204'"
+          cp lvguo-native-unsigned.ipa lvguo-2.7.0-ios-unsigned.ipa
+          sha256sum lvguo-2.7.0-ios-unsigned.ipa
+          echo "Release v2.7.0 assets before:"
+          gh release view v2.7.0 --repo "$REPO" --json assets --jq '.assets[] | [.name, (.size | tostring), .updatedAt] | @tsv'
+          gh release upload v2.7.0 lvguo-2.7.0-ios-unsigned.ipa --clobber --repo "$REPO"
+          echo "Release v2.7.0 assets after:"
+          gh release view v2.7.0 --repo "$REPO" --json assets --jq '.assets[] | [.name, (.size | tostring), .updatedAt] | @tsv'
