@@ -261,12 +261,21 @@ data class ModuleAccountSlot(
             var isVip = false
             var label = ""
             var expires = 0L
+            // 439 unknown 不覆盖 VIP：源未认时常回
+            // status=unknown+isVip=false 占位，旧版
+            // Boolean false 直接判 known=true 非会员，
+            // 合并时覆盖已认 VIP。显式 unknown 且无
+            // 正向 VIP 信号时整份按未表态（known=false）
+            var explicitUnknown = false
+            var positiveVip = false
             for (o in objs) {
                 if (label.isEmpty()) {
+                    // 439 去掉 type/level：webPlayback 的
+                    // type=web 等会被误当会员标签判 known
                     label = listOf(
                         "vipLabel", "label", "tier",
-                        "vipTier", "memberTier", "level",
-                        "vipLevel", "type",
+                        "vipTier", "memberTier",
+                        "vipLevel",
                     ).firstNotNullOfOrNull { k ->
                         ModuleJson.str(o.opt(k)).trim()
                             .takeIf { it.isNotBlank() }
@@ -295,8 +304,12 @@ data class ModuleAccountSlot(
                     "known", "vipKnown", "recognized",
                     "vipRecognized",
                 )) {
-                    if (o.has(k) && ModuleJson.bool(o.opt(k))) {
-                        known = true
+                    if (o.has(k)) {
+                        if (ModuleJson.bool(o.opt(k))) {
+                            known = true
+                        } else {
+                            explicitUnknown = true
+                        }
                     }
                 }
                 for (k in listOf(
@@ -306,7 +319,10 @@ data class ModuleAccountSlot(
                     val v = o.opt(k)
                     if (v is Boolean) {
                         known = true
-                        if (v) isVip = true
+                        if (v) {
+                            isVip = true
+                            positiveVip = true
+                        }
                     }
                 }
                 val st = listOf(
@@ -316,6 +332,9 @@ data class ModuleAccountSlot(
                     (o.opt(k) as? String)?.trim()
                         ?.takeIf { it.isNotBlank() }
                 }?.lowercase() ?: ""
+                if (st == "unknown" || st == "未知") {
+                    explicitUnknown = true
+                }
                 if (st.isNotEmpty() && st != "unknown") {
                     known = true
                     if (st in setOf(
@@ -323,7 +342,10 @@ data class ModuleAccountSlot(
                             "gold", "platinum", "premium",
                         ) || "vip" in st && "non" !in st &&
                         "not" !in st
-                    ) isVip = true
+                    ) {
+                        isVip = true
+                        positiveVip = true
+                    }
                 }
             }
             val low = label.lowercase()
@@ -336,7 +358,23 @@ data class ModuleAccountSlot(
                         "白金" in label) &&
                     "非会员" !in label && "未开通" !in label &&
                     "过期" !in label && "expired" !in low
-                ) isVip = true
+                ) {
+                    isVip = true
+                    positiveVip = true
+                }
+            }
+            if (label.isNotBlank() &&
+                (label.lowercase() == "unknown" ||
+                    "未知" in label)
+            ) {
+                explicitUnknown = true
+            }
+            // 439 显式 unknown 且无正向信号：未表态，
+            // 不覆盖已认 VIP（合并层据 known=false 保旧）
+            if (explicitUnknown && !positiveVip) {
+                known = false
+                isVip = false
+                label = ""
             }
             if (expires > 0 &&
                 expires < System.currentTimeMillis()

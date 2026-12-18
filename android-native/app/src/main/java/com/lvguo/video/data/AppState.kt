@@ -906,6 +906,8 @@ class AppState(context: Context) {
     var webPlayTitle by mutableStateOf("")
         private set
     private var webPlayModuleId = ""
+    // 439 当前请求集号：publish 验集号防同剧切集迟到串集
+    private var playChapterRequest = -1
     private var webPlayAccountId = ""
     private var webPlayCookieDomains: List<String> = emptyList()
     /** 网页播放当前剧/集（播放内选集面板用，TV 遥控切集）。 */
@@ -988,6 +990,12 @@ class AppState(context: Context) {
         java.util.Collections.synchronizedMap(
             mutableMapOf<String, Double>(),
         )
+    // 439 截流池验 key：候选入池打所属集 key，发布
+    // 只取本集候选，切集后迟到验完的旧集候选不混池
+    private val capturedCandidateKeys =
+        java.util.Collections.synchronizedMap(
+            mutableMapOf<String, String>(),
+        )
     // 433 试看提示去重（同集只提示一次，不刷屏）
     private var capturedTrialNoticeKey = ""
 
@@ -1035,10 +1043,12 @@ class AppState(context: Context) {
                 fetchVipStatusBlocking(moduleId, accountId)
             }
             if (webPlayRequest != null &&
-                capturedForKey == key
+                (capturedForKey == key ||
+                    capturedForKey.isEmpty())
             ) {
                 capturedCandidates.clear()
                 capturedDurations.clear()
+                capturedCandidateKeys.clear()
                 capturedWebDurationMs = 0L
                 capturedWebPositionMs = 0L
                 webPlayReloadNonce++
@@ -1074,6 +1084,16 @@ class AppState(context: Context) {
                 webPlayRequest?.webTrialRisk == "high") &&
             !webVipRecognized()
         ) {
+            // 439 trial 门控触发 recover 重报：旧版只
+            // 提示就 return，VIP 永不恢复、主流永不
+            // 重报，截流永远0。先认VIP+重注入会话+
+            // 重开原页一次（同集只一次防风控），重报
+            // 后 VIP 已认则放行进本地播放器
+            val recoverKey = drama.id + "#" + webPlayChapter
+            if (capturedForKey.isEmpty()) {
+                capturedForKey = recoverKey
+            }
+            recoverWebVipOnce(recoverKey)
             val noticeKey = drama.id + "#" + webPlayChapter
             if (capturedTrialNoticeKey != noticeKey) {
                 capturedTrialNoticeKey = noticeKey
@@ -1132,6 +1152,7 @@ class AppState(context: Context) {
             capturedPublishJob?.cancel()
             capturedCandidates.clear()
             capturedDurations.clear()
+            capturedCandidateKeys.clear()
             capturedPublishStartedAt = 0L
             capturedPublishDeadlineMs = 0L
             capturedBestQuality = -1
@@ -1539,6 +1560,14 @@ class AppState(context: Context) {
                 probeContainer = probe,
                 playlistText = attachedPlaylist,
             )
+            // 439 验流期间已切集：旧集候选不入新集池
+            if (capturedForKey != key) {
+                DiaryStore.add(
+                    "截流候选集号已变丢弃 候选集=" + key +
+                        " 当前集=" + capturedForKey,
+                )
+                return@launch
+            }
             synchronized(capturedCandidates) {
                 // 去重认 url+清单：同 Referer 不同清单是
                 // 不同画质档全保留；同址同清单只留画质
@@ -1558,6 +1587,7 @@ class AppState(context: Context) {
                 }
             }
             capturedDurations[variant.id] = durationSec
+            capturedCandidateKeys[variant.id] = key
             DiaryStore.add(
                 "截流主流 画质=" +
                     (if (quality > 0) quality.toString()
@@ -1657,9 +1687,20 @@ class AppState(context: Context) {
                     }
                     break
                 }
+                // 439 publish 验集号：收集窗内切集时
+                // capturedForKey 可能还没被新集捕获改写，
+                // 必须核当前网页集号/剧 id 与候选集一致，
+                // 旧集流绝不发布到新集号下串播
                 if (capturedForKey != key ||
-                    webPlayRequest == null
+                    webPlayRequest == null ||
+                    webPlayDrama?.id != drama.id ||
+                    (drama.id + "#" + webPlayChapter) != key
                 ) {
+                    DiaryStore.add(
+                        "截流发布集号不符丢弃 候选集=" + key +
+                            " 当前集=" + webPlayDrama?.id +
+                            "#" + webPlayChapter,
+                    )
                     return@launch
                 }
                 val variants = synchronized(
@@ -1694,6 +1735,9 @@ class AppState(context: Context) {
                     // 仍 <10 分钟且网页时长不吻合整池丢弃
                     // 留原页播放，不切本地黑屏错时长
                     val maxDur = capturedCandidates
+                        .filter {
+                            capturedCandidateKeys[it.id] == key
+                        }
                         .maxOfOrNull {
                             capturedDurations[it.id] ?: 0.0
                         } ?: 0.0
@@ -1719,12 +1763,16 @@ class AppState(context: Context) {
                         )
                         capturedCandidates.clear()
                         capturedDurations.clear()
+                        capturedCandidateKeys.clear()
                         return@launch
                     }
                     val longPool = capturedCandidates
                         .filter {
-                            (capturedDurations[it.id]
-                                ?: 0.0) >= maxDur * 0.5
+                            // 439 池内只认本集 key 候选
+                            capturedCandidateKeys[it.id] ==
+                                key &&
+                                (capturedDurations[it.id]
+                                    ?: 0.0) >= maxDur * 0.5
                         }
                     val pool = if (longPool.any {
                             isManifest(it) && it.quality > 0
@@ -1745,6 +1793,7 @@ class AppState(context: Context) {
                         // 到下一轮截流
                         capturedCandidates.clear()
                         capturedDurations.clear()
+                        capturedCandidateKeys.clear()
                     }
                 }
                 if (variants.isEmpty()) return@launch
@@ -2083,7 +2132,12 @@ class AppState(context: Context) {
                         effective.webUserAgent
                             .contains("Windows NT"),
                 )
-                if (playDramaId == drama.id) {
+                // 439 publish 验集号：同剧已切到别集时
+                // 迟到的网页请求不覆盖当前集
+                if (playDramaId == drama.id &&
+                    (chapterIndex < 0 ||
+                        playChapterRequest == chapterIndex)
+                ) {
                     webPlayModuleId = moduleId
                     webPlayAccountId = effective.webAccountId
                     webPlayCookieDomains =
@@ -3101,6 +3155,11 @@ class AppState(context: Context) {
         val textual = listOf(
             "已暂停请求", "已冷却中", "要求完成验证",
             "被抖音风控拦截", "触发了验证", "已暂停约",
+            // 439 目录空返回 warning 里的冷却文案也立闸：
+            // triple 目录空丢 code/retryAfter（源问题），
+            // 宿主只能从 warning 文案解析冷却立闸到期重试
+            "冷却中", "请求频繁", "操作频繁", "访问频繁",
+            "稍后再试", "请稍后重试", "请稍后再试",
         ).any { msg.contains(it) }
         if (!structured && !textual) return false
         // 364 搜索作用域冷却（文案带「搜索」）只挡搜索，
@@ -3109,8 +3168,14 @@ class AppState(context: Context) {
         if (moduleId.isEmpty()) return true
         val parsedMs = Regex("约(\\d+)分钟").find(msg)
             ?.groupValues?.get(1)?.toLongOrNull()?.times(60_000)
+            ?: Regex("(\\d+)\\s*分钟").find(msg)
+                ?.groupValues?.get(1)?.toLongOrNull()
+                ?.times(60_000)
             ?: Regex("(\\d+)秒后").find(msg)
                 ?.groupValues?.get(1)?.toLongOrNull()?.times(1000)
+            ?: Regex("(\\d+)\\s*秒").find(msg)
+                ?.groupValues?.get(1)?.toLongOrNull()
+                ?.times(1000)
         // 364 时长钳制 5s..10min：防极大值溢出/钉死、
         // 极小值到期探活紧循环
         val durationMs = when {
@@ -3832,9 +3897,58 @@ class AppState(context: Context) {
         }
         homeLoading = true
         homeCatalogJob = scope.launch {
+            // 439 内存无缓存时读落盘按分类存档秒显，
+            // 再后台刷新；刷新失败保留该分类缓存不空白
+            var diskRestored = false
+            if (cachedPage == null && moduleId.isNotEmpty() &&
+                !shortVideoMode
+            ) {
+                val disk = withContext(Dispatchers.IO) {
+                    CatalogCache.load(
+                        appContext, moduleId,
+                        effectiveHomeCategoryId(),
+                    )
+                }
+                if (generation == homeGeneration &&
+                    disk != null &&
+                    disk.selectedCategory ==
+                    effectiveHomeCategoryId() &&
+                    disk.items.isNotEmpty()
+                ) {
+                    val mapped = deduped(
+                        disk.items.map { cacheAndMap(it) },
+                    )
+                    if (mapped.isNotEmpty()) {
+                        homeItems = if (homeFeedCaliber &&
+                            !officialOrder(
+                                moduleId,
+                                effectiveHomeCategoryId(),
+                            )
+                        ) {
+                            avoidRecentHead(mapped.shuffled())
+                        } else {
+                            mapped
+                        }
+                        itemsModuleId = moduleId
+                        homePage = 1
+                        homeHasMore = disk.hasMore
+                        feedPageIndex = 0
+                        feedPageItemId =
+                            homeItems.firstOrNull()?.id ?: ""
+                        diskRestored = true
+                        DiaryStore.add(
+                            "切类别落盘缓存秒显：" +
+                                category.name +
+                                " ${mapped.size}条",
+                        )
+                    }
+                }
+            }
+            if (generation != homeGeneration) return@launch
             loadFirstPage(
                 generation = generation,
-                keepItemsOnFailure = cachedPage != null,
+                keepItemsOnFailure = cachedPage != null ||
+                    diskRestored,
                 // feed 有缓存秒显：新池尾部合并，不打断
                 // 用户已滑到的当前条；网格整页替换保序
                 mergeTail = cachedPage != null &&
@@ -3939,6 +4053,31 @@ class AppState(context: Context) {
                 DiaryStore.add(
                     "362 抖音官方推荐刷新回空（seen 过滤），保留当前批",
                 )
+                return
+            }
+            // 439 空 items+warning 按失败处理：源冷却/
+            // 验证时回空+warning，旧版当成功整页替换成
+            // 空白并落盘空缓存（分类空白根因）。保留已
+            // 上屏内容、不写落盘缓存、warning 解析冷却
+            // 立闸（到期自动探活重试），无冷却文案也如实
+            // 显 warning 可手动重试
+            if (fresh.isEmpty() && warning.isNotBlank()) {
+                DiaryStore.add(
+                    "首页第一页空返回带warning按失败保留内容" +
+                        " 类别=$categoryId warning=" +
+                        warning.take(80),
+                )
+                if (noteSourceCooldown(
+                        ModuleException(warning), moduleId,
+                    )
+                ) {
+                    homeWarning = cooldownWarningText(
+                        sourceCooldownRemainingMs(moduleId),
+                    )
+                } else {
+                    homeWarning = warning
+                }
+                if (homeItems.isEmpty()) homeHasMore = false
                 return
             }
             if (mergeTail && homeItems.isNotEmpty()) {
@@ -5159,6 +5298,9 @@ class AppState(context: Context) {
     }
 
     fun openDrama(drama: UiDrama) {
+        // 439 进详情清旧 message：上一剧/上一操作提示
+        // 不残留盖在新详情上误导
+        message = null
         // TV 双实例池：进详情先停网格详情预取让池，
         // 预取占满 2 实例时详情排队 15s 超时选集为 0
         if (tvDevice) cancelGridDetailPrefetch()
@@ -5191,11 +5333,33 @@ class AppState(context: Context) {
                 // 有缓存先显缓存，后台刷新失败静默不弹错
                 var lastError: Exception? = null
                 var detail: Pair<DramaItem, List<ChapterItem>>? = null
-                for (attempt in 0..if (tvDevice) 2 else 1) {
+                val maxAttempt = if (tvDevice) 2 else 1
+                for (attempt in 0..maxAttempt) {
                     try {
                         detail = fetchDetailShared(
                             drama, forceFresh = attempt > 0,
                         )
+                        // 439 空集+total>0 重试：源选集空
+                        // 返回（triple 残留）不是真0集，
+                        // 已知总集数>0 时 forceFresh 重拉
+                        // 一次，不把选集0钉死在详情页
+                        val totalKnown = maxOf(
+                            drama.totalEpisodes,
+                            detail?.first?.totalEpisodes ?: 0,
+                        )
+                        if (detail?.second.isNullOrEmpty() &&
+                            totalKnown > 0 &&
+                            attempt < maxAttempt
+                        ) {
+                            DiaryStore.add(
+                                "详情选集空返回但总集数=" +
+                                    totalKnown +
+                                    "，重试一次 集数=0",
+                            )
+                            detail = null
+                            delay(800L * (attempt + 1))
+                            continue
+                        }
                         break
                     } catch (e: CancellationException) {
                         throw e
@@ -5214,7 +5378,15 @@ class AppState(context: Context) {
                 )
                 if (detailRequestId != drama.id) return@launch
                 detailDrama = cacheAndMap(loaded.first)
-                detailChapters = loaded.second.map { it.toUi() }
+                // 439 空集不覆盖已有好选集（fetchDetail
+                // 已保缓存，这里再守一层上屏）
+                if (loaded.second.isNotEmpty() ||
+                    detailChapters.isEmpty()
+                ) {
+                    detailChapters =
+                        loaded.second.map { it.toUi() }
+                }
+                message = null
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -5325,16 +5497,37 @@ class AppState(context: Context) {
             title = detail.drama.title.ifEmpty { drama.title },
             desc = detail.drama.desc.ifEmpty { drama.desc },
             coverURL = detail.drama.coverURL.ifEmpty { drama.coverUrl },
-            totalEpisodes = if (detail.drama.totalEpisodes > 0) {
-                detail.drama.totalEpisodes
-            } else {
-                detail.chapters.size
+            totalEpisodes = when {
+                detail.drama.totalEpisodes > 0 ->
+                    detail.drama.totalEpisodes
+                detail.chapters.isNotEmpty() ->
+                    detail.chapters.size
+                // 439 空集保留已知总集数供重试判定，
+                // 不被空返回清成0
+                else -> drama.totalEpisodes
             },
         )
         dramaRaw[drama.id] = merged
         if (merged.id != drama.id) dramaRaw[merged.id] = merged
-        chaptersRaw[drama.id] = detail.chapters
-        detailFetchedAt[drama.id] = System.currentTimeMillis()
+        // 439 空集不覆盖好缓存：源空返回时保留旧选集
+        // 并回旧表上屏，detailFetchedAt 不刷新（下次
+        // 进详情仍可重拉，不吃5分钟新鲜缓存钉死0集）
+        val oldChapters = chaptersRaw[drama.id]
+        val effectiveChapters = if (
+            detail.chapters.isEmpty() &&
+            !oldChapters.isNullOrEmpty()
+        ) {
+            DiaryStore.add(
+                "详情选集空返回保留好缓存 集数=" +
+                    oldChapters.size,
+            )
+            oldChapters
+        } else {
+            chaptersRaw[drama.id] = detail.chapters
+            detailFetchedAt[drama.id] =
+                System.currentTimeMillis()
+            detail.chapters
+        }
         // 311 抖音剧详情一到就后台预找免费同剧映射：
         // 有锁集才找，找好缓存，滑/切到锁集零等待顶播
         if (isDouyinDrama(drama) &&
@@ -5342,7 +5535,7 @@ class AppState(context: Context) {
         ) {
             prefindDouyinFree(drama.copy(title = merged.title))
         }
-        return merged to detail.chapters
+        return merged to effectiveChapters
     }
 
     // MARK: - 311 抖音锁集静默顶同集（零弹窗预找映射）
@@ -6588,6 +6781,22 @@ class AppState(context: Context) {
     }
 
     fun beginPlay(drama: UiDrama, chapterIndex: Int) {
+        // 439 beginPlay 清旧 webPlayRequest：切集/换剧
+        // 后旧网页屏不残留盖住新集（新集若仍网页路线
+        // 由 publishExternalOrWeb 重新发布）；截流池
+        // 旧集候选一并清，防串集发布
+        webPlayRequest = null
+        externalPlayRequest = null
+        playChapterRequest = chapterIndex
+        capturedPublishJob?.cancel()
+        synchronized(capturedCandidates) {
+            capturedCandidates.clear()
+        }
+        capturedDurations.clear()
+        capturedCandidateKeys.clear()
+        capturedPublishStartedAt = 0L
+        capturedPublishDeadlineMs = 0L
+        capturedBestQuality = -1
         // 423 点集即记：不等首帧/10 秒 tick，历史先
         // 落当前集（同集续播位保留），排同步推总账本
         run {
@@ -6633,6 +6842,7 @@ class AppState(context: Context) {
      */
     fun resolveForPlayer(drama: UiDrama, chapterIndex: Int) {
         if (playDramaId != drama.id) playDramaId = drama.id
+        playChapterRequest = chapterIndex
         // 285 切集峰值检测 + 过期预取回收（快切才暴增）
         noteEpisodeSwitch(drama, chapterIndex)
         // 切集先发布新鲜缓存（300 秒内），不打穿预解析；强制重取走恢复链

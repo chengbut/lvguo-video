@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 438 // 438 对齐TV1.0.38成功路线 embed广告9秒切原页
-        versionName = "2.9.41"
+        versionCode = 439 // 439 横版自动横屏未知画质回填+黑屏回退重建+分类空白选集0+P0全链路
+        versionName = "2.9.42"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

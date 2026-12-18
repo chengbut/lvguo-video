@@ -476,27 +476,55 @@ fun PlayerScreen(
     var eqContrast by remember { mutableIntStateOf(0) }
     var eqSaturation by remember { mutableIntStateOf(0) }
     var videoAspect by remember { mutableFloatStateOf(0f) }
-    // 298 播放方向：横版(>1)默认竖屏、用户可切横屏；竖版
-    // (<=1)锁定竖屏不可切横屏；未知(0)先竖屏等尺寸到达。
-    // 非播放界面的自定义方向在 MainActivity 管，这里不读
+    // 439 实际视频高：未知画质标签回填真实高度
+    var videoHeightPx by remember { mutableIntStateOf(0) }
+    // 439 播放方向：横版(>1)自动横屏、竖版(<=1)锁竖屏；
+    // 未知(0)先竖屏等尺寸。用户手动切竖后本集不回弹
+    // （manualPortrait 守卫），手动切横清守卫；切集
+    // 重置守卫按新集尺寸再自动判定。TV 恒横屏不参与
     var landscapeByUser by remember(request.drama.id) {
+        mutableStateOf(false)
+    }
+    var manualPortrait by remember(request.drama.id) {
         mutableStateOf(false)
     }
     val isLandscapeVideo = videoAspect > 1f
     LaunchedEffect(request.drama.id, isTv) {
-        // 每次进播放页默认竖屏（TV 恒横屏不参与）
         if (!isTv) {
             landscapeByUser = false
+            manualPortrait = false
             context.findActivity()?.requestedOrientation =
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         }
     }
-    LaunchedEffect(videoAspect, isTv) {
-        // 竖版尺寸一到立刻锁回竖屏（切集换成竖版也一样）
-        if (!isTv && videoAspect > 0f && videoAspect <= 1f) {
+    // 切集重置手动守卫按新集尺寸自动判定；实际高不清
+    // （同尺寸新集尺寸回调可能不重放，清了标签回未知）
+    LaunchedEffect(chapterIndex) {
+        manualPortrait = false
+    }
+    LaunchedEffect(videoAspect, isTv, manualPortrait) {
+        if (isTv || videoAspect <= 0f) return@LaunchedEffect
+        if (videoAspect <= 1f) {
             landscapeByUser = false
             context.findActivity()?.requestedOrientation =
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        } else if (!manualPortrait) {
+            // 439 横版自动横屏（手动切竖后不回弹）
+            context.findActivity()?.requestedOrientation =
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+    // 439 未知画质回填实际高度：label 空/未知/quality=0
+    // 且已探到真实高时显「720P」类真实档，不再挂未知
+    fun qualityLabelOf(v: UiVariant): String {
+        val raw = v.label.trim()
+        val unknown = raw.isEmpty() || "未知" in raw ||
+            raw.equals("unknown", true) || v.quality <= 0 &&
+            raw.none { it.isDigit() }
+        return if (unknown && videoHeightPx > 0) {
+            "${videoHeightPx}P"
+        } else {
+            raw.ifEmpty { "自动" }
         }
     }
     var overrideVariant by remember { mutableStateOf<UiVariant?>(null) }
@@ -1011,6 +1039,9 @@ fun PlayerScreen(
                 videoSize: androidx.media3.common.VideoSize,
             ) {
                 if (videoSize.height > 0 && videoSize.width > 0) {
+                    videoHeightPx = if (
+                        videoSize.unappliedRotationDegrees % 180 == 90
+                    ) videoSize.width else videoSize.height
                     // 300 旋转元数据:90/270度显示比例取倒数
                     val raw = videoSize.width *
                         videoSize.pixelWidthHeightRatio / videoSize.height
@@ -1047,6 +1078,9 @@ fun PlayerScreen(
             videoAspect = if (
                 player.videoSize.unappliedRotationDegrees % 180 == 90
             ) 1f / raw else raw
+            videoHeightPx = if (
+                player.videoSize.unappliedRotationDegrees % 180 == 90
+            ) player.videoSize.width else player.videoSize.height
         }
         onDispose {
             if (recordHistory) {
@@ -2026,6 +2060,7 @@ fun PlayerScreen(
                     override fun onVideoSize(width: Int, height: Int) {
                         if (height > 0) {
                             videoAspect = width.toFloat() / height
+                            videoHeightPx = height
                         }
                     }
                     override fun onEnded() {
@@ -3645,7 +3680,7 @@ fun PlayerScreen(
             // 清晰度常显（单档也显示），位于顶栏下方
             if (!locked && variant != null) {
                 Text(
-                    "画质 · " + variant.label.ifBlank { "自动" }, color = Color.White, fontSize = 11.sp,
+                    "画质 · " + qualityLabelOf(variant), color = Color.White, fontSize = 11.sp,
                     modifier = Modifier.align(Alignment.TopStart)
                         .padding(start = 12.dp + sideStart, top = topPad + 52.dp)
                         .background(
@@ -4076,6 +4111,8 @@ fun PlayerScreen(
                                         return@clickable
                                     }
                                     landscapeByUser = !isLandscape
+                                    // 439 手动切竖守卫防自动回弹
+                                    manualPortrait = isLandscape
                                     context.findActivity()?.requestedOrientation =
                                         if (isLandscape) {
                                             ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -4750,7 +4787,7 @@ fun PlayerScreen(
                             }
                         } else {
                             PlayerSettingsChip(
-                                variant.label.ifBlank { "默认" },
+                                qualityLabelOf(variant),
                                 selected = true,
                                 modifier = Modifier.tvInitialFocus(
                                     showQualityPanel,
@@ -4934,7 +4971,7 @@ fun PlayerScreen(
                         }
                     } else {
                         PlayerSettingsChip(
-                            variant.label.ifBlank { "默认" },
+                            qualityLabelOf(variant),
                             selected = true,
                         ) {}
                     }
@@ -5159,11 +5196,13 @@ fun PlayerScreen(
             // 298 横屏只给横版视频；竖版锁竖屏按钮禁用
             OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = isLandscapeVideo && !isTv, onClick = {
                 landscapeByUser = true
+                manualPortrait = false
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }) { Text("横屏") }
             OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = !isTv, onClick = {
                 landscapeByUser = false
+                manualPortrait = true
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             }) { Text("竖屏") }

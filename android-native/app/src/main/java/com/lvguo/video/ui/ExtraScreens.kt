@@ -3308,14 +3308,15 @@ fun WebPlaybackScreen(
     // 438 对齐 TV 1.0.38：embed/lite 按屏宽排版
     // （device-width），不吃源 1280 视口整页缩放；
     // 1280 只留原页 route=page
-    val effectiveViewportWidth =
-        if (route in setOf("embed", "lite") ||
-            hints?.route in setOf("embed", "lite")
-        ) {
-            0
-        } else {
-            viewportWidth
-        }
+    // 439 回退原页按原页口径：hideChrome+1280视口
+    // （源给>=800用源值，没给默认1280桌面排版）
+    val effectiveViewportWidth = when {
+        fellBack ->
+            if (viewportWidth >= 800) viewportWidth else 1280
+        route in setOf("embed", "lite") ||
+            hints?.route in setOf("embed", "lite") -> 0
+        else -> viewportWidth
+    }
     var customView by remember {
         mutableStateOf<android.view.View?>(null)
     }
@@ -3597,18 +3598,23 @@ fun WebPlaybackScreen(
             "网页播放主路线" + reason + "，回退原播放页" +
                 " route=" + route.ifEmpty { hints?.route ?: "" },
         )
-        if (renderGone) {
-            renderGone = false
-            runCatching { webViewRef?.destroy() }
-            webViewRef = null
-            webViewEpoch++
-        } else {
-            loadTopLevel(fallbackUrl)
-        }
+        // 439 回退原页必须重建 WebView：旧 factory 闭包
+        // 冻住 embed 版 injectJs（hideChrome=false/视口0）
+        // 与 wide-viewport 设置，同 WebView loadUrl 原页
+        // 注入的仍是 embed 口径→原页边框残留/黑屏。
+        // epoch++ 重跑 factory：fellBack=true 的
+        // hideChrome 注入+1280 视口+原页 URL 全生效
+        renderGone = false
+        runCatching { webViewRef?.destroy() }
+        webViewRef = null
+        webViewEpoch++
         return true
     }
     fun reinject() {
         stalled = false
+        // 439 手动重注入清自动标记：看门狗重启后仍可
+        // 再自动重注入一次，不被旧标记永久挡住
+        autoReinjected = false
         stallNonce++
         webVideoJs(reinjectJs)
     }
@@ -3764,7 +3770,12 @@ fun WebPlaybackScreen(
                     return@LaunchedEffect
                 }
             }
-            if (elapsed >= 16000L) {
+            // 439 stalled 广告豁免：广告期不判卡死不撤
+            // 遮罩逻辑/不出重试小条，等正片；60 秒仍
+            // 广告未转正片才判卡死给重试入口防永久黑
+            if (elapsed >= 16000L &&
+                !(adSeen && elapsed < 60_000L)
+            ) {
                 stalled = true
                 if (!autoReinjected) {
                     autoReinjected = true
@@ -4416,10 +4427,16 @@ fun WebPlaybackScreen(
                                         ) {
                                             lastStartedUrl =
                                                 startedUrl
+                                            // 439 onPageStarted
+                                            // 不重置看门狗：
+                                            // 官方页重定向/SPA
+                                            // 跳转反复触发，
+                                            // stallNonce++ 把
+                                            // 9秒回退/16秒卡死
+                                            // 永久推迟→黑屏无
+                                            // 兜底。看门狗只认
+                                            // 进页/回退/手动刷新
                                             playing = false
-                                            stalled = false
-                                            autoReinjected = false
-                                            stallNonce++
                                         }
                                                                         loadProgress = 0
                                         lastProgressInject = -1
@@ -4628,7 +4645,23 @@ fun WebPlaybackScreen(
             ) {
                 Box(
                     Modifier.fillMaxSize()
-                        .background(Color.Black),
+                        .background(Color.Black)
+                        // 439 遮罩点击触发 play：自动播放被
+                        // 拦/手势门控时点遮罩即用户手势，
+                        // 主 frame 点播放钮+video.play，
+                        // 跨域 iframe 由 hook 轮询 play
+                        .clickable {
+                            webVideoJs(reinjectJs)
+                            webVideoJs(
+                                "(function(){try{" +
+                                    "var vs=document" +
+                                    ".querySelectorAll('video');" +
+                                    "for(var i=0;i<vs.length;i++)" +
+                                    "{var pr=vs[i].play();" +
+                                    "if(pr&&pr.catch)pr.catch" +
+                                    "(function(){});}}catch(e){}})()",
+                            )
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(
@@ -5415,6 +5448,44 @@ function muteFrame(m,level){
     }
   }catch(e){}
 }
+// 439 跨域 iframe hook play：document-start 每 frame
+// 装本 hook，主 frame 原生注入进不了跨域子 frame，
+// 子 frame 的 video 无人点 play、正片 playing 也无人
+// 回报宿主（遮罩不撤/误判卡死回退）。子 frame 内：
+// ①playing 事件时长>100秒回报宿主认正片（广告短时
+// 长不冒充）；②暂停且有源的 video 轮询 play（40秒
+// 上限，用户暂停影院栏走主 frame 不受此扰——子
+// frame 播放器本就够不着影院栏）；③hook play() 本身
+// 记 diag 定位子 frame 是否真被调用
+try{
+  if(window.top!==window.self){
+    var framePlayTries=0;
+    document.addEventListener('playing',function(e){
+      try{
+        var v=e.target;
+        if(v&&v.tagName==='VIDEO'&&
+          (v.duration>100||v.duration===Infinity)){
+          notify('playing');
+        }
+      }catch(err){}
+    },true);
+    var framePlayTimer=setInterval(function(){
+      try{
+        framePlayTries++;
+        if(framePlayTries>50){clearInterval(framePlayTimer);return;}
+        var vs=document.querySelectorAll('video');
+        for(var i=0;i<vs.length;i++){
+          var v=vs[i];
+          if(v.paused&&!v.ended&&
+            (v.currentSrc||v.src||v.readyState>=2)){
+            var pr=v.play();
+            if(pr&&pr.catch)pr.catch(function(){});
+          }
+        }
+      }catch(err){}
+    },800);
+  }
+}catch(e){}
 setInterval(function(){
   try{
     var lv=adHere(),now=Date.now();

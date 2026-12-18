@@ -40,14 +40,31 @@ object CatalogCache {
         return File(context.filesDir, "home-cache-$safe.json")
     }
 
-    fun load(context: Context, moduleId: String): Payload? {
+    private val saveLock = Any()
+
+    /** 439 按分类读：categoryId 非空且 byCategory 有该
+     *  分类存档时回该分类条目（分类表/选中仍顶层口径）；
+     *  无存档回顶层最近一次（兼容老文件）。 */
+    fun load(
+        context: Context,
+        moduleId: String,
+        categoryId: String = "",
+    ): Payload? {
         if (moduleId.isEmpty()) return null
         val file = fileFor(context, moduleId)
         if (!file.isFile) return null
         if (file.length() > 4 * 1024 * 1024) { file.delete(); return null }
         val dict = runCatching { JSONObject(file.readText()) }.getOrNull()
             ?: return null
-        val rawItems = dict.optJSONArray("items") ?: return null
+        // 439 优先该分类自己的存档，不拿别分类条目冒充
+        val catEntry = if (categoryId.isNotEmpty()) {
+            dict.optJSONObject("byCategory")
+                ?.optJSONObject(categoryId)
+        } else {
+            null
+        }
+        val rawItems = catEntry?.optJSONArray("items")
+            ?: dict.optJSONArray("items") ?: return null
         val items = ArrayList<DramaItem>(rawItems.length())
         for (i in 0 until rawItems.length()) {
             val item = rawItems.optJSONObject(i) ?: continue
@@ -86,14 +103,24 @@ object CatalogCache {
         }
         return Payload(
             categories = categories,
-            selectedCategory = ModuleJson.str(dict.opt("selectedCategory")),
+            selectedCategory = if (catEntry != null) {
+                categoryId
+            } else {
+                ModuleJson.str(dict.opt("selectedCategory"))
+            },
             items = items,
-            hasMore = ModuleJson.bool(dict.opt("hasMore")),
+            hasMore = if (catEntry != null) {
+                ModuleJson.bool(catEntry.opt("hasMore"))
+            } else {
+                ModuleJson.bool(dict.opt("hasMore"))
+            },
         )
     }
 
     fun save(context: Context, moduleId: String, payload: Payload) {
         if (moduleId.isEmpty()) return
+        // 439 空条目不落盘：不拿空覆盖已有好缓存
+        if (payload.items.isEmpty()) return
         val dict = JSONObject()
             .put(
                 "categories",
@@ -125,14 +152,63 @@ object CatalogCache {
             )
             .put("hasMore", payload.hasMore)
             .put("savedAt", isoString(System.currentTimeMillis()))
+        // 439 按分类存：合并旧 byCategory，本分类条目
+        // 单独存档（上限12分类摘最旧），切分类冷启动/
+        // 切回都有本分类缓存秒显，不串别分类内容
+        synchronized(saveLock) {
         runCatching {
             val file = fileFor(context, moduleId)
+            val byCategory = runCatching {
+                if (file.isFile && file.length() <= 4 * 1024 * 1024) {
+                    JSONObject(file.readText())
+                        .optJSONObject("byCategory")
+                } else {
+                    null
+                }
+            }.getOrNull() ?: JSONObject()
+            if (payload.selectedCategory.isNotEmpty()) {
+                byCategory.put(
+                    payload.selectedCategory,
+                    JSONObject()
+                        .put(
+                            "items",
+                            dict.optJSONArray("items"),
+                        )
+                        .put("hasMore", payload.hasMore)
+                        .put(
+                            "savedAtMs",
+                            System.currentTimeMillis(),
+                        ),
+                )
+                while (byCategory.length() > 12) {
+                    var oldestKey: String? = null
+                    var oldestAt = Long.MAX_VALUE
+                    val keys = byCategory.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (k == payload.selectedCategory) {
+                            continue
+                        }
+                        val at = byCategory
+                            .optJSONObject(k)
+                            ?.optLong("savedAtMs", 0L) ?: 0L
+                        if (at < oldestAt) {
+                            oldestAt = at
+                            oldestKey = k
+                        }
+                    }
+                    if (oldestKey == null) break
+                    byCategory.remove(oldestKey)
+                }
+            }
+            dict.put("byCategory", byCategory)
             val tmp = File(file.parentFile, file.name + ".tmp")
             tmp.writeText(dict.toString())
             if (!tmp.renameTo(file)) {
                 file.writeText(dict.toString())
                 tmp.delete()
             }
+        }
         }
     }
 
