@@ -178,7 +178,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             }
             configuration.userContentController
                 .addUserScript(WKUserScript(
-                    source: Self.youkuFullscreenBlockJS,
+                    source: Coordinator.youkuFullscreenBlockJS,
                     injectionTime: .atDocumentStart,
                     forMainFrameOnly: false))
         }
