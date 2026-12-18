@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.0.1",
-      "description": "embed榜单修复",
+      "version": "1.0.2",
+      "description": "embed lite榜单hints修复",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "3196cada11c9de2fd3819326f1b091e9f88ff563f2e32407ceacc4390e7e74c1",
-      "size": 74660
+      "sha256": "2355eb89bae16d452af5be8f5ee446124524eba4fcd30e4b5f83a917e9b4527b",
+      "size": 75519
     },
     {
       "id": "iqiyi",
