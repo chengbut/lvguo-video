@@ -1631,12 +1631,19 @@ class AppState(context: Context) {
                     }
                     val webSecNow =
                         capturedWebDurationMs / 1000.0
+                    // 436 发布门控对齐435放行：#489仙逆171
+                    // VIP已认+209秒正片已放行入池，但embed
+                    // 网页时长报0，吻合校验永不成立，卡满
+                    // 15秒整池丢弃本地播放器0次。VIP已认+
+                    // 时长>100秒（贴片已在验流滤掉）即确认
+                    // 发布跳广告；未认仍须网页时长吻合防试看
                     val shortConfirmed =
                         poolMaxDur >= 600.0 ||
-                            ((webVipRecognized() ||
-                                !isVipChapter(
-                                    drama.id, webPlayChapter,
-                                )) && webSecNow > 100.0 &&
+                            (webVipRecognized() &&
+                                poolMaxDur > 100.0) ||
+                            (!isVipChapter(
+                                drama.id, webPlayChapter,
+                            ) && webSecNow > 100.0 &&
                                 kotlin.math.abs(
                                     poolMaxDur - webSecNow,
                                 ) <= webSecNow * 0.2)
@@ -1692,11 +1699,14 @@ class AppState(context: Context) {
                         } ?: 0.0
                     val webSecPub =
                         capturedWebDurationMs / 1000.0
+                    // 436 同上：VIP已认+>100秒即发布，
+                    // 不再被网页时长0二次拦截（#489）
                     val durationOk = maxDur >= 600.0 ||
-                        ((webVipRecognized() ||
-                            !isVipChapter(
-                                drama.id, webPlayChapter,
-                            )) && webSecPub > 100.0 &&
+                        (webVipRecognized() &&
+                            maxDur > 100.0) ||
+                        (!isVipChapter(
+                            drama.id, webPlayChapter,
+                        ) && webSecPub > 100.0 &&
                             kotlin.math.abs(
                                 maxDur - webSecPub,
                             ) <= webSecPub * 0.2)
