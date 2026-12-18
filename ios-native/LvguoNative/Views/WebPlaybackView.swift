@@ -4523,7 +4523,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 自动切线记冷却（198 核验）：防 8 秒
             // 探针/HTTP 连环切线打官方招风控，
             // 后续切线走手动出口
-            if !manual { markFallbackCooldown() }
+            if !manual { markFallbackCooldown(seconds: 600) }
             lineSwitching = true
             triedLineURLs.insert(
                 next.url.absoluteString)
@@ -4785,6 +4785,24 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             }
         }
 
+        private static let stallProbeJS: String =
+            "(function(){try{var vs=document"
+            + ".querySelectorAll('video');var v=vs[0];"
+            + "var btns=0;document.querySelectorAll("
+            + "'[class*=\"btn_play\"],[class*=\"play_btn\"],"
+            + "[class*=\"play-btn\"],[class*=\"playBtn\"]')"
+            + ".forEach(function(el){var r=el"
+            + ".getBoundingClientRect();"
+            + "if(r.width>0&&r.height>0)btns++;});"
+            + "return 'video='+vs.length"
+            + "+' ready='+(v?v.readyState:-1)"
+            + "+' paused='+(v?v.paused:'-')"
+            + "+' dur='+(v&&isFinite(v.duration)"
+            + "?Math.round(v.duration):-1)"
+            + "+' playBtn='+btns+' iframe='+document"
+            + ".querySelectorAll('iframe').length;"
+            + "}catch(e){return 'probeErr';}})()"
+
         func noteLoadStarted() {
             // 裸开每页只试一次（199）：新线/回退/
             // 手动刷新是新页面，hints 干预重新
@@ -4794,7 +4812,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             stallNotified = false
             loadStartedAt = Date()
             stallToken += 1
-            let token = stallToken
+            let token: Int = stallToken
             // 192 去掉 9 秒未播自动回退官方页：
             // embed 慢启动/广告/缓冲 9 秒未播不是
             // 被拦证据，自动再打一次官方页等于同
@@ -4811,8 +4829,14 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 试（腾讯 page 无 video 优先出画面）；
             // 有 video 只等不切（广告/缓冲不误切，
             // 优酷能播线不玩坏）；无线可切裸开兜底
+            scheduleNoVideoProbe(token: token)
+            scheduleStallProbe(token: token)
+            scheduleStallError(token: token)
+        }
+
+        private func scheduleNoVideoProbe(token: Int) {
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 8
+                deadline: DispatchTime.now() + 8
             ) { [weak self] in
                 guard let self,
                       token == self.stallToken,
@@ -4837,8 +4861,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     self.bareUnhideRetry(webView)
                 }
             }
+        }
+
+        private func scheduleStallProbe(token: Int) {
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 16
+                deadline: DispatchTime.now() + 16
             ) { [weak self] in
                 guard let self,
                       token == self.stallToken,
@@ -4858,46 +4885,26 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 // 不播时分得清无 video 没点起来、
                 // 有 video 没数据、还是被藏边框
                 // 藏掉，下轮不用猜
+                let probeJS: String = Self.stallProbeJS
                 self.webView?.evaluateJavaScript(
-                    "(function(){try{"
-                        + "var vs=document"
-                        + ".querySelectorAll('video');"
-                        + "var v=vs[0];"
-                        + "var btns=0;"
-                        + "document.querySelectorAll("
-                        + "'[class*=\"btn_play\"],"
-                        + "[class*=\"play_btn\"],"
-                        + "[class*=\"play-btn\"],"
-                        + "[class*=\"playBtn\"]')"
-                        + ".forEach(function(el){"
-                        + "var r=el.getBoundingClientRect();"
-                        + "if(r.width>0&&r.height>0)btns++;});"
-                        + "return 'video='+vs.length"
-                        + "+' ready='+(v?v.readyState:-1)"
-                        + "+' paused='+(v?v.paused:'-')"
-                        + "+' dur='+(v&&isFinite(v.duration)"
-                        + "?Math.round(v.duration):-1)"
-                        + "+' playBtn='+btns"
-                        + "+' iframe='+document"
-                        + ".querySelectorAll('iframe').length;"
-                        + "}catch(e){return 'probeErr';}})()"
-                ) { result, _ in
+                    probeJS
+                ) { (result: Any?, _: Error?) in
                     guard token == self.stallToken,
                           let text = result as? String
                     else { return }
+                    let platform: String =
+                        self.target?.accountId ?? ""
+                    let routeName: String =
+                        self.route.isEmpty ? "主" : self.route
                     DiaryStore.shared.add(
-                        "内嵌网页播放卡点探针："
-                            + String(text.prefix(120))
-                            + " 平台="
-                            + (self.target?.accountId
-                               ?? "")
-                            + " 路线="
-                            + (self.route.isEmpty
-                               ? "主" : self.route))
+                        "内嵌网页播放卡点探针：\(String(text.prefix(120))) 平台=\(platform) 路线=\(routeName)")
                 }
             }
+        }
+
+        private func scheduleStallError(token: Int) {
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + 25
+                deadline: DispatchTime.now() + 25
             ) { [weak self] in
                 guard let self,
                       token == self.stallToken,
