@@ -62,7 +62,6 @@ import javax.crypto.spec.SecretKeySpec
 data class PushHistoryResult(
     val accepted: Int,
     val pushed: Int? = null,
-    val skipped: Int? = null,
     val reason: String = "",
 )
 
@@ -424,13 +423,6 @@ class ModuleEngine(
                 data.opt("pushed") !== JSONObject.NULL
             ) {
                 ModuleJson.int(data.opt("pushed"))
-            } else {
-                null
-            },
-            skipped = if (data.has("skipped") &&
-                data.opt("skipped") !== JSONObject.NULL
-            ) {
-                ModuleJson.int(data.opt("skipped"))
             } else {
                 null
             },
@@ -1384,7 +1376,6 @@ class HostBridge(
     private val stateDirectory: File,
     private val appContext: AndroidContext? = null,
 ) {
-    private val logs = ArrayDeque<String>()
     private val cache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val ticketLock = Any()
 
@@ -1420,10 +1411,6 @@ class HostBridge(
 
     fun log(message: Any?) {
         val text = message.toString().take(2000)
-        synchronized(logs) {
-            logs.addLast(text)
-            while (logs.size > 200) logs.removeFirst()
-        }
         Log.i("LvguoModule", "[模块 ${manifest.id}] $text")
     }
 

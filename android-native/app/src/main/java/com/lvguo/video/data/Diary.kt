@@ -376,7 +376,6 @@ data class DeviceInfo(
     val versionName: String = "",
     val versionCode: Int = 0,
     val modules: String = "",
-    val firstSeen: Long = 0L,
     val lastSeen: Long = 0L,
     val isSelf: Boolean = false,
     /** 绿果自有账号（绑定口径）：空=未绑定/旧记录，不展示。 */
@@ -1299,7 +1298,6 @@ class DiaryUploader(
             versionName = obj.optString("versionName"),
             versionCode = obj.optInt("versionCode"),
             modules = obj.optString("modules"),
-            firstSeen = obj.optLong("firstSeen"),
             lastSeen = obj.optLong("lastSeen"),
             isSelf = id == selfDeviceId,
             account = obj.optString("account").trim(),

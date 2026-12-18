@@ -736,6 +736,11 @@ private fun decodeQrBitmapSampled(bytes: ByteArray): Bitmap? {
     )
 }
 
+private val WEB_RATES = listOf(
+    0.75f to "0.75x", 1f to "1x", 1.25f to "1.25x",
+    1.5f to "1.5x", 2f to "2x",
+)
+
 /** TV 会话 cookie 名单：已扫码后新出现才算登录信号。 */
 private val TV_SESSION_COOKIE_NAMES = setOf(
     "sessionid", "sessionid_ss", "sid_tt", "uid_tt",
@@ -3745,7 +3750,7 @@ fun WebPlaybackScreen(
                 runCatching { Uri.parse(origin).host }
                     .getOrNull()?.let { add(it) }
             }
-            hints?.preloadUrls.orEmpty().forEach { origin ->
+            hints?.preconnectOrigins.orEmpty().forEach { origin ->
                 runCatching { Uri.parse(origin).host }
                     .getOrNull()?.let { add(it) }
             }
@@ -4806,14 +4811,12 @@ fun WebPlaybackScreen(
                                     rememberScrollState(),
                                 ),
                         ) {
-                            episodes.chunked(6)
+                            episodes.withIndex().chunked(6)
                                 .forEach { rowEps ->
                                     Row(
                                         Modifier.fillMaxWidth(),
                                     ) {
-                                        rowEps.forEach { ep ->
-                                            val idx = episodes
-                                                .indexOf(ep)
+                                        rowEps.forEach { (idx, ep) ->
                                             TextButton(
                                                 onClick = {
                                                     showEpisodes =
@@ -4944,21 +4947,14 @@ fun WebPlaybackScreen(
                         }
                         TextButton(onClick = {
                             topBarNonce++
-                            val rates = listOf(
-                                0.75f, 1f, 1.25f,
-                                1.5f, 2f,
-                            )
                             rateIdx = (rateIdx + 1) %
-                                rates.size
+                                WEB_RATES.size
                             webVideoJs(
-                                webRateJs(rates[rateIdx]),
+                                webRateJs(WEB_RATES[rateIdx].first),
                             )
                         }) {
                             Text(
-                                listOf(
-                                    "0.75x", "1x",
-                                    "1.25x", "1.5x", "2x",
-                                )[rateIdx],
+                                WEB_RATES[rateIdx].second,
                                 color = Color.White,
                             )
                         }
@@ -5252,7 +5248,7 @@ private fun buildWebNativeInjectJs(
             "preconnect",
             arr(
                 (hints?.preconnectOrigins.orEmpty() +
-                    hints?.preloadUrls.orEmpty()).distinct(),
+                    hints?.preconnectOrigins.orEmpty()).distinct(),
             ),
         )
     val encoded = json.toString()

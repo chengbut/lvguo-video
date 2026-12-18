@@ -165,7 +165,7 @@ class ModuleStore(context: Context) {
             throw ModuleException("安装包根目录或唯一的文件夹里应有 manifest.json 和 main.js")
         }
         val prefix = prefixes[0]
-        val manifestData = extractEntry(data, prefix + "manifest.json", MANIFEST_LIMIT)
+        val manifestData = extractEntry(data, prefix + "manifest.json", ModuleManifest.MANIFEST_LIMIT)
         val manifest = ModuleManifest.parse(manifestData)
         val codeData = extractEntry(data, prefix + "main.js", ENTRY_LIMIT)
         val directory = File(modulesDirectory, manifest.id)
@@ -277,8 +277,6 @@ class ModuleStore(context: Context) {
         return engine
     }
 
-    /** 最近一次创建当前模块引擎失败的原因（供首页展示诊断）。 */
-
     /** 新版探活成功后删旧版备份。 */
     @Synchronized
     fun discardBackup(id: String) {
@@ -343,7 +341,6 @@ class ModuleStore(context: Context) {
         private const val PREFS_NAME = "lvguo_modules"
         private const val KEY_LIBRARY = "library"
         const val PACKAGE_LIMIT = 8 shl 20    // Go modulePackageBytes
-        const val MANIFEST_LIMIT = 64 shl 10  // Go moduleManifestBytes
         const val ENTRY_LIMIT = 4 shl 20      // Go moduleEntryBytes
     }
 }

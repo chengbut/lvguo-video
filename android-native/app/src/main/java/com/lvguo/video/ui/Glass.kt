@@ -200,7 +200,7 @@ private fun glassGradientColorsFor(dark: Boolean): List<Color> =
  * （绝不用无穷大，2.4.6 魅族 GPU 错乱教训）。
  */
 @Composable
-private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
+private fun Modifier.specularOverlay(dark: Boolean): Modifier {
     return this.drawWithCache {
         val sheenBrush = Brush.verticalGradient(
             listOf(
@@ -380,7 +380,7 @@ fun Modifier.glassSurface(
             }
         }
     // TV 不叠 specular（4 层渐变绘制/面）
-    if (specular && !isTv) m = m.specularOverlay(shape, dark)
+    if (specular && !isTv) m = m.specularOverlay(dark)
     return m
 }
 
@@ -665,7 +665,7 @@ fun GlassBottomBar(
     }
     // Haze 路径没走 glassSurface，specular 层（含色散边+入场光扫）
     // 在此补上；非 Haze 路径已在 glassSurface 内叠过，不重复
-    if (hazeState != null && !isTv) m = m.specularOverlay(shape, dark)
+    if (hazeState != null && !isTv) m = m.specularOverlay(dark)
     BoxWithConstraints(m) {
         if (tabCount > 0) {
             val segment = maxWidth / tabCount

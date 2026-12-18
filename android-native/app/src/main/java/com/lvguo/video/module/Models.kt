@@ -567,7 +567,6 @@ data class WebNativeHints(
     // 通用原生化默认关掉
     val hideChrome: Boolean? = null,
     val lockScroll: Boolean? = null,
-    val preloadUrls: List<String> = emptyList(),
     val preconnectOrigins: List<String> = emptyList(),
     val sessionWarm: WebSessionWarm? = null,
     /** 1.0.4 无边框路线：embed/lite/page，空=源未表态。 */
@@ -580,15 +579,6 @@ data class WebNativeHints(
      *  诊断写 __triplePlayDiag。已清洗禁网络/探活。 */
     val injectScript: String = "",
 ) {
-    /** videoSelector 单串口径：候选首个，无则空。 */
-    val videoSelector: String
-        get() = videoSelectors.firstOrNull() ?: ""
-    /** 旧名兼容（原 qualityOptionSelectors）。 */
-    val qualityOptionSelectors: List<String>
-        get() = qualityItemSelectors
-    /** 旧名兼容（原 qualityTexts）。 */
-    val qualityTexts: List<String>
-        get() = qualityLabels
 
     companion object {
         private const val MAX_PER_KIND = 32
@@ -638,16 +628,6 @@ data class WebNativeHints(
                     return ModuleJson.bool(value)
                 }
                 return null
-            }
-            fun cssField(key: String): String {
-                for (src in listOf(obj, inner, media)) {
-                    if (src == null) continue
-                    val v = cleanModuleCss(
-                        ModuleJson.str(src.opt(key)),
-                    )
-                    if (v.isNotEmpty()) return v
-                }
-                return ""
             }
             val preload = origins(
                 listOf(
@@ -723,7 +703,6 @@ data class WebNativeHints(
                 ),
                 hideChrome = boolField("hideChrome"),
                 lockScroll = boolField("lockScroll"),
-                preloadUrls = combinedOrigins,
                 preconnectOrigins = combinedOrigins,
                 sessionWarm = parseSessionWarm(obj, inner, media),
                 route = routeField(obj, inner, media),
@@ -748,7 +727,7 @@ data class WebNativeHints(
                 hints.qualityItemSelectors, hints.qualityLabels,
                 hints.fullscreenSelectors, hints.playerSelectors,
                 hints.videoSelectors, hints.closeSelectors,
-                hints.preloadUrls, hints.preconnectOrigins,
+                hints.preconnectOrigins,
             // 明确给 false 也是有效表态（关通用原生化），
             // 不能因其余字段为空把整份 hints 判空丢掉
             ).any { it.isNotEmpty() } ||
@@ -1104,27 +1083,6 @@ data class QrLoginHints(
             }
             val success = obj.optJSONObject("successHints")
             val poll = obj.optJSONObject("pollHint")
-            // 390 整组证据：successHints.requiredCookieGroups
-            // 二维数组，逐组清洗，空组丢弃
-            val groups = ArrayList<List<String>>()
-            val rawGroups =
-                success?.optJSONArray("requiredCookieGroups")
-            if (rawGroups != null) {
-                for (i in 0 until minOf(rawGroups.length(), 8)) {
-                    val arr = rawGroups.optJSONArray(i)
-                        ?: continue
-                    val group = ArrayList<String>()
-                    for (j in 0 until minOf(arr.length(), 16)) {
-                        val name = clean(
-                            arr.optString(j, ""),
-                        )
-                        if (name.isNotEmpty()) group.add(name)
-                    }
-                    if (group.isNotEmpty()) {
-                        groups.add(group.distinct())
-                    }
-                }
-            }
             val viewportWidth = obj.optJSONObject("viewport")
                 ?.optInt("width", 0)?.coerceIn(0, 4096) ?: 0
             val diagNameOk = Regex("[A-Za-z][A-Za-z0-9]{0,63}")
@@ -2005,8 +1963,6 @@ data class RankingPage(
     val page: Int = 1,
     val hasMore: Boolean = false,
     val warning: String = "",
-    val updatedText: String = "",
-    val stale: Boolean = false,
 ) {
     companion object {
         fun parse(value: Any?, fallbackSource: String, page: Int): RankingPage {
@@ -2031,8 +1987,6 @@ data class RankingPage(
                 page = if (parsedPage > 0) parsedPage else page,
                 hasMore = ModuleJson.bool(dict.opt("hasMore")),
                 warning = ModuleJson.str(dict.opt("warning")),
-                updatedText = ModuleJson.str(dict.opt("updatedText")),
-                stale = ModuleJson.bool(dict.opt("stale")),
             )
         }
     }

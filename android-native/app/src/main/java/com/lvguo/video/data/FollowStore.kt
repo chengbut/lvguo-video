@@ -88,6 +88,7 @@ class FollowStore(context: Context) {
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val lock = Any()
     private var cached: List<FollowEntry>? = null
+    @Volatile private var cachedTombstones: Map<String, Long>? = null
 
     val entries: List<FollowEntry>
         get() = synchronized(lock) { loadLocked() }
@@ -193,14 +194,20 @@ class FollowStore(context: Context) {
     }
 
     private fun tombstoneMap(): Map<String, Long> {
+        cachedTombstones?.let { return it }
         val text = prefs.getString(KEY_TOMBSTONES, "") ?: ""
-        if (text.isEmpty()) return emptyMap()
-        return runCatching {
-            val obj = JSONObject(text)
-            obj.keys().asSequence().associateWith {
-                obj.optLong(it)
-            }.filterValues { it > 0 }
-        }.getOrDefault(emptyMap())
+        val map = if (text.isEmpty()) {
+            emptyMap()
+        } else {
+            runCatching {
+                val obj = JSONObject(text)
+                obj.keys().asSequence().associateWith {
+                    obj.optLong(it)
+                }.filterValues { it > 0 }
+            }.getOrDefault(emptyMap())
+        }
+        cachedTombstones = map
+        return map
     }
 
     private fun saveTombstones(map: Map<String, Long>) {
@@ -208,6 +215,7 @@ class FollowStore(context: Context) {
         // 只留最近 500 条墓碑防无限涨
         map.entries.sortedByDescending { it.value }
             .take(500).forEach { obj.put(it.key, it.value) }
+        cachedTombstones = map
         prefs.edit().putString(KEY_TOMBSTONES, obj.toString())
             .apply()
     }
@@ -355,26 +363,27 @@ class FollowStore(context: Context) {
          */
         fun titleKey(title: String): String {
             var t = title.lowercase()
-            val cn = mapOf(
-                '一' to 1, '二' to 2, '三' to 3, '四' to 4,
-                '五' to 5, '六' to 6, '七' to 7, '八' to 8,
-                '九' to 9, '十' to 10,
-            )
             var season = 0
-            val seasonRegex = Regex(
-                "第\\s*([0-9]+|[一二三四五六七八九十]+)\\s*[季部]" +
-                    "|season\\s*([0-9]+)|\\bs([0-9]{1,2})\\b",
-            )
-            seasonRegex.find(t)?.let { m ->
+            SEASON_REGEX.find(t)?.let { m ->
                 val raw = m.groupValues.drop(1)
                     .firstOrNull { it.isNotEmpty() } ?: ""
                 season = raw.toIntOrNull()
-                    ?: raw.mapNotNull { cn[it] }.sum()
+                    ?: raw.mapNotNull { CN_DIGITS[it] }.sum()
                 t = t.removeRange(m.range)
             }
             val base = t.filter { it.isLetterOrDigit() }
             return if (season > 0) "$base#s$season" else base
         }
+
+        private val CN_DIGITS = mapOf(
+            '一' to 1, '二' to 2, '三' to 3, '四' to 4,
+            '五' to 5, '六' to 6, '七' to 7, '八' to 8,
+            '九' to 9, '十' to 10,
+        )
+        private val SEASON_REGEX = Regex(
+            "第\\s*([0-9]+|[一二三四五六七八九十]+)\\s*[季部]" +
+                "|season\\s*([0-9]+)|\\bs([0-9]{1,2})\\b",
+        )
 
         private const val PREFS_NAME = "lvguo_follow"
         private const val KEY_ENTRIES = "entries"

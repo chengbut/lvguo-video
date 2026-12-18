@@ -332,7 +332,7 @@ object UpdateDownloader {
             return false
         }
         val hashOk = runCatching {
-            sha256Hex(file) == asset.sha256
+            AppData.sha256Hex(file) == asset.sha256
         }.getOrDefault(false)
         if (!hashOk) return false
         return apkMatchesTag(context, update.version, file)
@@ -437,19 +437,6 @@ object UpdateDownloader {
         return false
     }
 
-    private fun sha256Hex(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().buffered(BUFFER_BYTES).use { input ->
-            val buffer = ByteArray(BUFFER_BYTES)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest()
-            .joinToString("") { "%02x".format(it) }
-    }
 
     /**
      * 同步下载（调用方放 IO 线程）。onProgress(已下字节,

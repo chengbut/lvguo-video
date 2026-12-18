@@ -99,7 +99,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -128,12 +127,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.input.pointer.pointerInput
@@ -219,91 +216,6 @@ private val VIDEO_FIT_KEYS = listOf(
  * variants 为空/不属于当前集时回调 onNeedVariants 让数据层 resolveMedia；
  * chapterVariants 非空（本地下载）时切集直达不走模块。
  */
-/** 别名：部分调用方以 VideoPlayerScreen 引用播放屏，与 PlayerScreen 同签名转发。 */
-@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class, UnstableApi::class)
-@Composable
-fun VideoPlayerScreen(
-    request: PlayRequest,
-    defaultSpeed: Float = 1f,
-    longPressSpeed: Float = 2f,
-    skipIntroSec: Int = 0,
-    skipOutroSec: Int = 0,
-    backgroundPlay: Boolean = true,
-    autoPip: Boolean = true,
-    showClock: Boolean = false,
-    showSpeedMeter: Boolean = false,
-    swipeLevels: Boolean = true,
-    startMuted: Boolean = false,
-    keepScreenAwake: Boolean = true,
-    recordHistory: Boolean = true,
-    doubleTapSeek: Boolean = true,
-    swipeEpisodes: Boolean = false,
-    longPressBoostEnabled: Boolean = true,
-    boostZone: String = "center",
-    boostZoneWidth: Float = 0.34f,
-    videoFit: String = "auto",
-    autoAdvance: Boolean = true,
-    danmakuEnabled: Boolean = true,
-    danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
-    onLoadDanmaku: (chapterIndex: Int, (List<DanmakuItem>) -> Unit) -> Unit =
-        { _, callback -> callback(emptyList()) },
-    onBack: () -> Unit = {},
-    onChapterChange: (Int) -> Unit = {},
-    onNeedVariants: (chapterIndex: Int) -> Unit = {},
-    onRecoverResolve: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
-    onPrefetchNeighbors: (chapterIndex: Int) -> Unit = {},
-    onSpeedChange: (Float) -> Unit = {},
-    onProgress: (chapterIndex: Int, positionMs: Long, durationMs: Long) -> Unit = { _, _, _ -> },
-    onToggleFavorite: () -> Unit = {},
-    isFavorite: Boolean = false,
-    onDownloadChapter: (Int) -> Unit = {},
-    onError: (String) -> Unit = {},
-    // 下一集变体窥探（影子预开用；只取址不切集，父级保证无副作用）。
-    // 内核按流自动分工：带密钥 MP4 走 libmpv，其余系统内核，无偏好项
-    onPeekVariants: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
-    // Batch 8：应用内迷你播放器登记（4.29；MainActivity 渲染小窗）
-    onMiniPlayer: (MiniPlayerState) -> Unit = {},
-) {
-    PlayerScreen(
-        request = request,
-        defaultSpeed = defaultSpeed,
-        longPressSpeed = longPressSpeed,
-        skipIntroSec = skipIntroSec,
-        skipOutroSec = skipOutroSec,
-        backgroundPlay = backgroundPlay,
-        autoPip = autoPip,
-        showClock = showClock,
-        showSpeedMeter = showSpeedMeter,
-        swipeLevels = swipeLevels,
-        startMuted = startMuted,
-        keepScreenAwake = keepScreenAwake,
-        recordHistory = recordHistory,
-        doubleTapSeek = doubleTapSeek,
-        swipeEpisodes = swipeEpisodes,
-        longPressBoostEnabled = longPressBoostEnabled,
-        boostZone = boostZone,
-        boostZoneWidth = boostZoneWidth,
-        videoFit = videoFit,
-        autoAdvance = autoAdvance,
-        danmakuEnabled = danmakuEnabled,
-        danmakuPrefs = danmakuPrefs,
-        onLoadDanmaku = onLoadDanmaku,
-        onBack = onBack,
-        onChapterChange = onChapterChange,
-        onNeedVariants = onNeedVariants,
-        onRecoverResolve = onRecoverResolve,
-        onPrefetchNeighbors = onPrefetchNeighbors,
-        onSpeedChange = onSpeedChange,
-        onProgress = onProgress,
-        onToggleFavorite = onToggleFavorite,
-        isFavorite = isFavorite,
-        onDownloadChapter = onDownloadChapter,
-        onError = onError,
-        onPeekVariants = onPeekVariants,
-        onMiniPlayer = onMiniPlayer,
-    )
-}
-
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class, UnstableApi::class)
 @Composable
 fun PlayerScreen(
@@ -388,7 +300,6 @@ fun PlayerScreen(
     var speed by remember { mutableFloatStateOf(defaultSpeed) }
     var scrubbing by remember { mutableStateOf(false) }
     var scrubValue by remember { mutableFloatStateOf(0f) }
-    var errorText by remember { mutableStateOf("") }
     var aspectIndex by remember(videoFit) { mutableIntStateOf(VIDEO_FIT_KEYS.indexOf(videoFit).coerceAtLeast(0)) }
     var locked by remember { mutableStateOf(false) }
     var sleepMinutes by remember { mutableIntStateOf(0) }
@@ -482,16 +393,12 @@ fun PlayerScreen(
     // 未知(0)先竖屏等尺寸。用户手动切竖后本集不回弹
     // （manualPortrait 守卫），手动切横清守卫；切集
     // 重置守卫按新集尺寸再自动判定。TV 恒横屏不参与
-    var landscapeByUser by remember(request.drama.id) {
-        mutableStateOf(false)
-    }
     var manualPortrait by remember(request.drama.id) {
         mutableStateOf(false)
     }
     val isLandscapeVideo = videoAspect > 1f
     LaunchedEffect(request.drama.id, isTv) {
         if (!isTv) {
-            landscapeByUser = false
             manualPortrait = false
             context.findActivity()?.requestedOrientation =
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -505,7 +412,6 @@ fun PlayerScreen(
     LaunchedEffect(videoAspect, isTv, manualPortrait) {
         if (isTv || videoAspect <= 0f) return@LaunchedEffect
         if (videoAspect <= 1f) {
-            landscapeByUser = false
             context.findActivity()?.requestedOrientation =
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         } else if (!manualPortrait) {
@@ -1097,8 +1003,7 @@ fun PlayerScreen(
         val action: () -> Boolean = {
             val activity = context.findActivity()
             if (effectiveBackgroundPlay && effectiveAutoPip && playing &&
-                activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                !activity.isInPictureInPictureMode
+                activity != null && !activity.isInPictureInPictureMode
             ) {
                 runCatching {
                     activity.enterPictureInPictureMode(
@@ -1140,8 +1045,7 @@ fun PlayerScreen(
         }
     }
     // PiP 参数持续同步：真实视频比例（钳制 1/2.39..2.39）+ 三动作播控
-    fun buildPipParams(): PictureInPictureParams? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+    fun buildPipParams(): PictureInPictureParams {
         val ratio = (if (videoAspect > 0f) videoAspect else 16f / 9f)
             .coerceIn(1f / 2.39f, 2.39f)
         fun action(code: Int, icon: Int, title: String, act: String, enabled: Boolean): RemoteAction {
@@ -1179,12 +1083,9 @@ fun PlayerScreen(
         return builder.build()
     }
     LaunchedEffect(playing, chapterIndex, videoAspect, effectiveBackgroundPlay, effectiveAutoPip) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            buildPipParams()?.let { params ->
-                runCatching {
-                    context.findActivity()?.setPictureInPictureParams(params)
-                }
-            }
+        runCatching {
+            context.findActivity()
+                ?.setPictureInPictureParams(buildPipParams())
         }
     }
     // PiP 动作接收 + 通知自定义命令 handler（共用上下集入口，switchChapter 后赋值）
@@ -1359,7 +1260,7 @@ fun PlayerScreen(
             loadStartPosMs = startMs
         }
         resetRecoveryBudget()
-        failureText = ""; errorText = ""
+        failureText = ""
         overrideVariant = null; overrideChapter = -1
         variantIndex = 0
         pendingStartMs = startMs
@@ -2008,7 +1909,6 @@ fun PlayerScreen(
             val adoptedUrl = shadow.adoptedUrl
             shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
             if (variant.url == adoptedUrl) {
-                errorText = ""
                 player.volume = if (muted) 0f else 1f
                 if (pendingStartMs > 0 &&
                     player.currentPosition < pendingStartMs
@@ -2022,7 +1922,6 @@ fun PlayerScreen(
                 return@LaunchedEffect
             }
         }
-        errorText = ""
         if (recoveryText == "正在准备播放") recoveryText = ""
         firstFrameSeen = false
         // 379 每代装载重新武装 375 成功门槛（同 reloadWith）
@@ -4049,7 +3948,6 @@ fun PlayerScreen(
                         .padding(horizontal = 16.dp, vertical = if (isTv) 3.dp else 6.dp),
                 ) {
                     val toolbarHeight = 44.dp
-                    val playIcon = if (isLandscape) 30.dp else 28.dp
                     val timeText = formatTime(
                         if (scrubbing) (scrubValue * durationMs).toLong()
                         else positionMs
@@ -4110,7 +4008,6 @@ fun PlayerScreen(
                                         gestureText = "竖版视频锁定竖屏"
                                         return@clickable
                                     }
-                                    landscapeByUser = !isLandscape
                                     // 439 手动切竖守卫防自动回弹
                                     manualPortrait = isLandscape
                                     context.findActivity()?.requestedOrientation =
@@ -4550,13 +4447,13 @@ fun PlayerScreen(
                                 contentAlignment = Alignment.Center,
                             ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                             Spacer(Modifier.size(4.dp))
-                            if (!isTv && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            if (!isTv) {
                                 Box(
                                     Modifier.size(width = 44.dp, height = 48.dp)
                                         .tvFocusHighlight(RoundedCornerShape(12.dp))
                                         .clickable {
                                             pokeChrome()
-                                            buildPipParams()?.let { params ->
+                                            buildPipParams().let { params ->
                                                 context.findActivity()
                                                     ?.let { runCatching { it.enterPictureInPictureMode(params) } }
                                             }
@@ -4629,13 +4526,13 @@ fun PlayerScreen(
                                 )
                             }
                             // 305 小窗下移底栏选集行右端（与设置互换）
-                            if (!isTv && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            if (!isTv) {
                                 Box(
                                     Modifier.size(44.dp)
                                         .tvFocusHighlight(RoundedCornerShape(12.dp))
                                         .clickable {
                                             pokeChrome()
-                                            buildPipParams()?.let { params ->
+                                            buildPipParams().let { params ->
                                                 context.findActivity()
                                                     ?.let { runCatching { it.enterPictureInPictureMode(params) } }
                                             }
@@ -5195,24 +5092,20 @@ fun PlayerScreen(
             if (!isTv) {
             // 298 横屏只给横版视频；竖版锁竖屏按钮禁用
             OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = isLandscapeVideo && !isTv, onClick = {
-                landscapeByUser = true
                 manualPortrait = false
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }) { Text("横屏") }
             OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = !isTv, onClick = {
-                landscapeByUser = false
                 manualPortrait = true
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             }) { Text("竖屏") }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
-                    buildPipParams()?.let { params ->
+            OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
+                    buildPipParams().let { params ->
                         context.findActivity()?.let { runCatching { it.enterPictureInPictureMode(params) } }
                     }
                 }) { Text("小窗") }
-            }
             }
             if (!isTv) OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
             OutlinedButton(
@@ -5559,7 +5452,7 @@ private fun PlayerLabeledGlyph(kind: PlayerGlyphKind, label: String) {
     }
 }
 
-private enum class PlayerGlyphKind { GEAR, PIP, MOON, FULLSCREEN, ASPECT }
+private enum class PlayerGlyphKind { GEAR, PIP, FULLSCREEN, ASPECT }
 
 /** iOS SF Symbol 对应字形（Canvas 绘制，Icons.kt 无此几枚）。 */
 @Composable
@@ -5594,13 +5487,6 @@ private fun PlayerGlyph(kind: PlayerGlyphKind, size: androidx.compose.ui.unit.Dp
                     tint, Offset(x(0.52f), y(0.46f)),
                     androidx.compose.ui.geometry.Size(x(0.32f), y(0.26f)),
                 )
-            }
-            PlayerGlyphKind.MOON -> {
-                drawPath(Path().apply {
-                    fillType = PathFillType.EvenOdd
-                    addOval(Rect(x(0.10f), y(0.10f), x(0.90f), y(0.90f)))
-                    addOval(Rect(x(0.40f), y(0.00f), x(1.06f), y(0.76f)))
-                }, tint)
             }
             PlayerGlyphKind.FULLSCREEN -> {
                 val corners = listOf(

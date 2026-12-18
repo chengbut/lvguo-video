@@ -9,10 +9,6 @@ import com.lvguo.video.ui.UiVariant
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
 
 /**
  * 首页目录落盘缓存（对齐 iOS StationFeed.swift 的 HomeCatalogCache）：
@@ -151,7 +147,6 @@ object CatalogCache {
                 },
             )
             .put("hasMore", payload.hasMore)
-            .put("savedAt", isoString(System.currentTimeMillis()))
         // 439 按分类存：合并旧 byCategory，本分类条目
         // 单独存档（上限12分类摘最旧），切分类冷启动/
         // 切回都有本分类缓存秒显，不串别分类内容
@@ -501,7 +496,6 @@ object CatalogCache {
                     }
                 },
             )
-            .put("savedAt", isoString(now))
         runCatching {
             val file = feedPoolFileFor(context, moduleId)
             val tmp = File(file.parentFile, file.name + ".tmp")
@@ -513,9 +507,4 @@ object CatalogCache {
         }
     }
 
-    private fun isoString(millis: Long): String {
-        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
-        format.timeZone = TimeZone.getTimeZone("UTC")
-        return format.format(Date(millis))
-    }
 }

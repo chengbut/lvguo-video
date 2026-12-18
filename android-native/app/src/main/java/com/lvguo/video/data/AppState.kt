@@ -89,8 +89,6 @@ data class AccountProfile(
     val loggedIn: Boolean = false,
     val name: String = "",
     val avatarUrl: String = "",
-    /** status 里模块内历史条数（historyCount，-1 = 模块没给）。 */
-    val historyCount: Int = -1,
     /** status 原样状态文案（message/statusText，模块给了才有）。 */
     val statusText: String = "",
     val profilePending: Boolean = false,
@@ -997,19 +995,13 @@ class AppState(context: Context) {
     // 423 离线队列 dirty：同步在飞期间的新变更不丢，
     // 本轮结束自动补推一轮
     @Volatile private var lvguoSyncDirty = false
-    var lvguoSyncStatus by mutableStateOf(lvguoSync.status())
-        private set
-
     /** 立即同步一轮（登录后/手动/启动），自有账号优先合并。 */
     fun syncLvguoNow() {
         // 登录/注册/配对/退出后都走这里：立即登记本机
         // （退出后以未登录状态登记供空间后台显示，app
         // 设备列表清空只认同账号）
         reportDeviceBinding()
-        if (!lvguoSync.isLoggedIn) {
-            lvguoSyncStatus = lvguoSync.status()
-            return
-        }
+        if (!lvguoSync.isLoggedIn) return
         if (lvguoSyncJob?.isActive == true) {
             lvguoSyncDirty = true
             return
@@ -1021,12 +1013,6 @@ class AppState(context: Context) {
         lvguoSyncJob = scope.launch {
             val result = lvguoSync.syncNow(
                 historyStore, followStore,
-            )
-            lvguoSyncStatus = lvguoSync.status().copy(
-                message = result.fold(
-                    { "已同步 $it 条历史/收藏/进度" },
-                    { it.message ?: "同步失败，稍后重试" },
-                ),
             )
             // 绿果账号会话同步不被历史同步成败绑架：
             // 登录后历史推拉失败也要拉爱优腾等会话
@@ -8211,12 +8197,13 @@ class AppState(context: Context) {
         // 374 显式发布作废待发防抖，防 600ms 内重复全表发布
         publishHistoryJob?.cancel()
         publishHistoryJob = null
-        val format = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+        val moduleNames = moduleStore.modules
+            .associate { it.id to it.name }
         historyItems = historyStore.entries
             .sortedByDescending { it.updatedAt }
             .map { entry ->
             UiHistoryItem(
-                drama = entry.toDramaItem().toUi(),
+                drama = entry.toDramaItem().toUi(watched = true),
                 chapterTitle = if (entry.episodeLabel.isNotEmpty()) {
                     "第 ${entry.episodeLabel} 集"
                 } else {
@@ -8248,10 +8235,8 @@ class AppState(context: Context) {
                             WebPlatformAdapter
                                 .forPlatform(platform)
                                 .displayName
-                        else -> moduleStore.modules
-                            .firstOrNull {
-                                it.id == entry.source
-                            }?.name ?: entry.source
+                        else -> moduleNames[entry.source]
+                            ?: entry.source
                     }
                 },
                 episodeNumber = entry.episodeNumber,
@@ -8259,7 +8244,9 @@ class AppState(context: Context) {
                 finished = entry.finished,
             )
         }
-        favorites = historyStore.favorites.map { it.toDramaItem().toUi() }
+        favorites = historyStore.favorites.map {
+            it.toDramaItem().toUi(watched = true)
+        }
     }
 
     fun toggleHistoryFavorite(item: UiHistoryItem) {
@@ -11093,7 +11080,6 @@ class AppState(context: Context) {
         val error: String = "",
         /** 模块给的失败分类（no-session 等），无此字段为空。 */
         val reason: String = "",
-        val serviceVersion: String = "",
     )
 
     /**
@@ -11497,7 +11483,6 @@ class AppState(context: Context) {
             loggedIn = loggedIn,
             error = if (loggedIn) "" else error,
             reason = reason,
-            serviceVersion = serviceVersion,
         )
     }
 
@@ -11696,13 +11681,6 @@ class AppState(context: Context) {
                 !avatarUrlSuspicious(it)
             }
             ?: fallback?.avatarUrl ?: ""
-        val historyCount = candidates.firstNotNullOfOrNull {
-            if (it.has("historyCount")) {
-                ModuleJson.int(it.opt("historyCount"))
-            } else {
-                null
-            }
-        } ?: fallback?.historyCount ?: -1
         fun firstLong(keys: List<String>): Long? {
             for (candidate in candidates) {
                 for (key in keys) {
@@ -11727,7 +11705,6 @@ class AppState(context: Context) {
             } else {
                 ""
             },
-            historyCount = historyCount,
             statusText = firstText(
                 listOf("statusText", "message"),
             ).ifBlank { fallback?.statusText ?: "" },
@@ -12777,7 +12754,7 @@ class AppState(context: Context) {
             engine.accountEntry("flushLibraryQueue", JSONObject())
         }
         val result = PushHistoryResult(
-            accepted, pushed, skipped, reason,
+            accepted = accepted, pushed = pushed, reason = reason,
         )
         if (accepted == 0) {
             DiaryStore.add(
@@ -13020,12 +12997,6 @@ class AppState(context: Context) {
                 dict, "durationMs", "durationSeconds", "duration",
                 "durationSec",
             )
-            val hasPosition = listOf(
-                "positionMs", "progressSec",
-                "positionSeconds", "position",
-            ).any {
-                dict.has(it) && dict.opt(it) !== JSONObject.NULL
-            }
             val effectivePosition = when {
                 existing == null -> position
                 finalEpisodeIndex > existing.episodeIndex ->
@@ -13559,7 +13530,7 @@ class AppState(context: Context) {
         lines.add("历史 ${historyStore.entries.size} 条，收藏 " +
             "${historyStore.favorites.size} 条")
         lines.add("存储占用：${storageSummary()}")
-        lines.add("缓存占用：${formatBytes(dirSize(appContext.cacheDir))}")
+        lines.add("缓存占用：${formatBytes(AppData.dirSize(appContext.cacheDir))}")
         lines.add("下载目录：${downloadStore.downloadDir.absolutePath}")
         lines.add(
             "备份目录：" + File(
@@ -13596,15 +13567,10 @@ class AppState(context: Context) {
         }
     }
 
-    private fun dirSize(dir: File?): Long {
-        if (dir == null || !dir.exists()) return 0L
-        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-    }
-
     private fun storageSummary(): String {
-        val internal = dirSize(appContext.filesDir)
-        val external = dirSize(appContext.getExternalFilesDir(null))
-        val cache = dirSize(appContext.cacheDir)
+        val internal = AppData.dirSize(appContext.filesDir)
+        val external = AppData.dirSize(appContext.getExternalFilesDir(null))
+        val cache = AppData.dirSize(appContext.cacheDir)
         return "内部 ${formatBytes(internal)} · 外部 ${formatBytes(external)}" +
             " · 缓存 ${formatBytes(cache)}"
     }
@@ -13685,7 +13651,7 @@ class AppState(context: Context) {
         return item.toUi()
     }
 
-    private fun DramaItem.toUi(): UiDrama = UiDrama(
+    private fun DramaItem.toUi(watched: Boolean? = null): UiDrama = UiDrama(
         id = id,
         source = source,
         sourceId = sourceId,
@@ -13701,7 +13667,7 @@ class AppState(context: Context) {
         followingAuthor = followingAuthor,
         contentType = contentType,
         showEpisodeBar = showEpisodeBar,
-        watched = historyStore.entryFor(id) != null,
+        watched = watched ?: (historyStore.entryFor(id) != null),
     )
 
     private fun ChapterItem.toUi(): UiChapter = UiChapter(

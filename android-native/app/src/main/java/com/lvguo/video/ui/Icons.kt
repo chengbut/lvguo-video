@@ -24,8 +24,8 @@ import androidx.compose.ui.unit.dp
 enum class LvIcon {
     HOUSE, HISTORY, STAR, STAR_FILL, DOWNLOAD, PERSON,
     SEARCH, GRID, PLAY, PAUSE, REFRESH, CLOSE, CHEVRON_LEFT,
-    CHEVRON_RIGHT, SHARE, LOCK, UNLOCK, PLUS, CHECK,
-    FOLDER, CLOUD, FILE, LINK, DRIVE,
+    CHEVRON_RIGHT, SHARE, LOCK, UNLOCK, CHECK,
+    FOLDER,
 }
 
 @Composable
@@ -175,10 +175,6 @@ fun LvIconView(
                     topLeft = Offset(x(0.30f), y(0.14f)),
                     size = Size(x(0.40f), y(0.44f)), style = stroke)
             }
-            LvIcon.PLUS -> {
-                drawLine(tint, Offset(x(0.5f), y(0.16f)), Offset(x(0.5f), y(0.84f)), w * 0.10f, StrokeCap.Round)
-                drawLine(tint, Offset(x(0.16f), y(0.5f)), Offset(x(0.84f), y(0.5f)), w * 0.10f, StrokeCap.Round)
-            }
             LvIcon.CHECK -> {
                 drawLine(tint, Offset(x(0.16f), y(0.54f)), Offset(x(0.42f), y(0.78f)), w * 0.11f, StrokeCap.Round)
                 drawLine(tint, Offset(x(0.42f), y(0.78f)), Offset(x(0.86f), y(0.24f)), w * 0.11f, StrokeCap.Round)
@@ -195,46 +191,6 @@ fun LvIconView(
                     close()
                 }
                 drawPath(p, tint)
-            }
-            LvIcon.CLOUD -> {
-                drawCircle(tint, x(0.24f), Offset(x(0.36f), y(0.58f)))
-                drawCircle(tint, x(0.28f), Offset(x(0.60f), y(0.46f)))
-                drawRoundRect(
-                    tint, Offset(x(0.14f), y(0.52f)),
-                    Size(x(0.72f), y(0.30f)),
-                    CornerRadius(x(0.15f), y(0.15f)),
-                )
-            }
-            LvIcon.FILE -> {
-                val p = Path().apply {
-                    moveTo(x(0.24f), y(0.06f))
-                    lineTo(x(0.58f), y(0.06f))
-                    lineTo(x(0.78f), y(0.26f))
-                    lineTo(x(0.78f), y(0.94f))
-                    lineTo(x(0.24f), y(0.94f))
-                    close()
-                }
-                drawPath(p, tint, style = stroke)
-                drawLine(tint, Offset(x(0.58f), y(0.06f)), Offset(x(0.58f), y(0.26f)), w * 0.08f, StrokeCap.Round)
-                drawLine(tint, Offset(x(0.58f), y(0.26f)), Offset(x(0.78f), y(0.26f)), w * 0.08f, StrokeCap.Round)
-            }
-            LvIcon.LINK -> {
-                drawArc(tint, 90f, 270f, false,
-                    topLeft = Offset(x(0.08f), y(0.34f)),
-                    size = Size(x(0.44f), y(0.44f)), style = stroke)
-                drawArc(tint, 270f, 270f, false,
-                    topLeft = Offset(x(0.48f), y(0.22f)),
-                    size = Size(x(0.44f), y(0.44f)), style = stroke)
-                drawLine(tint, Offset(x(0.36f), y(0.64f)), Offset(x(0.64f), y(0.36f)), w * 0.09f, StrokeCap.Round)
-            }
-            LvIcon.DRIVE -> {
-                // externaldrive：圆角矩形 + 指示灯
-                drawRoundRect(
-                    tint, Offset(x(0.08f), y(0.28f)),
-                    Size(x(0.84f), y(0.46f)),
-                    CornerRadius(x(0.10f), y(0.10f)), style = stroke,
-                )
-                drawCircle(tint, x(0.045f), Offset(x(0.80f), y(0.51f)))
             }
         }
     }

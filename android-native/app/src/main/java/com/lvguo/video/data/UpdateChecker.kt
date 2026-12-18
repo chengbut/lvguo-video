@@ -11,7 +11,6 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 
@@ -406,7 +405,7 @@ object UpdateChecker {
         if (store.getString(KEY_OWN_STAMP, null) == stamp) {
             store.getString(KEY_OWN_DIGEST, null)?.let { return it }
         }
-        val digest = runCatching { sha256Hex(apk) }.getOrNull()
+        val digest = runCatching { AppData.sha256Hex(apk) }.getOrNull()
             ?: return null
         store.edit()
             .putString(KEY_OWN_DIGEST, digest)
@@ -415,19 +414,6 @@ object UpdateChecker {
         return digest
     }
 
-    private fun sha256Hex(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().buffered(256 * 1024).use { input ->
-            val buffer = ByteArray(256 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest()
-            .joinToString("") { "%02x".format(it) }
-    }
 
     private const val MAX_NOTES_CHARS = 4000
 
@@ -1053,10 +1039,14 @@ object UpdateChecker {
                 throw lastError
                     ?: Exception("更新服务器没有返回有效数据")
             }
-            return bodies.maxWithOrNull(
-                compareBy<String> { freshnessVersion(it) }
-                    .thenBy { freshnessUpdatedAt(it) },
-            ) ?: bodies.first()
+            return bodies
+                .map {
+                    Triple(freshnessVersion(it), freshnessUpdatedAt(it), it)
+                }
+                .maxWithOrNull(
+                    compareBy<Triple<String, String, String>> { it.first }
+                        .thenBy { it.second },
+                )?.third ?: bodies.first()
         } finally {
             executor.shutdownNow()
         }

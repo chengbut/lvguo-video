@@ -1,6 +1,5 @@
 package com.lvguo.video.ui
 
-import dev.chrisbanes.haze.HazeState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
@@ -314,7 +313,6 @@ fun DetailScreen(
         else -> "播放"
     }
     Box(Modifier.fillMaxSize()) {
-      val detailHaze = remember { HazeState() }
       BoxWithConstraints(Modifier.fillMaxSize()) {
         // iOS LazyVGrid adaptive(minimum: 76) spacing 10：列数按
         // 可用宽算（TV 最小宽 108）。选集按行进 LazyColumn，

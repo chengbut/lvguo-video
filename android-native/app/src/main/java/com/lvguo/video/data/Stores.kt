@@ -430,8 +430,11 @@ class HistoryStore(context: Context) {
         pendingFavoriteTombstones = null
     }
 
-    private fun loadTombstones(): Map<String, Long> {
-        val text = prefs.getString(KEY_TOMBSTONES, null)
+    private fun loadTombstones(): Map<String, Long> =
+        loadTombstoneMap(KEY_TOMBSTONES)
+
+    private fun loadTombstoneMap(prefsKey: String): Map<String, Long> {
+        val text = prefs.getString(prefsKey, null)
             ?: return emptyMap()
         val dict = try { JSONObject(text) } catch (e: Exception) {
             return emptyMap()
@@ -451,21 +454,8 @@ class HistoryStore(context: Context) {
         scheduleSave()
     }
 
-    private fun loadFavoriteTombstones(): Map<String, Long> {
-        val text = prefs.getString(KEY_FAVORITE_TOMBSTONES, null)
-            ?: return emptyMap()
-        val dict = try { JSONObject(text) } catch (e: Exception) {
-            return emptyMap()
-        }
-        val out = LinkedHashMap<String, Long>()
-        val keys = dict.keys()
-        while (keys.hasNext()) {
-            val key = keys.next()
-            val value = dict.optLong(key, 0L)
-            if (value > 0) out[key] = value
-        }
-        return out
-    }
+    private fun loadFavoriteTombstones(): Map<String, Long> =
+        loadTombstoneMap(KEY_FAVORITE_TOMBSTONES)
 
     private fun saveFavoriteTombstones() {
         pendingFavoriteTombstones = favoriteTombstones

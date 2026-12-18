@@ -1,14 +1,11 @@
 package com.lvguo.video.ui
 
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.composed
-import androidx.compose.ui.zIndex
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.CubicBezierEasing
@@ -29,7 +26,6 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -66,8 +62,6 @@ import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed as staggeredItemsIndexed
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.VerticalPager
@@ -110,7 +104,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -1020,9 +1013,7 @@ fun HomeScreen(
     shortVideoMode: Boolean = false,
     /** TV 首页布局设置（我的设置）：true 网格 / false 行式 */
     tvHomeGrid: Boolean = true,
-    /** TV 行式墙收藏行（现有数据，不新增请求）；
-     *  historyDramas 首页已不用（无继续观看行），保留参数兼容调用方。 */
-    historyDramas: List<UiDrama> = emptyList(),
+    /** TV 行式墙收藏行（现有数据，不新增请求）。 */
     favoriteDramas: List<UiDrama> = emptyList(),
     onShortVideoAction: (UiDrama, String, String, (String) -> Unit) -> Unit =
         { _, _, _, cb -> cb("") },

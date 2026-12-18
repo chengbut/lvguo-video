@@ -8,6 +8,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URI
 import java.net.URL
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -57,6 +58,20 @@ object AppData {
         if (dir == null || !dir.exists()) return 0L
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
+
+    fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered(256 * 1024).use { input ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest()
+            .joinToString("") { "%02x".format(it) }
+    }
 }
 
 /**
@@ -73,15 +88,12 @@ object ProxySettings {
         private set
     @Volatile var perSource: Map<String, Entry> = emptyMap()
         private set
-    @Volatile var generation: Int = 0
-        private set
 
     @Synchronized
     fun configure(globalEntry: Entry, sources: Map<String, Entry>) {
         global = normalize(globalEntry, allowFollow = false)
         perSource = sources.mapValues { normalize(it.value, allowFollow = true) }
             .filterValues { it.mode != "follow" }
-        generation++
     }
 
     private fun normalize(entry: Entry, allowFollow: Boolean): Entry {

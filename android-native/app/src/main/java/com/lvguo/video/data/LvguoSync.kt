@@ -34,28 +34,6 @@ import javax.crypto.spec.GCMParameterSpec
  * 剧互不覆盖，展示时按当前源过滤、卡片标来源。
  */
 
-enum class LvguoSyncState {
-    /** 未配对：本机数据只在本机。 */
-    UNPAIRED,
-
-    /** 已出配对码/二维码，等另一端确认。 */
-    PAIRING,
-
-    /** 已配对到绿果账号，可同步。 */
-    PAIRED,
-
-    /** 同步服务/契约未就绪（当前阶段）。 */
-    UNAVAILABLE,
-}
-
-data class LvguoSyncStatus(
-    val state: LvguoSyncState = LvguoSyncState.UNAVAILABLE,
-    /** 账号展示名（手机号打码/昵称），未配对为空。 */
-    val accountLabel: String = "",
-    val lastSyncAt: Long = 0L,
-    val message: String = "",
-)
-
 /**
  * 同步用历史/收藏/进度一条：字段对齐 HistoryEntry，
  * 另加 deleted 墓碑（删除也要同步，否则另一端会把
@@ -84,21 +62,6 @@ data class SyncHistoryRecord(
             dramaId
         }
 
-    fun toJSON(): JSONObject = JSONObject()
-        .put("source", source)
-        .put("sourceId", sourceId)
-        .put("dramaId", dramaId)
-        .put("title", title)
-        .put("coverURL", coverURL)
-        .put("totalEpisodes", totalEpisodes)
-        .put("episodeIndex", episodeIndex)
-        .put("episodeLabel", episodeLabel)
-        .put("position", finiteSeconds(position))
-        .put("duration", finiteSeconds(duration))
-        .put("favorite", favorite)
-        .put("updatedAt", updatedAt)
-        .put("deleted", deleted)
-
     companion object {
         fun from(entry: HistoryEntry): SyncHistoryRecord =
             SyncHistoryRecord(
@@ -115,32 +78,6 @@ data class SyncHistoryRecord(
                 favorite = entry.favorite,
                 updatedAt = entry.updatedAt,
             )
-
-        fun fromJSON(dict: JSONObject): SyncHistoryRecord? {
-            val dramaId = dict.optString("dramaId")
-            val source = dict.optString("source")
-            val sourceId = dict.optString("sourceId")
-            if (dramaId.isEmpty() &&
-                (source.isEmpty() || sourceId.isEmpty())
-            ) {
-                return null
-            }
-            return SyncHistoryRecord(
-                source = source,
-                sourceId = sourceId,
-                dramaId = dramaId,
-                title = dict.optString("title"),
-                coverURL = dict.optString("coverURL"),
-                totalEpisodes = dict.optInt("totalEpisodes"),
-                episodeIndex = dict.optInt("episodeIndex"),
-                episodeLabel = dict.optString("episodeLabel"),
-                position = finiteSeconds(dict.optDouble("position")),
-                duration = finiteSeconds(dict.optDouble("duration")),
-                favorite = dict.optBoolean("favorite"),
-                updatedAt = dict.optLong("updatedAt"),
-                deleted = dict.optBoolean("deleted"),
-            )
-        }
     }
 }
 
@@ -316,33 +253,6 @@ object LvguoSyncMerge {
         remote.forEach(::put)
         return byKey.values.sortedByDescending { it.updatedAt }
     }
-
-}
-
-/**
- * 配对载荷格式（TV 出码、手机扫码/输码确认的骨架）：
- * 二维码内容 lvguo://pair?v=1&code=XXXXXX，配对码
- * 6 位字母数字（去易混字符由服务端出码保证，本地只
- * 做格式校验，不自造码冒充已配对）。
- */
-object LvguoPairing {
-    private val codePattern = Regex("^[A-Za-z0-9]{6,8}$")
-
-    fun isValidCode(code: String): Boolean =
-        codePattern.matches(code.trim())
-
-    fun buildPayload(code: String): String =
-        "lvguo://pair?v=1&code=${code.trim().uppercase()}"
-
-    /** 解析扫码文本，格式不对回 null，不猜。 */
-    fun parsePayload(text: String): String? {
-        val trimmed = text.trim()
-        if (isValidCode(trimmed)) return trimmed.uppercase()
-        if (!trimmed.startsWith("lvguo://pair")) return null
-        val code = trimmed.substringAfter("code=", "")
-            .substringBefore('&').trim()
-        return if (isValidCode(code)) code.uppercase() else null
-    }
 }
 
 /**
@@ -435,7 +345,6 @@ class LvguoSyncClient(context: Context) {
 
     val isLoggedIn: Boolean get() = readToken().isNotEmpty()
     val username: String get() = prefs.getString("username", "") ?: ""
-    val lastSyncAt: Long get() = prefs.getLong("lastSyncAt", 0L)
 
     /** 离线队列标记：本地变更/同步失败落盘，进程被杀
      *  或断网后下次启动/联网补推，不丢本地账本变更。 */
@@ -518,20 +427,6 @@ class LvguoSyncClient(context: Context) {
         )
     }
 
-    fun status(): LvguoSyncStatus =
-        if (isLoggedIn) {
-            LvguoSyncStatus(
-                state = LvguoSyncState.PAIRED,
-                accountLabel = username,
-                lastSyncAt = lastSyncAt,
-                message = "已登录，三端同步历史/收藏/进度",
-            )
-        } else {
-            LvguoSyncStatus(
-                state = LvguoSyncState.UNPAIRED,
-                message = "未登录，历史/收藏/进度只保存在本机",
-            )
-        }
 
     private data class HttpResult(val code: Int, val json: JSONObject)
 
@@ -583,7 +478,7 @@ class LvguoSyncClient(context: Context) {
             else -> r.json.optString("error").ifEmpty { fallback }
         }
 
-    private fun saveAuth(json: JSONObject): LvguoSyncStatus {
+    private fun saveAuth(json: JSONObject) {
         val newName = json.optString("username")
         val previousName = username
         // 换账号隔离：没先退出就登新账号，清旧账号
@@ -635,14 +530,13 @@ class LvguoSyncClient(context: Context) {
             .putString("username", newName)
             .putLong("since", 0L)
             .apply()
-        return status()
     }
 
 
     suspend fun login(
         username: String,
         password: String,
-    ): Result<LvguoSyncStatus> = withContext(Dispatchers.IO) {
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val r = http(
                 "POST", "/auth/login",
@@ -666,7 +560,7 @@ class LvguoSyncClient(context: Context) {
         username: String,
         password: String,
         inviteCode: String,
-    ): Result<LvguoSyncStatus> = withContext(Dispatchers.IO) {
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val r = http(
                 "POST", "/auth/register",
@@ -679,9 +573,8 @@ class LvguoSyncClient(context: Context) {
             if (r.code != 200) {
                 error(errorOf(r, "注册失败"))
             }
-            val status = saveAuth(r.json)
+            saveAuth(r.json)
             syncKeyEnvelope(password)
-            status
         }
     }
 
@@ -705,7 +598,7 @@ class LvguoSyncClient(context: Context) {
     /** 轮询配对结果；确认后自动保存 token。 */
     suspend fun pollPairing(
         code: String,
-    ): Result<LvguoSyncStatus?> = withContext(Dispatchers.IO) {
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
             val r = http(
                 "GET",
@@ -717,8 +610,9 @@ class LvguoSyncClient(context: Context) {
             }
             if (r.json.optString("state") == "approved") {
                 saveAuth(r.json)
+                true
             } else {
-                null
+                false
             }
         }
     }
@@ -1041,16 +935,7 @@ class LvguoSyncClient(context: Context) {
             )
             val merged = LvguoSyncMerge.mergeHistory(
                 local, remoteList,
-            ).map { rec ->
-                // 收藏新者为准：收藏/取消时刻不早于条目
-                // 时刻才覆盖，旧收藏状态不顶新进度条目
-                val fav = remoteFav[rec.key]
-                if (fav != null && fav.second >= rec.updatedAt) {
-                    rec.copy(favorite = fav.first)
-                } else {
-                    rec
-                }
-            }
+            )
             // 收藏远端单独到达（无 history 同批）也要落
             val mergedKeys = merged.map { it.key }.toSet()
             val favOnly = remoteFav.entries

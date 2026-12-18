@@ -116,7 +116,6 @@ import com.lvguo.video.ui.UiChapter
 import com.lvguo.video.ui.UiHistoryItem
 import com.lvguo.video.ui.HomeMode
 import com.lvguo.video.ui.HomeScreen
-import com.lvguo.video.data.SettingsStore
 import com.lvguo.video.ui.LocalIsPad
 import com.lvguo.video.ui.LocalIsTv
 import com.lvguo.video.ui.LoginWebViewScreen
@@ -639,7 +638,6 @@ fun LvguoApp(
     // tvTopBarVisible 处，只在顶栏可见时发，不与子页
     // 初始焦点竞态（子页还开着时顶栏不可见、不请求）
     val tvTabFocusRequester = remember { FocusRequester() }
-    var tvTopFocusDone by remember { mutableStateOf(false) }
     // 选中 tab 真获焦闩锁：requestFocus 不抛异常≠已
     // 获焦（静默落空），冷启动请求以实测获焦为准重试
     var tvTabGranted by remember { mutableStateOf(false) }
@@ -765,16 +763,9 @@ fun LvguoApp(
         )
     }
     val settings = appState.settings
-    // UiSettings 尚无 displayMode/followSystemColor 字段，先经
-    // SettingsStore 直读同键（键名与 iOS/Flutter 一致）；settings
-    // 对象变化时重读，设置页补字段后此处换成 settings 字段即可
-    val appearanceKeys = remember(settings) {
-        val store = SettingsStore(context)
-        store.displayMode to store.getBoolean("followSystemColor", false)
-    }
     // 界面模式手动覆盖（9.3/11.2）：television/phone/pad 直接定型，
     // auto 才走设备判定（TV 特性/最小宽）
-    val (isTv, isPad) = rememberDisplayMode(appearanceKeys.first)
+    val (isTv, isPad) = rememberDisplayMode(settings.displayMode)
     // TV tvOS 式恒深色底（大屏深色 + 大字号），不跟浅色档
     val dark = isTv || when (settings.appearance) {
         "深色" -> true; "浅色" -> false
@@ -790,7 +781,7 @@ fun LvguoApp(
     // 一族取系统动态色；背景/面仍守 iOS 系统色（下方 copy 覆盖），
     // 预设色板在开关关时照常生效。iOS 无此 API（开关禁用），
     // Android 独有能力，默认关不改变现有外观
-    val dynamicScheme = if (!isTv && appearanceKeys.second &&
+    val dynamicScheme = if (!isTv && settings.followSystemColor &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     ) {
         if (dark) dynamicDarkColorScheme(context)
@@ -1325,7 +1316,6 @@ fun LvguoApp(
                 }
                 throw e
             }
-            if (tvTabGranted) tvTopFocusDone = true
             // 焦点没落导航栏才解闸（落了则由失焦回调解，
             // 同获焦切页口径）；耗尽不无限抢，下次子页
             // 返回 nonce 递增再请
@@ -2145,18 +2135,6 @@ fun LvguoApp(
                             // TV tvOS 行式墙：继续观看/收藏行
                             // TV 切源隔离：只显示当前源的历史/收藏，
                             // 无源标记旧数据不混入（与历史页口径一致）
-                            historyDramas = remember(
-                                appState.historyItems,
-                                appState.currentSourceId, isTv,
-                            ) {
-                                appState.historyItems
-                                    .filter {
-                                        !isTv || it.source ==
-                                            appState.currentSourceId
-                                    }
-                                    .map { it.drama }
-                                    .distinctBy { it.id }
-                            },
                             favoriteDramas = remember(
                                 appState.historyItems,
                                 appState.currentSourceId, isTv,
@@ -2424,8 +2402,6 @@ fun LvguoApp(
                         }
                         Tab.FOLLOWS -> FollowsScreen(
                             follows = appState.follows,
-                            sourceNames = appState.modules
-                                .associate { it.id to it.name },
                             onCheckFollows = {
                                 appState.checkFollowUpdates(force = true)
                             },

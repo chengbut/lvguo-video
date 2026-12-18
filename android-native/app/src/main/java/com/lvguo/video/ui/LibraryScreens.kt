@@ -3,12 +3,9 @@ package com.lvguo.video.ui
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -49,7 +46,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
@@ -1793,7 +1789,6 @@ private fun FollowListContent(
 @Composable
 fun FollowsScreen(
     follows: List<com.lvguo.video.data.FollowEntry>,
-    sourceNames: Map<String, String> = emptyMap(),
     onCheckFollows: () -> Unit = {},
     onUnfollow: (String) -> Unit = {},
     onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit = {},
@@ -4174,7 +4169,7 @@ fun MineScreen(
                                         kotlinx.coroutines.delay(5_000)
                                         val poll =
                                             syncClient.pollPairing(code)
-                                        if (poll.getOrNull() != null) {
+                                        if (poll.getOrNull() == true) {
                                             pairCode = ""
                                             afterAuth(
                                                 poll, "配对登录成功",

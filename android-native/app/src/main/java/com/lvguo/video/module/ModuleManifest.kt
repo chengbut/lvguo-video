@@ -29,7 +29,6 @@ data class ModuleManifest(
     /** Go 侧为 *bool：缺失即校验失败，用可空保留这一语义。 */
     val adult: Boolean? = null,
     val group: String = "",
-    val entryName: String = "",
     val mediaAuthPaths: List<String> = emptyList(),
     /** 登录入口命令（可选）：非空表示模块声明登录入口，值是经 account 通道交给模块的命令名。
      *  登录页与流程归模块自身，宿主只预留入口，不收集任何第三方账号凭据。 */
@@ -255,7 +254,6 @@ data class ModuleManifest(
                 capabilities = ModuleJson.stringArray(dict.opt("capabilities")).take(64),
                 adult = if (dict.opt("adult") is Boolean) dict.optBoolean("adult") else null,
                 group = ModuleJson.str(dict.opt("group")),
-                entryName = ModuleJson.str(dict.opt("entryName")),
                 mediaAuthPaths = ModuleJson.stringArray(dict.opt("mediaAuthPaths")).take(256),
                 loginEntry = ModuleJson.str(dict.opt("loginEntry")),
                 historySyncEntry = ModuleJson.str(dict.opt("historySyncEntry")),
