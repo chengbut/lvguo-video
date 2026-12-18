@@ -558,6 +558,7 @@ enum WebNativeHintsScript {
             "fallbackHost": target.fallbackURL?.host ?? "",
             "fallbackPath": target.fallbackURL?.path ?? "",
             "platform": target.accountId,
+            "expectedDuration": target.expectedDuration,
             "targetHost": target.url.host?.lowercased() ?? "",
             "targetPath": target.url.path,
             // 线路表（199 切线 hints 更新）：JS 按
@@ -664,11 +665,16 @@ enum WebNativeHintsScript {
                  .indexOf('/v_show/')===0))
             ROUTE='page';
         }
-        var B=curLine?!!curLine.borderless
+        // 201 B 只认 embed 安全模式：源给
+        // lite/page 标 borderless 时旧版 B=true，
+        // 不点中央/关 observer/不全屏，播放钮
+        // 选择器 miss 就没人点、播放器出不来
+        var B=(curLine?!!curLine.borderless
           :(!!H.borderless&&!onFallback
             &&(onMainRoute
               ||(H.platform==='tencent'
-                &&ROUTE==='embed')));
+                &&ROUTE==='embed'))))
+          &&(ROUTE==='embed'||ROUTE==='');
         window.__lvguoSetLine=function(route,bl){
           if(route)ROUTE=route;
           B=!!bl;
@@ -968,8 +974,8 @@ enum WebNativeHintsScript {
           // 按桌面 embed 容器写死偏移，回退官方
           // 页再套会把画面顶偏半屏；官方页只用
           // 通用铺满，embed 主路线照常认源表
-          if(!(H.platform==='iqiyi'&&!B
-             &&ROUTE!=='lite'))
+          if(!(H.platform==='iqiyi'
+             &&ROUTE!=='embed'))
             applyFillCss();
           fillGeneric();
           // inline style 逐元素设，不拼样式表文本
@@ -1036,6 +1042,17 @@ enum WebNativeHintsScript {
           if(H.hideChrome||H.fullscreen||B)
           q(H.playerSelectors).forEach(function(el){
             try{
+              // 201 腾讯/爱奇艺播放器出不来：空
+              // 播放器容器（video 晚挂载）先被
+              // fixed 铺满+黑底钉死，盖住页面上
+              // 真正的封面/播放钮，播放器永远出
+              // 不来。只钉已含 video/iframe/canvas
+              // 的容器，空容器原样留给官方挂载
+              if(el.tagName!=='VIDEO'&&!B
+                 &&!(el.querySelector
+                      &&el.querySelector(
+                        'video,iframe,canvas')))
+                return;
               setImp(el,'position','fixed');
               setImp(el,'inset','0');
               setImp(el,'width','100%');
@@ -1114,6 +1131,23 @@ enum WebNativeHintsScript {
         }
         var playClicks=0,lastPlayClickAt=0;
         var mutedTried=false;
+        // 静音所有权（201 优酷无声）：宿主静音
+        // 起播的元素打标记，播稳后宿主负责开声
+        // （muted+volume 一起恢复、多次重试），
+        // 用户自己静音的不抢。旧版只恢复 muted
+        // 不恢复 volume，哨兵把 volume 设 0 后
+        // 开了 muted 仍无声、音量键像没反应
+        function ensureAudible(v){
+          try{
+            if(!v||!v.__lvguoAutoMuted||userPaused)
+              return;
+            if(v.paused||v.ended)return;
+            if(v.volume===0)v.volume=1;
+            if(v.muted)v.muted=false;
+            if(!v.muted&&v.volume>0)
+              v.__lvguoAutoMuted=false;
+          }catch(e){}
+        }
         // 通用播放钮兜底（197）：源 playSelectors
         // 与现行官方页对不上时宿主补常见命名，
         // 只点可见、文案不带开通/登录/试看的，
@@ -1192,7 +1226,8 @@ enum WebNativeHintsScript {
           // 重试。无 video 先点播放钮/中央，
           // 先保证能播，其他再修
           if(!v){clickPlayTarget(null);return;}
-          if(!v.paused&&!v.ended)return;
+          if(!v.paused&&!v.ended){
+            ensureAudible(v);return;}
           try{var pr=v.play();
             if(pr&&pr.catch)pr.catch(function(){
               // 有声自动播被拒时静音先播起来
@@ -1201,14 +1236,14 @@ enum WebNativeHintsScript {
               if(mutedTried||v.muted||userPaused)
                 return;
               mutedTried=true;
-              try{v.muted=true;
+              try{v.__lvguoAutoMuted=true;
+                v.muted=true;
                 var p2=v.play();
                 if(p2&&p2.catch)p2.catch(
                   function(){});
-                setTimeout(function(){
-                  try{if(!v.paused&&!userPaused)
-                    v.muted=false;}catch(e){}
-                },2500);
+                [800,2500,5000].forEach(function(ms){
+                  setTimeout(function(){
+                    ensureAudible(v);},ms);});
               }catch(e){}
             });
           }catch(e){}
@@ -1415,6 +1450,21 @@ enum WebNativeHintsScript {
           if(!qualityDone&&qualityRounds<2)return;
           var v=videoEl();
           if(!v||v.paused||v.ended)return;
+          // 201 优酷：静音态不进系统全屏（进去
+          // 继承静音、声音调不了），先开声下一轮
+          // 再全屏；分段短时长（<=420 且预期更长
+          // 或未知）不进系统播放器，进去只显示
+          // 几分钟、段尾刷新。留页内等整集时长/
+          // 截流切原生，整集确认后再全屏
+          ensureAudible(v);
+          if(v.__lvguoAutoMuted)return;
+          var vd=v.duration;
+          var exp=H.expectedDuration||0;
+          if(vd&&isFinite(vd)&&vd<900
+             &&!(exp>0&&exp<900
+                  &&Math.abs(vd-exp)
+                    <=Math.max(exp*0.25,120)))
+            return;
           if(v.webkitDisplayingFullscreen
              ||document.fullscreenElement){
             fsDone=true;fsWasIn=true;return;}
@@ -2681,33 +2731,52 @@ function muteOne(el,m,level){
   var dur=el.duration;
   if(m){
     if(dur&&isFinite(dur)&&dur>300)return;
-    var knownShort=dur&&isFinite(dur)&&dur<=300;
-    if(!knownShort&&!inAdContainer(el)){
-      var r=el.getBoundingClientRect
+    // 201 优酷无声主因：旧版 knownShort
+    // （分段时长<=300）绕过 ad 容器/面积
+    // 检查，全屏大画面正片只要 adHere 误判
+    // 就被 muted+volume=0，且 volumechange
+    // 重静音锁死音量（音量键无反应、进系统
+    // 播放器声音调不了）。只静音 ad 容器内
+    // 元素；level1（只有残留容器可见）不静
+    // 音大面积元素。真广告元素本就在容器内
+    if(!inAdContainer(el))return;
+    if(level<2){
+      var r0=el.getBoundingClientRect
         ?el.getBoundingClientRect():null;
-      if(!r||r.width*r.height>200000)return;
+      if(r0&&r0.width*r0.height>200000)return;
     }
     if(el.__lvguoPrevMuted===undefined){
-      el.__lvguoPrevMuted=el.muted;
-      el.__lvguoPrevVol=el.volume;
+      // 宿主静音起播的元素 prev 按未静音记，
+      // 广告结束恢复不回落永久静音（201）
+      el.__lvguoPrevMuted=el.__lvguoAutoMuted
+        ?false:el.muted;
+      el.__lvguoPrevVol=el.volume>0?el.volume:1;
     }
-    el.muted=true;el.volume=0;
+    // 只动 muted 不动 volume（201）：少一个
+    // 状态维度，恢复/用户调音量不被 volume=0
+    // 乘法掐死
+    el.muted=true;
     if(!el.__lvguoMuteBound){
       el.__lvguoMuteBound=true;
       var remute=function(){
-        if(adMuted&&!(this.duration>300)){
-          this.muted=true;this.volume=0;}
+        if(adMuted&&!(this.duration>300)
+           &&inAdContainer(this)){
+          this.muted=true;}
       };
       el.addEventListener('play',remute);
-      el.addEventListener('volumechange',remute);
       el.addEventListener('playing',remute);
+      // 不绑 volumechange 重静音（201）：
+      // 用户/系统播放器开声调音量要让行，
+      // 旧版开声动作被反手掐掉
     }
   }else{
     // 恢复静音前原状态（181）：旧版一律
     // volume=1，用户原本小音量/静音被冲掉
     if(el.__lvguoPrevMuted!==undefined){
       el.muted=el.__lvguoPrevMuted;
-      el.volume=el.__lvguoPrevVol;
+      if(el.__lvguoPrevVol>0)
+        el.volume=el.__lvguoPrevVol;
+      else if(el.volume===0)el.volume=1;
       el.__lvguoPrevMuted=undefined;
       el.__lvguoPrevVol=undefined;
     }
@@ -3284,6 +3353,12 @@ private struct WebPlaybackWebView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
+        // 201 优酷无声音量键无反应：网页播放从
+        // 未激活音频会话（启动只配 category，
+        // 激活只在原生播放器路径），直达继续播
+        // 放时会话未激活、音量键无反应。进网页
+        // 播放先激活 .playback 会话
+        PlaybackEngine.configureAudioSession()
         let configuration = WKWebViewConfiguration()
         // 与登录页同一个模块持久化库：已登录状态
         // 直接带进播放页
@@ -3677,6 +3752,14 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             }
             let expected = Self.effectiveExpected(target)
             if expected > 0 {
+                // 201 分段防切：预期本身 <900 多半
+                // 是历史分段时长污染（源真预期整集
+                // 通常 >=900），与分段流吻合也不切，
+                // 留网页播全段不刷新
+                if dur < Self.fullDurationFloor,
+                   expected < Self.fullDurationFloor {
+                    return false
+                }
                 return Self.durationMatches(
                     dur, reference: expected)
             }
@@ -3693,21 +3776,20 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 不再等网页时长佐证（网页还停在试
             // 看画面时正片流先到）
             if trialWebDuration > 100,
-               dur > trialWebDuration * 1.5 {
+               dur > trialWebDuration * 1.5,
+               dur >= Self.fullDurationFloor {
                 return true
             }
             if dur >= Self.fullDurationFloor {
                 return true
             }
-            // 420–900 无预期：页内有试看标记不切；
-            // 网页正片时长须已确认且与流吻合
-            // （网页时长本身过了试看过滤才进
-            // captureWebDuration），无佐证不抢切
-            if trialPageSeen { return false }
-            return captureWebDuration
-                > Self.trialDurationCap
-                && Self.durationMatches(
-                    dur, reference: captureWebDuration)
+            // 201 优酷时长几分钟：420–900 无预期
+            // 不切。旧版拿网页时长互证放行，但优
+            // 酷网页时长与截流时长同是分段值，同
+            // 源互证必然吻合，几分钟分段被当正片
+            // 切原生、播完刷新。无预期只认 >=900
+            // 整集，短集留网页播不误切
+            return false
         }
 
         /// 试看久等出口（197 爱奇艺只播一小段）：
@@ -4479,18 +4561,16 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             if playingSeen, token != "trialSegment" {
                 return false
             }
-            // 全段线慢启动保护（198 核验）：当前
-            // 线源标全段预期时无画面不切走（优酷
-            // 能播线别玩坏），走裸开/等待；小段
-            // 风险线才切
-            if token == "noVideo",
-               let current = target.lines.first(
-                   where: { $0.url == webView.url }),
-               current.fullSegmentExpected,
-               !current.smallSegmentRisk {
-                return false
-            }
-            let eligible = target.lines.filter {
+            // 201 腾讯/爱奇艺播放器出不来死门一：
+            // 旧版全段线保护——当前线标全段预期
+            // 时无画面不切走。腾讯 page 线标全段
+            // 但页面无 video 无钮，保护把切线堵
+            // 死、多线路聚合走不出去。无可见播
+            // 放器已是当前线没出画面的实证（探针
+            // 查可见尺寸），不再保护，切下一线；
+            // 已开播不切的门在上面，优酷能播线
+            // 不受影响
+            var eligible = target.lines.filter {
                 $0.playable
                     && !triedLineURLs.contains(
                         $0.url.absoluteString)
@@ -4499,6 +4579,20 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                         || $0.switchOn.contains(
                             token.lowercased()))
             }
+            // 死门二：switchOn 词表对不上 token
+            // 时 eligible 全空、切线永不发生。无
+            // 画面/试看小段是实证失败，词表没匹
+            // 配上也认未试可播线串行试
+            if eligible.isEmpty,
+               token == "noVideo"
+                || token == "trialSegment" {
+                eligible = target.lines.filter {
+                    $0.playable
+                        && !triedLineURLs.contains(
+                            $0.url.absoluteString)
+                        && $0.url != webView.url
+                }
+            }
             // 试看切线优先全段线（198 核验）
             let next = token == "trialSegment"
                 ? (eligible.first(
@@ -4506,7 +4600,25 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                    ?? eligible.first)
                 : eligible.first
             guard let next else { return false }
-            if !manual, fallbackCoolingDown() {
+            // 死门三：旧版自动切一次就记 10 分钟
+            // 回退冷却，第二次切线被冷却堵死走手
+            // 动，多线路只走得出去一条。线路表是
+            // 源声明的串行试线、每线只试一次，本
+            // 集自动切线封顶 3 次防连环打官方，
+            // 不再借回退冷却账本封死
+            if !manual,
+               triedLineURLs.count > 2 {
+                pendingManualFallback = true
+                onLoading(false)
+                onStalled()
+                onError(
+                    "当前线路暂时不可用，点重试切换"
+                        + "线路，或继续等待。")
+                return false
+            }
+            if !manual, token != "noVideo",
+               token != "trialSegment",
+               fallbackCoolingDown() {
                 pendingManualFallback = true
                 DiaryStore.shared.add(
                     "多线路：\(reason)，回退冷却中"
@@ -4520,10 +4632,10 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                         + "线路，或继续等待。")
                 return false
             }
-            // 自动切线记冷却（198 核验）：防 8 秒
-            // 探针/HTTP 连环切线打官方招风控，
-            // 后续切线走手动出口
-            if !manual { markFallbackCooldown(seconds: 600) }
+            // 自动切线不再记回退冷却（201 死门
+            // 三）：封顶靠 triedLineURLs 每线一
+            // 次+本集自动切 2 次，冷却账本只管
+            // 回退官方页不封线路表
             lineSwitching = true
             triedLineURLs.insert(
                 next.url.absoluteString)
@@ -4554,9 +4666,25 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             stopAllMedia(in: webView)
             if !next.userAgent.isEmpty {
                 currentUserAgent = next.userAgent
-                webView.customUserAgent =
-                    currentUserAgent
+            } else if target.accountId == "iqiyi",
+                      next.route != "embed" {
+                // 切线 UA 不串台（201）：下一线没
+                // 自带 UA 时旧版沿用上一线 UA，桌
+                // 面 embed UA 带进爱奇艺 m 页排版
+                // 顶偏/播放器出不来。lite/m 线回
+                // 移动 UA，其余回目标生效 UA
+                currentUserAgent =
+                    ModuleHostBridge.defaultUserAgent
+            } else if next.route == "embed",
+                      !target.userAgent.isEmpty {
+                // embed 线用源声明 UA，不带初始
+                // lite 线的移动纠偏进桌面契约
+                currentUserAgent = target.userAgent
+            } else {
+                currentUserAgent =
+                    target.effectiveUserAgent
             }
+            webView.customUserAgent = currentUserAgent
             noteLoadStarted()
             DiaryStore.shared.add(
                 "多线路切换：\(reason)，切"
@@ -4844,10 +4972,27 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                       !self.needsRelogin,
                       let webView = self.webView
                 else { return }
+                // 201 腾讯/爱奇艺播放器出不来：有
+                // video/iframe 但不可见（0 尺寸/被
+                // 藏）也算无画面，旧版只查存在就放
+                // 过，裸开/切线永远不触发、黑屏干等
                 webView.evaluateJavaScript(
-                    "!!document.querySelector("
-                        + "'video,iframe,"
-                        + "input[type=\"password\"]')"
+                    "(function(){try{"
+                        + "if(document.querySelector("
+                        + "'input[type=\"password\"]'))"
+                        + "return true;"
+                        + "var els=document"
+                        + ".querySelectorAll('video,iframe');"
+                        + "for(var i=0;i<els.length;i++){"
+                        + "var r=els[i]"
+                        + ".getBoundingClientRect();"
+                        + "var st=getComputedStyle(els[i]);"
+                        + "if(r.width>40&&r.height>40"
+                        + "&&st.display!=='none'"
+                        + "&&st.visibility!=='hidden')"
+                        + "return true;}"
+                        + "return false;}catch(e){"
+                        + "return true;}})()"
                 ) { result, _ in
                     guard token == self.stallToken,
                           !self.playingSeen,
@@ -4859,6 +5004,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                         return
                     }
                     self.bareUnhideRetry(webView)
+                    // 裸开后仍无画面时手动重试要有
+                    // 出口（201）：置待手动，点重试
+                    // 切线/直达官方页，不 reload
+                    // 同一黑屏页
+                    self.pendingManualFallback = true
                 }
             }
         }
@@ -5019,6 +5169,44 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                    url.path.contains("_____tmd_____")
                     || url.path.contains("/punish") {
                     handlePunish(host: url.host)
+                    decisionHandler(.cancel)
+                    return
+                }
+                // 201 爱奇艺跳注册页：非用户点击
+                // 主框架跳 passport/register/login
+                // 且宿主不认为需重登 = 会话没认/
+                // 当前线失败，不停在注册页干等。
+                // 取消跳转切下一线；无线可切摆手
+                // 动重试（重进页重注会话），不黑屏
+                if isMainFrame, let url,
+                   !needsRelogin, !playingSeen,
+                   navigationAction.navigationType
+                       != .linkActivated,
+                   ["tencent", "iqiyi", "youku"]
+                       .contains(target?.accountId ?? ""),
+                   url.path.lowercased().contains(
+                       "register")
+                       || url.path.lowercased()
+                           .contains("passport")
+                       || (url.host?.lowercased()
+                               .contains("passport")
+                           ?? false) {
+                    DiaryStore.shared.add(
+                        "内嵌网页播放：跳注册/登录页"
+                            + "判当前线失败切线 平台="
+                            + (target?.accountId ?? ""))
+                    if !tryNextLine(
+                        webView,
+                        token: "trialSegment",
+                        reason: "跳注册页") {
+                        pendingManualFallback = true
+                        onLoading(false)
+                        onStalled()
+                        onError(
+                            "官方未认登录状态，"
+                                + "点重试重新进入，"
+                                + "或打开官方 App。")
+                    }
                     decisionHandler(.cancel)
                     return
                 }
