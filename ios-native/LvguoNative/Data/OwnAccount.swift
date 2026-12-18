@@ -1141,7 +1141,7 @@ final class OwnAccountStore: ObservableObject {
         // 全量同步带上，不因当时没登录就丢
         guard !source.isEmpty, !sourceId.isEmpty,
               !title.isEmpty else { return }
-        let record = OwnSyncRecord(
+        let rawRecord = OwnSyncRecord(
             kind: "follow", source: source, dramaId: sourceId,
             chapterId: String(
                 alternates.joined(separator: ",").prefix(256)),
@@ -1151,7 +1151,7 @@ final class OwnAccountStore: ObservableObject {
             deleted: false,
             updatedAtMs: Int64(
                 Date().timeIntervalSince1970 * 1000))
-        let record = record.normalized()
+        let record = rawRecord.normalized()
         upsertSyncedFollow(record)
         enqueue(record)
     }

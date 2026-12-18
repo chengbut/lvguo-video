@@ -1821,8 +1821,7 @@ enum HistorySyncRunner {
             // 空壳不冲观看进度（mergeSynced
             // 既有口径），并入后推总账本
             var favoriteMerged = 0
-            if let provider,
-               let favPayload = await provider
+            if let favPayload = await provider
                    .officialFavorites(
                        accountId: accountId) {
                 let favEntries = ModuleHistorySync
