@@ -739,17 +739,48 @@ enum WebNativeHintsScript {
               if(H.lockScroll)bs.setProperty(
                 'overflow','hidden','important');}
           }catch(e){}
-          if(H.hideChrome&&!B)
+          if(H.hideChrome&&!B){
+          // 197 先保证能播：官方页播放器常晚挂载
+          // video，藏边框先到时容器内还没有
+          // video，只查 video 会把播放器容器整
+          // 个藏掉、播放钮永远不出现（腾讯 page
+          // 路线加载完黑屏不播嫌疑）。含
+          // iframe/canvas 或命中/包含播放器选择
+          // 器的容器一律不藏，边框藏不干净也
+          // 不能藏掉播放器
+          var playerBoxes=q(H.playerSelectors);
           q(H.hideSelectors).forEach(function(el){
             try{
               if(el.tagName==='VIDEO'
                  ||el.tagName==='HTML'
                  ||el.tagName==='BODY')return;
-              if(el.querySelector
-                 &&el.querySelector('video'))return;
+              var protect=!!(el.querySelector
+                 &&el.querySelector(
+                   'video,iframe,canvas'));
+              if(!protect){
+                var ident=String(el.className||'')
+                  +' '+String(el.id||'');
+                if(/player|txp|iqp/i.test(ident))
+                  protect=true;
+              }
+              if(!protect)
+              for(var pi=0;pi<playerBoxes.length;pi++){
+                if(el===playerBoxes[pi]
+                   ||(el.contains
+                      &&el.contains(playerBoxes[pi]))){
+                  protect=true;break;}
+              }
+              if(protect){
+                // 已藏恢复：播放器晚挂载进先前被
+                // 藏的容器，清掉 display:none，
+                // 不然保护只防新藏、黑屏照旧
+                if(el.style.display==='none')
+                  el.style.removeProperty('display');
+                return;
+              }
               el.style.setProperty(
                 'display','none','important');
-            }catch(e){}});
+            }catch(e){}});}
           // 同安卓 390 真机结论：embed 也要铺满
           // ——txp 内层容器按原始尺寸钉死缩在
           // 角落，只靠 fillCss（旧源无）不够；
@@ -795,7 +826,7 @@ enum WebNativeHintsScript {
           // 切清晰度后 2 秒内的 pause 是换档不是
           // 用户暂停，不闩死补播/全屏
           if(Date.now()-qualityClickAt<2000)return;
-          if(wasPlaying&&v&&v.currentTime>0
+          if(v&&v.currentTime>0
              &&!v.ended&&!v.seeking)userPaused=true;
         },true);
         function videoEl(){
@@ -838,40 +869,106 @@ enum WebNativeHintsScript {
           });
         }
         var playClicks=0,lastPlayClickAt=0;
-        function tryPlay(){
-          if(!H.autoPlay||userPaused||loginPage())return;
-          var v=videoEl();if(!v)return;
-          if(!v.paused&&!v.ended)return;
-          try{var pr=v.play();
-            if(pr&&pr.catch)pr.catch(function(){});
-          }catch(e){}
-          if(v.paused&&playClicks<8
-             &&Date.now()-lastPlayClickAt>900){
-            var btns=q(H.playSelectors).filter(visible);
-            if(btns.length&&clickEl(btns[0])){
+        var mutedTried=false;
+        // 通用播放钮兜底（197）：源 playSelectors
+        // 与现行官方页对不上时宿主补常见命名，
+        // 只点可见、文案不带开通/登录/试看的，
+        // 不点付费墙/登录入口冒充播放
+        var genericPlaySelectors=[
+          '.txp_btn_play','[class*="btn_play"]',
+          '[class*="play_btn"]','[class*="play-btn"]',
+          '[class*="playBtn"]','[class*="btn-play"]',
+          '[class*="play-button"]',
+          '[class*="playButton"]',
+          '[aria-label*="播放"]','[title*="播放"]'];
+        function paywallText(el){
+          var tx=((el.textContent||'').slice(0,60))
+            +' '+String(el.getAttribute
+              &&el.getAttribute('aria-label')||'')
+            +' '+String(el.getAttribute
+              &&el.getAttribute('title')||'');
+          return /开通|登录|试看|会员|打开App|下载/
+            .test(tx);
+        }
+        function playButton(){
+          var cands=q(H.playSelectors)
+            .concat(q(genericPlaySelectors))
+            .filter(visible);
+          for(var i=0;i<cands.length;i++){
+            if(paywallText(cands[i]))continue;
+            var r=cands[i].getBoundingClientRect();
+            if(r.width>420||r.height>420)continue;
+            return cands[i];
+          }
+          return null;
+        }
+        function clickPlayTarget(v){
+          if(playClicks>=24
+             ||Date.now()-lastPlayClickAt<=1200)
+            return;
+          var btn=playButton();
+          if(btn&&clickEl(btn)){
+            playClicks++;
+            lastPlayClickAt=Date.now();
+            report('playclick','button');
+            return;
+          }
+          // embed 不合成点中央（191 #487）：
+          // txp 中央合成 pointer/touch 序列
+          // 可能触发手势层异常；embed 靠
+          // v.play()+官方播放钮+源 injectScript
+          if(B)return;
+          // 同安卓 390：选择器全 miss 点播放器
+          // 中央（大播放钮/封面层常只认中央点按）
+          var box=q(H.playerSelectors)
+            .filter(visible)[0]||v;
+          if(!box)return;
+          var r=box.getBoundingClientRect();
+          if(r.width>80&&r.height>60){
+            var hit=document.elementFromPoint(
+              r.left+r.width/2,r.top+r.height/2);
+            // 中央命中付费墙/登录/打开App浮层
+            // 绝不点（197核验P1）：先保证能播
+            // 不是乱点，点错比不点更招风控
+            if(hit&&!paywallText(hit)
+               &&clickEl(hit)){
               playClicks++;
               lastPlayClickAt=Date.now();
-              return;
-            }
-            // embed 不合成点中央（191 #487）：
-            // txp 中央合成 pointer/touch 序列
-            // 可能触发手势层异常；embed 靠
-            // v.play()+官方播放钮+源 injectScript
-            if(B&&H.platform==='tencent')return;
-            // 同安卓 390：选择器全 miss 点播放器
-            // 中央（大播放钮/封面层常只认中央点按）
-            var box=q(H.playerSelectors)
-              .filter(visible)[0]||v;
-            var r=box.getBoundingClientRect();
-            if(r.width>80&&r.height>60){
-              var hit=document.elementFromPoint(
-                r.left+r.width/2,r.top+r.height/2);
-              if(hit&&clickEl(hit)){
-                playClicks++;
-                lastPlayClickAt=Date.now();
-              }
+              report('playclick','center');
             }
           }
+        }
+        function tryPlay(){
+          if(!H.autoPlay||userPaused||loginPage())return;
+          var v=videoEl();
+          // 197 腾讯 page 路线根因：官方页先摆
+          // 封面/播放钮、点了才创建 video，旧版
+          // 无 video 直接 return，播放钮永远没
+          // 人点、截流零候选、16/25 秒看守摆
+          // 重试。无 video 先点播放钮/中央，
+          // 先保证能播，其他再修
+          if(!v){clickPlayTarget(null);return;}
+          if(!v.paused&&!v.ended)return;
+          try{var pr=v.play();
+            if(pr&&pr.catch)pr.catch(function(){
+              // 有声自动播被拒时静音先播起来
+              // （先能播），播稳后试恢复声音；
+              // 恢复被拒不强求，用户点画面可开
+              if(mutedTried||v.muted||userPaused)
+                return;
+              mutedTried=true;
+              try{v.muted=true;
+                var p2=v.play();
+                if(p2&&p2.catch)p2.catch(
+                  function(){});
+                setTimeout(function(){
+                  try{if(!v.paused&&!userPaused)
+                    v.muted=false;}catch(e){}
+                },2500);
+              }catch(e){}
+            });
+          }catch(e){}
+          if(v.paused)clickPlayTarget(v);
         }
         var qualityDone=false,qualityRounds=0;
         var qualityClicks={},qualityStartAt=Date.now();
@@ -3109,6 +3206,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         private var trialPageSeen = false
         private var trialWebDuration = 0.0
         private var trialLogged = false
+        /// 试看久等看守令牌（197）：刷新/回退作废
+        private var trialStallToken = 0
+        private var trialStallScheduled = false
         /// 已拆除标记：切原生后网页页没被撤下 =
         /// 调用方没接管，超时回网页播放不黑屏
         private var dismantled = false
@@ -3250,6 +3350,35 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     dur, reference: captureWebDuration)
         }
 
+        /// 试看久等出口（197 爱奇艺只播一小段）：
+        /// 试看开播解除 16/25 秒看守，30 秒仍无
+        /// 正片时长确认记日记+唤顶栏给刷新出口，
+        /// 不摆错误盖画面、不自动重载招风控。
+        /// 独立调度标记：试看标记流先到置
+        /// trialLogged 时定时器照样装，不顺序失效
+        private func scheduleTrialStallIfNeeded() {
+            guard !trialStallScheduled else { return }
+            trialStallScheduled = true
+            trialStallToken += 1
+            let token = trialStallToken
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 30
+            ) { [weak self] in
+                guard let self,
+                      token == self.trialStallToken,
+                      self.captureWebDuration
+                          <= Self.trialDurationCap,
+                      !self.capturePublished,
+                      !self.dismantled
+                else { return }
+                DiaryStore.shared.add(
+                    "网页试看30秒仍无正片，"
+                        + "唤顶栏给刷新出口 平台="
+                        + (self.target?.accountId ?? ""))
+                self.onStalled()
+            }
+        }
+
         /// 网页正片进度（181）：位置允许减小
         /// （用户在网页里回拖/重播，旧版只增不
         /// 减，续播点永远钉在最远处）；时长与
@@ -3299,6 +3428,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                             + "等正片 平台="
                             + (target?.accountId ?? ""))
                 }
+                scheduleTrialStallIfNeeded()
                 return
             }
             // 正片时长确认：清试看状态，后续候选
@@ -3409,11 +3539,15 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 notePlaying()
                 return
             }
+            // playclick（197）：自动播到底点了播放
+            // 钮还是中央进日记，腾讯不播时分得清
+            // 是没点、点了没反应还是选择器全 miss
             guard event == "quality"
                     || event == "fullscreen"
+                    || event == "playclick"
             else { return }
             let key = event + "|" + detail
-            guard hintEventsLogged.count < 2,
+            guard hintEventsLogged.count < 4,
                   hintEventsLogged.insert(key).inserted
             else { return }
             DiaryStore.shared.add(
@@ -3437,6 +3571,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             trialPageSeen = false
             trialWebDuration = 0
             trialLogged = false
+            trialStallToken += 1
+            trialStallScheduled = false
             // 网页进度不清（181）：刷新/回退原页
             // 还是同一集，清掉后截流续播点退回
             // 历史旧点；换集由 noteWebProgress
@@ -3986,7 +4122,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         /// 首载（189）：爱优腾三平台先等源存档
         /// 会话注入网页库再加载，embed 首帧认
         /// VIP 最高清，不匿名开播试看 720P。注入
-        /// 3 秒封顶，超时照常加载不卡黑屏（注入
+        /// 6 秒封顶（197 爱奇艺只播试看小段：
+        /// 会话没注入完就加载等于匿名开播，官方
+        /// 只发试看流；先保证认 VIP 播全段，
+        /// 多等几秒比试看强），超时照常加载不卡
+        /// 黑屏（注入
         /// 落地晚了下次进页生效）；需重登不等待，
         /// 页内登录入口立刻可见。看守从真加载
         /// 起算，不被注入等待吃掉 9 秒回退窗口
@@ -4025,7 +4165,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     }
                     group.addTask {
                         try? await Task.sleep(
-                            nanoseconds: 3_000_000_000)
+                            nanoseconds: 6_000_000_000)
                     }
                     await group.next()
                     group.cancelAll()
@@ -4067,6 +4207,50 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                         + "唤出顶栏给刷新/官方App出口")
                 self.onLoading(false)
                 self.onStalled()
+                // 卡点探针（197）：只记结构计数，
+                // 不读页面文案/不回传内容——video
+                // 几个、readyState、paused、播放
+                // 钮可见几个、iframe 几个。腾讯
+                // 不播时分得清无 video 没点起来、
+                // 有 video 没数据、还是被藏边框
+                // 藏掉，下轮不用猜
+                self.webView?.evaluateJavaScript(
+                    "(function(){try{"
+                        + "var vs=document"
+                        + ".querySelectorAll('video');"
+                        + "var v=vs[0];"
+                        + "var btns=0;"
+                        + "document.querySelectorAll("
+                        + "'[class*=\"btn_play\"],"
+                        + "[class*=\"play_btn\"],"
+                        + "[class*=\"play-btn\"],"
+                        + "[class*=\"playBtn\"]')"
+                        + ".forEach(function(el){"
+                        + "var r=el.getBoundingClientRect();"
+                        + "if(r.width>0&&r.height>0)btns++;});"
+                        + "return 'video='+vs.length"
+                        + "+' ready='+(v?v.readyState:-1)"
+                        + "+' paused='+(v?v.paused:'-')"
+                        + "+' dur='+(v&&isFinite(v.duration)"
+                        + "?Math.round(v.duration):-1)"
+                        + "+' playBtn='+btns"
+                        + "+' iframe='+document"
+                        + ".querySelectorAll('iframe').length;"
+                        + "}catch(e){return 'probeErr';}})()"
+                ) { result, _ in
+                    guard token == self.stallToken,
+                          let text = result as? String
+                    else { return }
+                    DiaryStore.shared.add(
+                        "内嵌网页播放卡点探针："
+                            + String(text.prefix(120))
+                            + " 平台="
+                            + (self.target?.accountId
+                               ?? "")
+                            + " 路线="
+                            + (self.route.isEmpty
+                               ? "主" : self.route))
+                }
             }
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 25
@@ -4506,29 +4690,95 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 196 回退官方页自动播：有 hints 时旧版
             // 只靠 hints 脚本，官方页重定向/选择器
             // 全 miss 就黑屏等点。回退页额外注入
-            // 通用补播（只补 play，不点控件不改
-            // 结构，播起来即停），截流照常等主流
-            guard !hasNativeHints || fallbackTried,
-                  !needsRelogin,
-                  !autoplayInjected else { return }
+            // 通用补播，截流照常等主流
+            // 197 腾讯 page 主路线同理：官方页就
+            // 是主路线、没走回退，旧门控
+            // （!hasNativeHints||fallbackTried）
+            // 把通用补播挡死，只剩 hints 一条路，
+            // 选择器 miss 即黑屏。page/无路线官方
+            // 页放行通用补播双路承接；embed/lite
+            // 有 hints 不叠加（优酷 embed 能播、
+            // 爱奇艺 lite 能播小段，不扰动现行
+            // 路线，先保证能播）
+            guard !needsRelogin,
+                  !autoplayInjected,
+                  !hasNativeHints || fallbackTried
+                    || (route != "embed"
+                        && route != "lite")
+            else { return }
             autoplayInjected = true
-            // 自动播放兜底：官方页播放器就绪后对
-            // video 元素补一次 play（已在播则无害），
-            // 短间隔重试几次等播放器挂载，不点页面
-            // 控件、不改页面结构
+            // 自动播放兜底：官方页播放器就绪后补
+            // play（已在播则无害），无 video 时点
+            // 通用播放钮（腾讯官方页点了才创建
+            // video），同源 iframe 内 video 一并
+            // 找；用户暂停即停不抢播，20 秒封顶
             let script = """
-            (function(){var n=0,was=false;
-            var t=setInterval(function(){\
-            var vs=document.querySelectorAll('video');\
+            (function(){var n=0,was=false,clicks=0;\
+            var stopped=false,seen=false;\
+            document.addEventListener('pause',\
+            function(e){var v=e.target;\
+            if(was||(v&&v.currentTime>0))\
+            stopped=true;},true);\
+            function bestVideo(){\
             var best=null,area=-1;\
-            vs.forEach(function(v){\
+            function scan(doc){try{\
+            doc.querySelectorAll('video')\
+            .forEach(function(v){\
             var r=v.getBoundingClientRect();\
             var a=r.width*r.height;\
             if(a>area){area=a;best=v;}});\
-            if(!best){if(++n>20)clearInterval(t);return;}\
+            }catch(e){}}\
+            scan(document);\
+            if(!best){document\
+            .querySelectorAll('iframe')\
+            .forEach(function(fr){try{\
+            if(fr.contentDocument)\
+            scan(fr.contentDocument);\
+            }catch(e){}});}\
+            return best;}\
+            var t=setInterval(function(){\
+            if(stopped){clearInterval(t);return;}\
+            if(++n>40){clearInterval(t);return;}\
+            if(/login|passport|pay/.test(\
+            location.pathname)\
+            ||document.querySelector(\
+            'input[type="password"]')){\
+            clearInterval(t);return;}\
+            var best=bestVideo();\
+            if(!best){\
+            if(!window.__lvguoNativeHints\
+            &&clicks<6&&n%3===1){\
+            var cands=document.querySelectorAll(\
+            '.txp_btn_play,[class*="btn_play"],'\
+            +'[class*="play_btn"],'\
+            +'[class*="play-btn"],'\
+            +'[class*="playBtn"],'\
+            +'[aria-label*="播放"]');\
+            for(var i=0;i<cands.length;i++){\
+            var el=cands[i];\
+            var r=el.getBoundingClientRect();\
+            var tx=((el.textContent||'')\
+            .slice(0,60))+' '\
+            +String(el.getAttribute\
+            &&el.getAttribute('aria-label')||'')\
+            +' '+String(el.getAttribute\
+            &&el.getAttribute('title')||'');\
+            var st=getComputedStyle(el);\
+            if(r.width>0&&r.height>0\
+            &&r.width<=420&&r.height<=420\
+            &&st.display!=='none'\
+            &&st.visibility!=='hidden'\
+            &&!/开通|登录|试看|会员|打开App|下载/\
+            .test(tx)){\
+            clicks++;try{el.click();}catch(e){}\
+            break;}}}\
+            return;}\
+            if(!seen){seen=true;\
+            if(best.paused&&best.currentTime>1){\
+            clearInterval(t);return;}}\
             if(!best.paused&&!best.ended){was=true;}\
-            if(was&&best.paused){clearInterval(t);return;}\
-            if(++n>20){clearInterval(t);return;}\
+            if(was&&best.paused){\
+            clearInterval(t);return;}\
             try{var p=best.play();\
             if(p&&p.catch){p.catch(function(){});}}\
             catch(e){}},500);})();
