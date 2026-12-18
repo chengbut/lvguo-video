@@ -11560,13 +11560,17 @@ final class PlaybackEngine: ObservableObject {
             let newHost = fresh.url?.host ?? ""
             let sameAddress = fresh.url?.absoluteString
                 == failed.url?.absoluteString
-            DiaryStore.shared.add(
+            let hostChangeText = newHost == deadHost
+                ? "同主机" : "已换主机"
+            let addressChangeText = sameAddress
+                ? "与死地址相同" : "为新地址"
+            var resolveDiary =
                 "恢复链重取址：第 \(ordinal) 次拿到新计划：主机 "
-                    + "\(deadHost) → \(newHost)"
-                    + "（\(newHost == deadHost ? "同主机" : "已换主机")），"
-                    + "所选地址\(sameAddress ? "与死地址相同" : "为新地址")"
-                    + "（取址耗时 \(resolveMs) 毫秒）"
-            )
+            resolveDiary += "\(deadHost) → \(newHost)"
+            resolveDiary += "（\(hostChangeText)），"
+            resolveDiary += "所选地址\(addressChangeText)"
+            resolveDiary += "（取址耗时 \(resolveMs) 毫秒）"
+            DiaryStore.shared.add(resolveDiary)
             // 模块原样回了同一条死地址：2.2.10 的
             // 「本次作废、额度内再取」假定下一次取址
             // 会不同——#27 实证不成立：同轮内连续两

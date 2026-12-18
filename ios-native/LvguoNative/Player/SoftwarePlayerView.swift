@@ -535,25 +535,39 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             ? "未入树"
             : superChain.joined(separator: " ← ")
         let layerBounds = source.layer.bounds
-        let treeText = "层框"
-            + " \(Int(layerBounds.width))×\(Int(layerBounds.height))"
-            + " · 父链 \(chainText)"
-            + " · 宿主入窗 \(metalView?.window != nil)"
-        let line = "层 \(layerID) · 状态 \(source.layer.status.rawValue)"
-            + " · readyForDisplay \(source.layer.isReadyForDisplay)"
-            + " · 格式 \(source.tap.formatToken ?? "无")"
-            + " · possible \(isPossible) · \(frameState)"
-            + " · \(boundText) · \(treeText)"
-            + " · \(source.tap.healthSummary)"
+        let treeParts: [String] = [
+            "层框 \(Int(layerBounds.width))×\(Int(layerBounds.height))",
+            "父链 \(chainText)",
+            "宿主入窗 \(metalView?.window != nil)",
+        ]
+        let treeText = treeParts.joined(separator: " · ")
+        let lineParts: [String] = [
+            "层 \(layerID)",
+            "状态 \(source.layer.status.rawValue)",
+            "readyForDisplay \(source.layer.isReadyForDisplay)",
+            "格式 \(source.tap.formatToken ?? "无")",
+            "possible \(isPossible)",
+            "\(frameState)",
+            "\(boundText)",
+            "\(treeText)",
+            "\(source.tap.healthSummary)",
+        ]
+        let line = lineParts.joined(separator: " · ")
         // 去重按稳定键（2.2.8）：层身份/状态/格式/绑层/
         // 树形/帧类别/速率任一变化才落行，计数与 PTS 的
         // 每拍跳动不再触发；正文仍记完整行（含计数）
-        let stableKey = "\(layerID)|\(source.layer.status.rawValue)"
-            + "|\(source.layer.isReadyForDisplay)"
-            + "|\(source.tap.formatToken ?? "无")"
-            + "|\(isPossible)|\(frameStateKind)"
-            + "|\(boundText)|\(treeText)"
-            + "|\(source.tap.healthKey)"
+        let stableKeyParts: [String] = [
+            "\(layerID)",
+            "\(source.layer.status.rawValue)",
+            "\(source.layer.isReadyForDisplay)",
+            "\(source.tap.formatToken ?? "无")",
+            "\(isPossible)",
+            "\(frameStateKind)",
+            "\(boundText)",
+            "\(treeText)",
+            "\(source.tap.healthKey)",
+        ]
+        let stableKey = stableKeyParts.joined(separator: "|")
         guard stableKey != lastHealthLine else { return }
         lastHealthLine = stableKey
         DiaryStore.shared.add("软件内核小窗采样层：\(line)")

@@ -167,6 +167,21 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 source: WebProgressScript.source,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: false))
+        // 208 优酷全屏封堵独立全frame：不再绑
+        // injectScript非空、不只主frame，官方
+        // JS调全屏抢走宿主底栏的路封死并留痕
+        if target.accountId == "youku" {
+            if hints == nil {
+                configuration.userContentController
+                    .add(context.coordinator,
+                         name: "lvguoNativeHints")
+            }
+            configuration.userContentController
+                .addUserScript(WKUserScript(
+                    source: Self.youkuFullscreenBlockJS,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: false))
+        }
         let webView = WKWebView(
             frame: .zero, configuration: configuration)
         // UA 与登录/模块取流一致，会话指纹不分叉；
@@ -212,6 +227,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         }
         if context.coordinator.loadedToken != reloadToken {
             context.coordinator.loadedToken = reloadToken
+            context.coordinator.bareMode = false
             // 刷新前停声防双声残留（181）
             context.coordinator.stopAllMedia(in: uiView)
             // 待手动回退（195）：重试/刷新直达官方
@@ -375,6 +391,15 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private var emptyVideoCandidate = false
         private var emptyVideoProbeDone = false
         private var emptyLoadingExtended = false
+        // 208 自动加载限流/裸开宽限/进度同步账本
+        private var lastAutoLoadAt = Date.distantPast
+        private var autoLoadTimes: [Date] = []
+        private var bareAt = Date.distantPast
+        var bareMode = false
+        private var controlStateLogged = false
+        private var progressOffset = 0.0
+        private var lastRawPos = -1.0
+        private var lastRawDur = 0.0
         /// 同址刚切过原生又回来=原生播不好，3 分钟
         /// 内留网页兜底不循环横跳（同安卓 421）；
         /// 只存地址哈希+时刻，不存完整 URL
@@ -383,6 +408,40 @@ struct WebPlaybackWebView: UIViewRepresentable {
 
         /// 真开始播统一入口（hints/进度脚本共用，
         /// 181）：无 hints 时看守靠这里解除
+        static let youkuFullscreenBlockJS: String = #"""
+        (function(){try{if(window.__lvguoFsBlock)return;window.__lvguoFsBlock=1;function blocked(){try{window.webkit.messageHandlers.lvguoNativeHints.postMessage({event:'fullscreen-blocked',detail:''});}catch(e){}return Promise.resolve();}try{Element.prototype.requestFullscreen=blocked;}catch(e){}try{Element.prototype.webkitRequestFullscreen=blocked;}catch(e){}try{HTMLVideoElement.prototype.webkitEnterFullscreen=function(){blocked();};}catch(e){}try{HTMLVideoElement.prototype.webkitRequestFullscreen=blocked;}catch(e){}}catch(e){}})();
+        """#
+
+        /// 208 自动加载限流：连环切线/回退
+        /// 拉开到4秒间隔、60秒最多2次自动
+        /// 加载，裸开后6秒宽限给播放器挂载；
+        /// 手动不拦。拦下置待手动+日记
+        private func autoLoadAllowed(
+            manual: Bool
+        ) -> Bool {
+            if manual { return true }
+            let now = Date()
+            autoLoadTimes = autoLoadTimes.filter {
+                now.timeIntervalSince($0) < 60
+            }
+            let bareGrace = bareMode
+                && now.timeIntervalSince(bareAt) < 6
+            if bareGrace
+                || now.timeIntervalSince(
+                    lastAutoLoadAt) < 4
+                || autoLoadTimes.count >= 2 {
+                pendingManualFallback = true
+                DiaryStore.shared.add(
+                    "网页播放自动切线限流 平台="
+                        + (target?.accountId ?? "")
+                        + " 待手动重试")
+                return false
+            }
+            lastAutoLoadAt = now
+            autoLoadTimes.append(now)
+            return true
+        }
+
         func notePlaying() {
             guard !playingSeen else { return }
             playingSeen = true
@@ -569,7 +628,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// onWebProgress 落历史
         func noteWebProgress(
             pos: Double, dur: Double, force: Bool,
-            trial: Bool = false
+            trial: Bool = false,
+            historyDuration: Double = 0
         ) {
             // 页内回报净化（181 合并核验）：inf/NaN
             // 时长旧守门放行（inf>100 且 pos<=inf），
@@ -645,7 +705,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 capturePublishToken += 1
             }
             captureWebPosition = pos
-            captureWebDuration = dur
+            captureWebDuration = historyDuration > 0
+                ? historyDuration : dur
             guard let target,
                   let onWebProgress = target.onWebProgress
             else { return }
@@ -657,7 +718,10 @@ struct WebPlaybackWebView: UIViewRepresentable {
             else { return }
             lastProgressPos = pos
             lastProgressAt = now
-            onWebProgress(pos, dur)
+            onWebProgress(
+                pos,
+                historyDuration > 0
+                    ? historyDuration : dur)
         }
 
         /// 关页补报最后已知进度（181）
@@ -710,8 +774,15 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 双发，toggle 自我抵消、seek 变双倍
             webView.evaluateJavaScript(
                 "window.postMessage('lvguoCtl:"
-                    + command + "','*');",
-                completionHandler: nil)
+                    + command + "','*');"
+            ) { _, error in
+                if let error {
+                    DiaryStore.shared.add(
+                        "网页播放控件命令失败 "
+                            + command + " "
+                            + error.localizedDescription)
+                }
+            }
         }
 
         /// nativeHints 脚本回报：只记事件名+短详情，
@@ -731,8 +802,44 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 let event = body["event"] as? String ?? ""
                 let pos = (body["pos"] as? NSNumber)?
                     .doubleValue ?? 0
-                let dur = (body["dur"] as? NSNumber)?
+                let rawDur = (body["dur"] as? NSNumber)?
                     .doubleValue ?? 0
+                let seekEnd = (body["seekEnd"]
+                    as? NSNumber)?.doubleValue ?? 0
+                // 208 优酷进度同步：seekable整集
+                // 优先；分段下发时位置回落=新段，
+                // 累计段偏移，历史进度只前进
+                var dur = rawDur
+                if seekEnd > dur, seekEnd <= 6 * 3600 {
+                    dur = seekEnd
+                }
+                var effPos = pos
+                var segmentMode = false
+                if target?.accountId == "youku",
+                   rawDur > 60, rawDur <= 420,
+                   seekEnd <= rawDur + 5 {
+                    segmentMode = true
+                    // 只认段尾回落近0为新段，
+                    // 回拖/ctlAck不误判累加
+                    if event != "ctlAck", pos < 10,
+                       lastRawDur > 60,
+                       lastRawPos > lastRawDur - 30 {
+                        progressOffset += lastRawDur
+                    }
+                    effPos = progressOffset + pos
+                }
+                if rawDur > 60 {
+                    lastRawPos = pos
+                    lastRawDur = rawDur
+                }
+                if event == "ctlAck" {
+                    DiaryStore.shared.add(
+                        "网页播放控件回执 "
+                            + ((body["cmd"] as? String)
+                               ?? "")
+                            + " 平台="
+                            + (target?.accountId ?? ""))
+                }
                 if event == "playing" {
                     notePlaying()
                 }
@@ -745,12 +852,22 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 // formatWebTime（核验 P1/P2）
                 if dur > 60, dur.isFinite,
                    dur <= 6 * 3600 {
-                    let safePos = pos.isFinite
-                        ? min(max(pos, 0), dur) : 0
+                    if !controlStateLogged {
+                        controlStateLogged = true
+                        var msg: String =
+                            "网页播放控件状态首达 平台="
+                        msg += target?.accountId ?? ""
+                        msg += " dur=\(Int(dur))"
+                        DiaryStore.shared.add(msg)
+                    }
+                    let ctlPos = segmentMode ? pos : effPos
+                    let ctlDur = segmentMode ? rawDur : dur
+                    let safePos = ctlPos.isFinite
+                        ? min(max(ctlPos, 0), ctlDur) : 0
                     let rawRate = (body["rate"]
                         as? NSNumber)?.doubleValue ?? 1
                     onControlState(
-                        safePos, dur,
+                        safePos, ctlDur,
                         (body["paused"] as? Bool)
                             ?? (event == "pause"),
                         rawRate.isFinite
@@ -758,12 +875,22 @@ struct WebPlaybackWebView: UIViewRepresentable {
                             && rawRate <= 4
                             ? rawRate : 1)
                 }
+                let expectedDur = Self
+                    .effectiveExpected(target)
+                let historyDur: Double = segmentMode
+                    ? (expectedDur > 420
+                       ? expectedDur
+                       : progressOffset + rawDur)
+                    : 0
                 noteWebProgress(
-                    pos: pos, dur: dur,
+                    pos: effPos,
+                    dur: historyDur > 0
+                        ? historyDur : dur,
                     force: event == "pause"
                         || event == "ended",
                     trial: (body["trial"] as? Bool)
-                        ?? false)
+                        ?? false,
+                    historyDuration: historyDur)
                 return
             }
             guard message.name == "lvguoNativeHints",
@@ -784,6 +911,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 是没点、点了没反应还是选择器全 miss
             guard event == "quality"
                     || event == "fullscreen"
+                    || event == "fullscreen-blocked"
                     || event == "playclick"
             else { return }
             let key = event + "|" + detail
@@ -1445,6 +1573,22 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 三）：封顶靠 triedLineURLs 每线一
             // 次+本集自动切 2 次，冷却账本只管
             // 回退官方页不封线路表
+            guard autoLoadAllowed(manual: manual)
+            else {
+                // 限流不是死线：4秒后仍未播补切
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 4.2
+                ) { [weak self, weak webView] in
+                    guard let self, let webView,
+                          !self.playingSeen,
+                          !self.dismantled
+                    else { return }
+                    _ = self.tryNextLine(
+                        webView, token: token,
+                        reason: reason)
+                }
+                return false
+            }
             lineSwitching = true
             triedLineURLs.insert(
                 next.url.absoluteString)
@@ -1522,6 +1666,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
             guard !bareRetryTried, hasNativeHints
             else { return }
             bareRetryTried = true
+            bareMode = true
+            bareAt = Date()
             DiaryStore.shared.add(
                 "内嵌网页播放无画面，裸开兜底撤"
                     + "藏边框干预先出画面 平台="
@@ -1532,7 +1678,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             webView.scrollView.bounces = true
             webView.evaluateJavaScript(
                 #"""
-                (function(){try{if(window.__lvguoRestoreBare)window.__lvguoRestoreBare();window.__lvguoBare=1;['lvguo-fill-css','lvguo-generic-fill'].forEach(function(id){var el=document.getElementById(id);if(el)el.remove();});if(!window.__lvguoRestoreBare){document.querySelectorAll('*').forEach(function(el){try{if(el.style&&el.style.display==='none')el.style.removeProperty('display');}catch(e){}});if(document.body){document.body.style.removeProperty('overflow');}document.documentElement.style.removeProperty('overflow');document.querySelectorAll('video,iframe,canvas,[class*="player"],[class*="txp"],[class*="iqp"]').forEach(function(el){try{['position','inset','z-index','width','height','max-width','max-height','transform','margin','background'].forEach(function(pr){el.style.removeProperty(pr);});}catch(e){}});}var cands=document.querySelectorAll('.txp_btn_play,[class*="btn_play"],[class*="play_btn"],[class*="playBtn"],[aria-label*="播放"]');for(var i=0;i<cands.length;i++){var r=cands[i].getBoundingClientRect();if(r.width>0&&r.height>0){try{cands[i].click();}catch(e){}break;}}}catch(e){}})()
+                (function(){try{if(window.__lvguoRestoreBare)window.__lvguoRestoreBare();window.__lvguoBare=1;['lvguo-fill-css','lvguo-generic-fill'].forEach(function(id){var el=document.getElementById(id);if(el)el.remove();});if(!window.__lvguoRestoreBare){document.querySelectorAll('*').forEach(function(el){try{if(el.style&&el.style.display==='none')el.style.removeProperty('display');}catch(e){}});if(document.body){document.body.style.removeProperty('overflow');}document.documentElement.style.removeProperty('overflow');document.querySelectorAll('video,iframe,canvas,[class*="player"],[class*="txp"],[class*="iqp"]').forEach(function(el){try{['position','inset','z-index','width','height','max-width','max-height','transform','margin','background'].forEach(function(pr){el.style.removeProperty(pr);});}catch(e){}});}var cands=document.querySelectorAll('.txp_btn_play,[class*="btn_play"],[class*="play_btn"],[class*="playBtn"],[aria-label*="播放"]');for(var i=0;i<cands.length;i++){var r=cands[i].getBoundingClientRect();var tx=(cands[i].innerText||cands[i].getAttribute('aria-label')||'');if(r.width>0&&r.height>0&&r.width<320&&r.height<200&&!/(登录|开通|会员|下载|App|APP)/.test(tx)){try{cands[i].click();}catch(e){}break;}}}catch(e){}})()
                 """#,
                 completionHandler: nil)
         }
@@ -1685,7 +1831,12 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 裸开每页只试一次（199）：新线/回退/
             // 手动刷新是新页面，hints 干预重新
             // 在场，裸开资格随新加载重置
-            bareRetryTried = false
+            // 208 裸开资格本集持久：切线重装
+            // 看守不重新武装裸开闭环
+            bareRetryTried = bareMode
+            progressOffset = 0
+            lastRawPos = -1
+            lastRawDur = 0
             playingSeen = false
             stallNotified = false
             noVideoProbeDone = false
@@ -2281,6 +2432,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
                         + "打开官方 App。")
                 return false
             }
+            guard autoLoadAllowed(manual: false)
+            else { return false }
             fallbackTried = true
             pendingManualFallback = false
             markFallbackCooldown(seconds: 600)

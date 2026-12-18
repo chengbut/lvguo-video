@@ -2914,9 +2914,17 @@ struct ModuleProvider {
                 }
             }
         }
-        DiaryStore.shared.add(
-            "账号资料读取：模块 \(manifest.id)（\(profile.loggedIn ? "已登录" : "未登录")，有头像：\(profile.avatarURL == nil ? "否" : "是")\(avatarField.isEmpty ? "" : "（字段：\(avatarField)）")\(socialNote)）"
-        )
+        let loginStateText = profile.loggedIn
+            ? "已登录" : "未登录"
+        let profileAvatarText = profile.avatarURL == nil
+            ? "否" : "是"
+        let avatarFieldText = avatarField.isEmpty
+            ? "" : "（字段：\(avatarField)）"
+        var profileDiary =
+            "账号资料读取：模块 \(manifest.id)（\(loginStateText)，"
+        profileDiary +=
+            "有头像：\(profileAvatarText)\(avatarFieldText)\(socialNote)）"
+        DiaryStore.shared.add(profileDiary)
         return profile
     }
 

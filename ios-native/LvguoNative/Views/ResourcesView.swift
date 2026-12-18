@@ -1860,39 +1860,38 @@ enum LoginQrHintsScript {
         allowedHosts: [String],
         chooseFirst: Bool = false
     ) -> String? {
-        let payload: [String: Any] = [
-            "allowedHosts": allowedHosts,
-            "enlargeQr": hints.enlargeQr,
-            "loginTriggerSelectors":
-                hints.loginTriggerSelectors,
-            "loginTriggerTexts": hints.loginTriggerTexts,
-            "loginMethodSelectors":
-                hints.loginMethodSelectors,
-            "loginMethodTexts": hints.loginMethodTexts,
-            "qrSelectors": hints.qrSelectors,
-            "qrImgSelectors": hints.qrImgSelectors,
-            "qrIframeSelectors": hints.qrIframeSelectors,
-            "viewportWidth": hints.viewportWidth,
-            "waitForTriggerMs": hints.waitForTriggerMs,
-            "refreshSelectors": hints.refreshSelectors,
-            "expiredTexts": hints.expiredTexts,
-            "successTexts": hints.successTexts,
-            // loginCss 登录弹窗放大样式表
-            // （1.0.6）：整段注入 style 元素
-            "loginCss": hints.loginCss,
-            // 1.1.2：源脚本执行时宿主停自点
-            // （delegateClicks），只呈现/观察；
-            // autoAgree/loadingTexts 声明式兜底
-            "delegateClicks": !hints.injectScript.isEmpty,
-            "autoAgree": hints.autoAgree,
-            "agreeSelectors": hints.agreeSelectors,
-            "agreeTexts": hints.agreeTexts,
-            "loadingTexts": hints.loadingTexts,
-            "pollIntervalMs": hints.pollIntervalMs,
-            "autoOpenQr": hints.autoOpenQr,
-            "isGeneric": hints.isGeneric,
-            "chooseFirst": chooseFirst,
-        ]
+        var payload: [String: Any] = [:]
+        payload["allowedHosts"] = allowedHosts
+        payload["enlargeQr"] = hints.enlargeQr
+        payload["loginTriggerSelectors"] =
+            hints.loginTriggerSelectors
+        payload["loginTriggerTexts"] = hints.loginTriggerTexts
+        payload["loginMethodSelectors"] =
+            hints.loginMethodSelectors
+        payload["loginMethodTexts"] = hints.loginMethodTexts
+        payload["qrSelectors"] = hints.qrSelectors
+        payload["qrImgSelectors"] = hints.qrImgSelectors
+        payload["qrIframeSelectors"] = hints.qrIframeSelectors
+        payload["viewportWidth"] = hints.viewportWidth
+        payload["waitForTriggerMs"] = hints.waitForTriggerMs
+        payload["refreshSelectors"] = hints.refreshSelectors
+        payload["expiredTexts"] = hints.expiredTexts
+        payload["successTexts"] = hints.successTexts
+        // loginCss 登录弹窗放大样式表
+        // （1.0.6）：整段注入 style 元素
+        payload["loginCss"] = hints.loginCss
+        // 1.1.2：源脚本执行时宿主停自点
+        // （delegateClicks），只呈现/观察；
+        // autoAgree/loadingTexts 声明式兜底
+        payload["delegateClicks"] = !hints.injectScript.isEmpty
+        payload["autoAgree"] = hints.autoAgree
+        payload["agreeSelectors"] = hints.agreeSelectors
+        payload["agreeTexts"] = hints.agreeTexts
+        payload["loadingTexts"] = hints.loadingTexts
+        payload["pollIntervalMs"] = hints.pollIntervalMs
+        payload["autoOpenQr"] = hints.autoOpenQr
+        payload["isGeneric"] = hints.isGeneric
+        payload["chooseFirst"] = chooseFirst
         guard let data = try? JSONSerialization.data(
             withJSONObject: payload),
             var json = String(data: data, encoding: .utf8)
@@ -2942,28 +2941,50 @@ struct ModuleLoginWebView: UIViewRepresentable {
                             String(data: $0,
                                    encoding: .utf8)
                         } ?? "[]"
-                    let wrapped = "(function(){try{"
-                        + "var host=(location.hostname||'')"
-                        + ".toLowerCase();"
-                        + "var allowed=\(hostsJSON).some("
-                        + "function(d){return host===d"
-                        + "||host.endsWith('.'+d);});"
-                        + "if(!allowed"
-                        + "||window.__lvguoInjectRan)return;"
-                        + "window.__lvguoInjectRan=1;"
-                        + hints.injectScript
-                        + "}catch(e){try{window.webkit"
-                        + ".messageHandlers.lvguoQrHints"
-                        + ".postMessage({event:'injectError',"
-                        + "qrVisible:false});}catch(_){}}})();"
+                    let injectTemplate = #"(function(){try{var host=(location.hostname||'').toLowerCase();var allowed=__HOSTS_JSON__.some(function(d){return host===d||host.endsWith('.'+d);});if(!allowed||window.__lvguoInjectRan)return;window.__lvguoInjectRan=1;__INJECT_SCRIPT__}catch(e){try{window.webkit.messageHandlers.lvguoQrHints.postMessage({event:'injectError',qrVisible:false});}catch(_){}}})();"#
+                    let wrapped = injectTemplate
+                        .replacingOccurrences(
+                            of: "__HOSTS_JSON__",
+                            with: hostsJSON)
+                        .replacingOccurrences(
+                            of: "__INJECT_SCRIPT__",
+                            with: hints.injectScript)
                     configuration.userContentController
                         .addUserScript(WKUserScript(
                             source: wrapped,
                             injectionTime: .atDocumentEnd,
                             forMainFrameOnly: true))
                 }
-                DiaryStore.shared.add(
-                    "登录二维码提示生效：平台 \(hints.platform.isEmpty ? session.accountId : hints.platform)，入口选择器 \(hints.loginTriggerSelectors.count)，入口文案 \(hints.loginTriggerTexts.count)，扫码选择器 \(hints.loginMethodSelectors.count)，二维码选择器 \(hints.qrSelectors.count)，视口宽 \(hints.viewportWidth)，整组证据 \(hints.requiredCookieGroups.count) 组，登录弹窗样式 \(hints.loginCss.isEmpty ? "无" : "有")，源注入脚本 \(hints.injectScript.isEmpty ? "无（宿主声明式点按）" : "有（登录页内执行，宿主停自点）")，自动同意 \(hints.autoAgree)，只显示登录界面，只观察不探活")
+                let platformText = hints.platform.isEmpty
+                    ? session.accountId : hints.platform
+                let loginCssText = hints.loginCss.isEmpty
+                    ? "无" : "有"
+                let injectScriptText = hints.injectScript.isEmpty
+                    ? "无（宿主声明式点按）"
+                    : "有（登录页内执行，宿主停自点）"
+                var hintsDiary =
+                    "登录二维码提示生效：平台 \(platformText)"
+                hintsDiary +=
+                    "，入口选择器 \(hints.loginTriggerSelectors.count)"
+                hintsDiary +=
+                    "，入口文案 \(hints.loginTriggerTexts.count)"
+                hintsDiary +=
+                    "，扫码选择器 \(hints.loginMethodSelectors.count)"
+                hintsDiary +=
+                    "，二维码选择器 \(hints.qrSelectors.count)"
+                hintsDiary +=
+                    "，视口宽 \(hints.viewportWidth)"
+                hintsDiary +=
+                    "，整组证据 \(hints.requiredCookieGroups.count) 组"
+                hintsDiary +=
+                    "，登录弹窗样式 \(loginCssText)"
+                hintsDiary +=
+                    "，源注入脚本 \(injectScriptText)"
+                hintsDiary +=
+                    "，自动同意 \(hints.autoAgree)"
+                hintsDiary +=
+                    "，只显示登录界面，只观察不探活"
+                DiaryStore.shared.add(hintsDiary)
             }
         }
         let webView = WKWebView(
@@ -3345,12 +3366,88 @@ struct ModuleLoginWebView: UIViewRepresentable {
                     "登录同意勾选已默认勾上：\(host)")
             }
             if event == "diag" {
-                DiaryStore.shared.add(
-                    "登录二维码诊断：平台域名 \(body["finalHost"] as? String ?? host)\(body["finalPath"] as? String ?? "")，登录框 \(body["dialogFound"] as? Bool ?? false)，二维码 \(qrVisible)，入口点按 \(body["triggerAttempts"] as? Int ?? -1)，扫码点按 \(body["methodAttempts"] as? Int ?? -1)，视口宽 \(body["innerWidth"] as? Int ?? -1)，桌面UA \(body["desktopUa"] as? Bool ?? false)")
+                let diagHost =
+                    body["finalHost"] as? String ?? host
+                let diagPath =
+                    body["finalPath"] as? String ?? ""
+                let diagDialog =
+                    body["dialogFound"] as? Bool ?? false
+                let diagTriggerAttempts =
+                    body["triggerAttempts"] as? Int ?? -1
+                let diagMethodAttempts =
+                    body["methodAttempts"] as? Int ?? -1
+                let diagInnerWidth =
+                    body["innerWidth"] as? Int ?? -1
+                let diagDesktopUa =
+                    body["desktopUa"] as? Bool ?? false
+                var diagDiary =
+                    "登录二维码诊断：平台域名 \(diagHost)\(diagPath)"
+                diagDiary +=
+                    "，登录框 \(diagDialog)，二维码 \(qrVisible)"
+                diagDiary +=
+                    "，入口点按 \(diagTriggerAttempts)"
+                diagDiary +=
+                    "，扫码点按 \(diagMethodAttempts)"
+                diagDiary +=
+                    "，视口宽 \(diagInnerWidth)"
+                diagDiary +=
+                    "，桌面UA \(diagDesktopUa)"
+                DiaryStore.shared.add(diagDiary)
             }
             if event == "sourceDiag" {
-                DiaryStore.shared.add(
-                    "登录源脚本诊断：状态 \(body["sourceState"] as? String ?? "")，二维码状态 \(body["qrState"] as? String ?? "")，入口找到 \(body["triggerFound"] as? Bool ?? false)/已点 \(body["triggerClicked"] as? Bool ?? false)，登录框 \(body["dialogFound"] as? Bool ?? false)，扫码tab \(body["tabFound"] as? Bool ?? false)/已点 \(body["tabClicked"] as? Bool ?? false)，协议 \(body["agreeFound"] as? Bool ?? false)/已勾 \(body["agreeClicked"] as? Bool ?? false)，扫码iframe \(body["iframeFound"] as? Bool ?? false)，视口宽 \(body["innerWidth"] as? Int ?? -1)，桌面UA \(body["desktopUa"] as? Bool ?? false)，页面 \(body["finalHost"] as? String ?? host)\(body["finalPath"] as? String ?? "")")
+                let diagState = body["sourceState"] as? String ?? ""
+                let diagQrState = body["qrState"] as? String ?? ""
+                let diagTriggerFound =
+                    body["triggerFound"] as? Bool ?? false
+                let diagTriggerClicked =
+                    body["triggerClicked"] as? Bool ?? false
+                let diagDialogFound =
+                    body["dialogFound"] as? Bool ?? false
+                let diagTabFound =
+                    body["tabFound"] as? Bool ?? false
+                let diagTabClicked =
+                    body["tabClicked"] as? Bool ?? false
+                let diagAgreeFound =
+                    body["agreeFound"] as? Bool ?? false
+                let diagAgreeClicked =
+                    body["agreeClicked"] as? Bool ?? false
+                let diagIframeFound =
+                    body["iframeFound"] as? Bool ?? false
+                let diagInnerWidth =
+                    body["innerWidth"] as? Int ?? -1
+                let diagDesktopUa =
+                    body["desktopUa"] as? Bool ?? false
+                let diagFinalHost =
+                    body["finalHost"] as? String ?? host
+                let diagFinalPath =
+                    body["finalPath"] as? String ?? ""
+                var sourceDiagDiary =
+                    "登录源脚本诊断：状态 \(diagState)"
+                sourceDiagDiary +=
+                    "，二维码状态 \(diagQrState)"
+                sourceDiagDiary +=
+                    "，入口找到 \(diagTriggerFound)"
+                sourceDiagDiary +=
+                    "/已点 \(diagTriggerClicked)"
+                sourceDiagDiary +=
+                    "，登录框 \(diagDialogFound)"
+                sourceDiagDiary +=
+                    "，扫码tab \(diagTabFound)"
+                sourceDiagDiary +=
+                    "/已点 \(diagTabClicked)"
+                sourceDiagDiary +=
+                    "，协议 \(diagAgreeFound)"
+                sourceDiagDiary +=
+                    "/已勾 \(diagAgreeClicked)"
+                sourceDiagDiary +=
+                    "，扫码iframe \(diagIframeFound)"
+                sourceDiagDiary +=
+                    "，视口宽 \(diagInnerWidth)"
+                sourceDiagDiary +=
+                    "，桌面UA \(diagDesktopUa)"
+                sourceDiagDiary +=
+                    "，页面 \(diagFinalHost)\(diagFinalPath)"
+                DiaryStore.shared.add(sourceDiagDiary)
             }
             if event == "injectError" {
                 DiaryStore.shared.add(

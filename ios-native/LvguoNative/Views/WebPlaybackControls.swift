@@ -36,7 +36,7 @@ private struct WebControlsHandle: View {
             Capsule()
                 .fill(Color.white.opacity(0.35))
                 .frame(width: 44, height: 5)
-                .frame(width: 180, height: 36)
+                .frame(width: 220, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -90,13 +90,21 @@ private struct WebScrubSlider: View {
     var body: some View {
         Slider(value: binding, in: 0...1) { editing in
             if editing {
+                // 208 防重入：重渲染重投递不重置
+                guard !scrubbing else { return }
                 let frac: Double = fraction
                 scrubbing = true
                 scrubFrac = frac
             } else {
+                // 208 seek风暴根治：松手幂等，
+                // 伪投递 editing=false 直接丢；
+                // pos先与JS钳位对齐再发命令，
+                // 最后切值源，滑杆不被顶回
+                guard scrubbing else { return }
+                let f: Double = scrubFrac
+                pos = min(f * dur, max(0, dur - 0.5))
+                onCommand("seekFrac:\(f)")
                 scrubbing = false
-                pos = scrubFrac * dur
-                onCommand("seekFrac:\(scrubFrac)")
             }
         }
         .tint(Color.white)

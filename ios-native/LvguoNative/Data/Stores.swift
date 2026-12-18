@@ -331,7 +331,7 @@ final class SettingsStore: ObservableObject {
 
     private func save() {
         guard !loading else { return }
-        AppData.writeJSON([
+        let dict: [String: Any] = [
             "startMuted": startMuted,
             "autoAdvance": autoAdvance,
             "recordHistory": recordHistory,
@@ -355,7 +355,8 @@ final class SettingsStore: ObservableObject {
             "videoFit": videoFit,
             "moduleHomeModes": moduleHomeModes,
             "moduleSwitchSettings": moduleSwitchSettings,
-        ], to: file)
+        ]
+        AppData.writeJSON(dict, to: file)
     }
 }
 

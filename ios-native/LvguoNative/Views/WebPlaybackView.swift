@@ -33,6 +33,9 @@ struct WebPlaybackView: View {
     @State private var scrubFrac = 0.0
     @State private var controlToken = 0
     @State private var controlCommand = ""
+    @State private var webPlaying = false
+    @State private var lastSeekCommand = ""
+    @State private var lastSeekAt = Date.distantPast
 
     init(target: WebPlaybackTarget) {
         self.target = target
@@ -109,6 +112,17 @@ struct WebPlaybackView: View {
     }
 
     private func sendControl(_ command: String) {
+        // 208 seek去重：同值500ms内只发一次，
+        // toggle/rate连点不受影响
+        if command.hasPrefix("seekFrac") {
+            let now = Date()
+            if command == lastSeekCommand,
+               now.timeIntervalSince(lastSeekAt) < 0.5 {
+                return
+            }
+            lastSeekCommand = command
+            lastSeekAt = now
+        }
         controlCommand = command
         controlToken += 1
         scheduleControlsHide()
@@ -135,10 +149,30 @@ struct WebPlaybackView: View {
         _ pos: Double, _ dur: Double,
         _ paused: Bool, _ rate: Double
     ) {
-        if !scrubbing { webPos = pos }
-        if dur > 0 { webDur = dur }
-        webPaused = paused
-        if rate > 0 { webRate = rate }
+        // 208 相等守卫：同值不写@State，
+        // 断回报->重渲染->滑杆重投递回环
+        let seekGrace = Date()
+            .timeIntervalSince(lastSeekAt) < 0.6
+        if !scrubbing, !seekGrace,
+           abs(webPos - pos) >= 0.25 {
+            webPos = pos
+        }
+        if dur > 0, abs(webDur - dur) >= 0.5 {
+            let firstDur = webDur <= 0
+            webDur = dur
+            // 208 优酷底栏接通：时长晚到时
+            // 整行再亮4秒，不等把手被发现
+            if firstDur {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    showControls = true
+                }
+                scheduleControlsHide()
+            }
+        }
+        if webPaused != paused { webPaused = paused }
+        if rate > 0, abs(webRate - rate) >= 0.01 {
+            webRate = rate
+        }
     }
 
     private func handlePlaying() {
@@ -147,6 +181,7 @@ struct WebPlaybackView: View {
         // 暂停在哪（203）
         loading = false
         errorText = nil
+        webPlaying = true
         if autoHideChrome {
             withAnimation(.easeInOut(duration: 0.25)) {
                 showChrome = false
@@ -256,7 +291,7 @@ struct WebPlaybackView: View {
                 onOpenApp: openApp,
                 onShow: showBars,
                 onTapBar: scheduleChromeHide)
-            if webDur > 0 {
+            if webDur > 0 || webPlaying {
                 WebControlsBar(
                     paused: $webPaused, pos: $webPos,
                     dur: $webDur, rate: $webRate,

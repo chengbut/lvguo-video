@@ -159,49 +159,51 @@ enum HomeCatalogCache {
     private nonisolated static func write(
         moduleId: String, payload: Payload
     ) {
-        let dict: [String: Any] = [
-            "categories": payload.categories.map {
+        let categoryDicts: [[String: Any]] =
+            payload.categories.map {
                 ["id": $0.id, "name": $0.name]
-            },
-            "selectedCategory": payload.selectedCategory,
-            "items": payload.items.map { item -> [String: Any] in
-                var dict: [String: Any] = [
-                    "id": item.id,
-                    "source": item.source,
-                    "sourceId": item.sourceId,
-                    "title": item.title,
-                    "desc": item.desc,
-                    "coverURL": item.coverURL,
-                    "totalEpisodes": item.totalEpisodes,
-                    "author": item.author,
-                    "authorAvatar": item.authorAvatar,
-                    "authorSecUid": item.authorSecUid,
-                    "authorUid": item.authorUid,
-                    "caption": item.caption,
-                    "awemeId": item.awemeId,
-                    "likeCount": item.likeCount,
-                    "commentCount": item.commentCount,
-                    "collectCount": item.collectCount,
-                    "shareCount": item.shareCount,
-                    "liked": item.liked,
-                    "collected": item.collected,
-                    "followingAuthor": item.followingAuthor,
-                    "musicTitle": item.musicTitle,
-                    "musicAuthor": item.musicAuthor,
-                    "shareURL": item.shareURL,
-                ]
+            }
+        let itemDicts: [[String: Any]] =
+            payload.items.map { item -> [String: Any] in
+                var itemDict: [String: Any] = [:]
+                itemDict["id"] = item.id
+                itemDict["source"] = item.source
+                itemDict["sourceId"] = item.sourceId
+                itemDict["title"] = item.title
+                itemDict["desc"] = item.desc
+                itemDict["coverURL"] = item.coverURL
+                itemDict["totalEpisodes"] = item.totalEpisodes
+                itemDict["author"] = item.author
+                itemDict["authorAvatar"] = item.authorAvatar
+                itemDict["authorSecUid"] = item.authorSecUid
+                itemDict["authorUid"] = item.authorUid
+                itemDict["caption"] = item.caption
+                itemDict["awemeId"] = item.awemeId
+                itemDict["likeCount"] = item.likeCount
+                itemDict["commentCount"] = item.commentCount
+                itemDict["collectCount"] = item.collectCount
+                itemDict["shareCount"] = item.shareCount
+                itemDict["liked"] = item.liked
+                itemDict["collected"] = item.collected
+                itemDict["followingAuthor"] = item.followingAuthor
+                itemDict["musicTitle"] = item.musicTitle
+                itemDict["musicAuthor"] = item.musicAuthor
+                itemDict["shareURL"] = item.shareURL
                 if let data = item.previewChapterData,
                    let chapter = (try? JSONSerialization
                        .jsonObject(with: data))
                        as? [String: Any] {
-                    dict["previewChapter"] = chapter
+                    itemDict["previewChapter"] = chapter
                 }
-                return dict
-            },
-            "hasMore": payload.hasMore,
-            "page": payload.page,
-            "savedAt": AppData.isoString(Date()),
-        ]
+                return itemDict
+            }
+        var dict: [String: Any] = [:]
+        dict["categories"] = categoryDicts
+        dict["selectedCategory"] = payload.selectedCategory
+        dict["items"] = itemDicts
+        dict["hasMore"] = payload.hasMore
+        dict["page"] = payload.page
+        dict["savedAt"] = AppData.isoString(Date())
         AppData.writeJSON(dict, to: fileURL(moduleId: moduleId))
     }
 }

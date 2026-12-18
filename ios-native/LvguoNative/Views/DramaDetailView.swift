@@ -2821,15 +2821,20 @@ struct DramaDetailView: View {
                                 ? (old?.duration ?? 0) : 0),
                             immediate: true)
                     }
-                    DiaryStore.shared.add(
+                    let platformSuffix = ext.platform.isEmpty
+                        ? "" : "（\(ext.platform)）"
+                    let qualitySuffix = ext.qualityLabel.isEmpty
+                        ? "" : " \(ext.qualityLabel)"
+                    let routeSuffix = ext.route.isEmpty
+                        ? "" : " 路线\(ext.route)"
+                    var webDiary =
                         "内嵌网页播放：《\(displayDrama.title)》"
-                            + "第 \(chapter.episodeLabel) 集"
-                            + (ext.platform.isEmpty
-                               ? "" : "（\(ext.platform)）")
-                            + (ext.qualityLabel.isEmpty
-                               ? "" : " \(ext.qualityLabel)")
-                            + (ext.route.isEmpty
-                               ? "" : " 路线\(ext.route)"))
+                    webDiary +=
+                        "第 \(chapter.episodeLabel) 集"
+                    webDiary += platformSuffix
+                    webDiary += qualitySuffix
+                    webDiary += routeSuffix
+                    DiaryStore.shared.add(webDiary)
                     // 截流续播点：显式 startPosition
                     // 优先，否则同集未看完历史进度
                     let oldEntry = historyStore.entry(

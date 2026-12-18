@@ -497,14 +497,27 @@ window.__lvguoProgressHook=true;
 var lastSent=0,lastPos=-1,playingSent=false;
 var wantRate=0;
 function bestVideo(){
+  // 208 在播+可见面积优先，不再只认最长
+  // （暂停预览/残留长video抢命令与回报）
   var vs=document.querySelectorAll('video');
-  var best=null,bestDur=0;
+  var best=null,bestScore=-1;
   for(var i=0;i<vs.length;i++){
-    var d=vs[i].duration;
-    if(d&&isFinite(d)&&d>bestDur){
-      bestDur=d;best=vs[i];}
+    var v=vs[i],d=v.duration;
+    if(!d||!isFinite(d))continue;
+    var r=v.getBoundingClientRect();
+    var area=Math.max(0,r.width)*Math.max(0,r.height);
+    var score=area+(d>60?1e13:0)
+      +(v.paused?0:1e12)+Math.min(d,1e6);
+    if(score>bestScore){bestScore=score;best=v;}
   }
   return best;
+}
+function seekEndOf(v){
+  try{
+    if(v.seekable&&v.seekable.length)
+      return v.seekable.end(v.seekable.length-1);
+  }catch(e){}
+  return 0;
 }
 function trialHere(){
   try{
@@ -537,6 +550,7 @@ function send(event,force){
     window.webkit.messageHandlers.lvguoProgress
       .postMessage({event:event,
         pos:v.currentTime||0,dur:v.duration||0,
+        seekEnd:seekEndOf(v),
         paused:!!v.paused,rate:v.playbackRate||1,
         trial:trialHere()});
   }catch(e){}
@@ -580,7 +594,11 @@ try{
         var v=bestVideo();
         var dur=v&&isFinite(v.duration)
           ?v.duration:0;
-        if(!v||(dur>0&&dur<=60)){
+        var vr=v?v.getBoundingClientRect():null;
+        var vArea=vr?vr.width*vr.height:0;
+        var mine=v&&dur>60
+          &&(!v.paused||vArea>40000);
+        if(!mine){
           document.querySelectorAll('iframe')
             .forEach(function(fr){
               try{fr.contentWindow.postMessage(
@@ -614,7 +632,14 @@ try{
                  &&arg>=0.25&&arg<=4){
           wantRate=arg;v.playbackRate=arg;
         }else{return;}
-        send('time',true);
+        // 208 回执+只留350ms回报，断seek回环
+        try{window.webkit.messageHandlers
+          .lvguoProgress.postMessage(
+          {event:'ctlAck',pos:v.currentTime||0,
+           dur:dur,seekEnd:seekEndOf(v),
+           paused:!!v.paused,
+           rate:v.playbackRate||1,trial:trialHere(),
+           cmd:cmd});}catch(err){}
         setTimeout(function(){
           send('time',true);},350);
       }catch(err){}
