@@ -1,0 +1,33 @@
+name: tmp-replace-ios-asset
+on:
+  push:
+    branches:
+      - tmp-replace-ios-asset-205
+    paths:
+      - '.github/workflows/tmp-replace-ios-asset.yml'
+permissions:
+  contents: write
+  actions: read
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Wait for iOS 205 artifact, verify and replace only IPA asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: '50305159668'
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 120); do
+            if gh run download "$BUILD_RUN_ID" --repo "$GITHUB_REPOSITORY" -n lvguo-native-ios-unsigned -D artifact 2>/dev/null; then break; fi
+            rm -rf artifact
+            if [ "$i" = 120 ]; then echo 'artifact not available'; gh run view "$BUILD_RUN_ID" --repo "$GITHUB_REPOSITORY"; exit 1; fi
+            sleep 10
+          done
+          ls -lh artifact
+          cp artifact/lvguo-native-unsigned.ipa lvguo-2.7.0-ios-unsigned.ipa
+          python3 -c "import plistlib,zipfile; z=zipfile.ZipFile('lvguo-2.7.0-ios-unsigned.ipa'); ns=[n for n in z.namelist() if n.startswith('Payload/') and n.endswith('.app/Info.plist')]; print(ns); assert len(ns)==1; p=plistlib.loads(z.read(ns[0])); print(p.get('CFBundleShortVersionString'), p.get('CFBundleVersion')); assert p.get('CFBundleShortVersionString')=='2.7.0'; assert str(p.get('CFBundleVersion'))=='205'"
+          sha256sum lvguo-2.7.0-ios-unsigned.ipa
+          gh release upload v2.7.0 lvguo-2.7.0-ios-unsigned.ipa --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view v2.7.0 --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | [.name,.size,.updatedAt,.digest] | @tsv'
