@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "4.0.21 红果更新立马跟上+安全:无精确命中补联想走风控熔断/缓存60-90秒/新剧排第一,速度质量安全都要。",
+      "description": "4.0.22 画质全+码率全:同档按有效码率选最高/没1080必补打凑齐档位;取流加载提速:内存缓存层+解析快路径。",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "215d9513cf84eee7a9c1ae64cfc491fb0f1171b8ec71f0216539261d414ecfa5",
-      "size": 291514,
+      "sha256": "7ece0049bd4c204522f9a411a12ac2519975ad0862617581457df9822d90de78",
+      "size": 293049,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.21"
+      "version": "4.0.22"
     },
     {
       "adult": true,
