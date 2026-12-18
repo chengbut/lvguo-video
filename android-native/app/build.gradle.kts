@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 440 // 440 爱优腾三家分开适配宿主+全软件精简删无用代码
-        versionName = "2.9.43"
+        versionCode = 441 // 441 修CI编译错误dirSize
+        versionName = "2.9.44"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

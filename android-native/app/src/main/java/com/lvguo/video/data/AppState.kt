@@ -13678,7 +13678,7 @@ class AppState(context: Context) {
                 var total = 0L
                 listOfNotNull(appContext.cacheDir, appContext.externalCacheDir)
                     .forEach { dir ->
-                        total += dirSize(dir)
+                        total += AppData.dirSize(dir)
                         dir.listFiles()?.forEach { it.deleteRecursively() }
                     }
                 total
