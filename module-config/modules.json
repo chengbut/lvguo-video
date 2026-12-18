@@ -109,6 +109,16 @@
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/iqiyi.zip",
       "sha256": "71d061811da6e582e7bf4a4d5719bc41273328fbe2e94f2a738d6e0d87189406",
       "size": 74872
+    },
+    {
+      "id": "youku",
+      "name": "youku",
+      "version": "1.0.0",
+      "description": "单家源分开适配",
+      "adult": false,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/youku.zip",
+      "sha256": "27e44af80458c48abab14cbb6ff6ed124ba291da089bb3e4dd5c4a9b23ad2d94",
+      "size": 71619
     }
   ]
 }
