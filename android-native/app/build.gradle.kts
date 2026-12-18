@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 445 // 445 CI诊断注解v3
-        versionName = "2.9.48"
+        versionCode = 444 // 444 CI诊断注解v3
+        versionName = "2.9.47"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10075
-            versionName = "1.0.74"
+            versionCode = 10077
+            versionName = "1.0.76"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }
@@ -156,38 +156,32 @@ gradle.addListener(object : org.gradle.api.execution.TaskExecutionListener {
     }
 })
 
-
-// 445 临时诊断v3：反射日志监听抓编译 e: 行。修好后删。
+// 444 临时诊断v3：反射日志监听抓编译 e: 行。修好后删。
 try {
     val lm = logging
     val addM = lm.javaClass.methods.firstOrNull { it.name == "addOutputEventListener" }
     println("::error::ciDiag v3 listener method=" + addM)
     if (addM != null) {
         val iface = addM.parameterTypes[0]
-        val handler = object : java.lang.reflect.InvocationHandler {
-            override fun invoke(proxy: Any?, method: java.lang.reflect.Method, args: Array<out Any>?): Any? {
-                if (method.name == "onOutput" && args != null && args.isNotEmpty()) {
-                    val ev = args[0]
-                    var msg = ""
-                    try { msg = ev.javaClass.getMethod("getMessage").invoke(ev)?.toString() ?: "" } catch (t: Throwable) {}
-                    if (msg.isEmpty()) {
-                        try {
-                            val spans = ev.javaClass.getMethod("getSpans").invoke(ev) as? Iterable<*>
-                            val sb = StringBuilder()
-                            if (spans != null) for (sp in spans) {
-                                try { sb.append(sp?.javaClass?.getMethod("getText")?.invoke(sp)?.toString() ?: "") } catch (t: Throwable) {}
-                            }
-                            msg = sb.toString()
-                        } catch (t: Throwable) {}
-                    }
-                    if (msg.contains("e: ") || msg.contains("error:") || msg.contains("Unresolved") || msg.contains("Cannot")) {
-                        println("::error::LOG " + msg.replace("%", "%25").replace("\n", " | ").take(900))
-                    }
+        val proxy = java.lang.reflect.Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { _, method, args ->
+            if (method.name == "onOutput" && args != null && args.isNotEmpty()) {
+                val ev = args[0]
+                var msg = ""
+                try { msg = ev.javaClass.getMethod("getMessage").invoke(ev)?.toString() ?: "" } catch (t: Throwable) {}
+                if (msg.isEmpty()) {
+                    try {
+                        val spans = ev.javaClass.getMethod("getSpans").invoke(ev) as? Iterable<*>
+                        msg = spans?.joinToString("") { sp ->
+                            try { sp?.javaClass?.getMethod("getText")?.invoke(sp)?.toString() ?: "" } catch (t: Throwable) { "" }
+                        } ?: ""
+                    } catch (t: Throwable) {}
                 }
-                return null
+                if (msg.contains("e: ") || msg.contains("error:") || msg.contains("Unresolved") || msg.contains("Cannot")) {
+                    println("::error::LOG " + msg.replace("%", "%25").replace("\n", " | ").take(900))
+                }
             }
+            null
         }
-        val proxy = java.lang.reflect.Proxy.newProxyInstance(iface.classLoader, arrayOf(iface), handler)
         addM.invoke(lm, proxy)
     }
 } catch (t: Throwable) {
