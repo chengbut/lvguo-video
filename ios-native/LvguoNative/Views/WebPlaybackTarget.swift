@@ -58,6 +58,10 @@ struct WebPlaybackTarget: Identifiable {
     /// 历史进度）；未注入则不装截流 hook，维持
     /// 纯网页播放
     var onCaptured: ((PlaybackRequest) -> Void)? = nil
+    /// 源下发 localStream 契约（211）：本地播
+    /// 只认源取流出口，网页兜底时禁止宿主自行
+    /// 截流猜流切原生（源契约 intercept=false）
+    var suppressCapture: Bool = false
 
     /// 截流开关：只爱优腾三平台、非需重登（页内
     /// 登录中途不许被切走）、调用方已接回调才装
@@ -70,6 +74,7 @@ struct WebPlaybackTarget: Identifiable {
         // 截流照常，验过整集主流才切原生
         ["tencent", "iqiyi"].contains(accountId)
             && !needsRelogin
+            && !suppressCapture
             && onCaptured != nil
     }
 
@@ -379,6 +384,9 @@ struct WebPlaybackTarget: Identifiable {
             minMainDuration: targetMinMain)
         target.expectedDuration = expectedAllowed
             ? ext.expectedDuration : 0
+        target.suppressCapture =
+            ext.localStream?.enabled == true
+            && ext.localStream?.webOnly != true
         // 202 预期时长留痕：优酷截流报无预期
         // 佐证时分不清源没给/能力门控拦/调用方
         // 覆盖，进页先记一笔（只记秒数不记地址）

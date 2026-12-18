@@ -51,7 +51,9 @@ struct ContentView: View {
     private var seedStationMode: StationViewMode {
         // 源声明只网格（网飞猫）：冷启动首帧直接网格，
         // 不闪推荐流骨架
-        if moduleStore.currentModule?.manifest?.gridOnlyHome == true {
+        if moduleStore.currentModule?.manifest?.gridOnlyHome == true
+            || moduleStore.currentModule?.manifest?
+                .hasOffHostPlayback == true {
             return .grid
         }
         if let manifest = moduleStore.currentModule?.manifest,

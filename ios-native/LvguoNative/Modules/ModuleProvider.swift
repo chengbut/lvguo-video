@@ -595,7 +595,8 @@ struct ModuleProvider {
         guard let dict = raw as? [String: Any] else { return raw }
         guard dict["ok"] != nil || dict["data"] != nil else { return raw }
         if let ok = dict["ok"] as? Bool, !ok {
-            let message = (dict["error"] as? String)
+            let message = (dict["reason"] as? String)
+                ?? (dict["error"] as? String)
                 ?? "模块账号入口返回失败"
             return ["message": message]
         }

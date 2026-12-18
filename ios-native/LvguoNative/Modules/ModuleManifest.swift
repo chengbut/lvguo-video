@@ -145,8 +145,14 @@ struct ModuleManifest: Equatable {
     }
     /// 点集走取址判 external/web 的源（不进宿主
     /// 播放器、无流可预热、不可下载）
+    var hasLocalStreamPlayback: Bool {
+        capabilities.contains("localStream")
+            || capabilities.contains(
+                "localStreamPlayback")
+    }
     var hasOffHostPlayback: Bool {
         hasExternalPlayback || hasWebPlayback
+            || hasLocalStreamPlayback
     }
     /// 单账号源（193）：一个源一个平台账号，
     /// 槽位 id=platform=源 id。我的页一行、
@@ -402,6 +408,16 @@ struct ModuleManifest: Equatable {
         // fullSegmentGuard 全段守卫，宿主已按
         // 线路表/预期时长消费，登记防刷屏
         "pictureContract", "fullSegmentGuard",
+        // 三源 1.0.7/1.0.8 声明、211 宿主对齐：
+        // hostWebViewContract/vipFullSegmentRoute/
+        // officialPageTopLevel（官方页 top-level
+        // 全段路线，宿主已按线路表消费）
+        "hostWebViewContract",
+        "vipFullSegmentRoute",
+        "officialPageTopLevel",
+        // 三源 1.0.9 学红果本地播（211 宿主已
+        // 接 accountEntry localStream）
+        "localStream", "localStreamPlayback",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动

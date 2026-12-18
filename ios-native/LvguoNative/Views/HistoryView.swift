@@ -631,6 +631,20 @@ struct HistoryView: View {
                 return (nil, false)
             }
             if let ext = plan.external {
+                // 211 学红果：选集/连播/刷新先
+                // localStream 本地播，失败回网页
+                if let local = await LocalStreamPlayback
+                    .attempt(
+                        provider: provider, ext: ext,
+                        drama: drama,
+                        chapter: chapters[index],
+                        index: index,
+                        title: "\(drama.title) · "
+                            + chapters[index]
+                                .episodeLabel,
+                        start: start) {
+                    return (local, false)
+                }
                 guard let target = makeWebTarget(
                     provider: provider, plan: plan,
                     ext: ext, drama: drama,
@@ -643,7 +657,7 @@ struct HistoryView: View {
                 }
                 session.lastError = "正在打开网页播放…"
                 DiaryStore.shared.add(
-                    "历史截流会话切回网页重新截流：第 "
+                    "历史本地取流未成切回网页播放：第 "
                         + "\(chapters[index].episodeLabel) 集")
                 presentWebAfterPlayer(target)
                 return (nil, true)
@@ -672,7 +686,8 @@ struct HistoryView: View {
     private func makeCapturedSession(
         provider: ModuleProvider, drama: DramaItem,
         chapters: [ChapterItem], startIndex: Int,
-        entry: StationHistoryEntry
+        entry: StationHistoryEntry,
+        localStream: Bool = false
     ) -> PlaybackSession {
         let session = StationPlaybackFactory.makeSession(
             provider: provider, drama: drama,
@@ -711,6 +726,10 @@ struct HistoryView: View {
                     chapters: chapters, index: target,
                     start: 0, entry: entry,
                     session: session)
+            if request != nil {
+                box.refreshAttempts = 0
+                box.webFallbackPresented = false
+            }
             if request == nil, !presentedWeb {
                 session.index = oldIndex
                 session.canNext = oldCanNext
@@ -729,7 +748,8 @@ struct HistoryView: View {
         }
         session.onRefresh = { [self] session in
             box.refreshAttempts += 1
-            guard box.refreshAttempts >= 3,
+            guard box.refreshAttempts
+                    >= (localStream ? 1 : 3),
                   !box.webFallbackPresented
             else { return nil }
             let (request, presentedWeb) =
@@ -869,12 +889,42 @@ struct HistoryView: View {
                         showNotice("该集已锁定")
                         return
                     }
-                    guard let ext = plan.external,
-                          let target = makeWebTarget(
-                            provider: provider, plan: plan,
-                            ext: ext, drama: drama,
-                            chapters: chapters, index: index,
-                            start: start, entry: entry)
+                    guard let ext = plan.external else {
+                        showNotice(
+                            "源没有返回可打开的播放地址")
+                        return
+                    }
+                    // 211 学红果：续播先 localStream
+                    // 本地播，失败回网页线
+                    if let local = await LocalStreamPlayback
+                        .attempt(
+                            provider: provider, ext: ext,
+                            drama: drama,
+                            chapter: chapters[index],
+                            index: index,
+                            title: "\(drama.title) · "
+                                + chapters[index]
+                                    .episodeLabel,
+                            start: start) {
+                        let session = makeCapturedSession(
+                            provider: provider,
+                            drama: drama,
+                            chapters: chapters,
+                            startIndex: index,
+                            entry: entry,
+                            localStream: true)
+                        notice = nil
+                        launch = .player(
+                            request: local,
+                            session: session,
+                            resolve: nil)
+                        return
+                    }
+                    guard let target = makeWebTarget(
+                        provider: provider, plan: plan,
+                        ext: ext, drama: drama,
+                        chapters: chapters, index: index,
+                        start: start, entry: entry)
                     else {
                         showNotice(
                             "源没有返回可打开的播放地址")

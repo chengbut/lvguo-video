@@ -2426,6 +2426,21 @@ struct DramaDetailView: View {
                 return (nil, false)
             }
             if let ext = plan.external {
+                // 211 学红果：选集/连播/刷新同样
+                // 先 localStream 本地播，失败才
+                // 回网页线（优酷网页备选）
+                if let local = await LocalStreamPlayback
+                    .attempt(
+                        provider: provider, ext: ext,
+                        drama: drama,
+                        chapter: chapters[index],
+                        index: index,
+                        title: "\(drama.title) · "
+                            + chapters[index]
+                                .episodeLabel,
+                        start: start) {
+                    return (local, false)
+                }
                 guard let target = makeWebTarget(
                     plan: plan, ext: ext, drama: drama,
                     chapters: chapters, index: index,
@@ -2437,7 +2452,7 @@ struct DramaDetailView: View {
                 }
                 session.lastError = "正在打开网页播放…"
                 DiaryStore.shared.add(
-                    "截流会话切回网页重新截流：第 "
+                    "本地取流未成切回网页播放：第 "
                         + "\(chapters[index].episodeLabel) 集")
                 presentWebAfterPlayer(target)
                 return (nil, true)
@@ -2470,7 +2485,7 @@ struct DramaDetailView: View {
     /// 换档恢复），不卡在原生失败页
     private func makeCapturedSession(
         drama: DramaItem, chapters: [ChapterItem],
-        startIndex: Int
+        startIndex: Int, localStream: Bool = false
     ) -> PlaybackSession {
         let session = makeSession(startIndex: startIndex)
         session.index = startIndex
@@ -2506,6 +2521,10 @@ struct DramaDetailView: View {
                     drama: drama, chapters: chapters,
                     index: target, start: 0,
                     session: session)
+            if request != nil {
+                box.refreshAttempts = 0
+                box.webFallbackPresented = false
+            }
             if request == nil, !presentedWeb {
                 // 取址失败回滚集号（181）
                 session.index = oldIndex
@@ -2525,9 +2544,11 @@ struct DramaDetailView: View {
         }
         session.onRefresh = { [self] session in
             box.refreshAttempts += 1
-            // 前两次刷新留给引擎恢复链（备用线路/
-            // 换档），第 3 次仍失败切回网页兜底
-            guard box.refreshAttempts >= 3,
+            // 截流会话前两次留给引擎恢复链第 3 次
+            // 回网页；localStream 会话流过期/403
+            // 首次刷新即重取流，失败回网页
+            guard box.refreshAttempts
+                    >= (localStream ? 1 : 3),
                   !box.webFallbackPresented
             else { return nil }
             let (request, presentedWeb) =
@@ -2828,7 +2849,7 @@ struct DramaDetailView: View {
                     let routeSuffix = ext.route.isEmpty
                         ? "" : " 路线\(ext.route)"
                     var webDiary =
-                        "内嵌网页播放：《\(displayDrama.title)》"
+                        "本地/网页播放取址：《\(displayDrama.title)》"
                     webDiary +=
                         "第 \(chapter.episodeLabel) 集"
                     webDiary += platformSuffix
@@ -2843,6 +2864,40 @@ struct DramaDetailView: View {
                         ?? ((oldEntry?.episodeIndex == index
                              && oldEntry?.finished == false)
                             ? (oldEntry?.position ?? 0) : 0)
+                    // 211 学红果：点集先 localStream
+                    // 源认 VIP 取流本地播，成功进
+                    // 本地播放器（选集/连播/刷新走
+                    // captured 会话），失败回网页线
+                    // （优酷同样先本地、网页备选）
+                    if let local = await LocalStreamPlayback
+                        .attempt(
+                            provider: provider, ext: ext,
+                            drama: drama, chapter: chapter,
+                            index: index,
+                            title: "\(drama.title) · "
+                                + chapter.episodeLabel,
+                            start: webStart) {
+                        guard activeItem.id == itemId,
+                              resolvingToken == token,
+                              resolvingIndex == index,
+                              detailLaunch == nil
+                        else { return }
+                        let session = makeCapturedSession(
+                            drama: drama,
+                            chapters: chapters,
+                            startIndex: index,
+                            localStream: true)
+                        detailLaunch = .player(
+                            PlayerLaunch(
+                                request: local,
+                                session: session,
+                                initialResolve: nil))
+                        return
+                    }
+                    guard activeItem.id == itemId,
+                          resolvingToken == token,
+                          resolvingIndex == index,
+                          detailLaunch == nil else { return }
                     // 统一装配（181）：预期时长/网页
                     // 进度回写/截流会话选集连播刷新
                     // 全保留，不再清空 handler

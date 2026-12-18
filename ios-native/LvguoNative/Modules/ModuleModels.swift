@@ -1766,6 +1766,11 @@ struct ExternalPlayback: Equatable {
     /// 1.0.3）：截流主流判定佐证，无真值 0 不编造
     var expectedDuration: Double = 0
     var minMainDuration: Double = 0
+    /// 学红果本地播契约（211，三源 1.0.9）：
+    /// resolve 下发 localStream，点集宿主调
+    /// accountEntry 取流本地播，失败回网页线；
+    /// 旧源无契约 nil，行为不变
+    var localStream: LocalStreamContract? = nil
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
         // 爱优腾源形状：顶层 type/playbackType="external"
@@ -1804,6 +1809,7 @@ struct ExternalPlayback: Equatable {
                 .lowercased()
             return kind == "external" || kind == "externalplayback"
                 || kind == "web" || kind == "webplayback"
+                || kind == "localstream"
         }
         let dict: [String: Any]
         if let nested {
@@ -1813,7 +1819,9 @@ struct ExternalPlayback: Equatable {
                     || JSON.dictBool(media["externalPlayback"])
                     || JSON.dictBool(media["webPlayback"])
                     || JSON.dictBool(media["localPlayback"])
-                    || JSON.dictBool(media["officialPlayback"]) {
+                    || JSON.dictBool(media["officialPlayback"])
+                    || media["localStream"]
+                        as? [String: Any] != nil {
             dict = media
         } else {
             return nil
@@ -2261,7 +2269,22 @@ struct ExternalPlayback: Equatable {
                 .map(\.expectedDuration)
                 .first { $0 > 0 } ?? 0
         }
+        // localStream 契约（211）：各层字典合并
+        // 认，pageUrl 占位换原页/主线真地址
+        let originalPage = firstText(
+            ["originalPageUrl", "fallbackUrl",
+             "fallbackWebUrl"])
+        ext.localStream = LocalStreamContract.parse(
+            dicts: dicts, accountId: ext.accountId,
+            expectedDuration: ext.expectedDuration,
+            pageURL: originalPage.isEmpty
+                ? (ext.fallbackURL ?? ext.webURL)?
+                    .absoluteString ?? ""
+                : originalPage)
+        // 纯 localStream 形状（无网页地址）也放行：
+        // 本地取流失败由调用方提示，不整包丢弃
         guard ext.appURL != nil || ext.webURL != nil
+            || ext.localStream?.enabled == true
         else { return nil }
         return ext
     }

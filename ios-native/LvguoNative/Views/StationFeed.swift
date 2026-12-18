@@ -276,7 +276,9 @@ enum StationPlaybackFactory {
         title: String, start: Double,
         platformId: String = ""
     ) -> PlaybackRequest? {
-        guard plan.isPlayable else { return nil }
+        guard plan.lockedInfo == nil,
+              plan.external == nil,
+              plan.isPlayable else { return nil }
         let variants = plan.variants.filter(\.isPlayable).map { variant in
             PlaybackVariant(
                 quality: variant.quality,
