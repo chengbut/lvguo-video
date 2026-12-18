@@ -2901,11 +2901,19 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         context.coordinator.onStalled = onStalled
         if context.coordinator.loadedToken != reloadToken {
             context.coordinator.loadedToken = reloadToken
+            // 刷新前停声防双声残留（181）
+            context.coordinator.stopAllMedia(in: uiView)
+            // 待手动回退（195）：重试/刷新直达官方
+            // 页，不受回退冷却门控（冷却只拦自动
+            // 打，不封死官方页）；无待回退才照常
+            // 刷新当前页
+            if context.coordinator
+                .consumeManualFallback(uiView) {
+                return
+            }
             // 刷新后自动播放兜底要能重新注入，
             // 旧空白看守作废（防刷新中误判回退）
             context.coordinator.noteManualReload()
-            // 刷新前停声防双声残留（181）
-            context.coordinator.stopAllMedia(in: uiView)
             // 刷新当前页（页内已选集/跳转不回原始
             // URL）；还没加载出 URL 才载目标地址
             if uiView.url != nil {
@@ -2959,6 +2967,14 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         var route: String = ""
         var needsRelogin = false
         private var fallbackTried = false
+        /// 待手动回退（195）：自动回退被冷却拦下、
+        /// 命中风控验证页、或 embed 加载完无视频
+        /// 元素时置位——冷却只拦自动打官方页，
+        /// 不封死官方页；用户点重试/刷新即直达
+        /// 官方页（手动意图，不受冷却门控）。
+        /// 旧版重试只 reload 当前 embed/失败页，
+        /// 冷却期内永远到不了官方页
+        private var pendingManualFallback = false
         /// 主路线已首次加载完成：之后的页内导航
         /// （登录/选集/付费墙）失败不再 yank 回
         /// 原页，只有空白看守还能触发回退
@@ -3011,6 +3027,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             guard !playingSeen else { return }
             playingSeen = true
             stallNotified = false
+            pendingManualFallback = false
             // 真播起来清回退冷却（192）：官方已放
             // 行，后续集失败可正常回退一次
             var dict = UserDefaults.standard.dictionary(
@@ -3800,6 +3817,39 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             noteLoadStarted()
         }
 
+        /// 手动重试直达官方页（195）：待手动回退
+        /// 置位时用户点重试/刷新即打开官方页，
+        /// 绕过回退冷却（冷却只防自动反复打招
+        /// 风控，不封死官方页）。不清除冷却账本：
+        /// 下一集自动回退仍受门控，真播起来才
+        /// 由 notePlaying 清。返回 true 表示已
+        /// 接管本次刷新，调用方不再 reload 当前页
+        func consumeManualFallback(
+            _ webView: WKWebView
+        ) -> Bool {
+            guard pendingManualFallback,
+                  let fallback = fallbackURL,
+                  !fallbackTried,
+                  webView.url != fallback
+            else { return false }
+            pendingManualFallback = false
+            fallbackTried = true
+            watchdogToken += 1
+            resetCapture()
+            autoplayInjected = false
+            noteLoadStarted()
+            DiaryStore.shared.add(
+                "内嵌网页播放：用户手动重试直达官方页 "
+                    + "\(fallback.host ?? "?")"
+                    + "\(fallback.path)"
+                    + "（绕回退冷却，账本保留）")
+            onError(nil)
+            onLoading(true)
+            onFallback()
+            webView.load(URLRequest(url: fallback))
+            return true
+        }
+
         /// 卡死看守（181 重写）：进度脚本无条件
         /// 装，playing 信号不再依赖 hints，无
         /// hints/需重登也启动看守。9 秒未播且有
@@ -3871,9 +3921,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 被拦证据，自动再打一次官方页等于同
             // 集双倍请求自己招风控（日记 #490 优
             // 酷一分钟三载后跳 punish 验证页）。
-            // 回退只留确定失败：导航失败/HTTP>=400/
-            // 官方错误页/加载完无视频元素，且受
-            // 10 分钟冷却门控（见 tryFallback）
+            // 自动回退只留确定失败：导航失败/
+            // HTTP>=400/官方错误页，且受 10 分钟
+            // 冷却门控（见 tryFallback）；195 起
+            // 加载完无视频元素也不自动回退，只摆
+            // 手动重试（冷却/无视频都不封官方页）
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 16
             ) { [weak self] in
@@ -4004,16 +4056,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 if isMainFrame, let url,
                    url.path.contains("_____tmd_____")
                     || url.path.contains("/punish") {
-                    markFallbackCooldown(seconds: 1800)
-                    DiaryStore.shared.add(
-                        "内嵌网页播放：命中官方风控验证页"
-                            + "（\(url.host ?? "?")），"
-                            + "暂停自动重试 30 分钟")
-                    onLoading(false)
-                    onStalled()
-                    onError(
-                        "官方验证拦截，已暂停自动重试，"
-                            + "可稍后重试或打开官方 App。")
+                    handlePunish(host: url.host)
                     decisionHandler(.cancel)
                     return
                 }
@@ -4075,11 +4118,35 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 dict, forKey: "webFallbackCooldown")
         }
 
-        /// 主路线失败回退原官方播放页：导航失败、
-        /// 主框架 HTTP>=400、或 embed/lite 加载完
-        /// 15 秒仍无 video 元素（被拦/空白播放器）
-        /// 时触发；只一次，回退页失败不再跳；
-        /// 192 加跨进页冷却，防反复打官方招风控
+        /// 命中官方风控验证页（192/195）：停打、
+        /// 记 30 分钟自动冷却，但不封死官方页——
+        /// 置待手动回退，用户点重试可直达官方页，
+        /// 自动路径绝不再打
+        private func handlePunish(host: String?) {
+            markFallbackCooldown(seconds: 1800)
+            if fallbackURL != nil, !fallbackTried {
+                pendingManualFallback = true
+            }
+            DiaryStore.shared.add(
+                "内嵌网页播放：命中官方风控验证页"
+                    + "（\(host ?? "?")），"
+                    + "暂停自动重试 30 分钟，"
+                    + "手动重试可直达官方页")
+            onLoading(false)
+            onStalled()
+            onError(
+                "官方验证拦截，已暂停自动重试，"
+                    + "点重试打开官方页面，"
+                    + "或稍后重试/打开官方 App。")
+        }
+
+        /// 主路线失败自动回退原官方播放页：导航
+        /// 失败、主框架 HTTP>=400、官方错误页时
+        /// 触发；只一次，回退页失败不再跳；192
+        /// 跨进页冷却防反复打官方招风控，195
+        /// 冷却只拦自动、手动重试直达官方页。
+        /// embed 加载完无视频元素不再自动回退
+        /// （195，见 didFinish 空白看守）
         @discardableResult
         private func tryFallback(
             _ webView: WKWebView, reason: String,
@@ -4091,18 +4158,23 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                   webView.url != fallback
             else { return false }
             if fallbackCoolingDown() {
+                // 195 冷却只拦自动回退，不封死官方
+                // 页：置待手动回退，用户点重试直达
+                pendingManualFallback = true
                 DiaryStore.shared.add(
                     "内嵌网页播放：\(route.isEmpty ? "主" : route)"
                         + "路线\(reason)，回退冷却中不自动"
-                        + "打官方页，摆手动重试")
+                        + "打官方页，手动重试可直达")
                 onLoading(false)
                 onStalled()
                 onError(
-                    "官方页面暂时不可用，可稍后重试"
-                        + "或打开官方 App。")
+                    "官方页面暂时不可用，点重试打开"
+                        + "官方页面，或稍后重试/"
+                        + "打开官方 App。")
                 return false
             }
             fallbackTried = true
+            pendingManualFallback = false
             markFallbackCooldown(seconds: 600)
             watchdogToken += 1
             resetCapture()
@@ -4136,16 +4208,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                let respURL = navigationResponse.response.url,
                respURL.path.contains("_____tmd_____")
                 || respURL.path.contains("/punish") {
-                markFallbackCooldown(seconds: 1800)
-                DiaryStore.shared.add(
-                    "内嵌网页播放：重定向命中官方风控"
-                        + "验证页（\(respURL.host ?? "?")），"
-                        + "暂停自动重试 30 分钟")
-                onLoading(false)
-                onStalled()
-                onError(
-                    "官方验证拦截，已暂停自动重试，"
-                        + "可稍后重试或打开官方 App。")
+                handlePunish(host: respURL.host)
                 decisionHandler(.cancel)
                 return
             }
@@ -4254,11 +4317,15 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     }
                 }
             }
-            // embed/lite 空白被拦看守：加载完 15 秒
-            // 仍无 video 元素判主路线被拦，回退原页。
-            // 需重登时不看守（用户可能正在页内登录，
-            // 不能中途切页）；慢网 video 元素通常先于
-            // 出画挂载，误判概率低，日记留痕可查
+            // embed/lite 空白看守（195 改口径）：
+            // 加载完 15 秒仍无 video 元素不再自动
+            // 回退官方页——无视频可能是慢启动/广告/
+            // 播放器晚挂载，自动再打一次官方页等于
+            // 同集双倍请求自己招风控（优酷 punish
+            // 就是这么招来的）。只置待手动回退摆
+            // 重试/继续等待，用户点重试才直达官方
+            // 页。需重登时不看守（用户可能正在页
+            // 内登录，不能中途摆错误盖登录页）
             if fallbackURL != nil, !fallbackTried,
                !mainRouteFinished, !needsRelogin,
                route == "embed" || route == "lite" {
@@ -4268,23 +4335,34 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     deadline: .now() + 15) { [weak self, weak webView] in
                     guard let self, let webView,
                           token == self.watchdogToken,
-                          !self.fallbackTried
+                          !self.fallbackTried,
+                          !self.playingSeen
                     else { return }
                     // video 在嵌套 iframe 里也算有
                     // 播放器；密码框在场是登录页，
-                    // 用户可能正在输入，绝不切走
+                    // 用户可能正在输入，绝不打扰
                     webView.evaluateJavaScript(
                         "!!document.querySelector("
                             + "'video,iframe,"
                             + "input[type=\"password\"]')"
                     ) { result, _ in
                         guard token == self.watchdogToken,
+                              !self.fallbackTried,
+                              !self.playingSeen,
                               (result as? Bool) == false
                         else { return }
-                        self.tryFallback(
-                            webView,
-                            reason: "加载后无视频元素",
-                            fromWatchdog: true)
+                        self.pendingManualFallback = true
+                        DiaryStore.shared.add(
+                            "内嵌网页播放：\(self.route)"
+                                + "路线加载后无视频元素，"
+                                + "不自动回退招风控，"
+                                + "摆手动重试直达官方页")
+                        self.onLoading(false)
+                        self.onStalled()
+                        self.onError(
+                            "播放器长时间没有出现，"
+                                + "点重试打开官方页面，"
+                                + "或继续等待。")
                     }
                 }
             }
@@ -4355,6 +4433,19 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             didFail navigation: WKNavigation!,
             withError error: Error
         ) {
+            // 帧框加载已中断（195 腾讯截图）：cancelled
+            // 是导航被新导航/拦截取代，不是真失败，
+            // 不摆错误页、不自动回退打官方页；真卡住
+            // 由 16/25 秒看守给出口（与 provisional
+            // 同口径，旧版只 provisional 认 cancelled）
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain,
+               nsError.code == NSURLErrorCancelled {
+                DiaryStore.shared.add(
+                    "内嵌网页播放页加载中断（cancelled），"
+                        + "不判失败不回退")
+                return
+            }
             if tryFallback(webView, reason: "加载失败") {
                 return
             }

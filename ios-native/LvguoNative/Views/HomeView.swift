@@ -1341,6 +1341,56 @@ struct HomeView: View {
                 await fillGridFirstScreen()
                 return
             }
+            // 源冷却/失败回空+警告（195 爱奇艺风云
+            // 榜分类截图）：192 只修了榜单页，首页
+            // 分类仍拿空结果覆盖已有条目整页空白、
+            // 还把空条目落盘污染冷启动缓存。现保留
+            // 当前条目，无当前条目读落盘旧榜兜底，
+            // 只摆警告横幅；警告/空结果一律记日记
+            // （旧版首页警告不记日记，查不到原因）
+            if result.items.isEmpty,
+               !result.warning.isEmpty {
+                errorText = result.warning
+                if !items.isEmpty,
+                   itemsModuleId == provider.manifest.id {
+                    DiaryStore.shared.add(
+                        "首页分类刷新回空保留缓存："
+                            + "\(provider.manifest.id)/"
+                            + "\(category) "
+                            + result.warning)
+                } else if let stale = PageDataCache
+                    .staleList(key: PageDataCache
+                        .catalogKey(
+                            moduleId: provider.manifest.id,
+                            category: category)),
+                    !stale.items.isEmpty {
+                    items = Self.deduped(stale.items)
+                    itemsModuleId = provider.manifest.id
+                    page = max(1, stale.page)
+                    hasMore = stale.hasMore
+                    prefetchCovers()
+                    DiaryStore.shared.add(
+                        "首页分类刷新回空显落盘旧榜："
+                            + "\(provider.manifest.id)/"
+                            + "\(category) "
+                            + result.warning)
+                } else {
+                    items = []
+                    hasMore = false
+                    DiaryStore.shared.add(
+                        "首页分类刷新回空无缓存兜底："
+                            + "\(provider.manifest.id)/"
+                            + "\(category) "
+                            + result.warning)
+                }
+                return
+            }
+            if result.items.isEmpty {
+                DiaryStore.shared.add(
+                    "首页分类回空（无警告）："
+                        + "\(provider.manifest.id)/"
+                        + "\(category)")
+            }
             items = Self.deduped(result.items)
             // 换批成功通知推荐流整池重置到新批；旧批
             // 预拉的下一页作废，防新旧批拼接
@@ -1369,19 +1419,28 @@ struct HomeView: View {
             )
             prefetchNeighborCategory()
             schedulePrefetchNextPage()
-            // 首页载荷落盘（修复轮 17）：下次冷启动秒显
-            HomeCatalogCache.save(
-                moduleId: provider.manifest.id,
-                payload: HomeCatalogCache.Payload(
-                    categories: categories,
-                    selectedCategory: selectedCategory,
-                    items: items,
-                    hasMore: hasMore,
-                    page: page
+            // 首页载荷落盘（修复轮 17）：下次冷启动
+            // 秒显；空条目绝不落盘（195：空结果落
+            // 盘会把上次好缓存覆盖成冷启动空白，
+            // load 侧虽拒空载荷，旧好缓存也已丢）
+            if !items.isEmpty {
+                HomeCatalogCache.save(
+                    moduleId: provider.manifest.id,
+                    payload: HomeCatalogCache.Payload(
+                        categories: categories,
+                        selectedCategory: selectedCategory,
+                        items: items,
+                        hasMore: hasMore,
+                        page: page
+                    )
                 )
-            )
+            }
             if !result.warning.isEmpty {
                 errorText = result.warning
+                DiaryStore.shared.add(
+                    "首页分类警告："
+                        + "\(provider.manifest.id)/"
+                        + "\(category) " + result.warning)
             }
         } catch {
             guard generation == firstPageGeneration,
@@ -1396,17 +1455,44 @@ struct HomeView: View {
                 )
             } else if keepItemsOnFailure, !items.isEmpty {
                 // 后台刷新失败：保留已显示的缓存内容
+                // 静默不打扰，只记日记（195 补模块/
+                // 分类，旧版日记查不到是哪家哪类）
                 DiaryStore.shared.add(
-                    "首页第一页刷新失败，保留缓存内容：\(error.localizedDescription)"
-                )
+                    "首页第一页刷新失败，保留缓存内容："
+                        + "\(provider.manifest.id)/"
+                        + "\(category) "
+                        + error.localizedDescription)
                 // 缓存条目不满屏时试续拉填满（失败即
                 // 停，页脚留「加载更多」手动重试，
                 // 不因刷新失败就整屏只有几格+转圈）
                 await fillGridFirstScreen()
+            } else if let stale = PageDataCache
+                .staleList(key: PageDataCache.catalogKey(
+                    moduleId: provider.manifest.id,
+                    category: category)),
+                !stale.items.isEmpty {
+                // 无当前条目但有落盘旧榜（195）：显
+                // 旧榜+失败横幅，不整页空白
+                items = Self.deduped(stale.items)
+                itemsModuleId = provider.manifest.id
+                page = max(1, stale.page)
+                hasMore = stale.hasMore
+                errorText = error.localizedDescription
+                prefetchCovers()
+                DiaryStore.shared.add(
+                    "首页第一页刷新失败显落盘旧榜："
+                        + "\(provider.manifest.id)/"
+                        + "\(category) "
+                        + error.localizedDescription)
             } else {
                 errorText = error.localizedDescription
                 items = []
                 hasMore = false
+                DiaryStore.shared.add(
+                    "首页第一页刷新失败无缓存兜底："
+                        + "\(provider.manifest.id)/"
+                        + "\(category) "
+                        + error.localizedDescription)
             }
         }
     }
@@ -1754,23 +1840,35 @@ struct HomeView: View {
         errorText = nil
         // 缓存条目可能是填满后的多页：页码随缓存恢复，
         // 下一页不重拉已显示页（见 PageDataCache.page）
-        if let cached = PageDataCache.list(
-            key: PageDataCache.catalogKey(
-                moduleId: store.currentSourceId,
-                category: categoryId
-            )
-        ), !cached.items.isEmpty {
+        let cacheKey = PageDataCache.catalogKey(
+            moduleId: store.currentSourceId,
+            category: categoryId
+        )
+        if let cached = PageDataCache.list(key: cacheKey),
+           !cached.items.isEmpty {
             items = cached.items
             itemsModuleId = store.currentSourceId
             page = max(1, cached.page)
             hasMore = cached.hasMore
             prefetchCovers()
             return Date().timeIntervalSince(cached.savedAt) < 90
-        } else {
-            items = []
-            hasMore = false
+        }
+        // 内存缓存未命中/过期读落盘旧榜（195）：
+        // 先显旧榜再后台刷新，源冷却回空时 loadFirstPage
+        // 保留这份旧榜，不整页空白；返回 false
+        // 表示不新鲜、照常发刷新请求
+        if let stale = PageDataCache.staleList(
+            key: cacheKey), !stale.items.isEmpty {
+            items = Self.deduped(stale.items)
+            itemsModuleId = store.currentSourceId
+            page = max(1, stale.page)
+            hasMore = stale.hasMore
+            prefetchCovers()
             return false
         }
+        items = []
+        hasMore = false
+        return false
     }
 
     /// 预加载相邻分类第一页（只网格模式、左右两边
@@ -1812,6 +1910,14 @@ struct HomeView: View {
                     page: 1, category: neighbor,
                     timeout: Self.homeCallTimeout
                 ) {
+                    // 预拉回空+警告记日记（195），
+                    // storeList 本就拒空不污染缓存
+                    if !result.warning.isEmpty {
+                        DiaryStore.shared.add(
+                            "首页相邻分类预拉警告："
+                                + "\(moduleId)/\(neighbor) "
+                                + result.warning)
+                    }
                     PageDataCache.storeList(
                         key: PageDataCache.catalogKey(
                             moduleId: moduleId, category: neighbor
@@ -2037,6 +2143,13 @@ enum PageDataCache {
         lists = [:]
         details = [:]
         suggestions = [:]
+        // 落盘旧榜同清（195）：设置页清缓存后冷
+        // 启动不许再顶旧榜/旧分类
+        for key in UserDefaults.standard
+            .dictionaryRepresentation().keys
+        where key.hasPrefix("pageCacheStale|") {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
     }
 
     static func catalogKey(moduleId: String, category: String) -> String {
@@ -2082,11 +2195,14 @@ enum PageDataCache {
         else { return nil }
         return entry
     }
-    /// 落盘旧榜兜底（192）：榜单第一页成功即落盘
-    /// 最小字段，冷启动/源冷却失败时读旧榜上屏
-    /// 不空白；7 天过期，源更新 invalidate 同步清
+    /// 落盘旧榜兜底（192 榜单页/195 首页分类）：
+    /// 第一页成功即落盘最小字段，冷启动/源冷却
+    /// 回空时读旧榜上屏不空白；7 天过期，源更新
+    /// invalidate 同步清。只认 rank/cat 两类键，
+    /// 搜索/详情不落盘防膨胀
     static func staleList(key: String) -> ListEntry? {
-        guard key.contains("|rank|"),
+        guard key.contains("|rank|")
+                || key.contains("|cat|"),
               let data = UserDefaults.standard.data(
                   forKey: "pageCacheStale|" + key),
               let dict = (try? JSONSerialization
@@ -2122,14 +2238,21 @@ enum PageDataCache {
         return ListEntry(
             items: items,
             hasMore: JSON.dictBool(dict["hasMore"]),
-            savedAt: Date(timeIntervalSince1970: saved))
+            savedAt: Date(timeIntervalSince1970: saved),
+            page: max(1, JSON.dictInt(dict["page"])))
     }
 
     private static func persistStaleList(
-        key: String, items: [DramaItem], hasMore: Bool
+        key: String, items: [DramaItem], hasMore: Bool,
+        page: Int = 1
     ) {
-        guard key.contains("|rank|") else { return }
-        let rows: [[String: Any]] = items.prefix(60).map {
+        let isRanking = key.contains("|rank|")
+        guard isRanking || key.contains("|cat|")
+        else { return }
+        // 分类键多（每源多分类）：只存 30 条够
+        // 首屏兜底，榜单存 60 条保名次完整
+        let rows: [[String: Any]] = items
+            .prefix(isRanking ? 60 : 30).map {
             [
                 "id": $0.id, "source": $0.source,
                 "sourceId": $0.sourceId,
@@ -2147,11 +2270,38 @@ enum PageDataCache {
         let dict: [String: Any] = [
             "savedAt": Date().timeIntervalSince1970,
             "hasMore": hasMore, "items": rows,
+            "page": max(1, page),
         ]
         if let data = try? JSONSerialization.data(
             withJSONObject: dict) {
             UserDefaults.standard.set(
                 data, forKey: "pageCacheStale|" + key)
+        }
+        // 落盘键封顶（195 分类键加入后防膨胀）：
+        // 超 72 键删最旧，当前键刚写必最新不误删
+        let staleKeys = UserDefaults.standard
+            .dictionaryRepresentation().keys
+            .filter { $0.hasPrefix("pageCacheStale|") }
+        if staleKeys.count > 72 {
+            var dated: [(String, Double)] = []
+            for staleKey in staleKeys {
+                var saved = 0.0
+                if let data = UserDefaults.standard
+                    .data(forKey: staleKey),
+                   let dict = (try? JSONSerialization
+                       .jsonObject(with: data))
+                       as? [String: Any],
+                   let value = dict["savedAt"] as? Double {
+                    saved = value
+                }
+                dated.append((staleKey, saved))
+            }
+            dated.sort { $0.1 < $1.1 }
+            for (oldKey, _) in dated.prefix(
+                staleKeys.count - 72) {
+                UserDefaults.standard
+                    .removeObject(forKey: oldKey)
+            }
         }
     }
 
@@ -2161,7 +2311,8 @@ enum PageDataCache {
     ) {
         guard !items.isEmpty else { return }
         persistStaleList(
-            key: key, items: items, hasMore: hasMore)
+            key: key, items: items, hasMore: hasMore,
+            page: page)
         lists[key] = ListEntry(
             items: items, hasMore: hasMore,
             savedAt: Date(), page: max(1, page)
