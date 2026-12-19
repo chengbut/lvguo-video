@@ -2676,6 +2676,20 @@ struct PlayerPage: View {
                 armLoadingWatchdog()
                 return
             }
+            // 本地流不许页级计时落页（#562）：首开
+            // 涓流挂死时链账面还没恢复尝试，上面的
+            // 预算判据认不出它，旧版 30 秒强制失败
+            // 页绕过恢复链/换传输/自动回网页（引擎
+            // 兜底同秒还在顺延）。交引擎转成普通加
+            // 载失败进恢复链，仍在加载就重武装续
+            // 等链的结论；失败页只作链的终局
+            if !initialResolving,
+               engine.routePageLoadingWatchdogToRecovery() {
+                if engine.phase == .loading {
+                    armLoadingWatchdog()
+                }
+                return
+            }
             DiaryStore.shared.add(
                 "播放页加载看门狗触发：卡在「\(engine.loadingMessage)」"
                     + "已 30 秒，强制落失败页"

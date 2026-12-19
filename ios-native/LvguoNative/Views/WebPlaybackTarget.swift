@@ -128,23 +128,162 @@ struct WebPlaybackTarget: Identifiable {
             : (userAgent.isEmpty
                 ? ModuleHostBridge.defaultUserAgent
                 : userAgent)
-        // 爱奇艺 lite/m 站纠偏（196 截图）：源指纹
-        // 常给桌面 UA，m 页按桌面宽排版再被 fill
-        // fixed 顶偏成半屏空白。lite/m 主机只认
-        // 移动 UA；embed 桌面契约不动，会话 cookie
-        // 同库不因 UA 切换丢登录
+        // 爱奇艺形态分线（日记 #558）：196 为修
+        // 半屏空白把 lite 和 page 一律纠偏成移动
+        // UA，www 原页带桌面 UA 从没真加载过，恒
+        // 落 m 站，m 站对免费集也只给 6 分钟试看。
+        // 现在只纠偏 lite/m（m 页吃桌面 UA 按桌面
+        // 宽排版、再被 fill fixed 顶偏半屏，那件
+        // 还在）；www 的 page 线放行源声明桌面 UA，
+        // 视口由播放层按线路声明注 1280（见
+        // iqiyiDesktopViewportWidth）。196 半屏的
+        // 另一半成因——源 fillCss 写死桌面 embed
+        // 偏移——模板早已对爱奇艺非 embed 跳过、
+        // 只走通用铺满，这次不再叠着。embed 桌面
+        // 契约不动；会话 cookie 同库，不因 UA
+        // 切换丢登录
         let routeText = route.isEmpty
             ? (hints?.route ?? "") : route
-        let host = url.host?.lowercased() ?? ""
-        if accountId == "iqiyi",
-           routeText == "lite"
-               || routeText == "page"
-               || host == "m.iqiyi.com",
-           declared.contains("Windows NT")
-               || declared.contains("Macintosh") {
-            return ModuleHostBridge.defaultUserAgent
+        if accountId == "iqiyi" {
+            if Self.isIqiyiMobileLine(
+                route: routeText, url: url) {
+                return Self.isDesktopUserAgent(declared)
+                    ? ModuleHostBridge.defaultUserAgent
+                    : declared
+            }
+            if Self.isIqiyiDesktopPageLine(
+                route: routeText, url: url),
+               !Self.isDesktopUserAgent(declared) {
+                // 首载归一自 lite 时顶层 UA 可能还
+                // 是 lite 的移动串、指纹又没到场：
+                // 按源 uaPrecedence=line.userAgent
+                // 捞 page 线声明的桌面 UA，不硬编
+                // 宿主自己的，免得跟登录指纹分叉；
+                // 源一处桌面 UA 都没给才照旧用
+                // declared，日记形态行会如实报移动
+                let desktop = iqiyiDeclaredDesktopUserAgent
+                if !desktop.isEmpty { return desktop }
+            }
         }
         return declared
+    }
+
+    /// UA 形态（只分桌面/移动，不解析版本）：
+    /// 桌面认 Windows NT/Macintosh（iPhone 串里
+    /// 是 like Mac OS X，不含 Macintosh，不误判）
+    static func isDesktopUserAgent(
+        _ userAgent: String
+    ) -> Bool {
+        userAgent.contains("Windows NT")
+            || userAgent.contains("Macintosh")
+    }
+
+    static func userAgentShape(
+        _ userAgent: String
+    ) -> String {
+        if isDesktopUserAgent(userAgent) { return "桌面" }
+        if userAgent.contains("iPhone")
+            || userAgent.contains("iPad")
+            || userAgent.contains("Android")
+            || userAgent.contains("Mobile") {
+            return "移动"
+        }
+        return "未知"
+    }
+
+    /// 爱奇艺移动线：lite 路线或 m 站主机，任一
+    /// 命中就是移动形态（page 路线名顶在 m 站
+    /// 地址上也算移动，主机为准不认标签）
+    static func isIqiyiMobileLine(
+        route: String, url: URL
+    ) -> Bool {
+        route == "lite"
+            || url.host?.lowercased() == "m.iqiyi.com"
+    }
+
+    /// 爱奇艺 www 桌面线：主机是 www（或裸域）且
+    /// 路线是 page/未声明。embed 不进这条——它
+    /// 自己的桌面契约照旧，宿主不替它注视口；
+    /// passport/vip 等子域也不进，登录/付费页
+    /// 不是播放桌面线
+    static func isIqiyiDesktopPageLine(
+        route: String, url: URL
+    ) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        return (host == "www.iqiyi.com"
+            || host == "iqiyi.com")
+            && (route == "page" || route.isEmpty)
+    }
+
+    /// 源声明过的桌面 UA（爱奇艺 www 线捞 UA
+    /// 用）：指纹优先（固定身份，跟登录同一
+    /// 串），其次 www page 线自带，再其次顶层
+    /// 显式 UA；一处桌面串都没有回空，宿主不
+    /// 硬编自己的桌面 UA 占第二个终端形态
+    var iqiyiDeclaredDesktopUserAgent: String {
+        let hints = effectiveHints
+        let candidates: [String] = [
+            hints?.deviceFingerprint?.userAgent ?? "",
+            hints?.sessionWarmDeviceFingerprint?
+                .userAgent ?? "",
+        ] + lines.filter {
+            Self.isIqiyiDesktopPageLine(
+                route: $0.route, url: $0.url)
+        }.map(\.userAgent) + [userAgent]
+        return candidates.first {
+            Self.isDesktopUserAgent($0)
+        } ?? ""
+    }
+
+    /// 爱奇艺 www 桌面线视口宽：www page 线声明
+    /// 的 viewportWidth 优先（源恒 1280），其次
+    /// 指纹视口；都缺或给的是移动宽（<800）才
+    /// 落 1280——桌面 UA 配设备宽窄视口，官方
+    /// 多半按窄屏排版，等于桌面线只放行一半
+    var iqiyiDesktopViewportWidth: Int {
+        let lineWidth = lines.first {
+            Self.isIqiyiDesktopPageLine(
+                route: $0.route, url: $0.url)
+                && $0.viewportWidth >= 800
+        }?.viewportWidth ?? 0
+        if lineWidth >= 800 { return lineWidth }
+        let hints = effectiveHints
+        let fingerprintWidth = hints?
+            .deviceFingerprint?.viewportWidth
+            ?? hints?.sessionWarmDeviceFingerprint?
+                .viewportWidth ?? 0
+        return fingerprintWidth >= 800
+            ? fingerprintWidth : 1280
+    }
+
+    /// 爱奇艺某条线该用的 UA（首载之外的切线/
+    /// 回退原页/新窗共用这一口径，防三处各写
+    /// 一份再漂移）：移动线只认移动串（线自带
+    /// 移动串用自带，否则默认移动 UA），www
+    /// page 线只认桌面串（线自带桌面串用自带，
+    /// 否则捞源声明），其余（embed、passport
+    /// 等子域）回 nil，调用方保持它原来的
+    /// 逻辑不动
+    func iqiyiUserAgent(
+        route: String, url: URL,
+        lineUserAgent: String = ""
+    ) -> String? {
+        guard accountId == "iqiyi" else { return nil }
+        if Self.isIqiyiMobileLine(route: route, url: url) {
+            return !lineUserAgent.isEmpty
+                && !Self.isDesktopUserAgent(lineUserAgent)
+                ? lineUserAgent
+                : ModuleHostBridge.defaultUserAgent
+        }
+        if Self.isIqiyiDesktopPageLine(
+            route: route, url: url) {
+            if Self.isDesktopUserAgent(lineUserAgent) {
+                return lineUserAgent
+            }
+            let desktop = iqiyiDeclaredDesktopUserAgent
+            return desktop.isEmpty ? nil : desktop
+        }
+        return nil
     }
 
     /// 生效 hints：平台与账号槽位对不上时整段不认

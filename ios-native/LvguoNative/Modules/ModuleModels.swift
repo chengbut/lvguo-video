@@ -1802,6 +1802,14 @@ struct WebPlaybackLine: Equatable {
     var smallSegmentRisk: Bool = false
     var onlyOnPrimaryFailure: Bool = false
     var userAgent: String = ""
+    /// 本线声明视口宽（源每线 viewportWidth/
+    /// viewport.width，钳 320–2560，0=没给）。
+    /// 旧宿主只读每线 userAgent、视口整段丢掉，
+    /// 爱奇艺 www 线声明的 1280 从没进过页面；
+    /// 现在解析留下来，用不用、哪条线用由
+    /// 播放层按平台门控（见 WebPlaybackTarget
+    /// 的爱奇艺桌面线口径），其余平台不消费
+    var viewportWidth: Int = 0
     var expectedDuration: Double = 0
     var switchOn: [String] = []
 }
@@ -2331,6 +2339,22 @@ struct ExternalPlayback: Equatable {
                             raw["onlyOnPrimaryFailure"])
                     line.userAgent = JSON.nativeText(
                         raw["userAgent"])
+                    // 每线视口：viewportWidth 直给
+                    // 优先，viewport{width} 补空；
+                    // 钳 320–2560 同指纹口径，源没
+                    // 给留 0，宿主不替源编宽度
+                    var lineViewport = JSON.dictInt(
+                        raw["viewportWidth"])
+                    if lineViewport <= 0,
+                       let viewport = raw["viewport"]
+                           as? [String: Any] {
+                        lineViewport = JSON.dictInt(
+                            viewport["width"])
+                    }
+                    if lineViewport > 0 {
+                        line.viewportWidth = min(
+                            max(lineViewport, 320), 2560)
+                    }
                     line.expectedDuration = durationValue(
                         raw, expectedKeys)
                     let switchRaw = JSON.dictStringArray(

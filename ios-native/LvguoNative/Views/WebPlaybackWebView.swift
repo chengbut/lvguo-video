@@ -96,6 +96,28 @@ struct WebPlaybackWebView: UIViewRepresentable {
             !target.usesInlineHostControls
         // 无感自动播放：不要求用户手势才出声出画
         configuration.mediaTypesRequiringUserActionForPlayback = []
+        // 爱奇艺 www 桌面视口（日记 #558）：最先
+        // 装、document-start 跑，赶在官方 JS 读
+        // innerWidth 决定播放器形态之前把 meta
+        // viewport 钉成线路声明宽（1280）。脚本
+        // 自己按主机+UA 形态双门控——只有 www
+        // 且桌面 UA 才动手，lite/m 站、移动 UA
+        // 重定向落 www、passport 等子域全不碰，
+        // 所以切线不用换脚本，腾讯/优酷连装都不
+        // 装。不走 preferredContentMode=.desktop：
+        // 那是整 WebView 一档、切 lite 时换不回
+        // 来，还会跟 meta 抢排版口径，登录页
+        // 1280 早就是 meta 这条路验过的
+        if target.accountId == "iqiyi" {
+            configuration.userContentController
+                .addUserScript(WKUserScript(
+                    source: Coordinator
+                        .iqiyiDesktopViewportJS(
+                            width: target
+                                .iqiyiDesktopViewportWidth),
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true))
+        }
         // 210 优酷封堵最先装（injectScript之前），
         // 222 扩到 inline 平台集合（优酷+腾讯）：
         // playsinline+封全屏/PiP全frame，官方播放
@@ -410,10 +432,10 @@ struct WebPlaybackWebView: UIViewRepresentable {
         var loadedToken = 0
         var autoplayInjected = false
         var hasNativeHints = false
-        /// 当前页实际 UA（196）：爱奇艺回退官方
-        /// 页切移动 UA 后，截流验流/本地播放头
+        /// 当前页实际 UA（196）：爱奇艺按线分
+        /// 桌面/移动形态后，截流验流/本地播放头
         /// 必须跟当前页一致，不拿桌面指纹头去
-        /// 拉移动页签出的流
+        /// 拉移动页签出的流，反过来也一样
         private var currentUserAgent = ""
         private var blockedSchemeLogged = false
         private var hintEventsLogged = Set<String>()
@@ -528,6 +550,151 @@ struct WebPlaybackWebView: UIViewRepresentable {
         try{if(window.HTMLVideoElement)HTMLVideoElement.prototype.requestPictureInPicture=function(){blocked();return Promise.reject(new Error('blocked'));};}catch(e){}
         }catch(e){}})();
         """#
+
+        /// 爱奇艺 www 桌面视口注入（日记 #558）：
+        /// meta viewport 钉成 width=线路声明宽，
+        /// 不带 initial-scale（同 iOS 登录页
+        /// applyViewport 验过的写法，带上会跟
+        /// width 抢口径）。双门控在脚本里：主机
+        /// www/裸域且 navigator UA 是桌面串才动
+        /// 手——lite/m 站、移动 UA 落 www、登录
+        /// 子域都不碰，切线不用换脚本。document-
+        /// start 先钉一次，官方自己的 meta 随后
+        /// 才被解析出来，所以 500ms 轮询 60 秒
+        /// 对账：留第一份改成目标宽、多余的删掉，
+        /// 页面 JS 中途改回去也会被钉回来；60 秒
+        /// 后停，不跟长播的页面一直抢
+        static func iqiyiDesktopViewportJS(
+            width: Int
+        ) -> String {
+            let clamped = min(max(width, 800), 2560)
+            return """
+            (function(){try{
+            if(window.__lvguoIqViewport)return;
+            window.__lvguoIqViewport=1;
+            var host=(location.hostname||'').toLowerCase();
+            if(host!=='www.iqiyi.com'&&host!=='iqiyi.com')return;
+            if(!/Windows NT|Macintosh/.test(navigator.userAgent||''))return;
+            var want='width=\(clamped)';
+            function apply(){try{
+              var metas=document.querySelectorAll('meta[name="viewport"]');
+              var meta=metas[0];
+              if(!meta){meta=document.createElement('meta');meta.name='viewport';
+                (document.head||document.documentElement).appendChild(meta);}
+              for(var i=1;i<metas.length;i++){try{metas[i].remove();}catch(e){}}
+              if(meta.getAttribute('content')!==want)
+                meta.setAttribute('content',want);
+            }catch(e){}}
+            apply();
+            document.addEventListener('DOMContentLoaded',apply);
+            var ticks=0;
+            var timer=setInterval(function(){apply();
+              if(++ticks>=120)clearInterval(timer);},500);
+            }catch(e){}})();
+            """
+        }
+
+        /// 爱奇艺线路形态日记·拟载（日记 #558）：
+        /// 每次首载/切线/回退原页/新窗加载前记一
+        /// 行宿主打算用什么形态打——UA 只记桌面/
+        /// 移动不记整串，视口记注入宽或设备宽。
+        /// 加载根本没完成时也有这行，分得清是宿主
+        /// 没放行还是官方没回
+        private func logIqiyiPlannedShape(
+            _ what: String, url: URL, routeText: String
+        ) {
+            guard let target,
+                  target.accountId == "iqiyi"
+            else { return }
+            let userAgent = currentUserAgent.isEmpty
+                ? target.effectiveUserAgent
+                : currentUserAgent
+            let desktop = WebPlaybackTarget
+                .isIqiyiDesktopPageLine(
+                    route: routeText, url: url)
+                && WebPlaybackTarget
+                    .isDesktopUserAgent(userAgent)
+            var line: String = "爱奇艺线路形态(拟载)："
+            line += what
+            line += " 线路=" + lineDisplayName
+            line += " 路线="
+                + (routeText.isEmpty ? "未声明" : routeText)
+            line += " 地址=" + (url.host ?? "?") + url.path
+            line += " UA形态="
+                + WebPlaybackTarget
+                    .userAgentShape(userAgent)
+            line += desktop
+                ? " 视口=注\(target.iqiyiDesktopViewportWidth)"
+                : " 视口=设备宽(不注)"
+            DiaryStore.shared.add(line)
+        }
+
+        /// 爱奇艺线路形态日记·实测：didFinish 在
+        /// 页面里读真落点、navigator UA 形态和
+        /// innerWidth。桌面线真加载的判据是三件
+        /// 齐——落点 www、UA 桌面、innerWidth
+        /// >=1000（meta 1280 生效时就是 1280，
+        /// 横竖屏都不变）；缺哪件日记直接写明，
+        /// 试看再出现时不用猜是没放行、被重定向
+        /// m 站还是视口没钉住
+        private static let iqiyiShapeProbeJS: String = #"""
+        (function(){try{var m=document.querySelector('meta[name="viewport"]');var c=((m&&m.getAttribute('content'))||'无').slice(0,60).replace(/\|/g,'/');var ua=navigator.userAgent||'';var shape=/Windows NT|Macintosh/.test(ua)?'桌面':(/iPhone|iPad|Android|Mobile/.test(ua)?'移动':'未知');return [location.hostname,(location.pathname||'').slice(0,120).replace(/\|/g,'/'),window.innerWidth||0,window.innerHeight||0,c,shape,document.querySelectorAll('video').length].join('|');}catch(e){return 'probeErr';}})()
+        """#
+
+        private func probeIqiyiLineShape(
+            _ webView: WKWebView
+        ) {
+            guard let target,
+                  target.accountId == "iqiyi"
+            else { return }
+            let lineName = lineDisplayName
+            let routeText = route
+            let declared = target.iqiyiDesktopViewportWidth
+            webView.evaluateJavaScript(
+                Self.iqiyiShapeProbeJS
+            ) { result, _ in
+                guard let text = result as? String,
+                      text != "probeErr"
+                else { return }
+                let parts = text.split(
+                    separator: "|",
+                    omittingEmptySubsequences: false
+                ).map(String.init)
+                guard parts.count >= 7 else { return }
+                let host = parts[0].lowercased()
+                let innerWidth = Int(parts[2]) ?? 0
+                let shape = parts[5]
+                let onWww = host == "www.iqiyi.com"
+                    || host == "iqiyi.com"
+                let verdict: String
+                if onWww, shape == "桌面",
+                   innerWidth >= 1000 {
+                    verdict = "是"
+                } else if onWww, shape == "桌面" {
+                    verdict = "UA桌面但视口没生效"
+                } else if onWww {
+                    verdict = "否(www但UA不是桌面)"
+                } else if host == "m.iqiyi.com" {
+                    verdict = "否(落m站)"
+                } else {
+                    verdict = "否(落点不是www)"
+                }
+                var line: String = "爱奇艺线路形态(实测)："
+                line += "线路=" + lineName
+                line += " 路线="
+                    + (routeText.isEmpty
+                        ? "未声明" : routeText)
+                line += " 落点=" + parts[0] + parts[1]
+                line += " UA形态=" + shape
+                line += " innerWidth=\(innerWidth)"
+                line += " innerHeight=" + parts[3]
+                line += " meta=" + parts[4]
+                line += " 线路声明视口=\(declared)"
+                line += " video=" + parts[6]
+                line += " 桌面页真加载=" + verdict
+                DiaryStore.shared.add(line)
+            }
+        }
 
         /// 208 自动加载限流：连环切线/回退
         /// 拉开到4秒间隔、60秒最多2次自动
@@ -1656,10 +1823,13 @@ struct WebPlaybackWebView: UIViewRepresentable {
             noteLoadStarted()
         }
 
-        /// 打开回退官方页统一入口（196）：爱奇艺
-        /// 官方页切移动 UA（桌面 UA+fill 把画面
-        /// 顶偏半屏空白），其余平台保持指纹 UA
-        /// 认 VIP；截流 hook 是 document-start
+        /// 打开回退官方页统一入口（196）：其余
+        /// 平台保持指纹 UA 认 VIP。爱奇艺按落点
+        /// 分形态（日记 #558）——www 原页是桌面
+        /// 线，用源声明桌面 UA+1280 视口，旧版
+        /// 一律切移动 UA 等于回退也恒落 m 站试看；
+        /// 回退地址真在 m 站才移动。截流 hook 是
+        /// document-start
         /// 全 frame 用户脚本，导航后自动重装，
         /// 这里只清候选池不关截流。自动播由
         /// hints 脚本（官方根域已放行）+ didFinish
@@ -1673,11 +1843,17 @@ struct WebPlaybackWebView: UIViewRepresentable {
             route = "page"
             hintsLineRoute = "page"
             currentLineName = "原官方页"
-            if target?.accountId == "iqiyi" {
-                currentUserAgent =
-                    ModuleHostBridge.defaultUserAgent
-                webView.customUserAgent =
-                    currentUserAgent
+            if let target, target.accountId == "iqiyi" {
+                // iqiyiUserAgent 只认 www 桌面线和
+                // m 站；回退地址落在别的子域时保持
+                // 当前 UA，不擅自换终端形态
+                if let userAgent = target.iqiyiUserAgent(
+                    route: "page", url: url) {
+                    currentUserAgent = userAgent
+                    webView.customUserAgent = userAgent
+                }
+                logIqiyiPlannedShape(
+                    "回退原页", url: url, routeText: "page")
             }
             autoplayInjected = false
             webView.load(URLRequest(url: url))
@@ -1849,17 +2025,26 @@ struct WebPlaybackWebView: UIViewRepresentable {
             resetCapture()
             autoplayInjected = false
             stopAllMedia(in: webView)
-            if !next.userAgent.isEmpty {
+            // 切线 UA 不串台（201）+ 爱奇艺分形态
+            // （日记 #558）：爱奇艺先按下一线的真
+            // 形态定——www page 线桌面 UA（线自带
+            // 桌面串用自带，没自带或自带错形态就
+            // 捞源声明，旧版没自带一律移动 UA，
+            // 桌面线切过去还是 m 站形态），lite/m
+            // 线移动 UA 作兜底（桌面 UA 带进 m 页
+            // 排版顶偏/播放器出不来，那件还在）。
+            // 路线没声明时 route 变量还顶着旧线
+            // 的名，这里用 hintsLineRoute/空串让
+            // 主机说了算。embed 和其余平台不进
+            // 这条，照旧自带 UA 优先
+            let nextRouteText = hintsLineRoute
+                ?? next.route
+            if let userAgent = target.iqiyiUserAgent(
+                route: nextRouteText, url: next.url,
+                lineUserAgent: next.userAgent) {
+                currentUserAgent = userAgent
+            } else if !next.userAgent.isEmpty {
                 currentUserAgent = next.userAgent
-            } else if target.accountId == "iqiyi",
-                      next.route != "embed" {
-                // 切线 UA 不串台（201）：下一线没
-                // 自带 UA 时旧版沿用上一线 UA，桌
-                // 面 embed UA 带进爱奇艺 m 页排版
-                // 顶偏/播放器出不来。lite/m 线回
-                // 移动 UA，其余回目标生效 UA
-                currentUserAgent =
-                    ModuleHostBridge.defaultUserAgent
             } else if next.route == "embed",
                       !target.userAgent.isEmpty {
                 // embed 线用源声明 UA，不带初始
@@ -1881,6 +2066,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     + " 旧页=" + previousLine
                     + " 退出=切线"
                     + (manual ? "(手动)" : "(自动)"))
+            logIqiyiPlannedShape(
+                "切线", url: next.url,
+                routeText: nextRouteText)
             onError(nil)
             onLoading(true)
             onFallback()
@@ -2027,6 +2215,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
             }
             currentUserAgent = target.effectiveUserAgent
             webView.customUserAgent = currentUserAgent
+            logIqiyiPlannedShape(
+                "首载", url: target.url,
+                routeText: target.route)
             let needsSession = ["tencent", "iqiyi",
                                 "youku"]
                 .contains(target.accountId)
@@ -3318,12 +3509,24 @@ struct WebPlaybackWebView: UIViewRepresentable {
                let scheme = url.scheme?.lowercased(),
                scheme == "http" || scheme == "https",
                mainFrameHostAllowed(url.host) {
-                if target?.accountId == "iqiyi",
-                   url.host?.contains("iqiyi.com") == true {
-                    currentUserAgent =
-                        ModuleHostBridge.defaultUserAgent
-                    webView.customUserAgent =
-                        currentUserAgent
+                // 爱奇艺新窗按落点分形态（日记
+                // #558）：旧版凡 iqiyi.com 一律切
+                // 移动 UA，www 桌面页点出新窗就被
+                // 打回 m 站形态、之后整页都是移动。
+                // 现在路线传空串让主机说了算——www
+                // 桌面、m 站移动，passport 等子域
+                // 保持当前 UA（桌面页开登录窗不该
+                // 中途换终端）
+                if let target,
+                   target.accountId == "iqiyi" {
+                    if let userAgent = target
+                        .iqiyiUserAgent(
+                            route: "", url: url) {
+                        currentUserAgent = userAgent
+                        webView.customUserAgent = userAgent
+                    }
+                    logIqiyiPlannedShape(
+                        "新窗", url: url, routeText: "")
                 }
                 webView.load(URLRequest(url: url))
             }
@@ -3410,6 +3613,10 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 "内嵌网页播放页加载完成："
                     + "\(webView.url?.host ?? "?")"
                     + "\(webView.url?.path ?? "")")
+            // 爱奇艺形态实测（日记 #558）：加载完
+            // 成紧跟着读真落点/UA 形态/innerWidth，
+            // 桌面页真加载没一行定性，不靠猜
+            probeIqiyiLineShape(webView)
             // 看守补装（202 腾讯不出画面）：页面
             // 加载完成却未播、且本轮看守已过期
             // （装载距今 >44 秒兜底已收工或从未
