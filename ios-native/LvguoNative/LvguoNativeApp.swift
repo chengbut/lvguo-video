@@ -109,6 +109,15 @@ struct LvguoNativeApp: App {
             }
         }
         history.onRecord = { entry, immediate in
+            // 设备实时心跳（217）：播放进度/切集即时
+            // 上报（防抖在 DeviceHeartbeat 内），
+            // 只连自有服务器、不打扰播放
+            DeviceHeartbeat.shared.notePlayback(
+                source: entry.source,
+                title: entry.title,
+                episode: entry.episodeLabel,
+                positionSec: entry.position,
+                playing: true)
             if immediate
                 || Date().timeIntervalSince(
                     lastOwnPushAt[entry.dramaId] ?? .distantPast)
@@ -191,6 +200,19 @@ struct LvguoNativeApp: App {
                     }
                     .joined(separator: "、") ?? ""
             })
+        // 设备实时心跳（217）：源版本读 ModuleStore
+        // 现值，前台 20 秒一次、后台报一次停报
+        DeviceHeartbeat.shared.sourceVersionsProvider = {
+            [weak modules] in
+            Dictionary(
+                uniqueKeysWithValues: (modules?.modules ?? [])
+                    .compactMap { module in
+                        module.manifest.map {
+                            (module.id, $0.version)
+                        }
+                    })
+        }
+        DeviceHeartbeat.shared.start()
     }
 
     var body: some Scene {
@@ -209,6 +231,8 @@ struct LvguoNativeApp: App {
                 // 时有待发标记立即补发，不等下次冷启动
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
+                        DeviceHeartbeat.shared
+                            .setForeground(true)
                         Task { @MainActor in
                             DiaryUploader.shared.noteForegroundActive()
                         }
@@ -235,6 +259,8 @@ struct LvguoNativeApp: App {
                                     historyStore: historyStore)
                         }
                     } else if newPhase == .background {
+                        DeviceHeartbeat.shared
+                            .setForeground(false)
                         // 退后台兜底（批次 D）：writeJSON 已改
                         // 后台合并落盘，进程可能在队列排空前
                         // 被系统回收；进后台时同步刷完挂起的

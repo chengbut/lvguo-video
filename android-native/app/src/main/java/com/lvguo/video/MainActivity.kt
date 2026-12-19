@@ -346,6 +346,9 @@ class MainActivity : ComponentActivity() {
      * PiP 中 onStop 不走这里的暂停（isInPictureInPictureMode）。 */
     override fun onStop() {
         super.onStop()
+        if (!isInPictureInPictureMode) {
+            appState.onBackground()
+        }
         if (!isInPictureInPictureMode &&
             appState.miniPlayer != null &&
             !appState.settings.backgroundPlay

@@ -8148,6 +8148,15 @@ class AppState(context: Context) {
         // 6.6：进度落盘后防抖推送给所属模块（模块未实现 pushHistory
         // 时静默无-op，见 pushHistoryBlocking）
         scheduleHistoryPush(drama.source.ifEmpty { moduleStore.currentSourceId })
+        // 设备实时心跳：播放进度/切集即时上报
+        // （防抖在 DeviceHeartbeat 内，只连自有服务器）
+        DeviceHeartbeat.notePlayback(
+            source = drama.source,
+            title = drama.title,
+            episode = label,
+            positionSec = positionMs / 1000.0,
+            playing = true,
+        )
         scheduleLvguoSync()
         // 首页/搜索列表的「看过」标记即时跟上，不等下次刷新
         if (homeItems.any { it.id == drama.id && !it.watched }) {
@@ -13459,6 +13468,18 @@ class AppState(context: Context) {
      */
     fun onForeground() {
         diaryUploader.noteForegroundActive()
+        // 设备实时心跳（454/TV 1.0.87）：源版本读
+        // modules 现值，前台 20 秒一次
+        DeviceHeartbeat.start(lvguoSync) {
+            val versions = org.json.JSONObject()
+            modules.forEach {
+                if (it.id.isNotEmpty()) {
+                    versions.put(it.id, it.version)
+                }
+            }
+            versions
+        }
+        DeviceHeartbeat.setForeground(true)
         val now = System.currentTimeMillis()
         if (lvguoSync.isLoggedIn &&
             now - lastForegroundSyncAt >= 5 * 60_000L
@@ -13466,6 +13487,11 @@ class AppState(context: Context) {
             lastForegroundSyncAt = now
             syncLvguoNow()
         }
+    }
+
+    /** 退后台：心跳报一次 background 后停报。 */
+    fun onBackground() {
+        DeviceHeartbeat.setForeground(false)
     }
 
     /** 播放失败落日记（触发自动上报钩子，与 iOS 同口径）。 */

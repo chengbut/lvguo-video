@@ -403,6 +403,51 @@ class LvguoSyncClient(context: Context) {
             .put("versionCode", BuildConfig.VERSION_CODE)
     }
 
+    /**
+     * 设备实时心跳（454/ TV 1.0.87，与 iOS 同契约
+     * v:1）：POST /device-heartbeat。deviceId 复用
+     * 设备登记固定编号；已登录带绿果账号令牌
+     * （服务端只认鉴权结果绑账号），未登录不带
+     * 报未绑定；seq 毫秒时间戳单调递增。上报体
+     * 不含密码/cookie/token/订阅链接/位置。
+     * 返回是否 2xx，失败由 DeviceHeartbeat 退避。
+     */
+    fun sendDeviceHeartbeat(
+        state: String,
+        playback: JSONObject?,
+        sourceVersions: JSONObject,
+    ): Boolean {
+        val device = devicePayload()
+        val nowMs = System.currentTimeMillis()
+        val body = JSONObject()
+            .put("v", 1)
+            .put("deviceId", device.optString("key"))
+            .put(
+                "platform",
+                if (device.optString("form") == "tv") {
+                    "tv"
+                } else {
+                    "android"
+                },
+            )
+            .put("appVersion", BuildConfig.VERSION_NAME)
+            .put("sourceVersions", sourceVersions)
+            .put(
+                "page",
+                if (playback == null) "home" else "player",
+            )
+            .put("network", "")
+            .put("state", state)
+            .put("clientTs", nowMs)
+            .put("seq", nowMs)
+        if (playback != null) body.put("playback", playback)
+        val result = http(
+            "POST", "/device-heartbeat", body,
+            auth = isLoggedIn,
+        )
+        return result.code in 200..299
+    }
+
     /** 换号隔离基线：切到另一绿果账号时记时刻，基线前
      *  的本地旧账本不推入新账号（只推换号后新变更+
      *  新账号拉下来的记录）；首登无基线全量汇入。 */
