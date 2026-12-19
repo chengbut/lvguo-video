@@ -2182,7 +2182,8 @@ struct ModuleProvider {
     }
 
     func accountProfile(
-        force: Bool = false
+        force: Bool = false,
+        accountPageIntent: Bool = false
     ) async -> ModuleAccountProfile? {
         let store = AccountProfileCacheStore.shared
         let key = manifest.id + "|" + manifest.version
@@ -2209,8 +2210,8 @@ struct ModuleProvider {
                 let provider = self
                 let task = Task<
                     ModuleAccountProfile?, Never> {
-                    await provider
-                        .accountProfileUncached()
+                    await provider.accountProfileUncached(
+                        accountPageIntent: accountPageIntent)
                 }
                 store.register(key, id, task)
                 let result = await task.value
@@ -2222,9 +2223,16 @@ struct ModuleProvider {
         }
     }
 
-    private func accountProfileUncached()
-        async -> ModuleAccountProfile? {
-        guard let raw = await accountEntry(action: "status", timeout: 10) else {
+    private func accountProfileUncached(
+        accountPageIntent: Bool = false
+    ) async -> ModuleAccountProfile? {
+        // 213 腾讯1.1.6：进账号页带intent，源才串行自愈查VIP；无intent零请求
+        let statusPayload: [String: Any]? =
+            accountPageIntent && manifest.hasVipSelfHealQuery
+            ? ["intent": "accountPage"] : nil
+        guard let raw = await accountEntry(
+            action: "status", payload: statusPayload,
+            timeout: 10) else {
             return nil
         }
         guard let dict = raw as? [String: Any] else { return nil }
@@ -2456,10 +2464,27 @@ struct ModuleProvider {
                 where merged[index].known
                     && merged[index].loggedIn {
                     let slotId = merged[index].id
+                    if accountPageIntent,
+                       manifest.hasVipSelfHealQuery,
+                       !merged[index].vipKnown {
+                        _ = await accountEntry(
+                            action: "refreshVip",
+                            payload: ["accountId": slotId,
+                                      "platform": slotId,
+                                      "intent": "accountPage"],
+                            timeout: 15)
+                        DiaryStore.shared.add(
+                            "账号页refreshVip：模块 \(manifest.id) 槽位 \(slotId)（源串行自愈查VIP）")
+                    }
+                    var vipPayload: [String: Any] = [
+                        "accountId": slotId,
+                        "platform": slotId]
+                    if accountPageIntent {
+                        vipPayload["intent"] = "accountPage"
+                    }
                     guard let rawVip = await accountEntry(
                         action: "vipStatus",
-                        payload: ["accountId": slotId,
-                                  "platform": slotId],
+                        payload: vipPayload,
                         timeout: 5),
                         let vipDict = Self
                             .unwrapAccountEnvelope(rawVip)

@@ -84,13 +84,24 @@ enum LoginResultInterpreter {
         accountId: String = ""
     ) -> Outcome {
         if let dict = result as? [String: Any] {
-            if (dict["alreadyLoggedIn"] as? Bool) == true
+            // 213 腾讯1.1.6 harvestOnly：已登录只补回收VIP cookie，不重登
+            let harvestOnly = JSON.dictBool(dict["harvestOnly"])
+                && JSON.dictBool(dict["shouldOpen"])
+            if !harvestOnly,
+               (dict["alreadyLoggedIn"] as? Bool) == true
                 || (dict["skipLoginPage"] as? Bool) == true
                 || (dict["doNotOpen"] as? Bool) == true
                 || (dict["shouldOpen"] as? Bool) == false {
                 return .alreadyLoggedIn
             }
-            let urlText = JSON.nativeText(dict["url"])
+            let harvest = dict["harvest"] as? [String: Any] ?? [:]
+            let settle = harvest["harvestSettle"] as? [String: Any]
+                ?? ((dict["qrHints"] as? [String: Any])?["successHints"]
+                    as? [String: Any])?["harvestSettle"]
+                    as? [String: Any] ?? [:]
+            let settleUrl = JSON.dictString(settle["settleUrl"])
+            let urlText = harvestOnly && !settleUrl.isEmpty
+                ? settleUrl : JSON.nativeText(dict["url"])
             if let url = URL(string: urlText),
                url.scheme?.lowercased() == "https",
                let host = url.host,
@@ -113,19 +124,46 @@ enum LoginResultInterpreter {
                         moduleId: module.id, slotId: slotId,
                         domains: JSON.dictStringArray(
                             dict["cookieDomains"]))
+                let harvestDomains = JSON.dictStringArray(
+                    dict["harvestDomains"] ?? harvest["harvestDomains"])
                 let target = ModuleLoginWebTarget(
                     url: url, moduleId: module.id,
                     title: module.name,
                     userAgent: JSON.dictString(
                         dict["userAgent"]),
                     accountId: slotId,
-                    cookieDomains: JSON.dictStringArray(
-                        dict["cookieDomains"]),
+                    cookieDomains: Array(Set(
+                        JSON.dictStringArray(dict["cookieDomains"])
+                        + harvestDomains)),
                     qrHints: LoginQrHints.forLoginPage(
                         loginPage: dict,
                         manifest: module.manifest,
                         loginURL: url,
                         expectedPlatform: slotId))
+                target.session.harvestOnly = harvestOnly
+                target.session.harvestDomains = harvestDomains
+                target.session.harvestQueryUrls =
+                    JSON.dictStringArray(
+                        dict["harvestQueryUrls"]
+                        ?? harvest["harvestQueryUrls"])
+                target.session.vipCookieNames =
+                    JSON.dictStringArray(
+                        dict["vipCookieNames"]
+                        ?? harvest["vipCookieNames"])
+                target.session.harvestCookieNames =
+                    JSON.dictStringArray(
+                        dict["harvestCookieNames"]
+                        ?? harvest["harvestCookieNames"])
+                target.session.settleUrl = settleUrl
+                target.session.settlePollMs = max(
+                    500, JSON.dictInt(settle["pollMs"]))
+                target.session.settleMaxWaitMs = min(
+                    30000, max(0, JSON.dictInt(
+                        settle["maxWaitMs"])))
+                if harvestOnly {
+                    DiaryStore.shared.add(
+                        "登录补回收harvestOnly：模块 \(module.id) 只回收VIP cookie不重登，域\(harvestDomains.count)")
+                }
                 return .open(target, slotId: slotId)
             }
             let text = JSON.dictString(dict["message"])
@@ -1444,6 +1482,23 @@ final class ModuleLoginSessionBox {
     /// 模块库里所有站 cookie 一并交回，含
     /// 跳转过的第三方授权站会话）
     var loginHost: String = ""
+    var harvestOnly = false
+    var harvestDomains: [String] = []
+    var harvestQueryUrls: [String] = []
+    var vipCookieNames: [String] = []
+    var harvestCookieNames: [String] = []
+    var settleUrl = ""
+    var settlePollMs = 1500
+    var settleMaxWaitMs = 10000
+    var harvestSettleTimedOut = false
+    var vipCookiesPresent: Bool {
+        !vipCookieNames.isEmpty && vipCookieNames.allSatisfy { name in
+            cookies.contains {
+                ($0["name"] as? String) == name
+                    && !(($0["value"] as? String) ?? "").isEmpty
+            }
+        }
+    }
     /// 登录页实际使用的 UA：与模块取流 UA 对齐——模
     /// 块 fetchText 未声明 UA 时宿主用的就是
     /// ModuleHostBridge.defaultUserAgent（红果模块
@@ -1601,6 +1656,39 @@ final class ModuleLoginSessionBox {
             "cookie": header,
             "userAgent": userAgent,
         ]
+        if !harvestDomains.isEmpty
+            || !harvestQueryUrls.isEmpty {
+            var queried: [String] = []
+            for raw in harvestQueryUrls {
+                if let host = URL(string: raw)?.host,
+                   !queried.contains(host) {
+                    queried.append(host)
+                }
+            }
+            for domain in harvestDomains
+            where !queried.contains(domain) {
+                queried.append(domain)
+            }
+            var byDomain: [String: [[String: Any]]] = [:]
+            for item in deduped {
+                byDomain[item["domain"] as? String ?? "",
+                         default: []].append(item)
+            }
+            let complete = vipCookiesPresent
+                || harvestSettleTimedOut
+            payload["domainsQueried"] = queried
+            payload["harvestShape"] = "structured"
+            payload["harvestComplete"] = complete
+            payload["cookiesByDomain"] = byDomain
+            payload["harvest"] = [
+                "domainsQueried": queried,
+                "shape": "structured",
+                "complete": complete,
+                "harvestOnly": harvestOnly,
+                "vipCookieNames": vipCookieNames,
+                "harvestCookieNames": harvestCookieNames,
+            ] as [String: Any]
+        }
         if !accountId.isEmpty {
             payload["accountId"] = accountId
             payload["platform"] = accountId
@@ -3063,6 +3151,8 @@ struct ModuleLoginWebView: UIViewRepresentable {
         private var loggedEvidence = false
         private var autoClosed = false
         private var loggedQrVisible = false
+        private var settleStartedAt: Date?
+        private var settleTimer: Timer?
         private var loggedExpired = false
 
         init(
@@ -3103,6 +3193,66 @@ struct ModuleLoginWebView: UIViewRepresentable {
                 guard let self else { return }
                 self.session.update(all)
                 self.evaluateSuccessCookies(all)
+                self.evaluateHarvestSettle()
+            }
+        }
+
+        private func evaluateHarvestSettle() {
+            guard !autoClosed, onAutoSuccess != nil,
+                  !session.vipCookieNames.isEmpty
+            else { return }
+            if session.vipCookiesPresent {
+                if session.harvestOnly || settleStartedAt != nil {
+                    closeAfterHarvest(timedOut: false)
+                }
+                return
+            }
+            guard session.harvestOnly || settleStartedAt != nil
+            else { return }
+            if settleStartedAt == nil {
+                settleStartedAt = Date()
+                if !session.settleUrl.isEmpty,
+                   webView?.url?.absoluteString
+                    != session.settleUrl,
+                   let url = URL(string: session.settleUrl) {
+                    webView?.load(URLRequest(url: url))
+                }
+                let interval = Double(
+                    max(500, session.settlePollMs)) / 1000
+                settleTimer?.invalidate()
+                settleTimer = Timer.scheduledTimer(
+                    withTimeInterval: interval,
+                    repeats: true) { [weak self] _ in
+                    self?.harvest()
+                }
+                DiaryStore.shared.add(
+                    "登录回收settle：等VIP cookie出现，最长\(session.settleMaxWaitMs)ms")
+            }
+            if let start = settleStartedAt,
+               Date().timeIntervalSince(start) * 1000
+                >= Double(session.settleMaxWaitMs) {
+                closeAfterHarvest(timedOut: true)
+            }
+        }
+
+        private func closeAfterHarvest(timedOut: Bool) {
+            guard !autoClosed else { return }
+            autoClosed = true
+            settleTimer?.invalidate()
+            session.harvestSettleTimedOut = timedOut
+            DiaryStore.shared.add(
+                "登录回收完成：VIP cookie \(session.vipCookiesPresent ? "齐" : "未齐")，超时 \(timedOut)，关页交pullSession")
+            if let cookieStore {
+                cookieStore.getAllCookies { [weak self] all in
+                    self?.session.update(all)
+                    DispatchQueue.main.async {
+                        self?.onAutoSuccess?()
+                    }
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onAutoSuccess?()
+                }
             }
         }
 
@@ -3268,6 +3418,15 @@ struct ModuleLoginWebView: UIViewRepresentable {
                     noteSuccessSuspected()
                     return
                 }
+            }
+            if !session.vipCookieNames.isEmpty,
+               !session.vipCookiesPresent,
+               session.settleMaxWaitMs > 0 {
+                if settleStartedAt == nil {
+                    settleStartedAt = Date()
+                    evaluateHarvestSettle()
+                }
+                return
             }
             autoClosed = true
             DiaryStore.shared.add(

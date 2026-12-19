@@ -1371,7 +1371,8 @@ struct MineView: View {
             guard let provider = moduleStore.provider(for: module.id)
             else { continue }
             guard let profile = await provider
-                .accountProfile(force: force)
+                .accountProfile(force: force,
+                                accountPageIntent: true)
             else { continue }
             obtainedProfile = profile
             if profile.loggedIn {

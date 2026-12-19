@@ -123,6 +123,9 @@ struct ModuleManifest: Equatable {
     /// 先认 VIP（爱优腾 1.1.6 vipStatus/
     /// memberStatus）：status/playback 带
     /// vip/member 对象，unknown 不猜不探活
+    var hasVipSelfHealQuery: Bool {
+        capabilities.contains("vipSelfHealQuery")
+    }
     var hasVipStatus: Bool {
         capabilities.contains("vipStatus")
             || capabilities.contains("memberStatus")
@@ -418,6 +421,9 @@ struct ModuleManifest: Equatable {
         // 三源 1.0.9 学红果本地播（211 宿主已
         // 接 accountEntry localStream）
         "localStream", "localStreamPlayback",
+        "antiRiskQuota", "negativeCache",
+        "reportPlaybackRisk", "vipSelfHealQuery",
+        "cookieHarvestContract",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
