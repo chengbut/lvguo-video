@@ -53,12 +53,12 @@
     {
       "id": "xifan",
       "name": "西饭短剧",
-      "version": "1.0.2",
-      "description": "西饭短剧源 1.0.0：官方匿名接口，分类/推荐/榜单浏览，搜索聚合，详情分集拉全，只播官方免费解锁集（锁集标识不绕过），画质官方单档逐剧如实标注（实测720p-1080p），源保护限速熔断/版本参数自适应。作为抖音同剧免费版找源池成员。",
+      "version": "1.0.3",
+      "description": "西饭短剧 1.0.3：官方匿名接口，分类/推荐/榜单浏览，搜索与详情分集拉全，只播官方免费解锁集（锁集只提示），画质官方单档如实标注。熔断落盘且不误伤播放，全部请求纳入预算，联想不钉死半页搜索、翻页不重叠，推荐流看完自动翻页。device-unverified，未经真机验证。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/xifan.zip",
-      "sha256": "d495041ffde712312dd02c4d48f9a191c3b732e98b1cb7a6041101c612bef57d",
-      "size": 8570
+      "sha256": "b873befe7e18590b86df293539a44a54876d5d72076e3fb2de3ba5eb7738e75e",
+      "size": 13215
     },
     {
       "id": "ncat",
