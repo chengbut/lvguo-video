@@ -122,6 +122,38 @@ class UpdateFlowController(
      * 下载时才弹。autoDownload=true 时发现新版立即下载
      * （启动与手动点「检查更新」都如此）。
      */
+    // 上次自动检查时刻（455 回前台复查节流）：启动检查
+    // 也记账，频繁切后台不反复打更新源
+    @Volatile
+    private var lastAutoCheckAt = 0L
+
+    /**
+     * 回前台自动复查（455，手机/TV 共用本控制器）：
+     * 旧版只有冷启动查一次，App 常驻后台/电视常开时
+     * 新版永远等不到。距上次自动检查满 1 小时才查；
+     * 正在检查/下载/已下好待安装/等许可时不查（不顶
+     * 弹窗、不打断下载）；检查失败/已最新静默，只在
+     * 有新版进入自动下载时才弹（镜像直链+分片多线程
+     * 在 UpdateDownloader 里已有）。返回是否真发起了。
+     */
+    fun autoCheckIfDue(): Boolean {
+        if (busy) return false
+        if (state is UpdateFlowState.Ready ||
+            state is UpdateFlowState.NeedPermission ||
+            state is UpdateFlowState.Available
+        ) {
+            return false
+        }
+        val now = System.currentTimeMillis()
+        if (lastAutoCheckAt != 0L &&
+            now - lastAutoCheckAt < 3_600_000L
+        ) {
+            return false
+        }
+        startCheck(manual = false, autoDownload = true, silent = true)
+        return true
+    }
+
     fun startCheck(
         manual: Boolean,
         autoDownload: Boolean = true,
@@ -131,6 +163,7 @@ class UpdateFlowController(
             dialogVisible = true
             return
         }
+        if (!manual) lastAutoCheckAt = System.currentTimeMillis()
         lastManual = manual
         lastAutoDownload = autoDownload
         lastSilent = silent

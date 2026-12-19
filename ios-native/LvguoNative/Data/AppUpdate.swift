@@ -650,3 +650,181 @@ private final class DeltaDownloader: NSObject,
         }
     }
 }
+
+import Combine
+import UIKit
+
+/// 启动/回前台自动检查更新（218）：旧版只有设置页
+/// 手动「检查更新」，主人装了新版也不知道有更新。
+/// 口径与安卓自动检查对齐：静默检查（失败/已最新
+/// 只记日记不打扰）、有新版才弹提示、一键更新
+/// （增量包匹配时下载合并后交 SideStore 分享，
+/// 否则开镜像全量直链，覆盖安装不丢数据）。
+/// 节流：冷启动延迟 8 秒查（不与首屏/首播抢带
+/// 宽），回前台距上次检查满 1 小时才复查；同一
+/// build 本次运行点过「稍后」不再弹（下次启动再
+/// 提醒）。正在播放时不弹窗打断，延迟到停播后再弹
+@MainActor
+final class AppUpdateChecker: ObservableObject {
+    static let shared = AppUpdateChecker()
+
+    @Published var promptInfo: AppUpdateInfo?
+    @Published var statusText: String?
+
+    private var lastCheckAt: Date?
+    private var checking = false
+    private var updating = false
+    private var dismissedBuild = ""
+    private var deferredPromptTask: Task<Void, Never>?
+
+    /// 冷启动检查：延迟 8 秒，避开首屏加载与首播
+    func checkAfterLaunch() {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            await self.autoCheck(reason: "启动", force: true)
+        }
+    }
+
+    /// 回前台复查：距上次检查满 1 小时才查，
+    /// 频繁切后台不反复打更新源
+    func checkOnForeground() {
+        Task { @MainActor in
+            await self.autoCheck(reason: "回前台", force: false)
+        }
+    }
+
+    private func autoCheck(reason: String, force: Bool) async {
+        guard !checking, !updating, promptInfo == nil else { return }
+        if !force, let last = lastCheckAt,
+           Date().timeIntervalSince(last) < 3600 {
+            return
+        }
+        checking = true
+        defer { checking = false }
+        lastCheckAt = Date()
+        do {
+            let info = try await AppUpdate.check()
+            guard AppUpdate.isNewer(info) else {
+                DiaryStore.shared.add(
+                    "检查更新（自动·\(reason)）当前 "
+                        + "\(AppUpdate.currentVersion)"
+                        + "(\(AppUpdate.currentBuild))：已是最新")
+                return
+            }
+            DiaryStore.shared.add(
+                "检查更新（自动·\(reason)）当前 "
+                    + "\(AppUpdate.currentVersion)"
+                    + "(\(AppUpdate.currentBuild))：有新包 "
+                    + "\(info.version)(\(info.build))")
+            guard info.build != dismissedBuild else { return }
+            presentWhenIdle(info)
+        } catch {
+            DiaryStore.shared.add(
+                "检查更新（自动·\(reason)）失败："
+                    + error.localizedDescription)
+        }
+    }
+
+    /// 播放中不弹窗：每 60 秒复看一次，停播/退页
+    /// 后再弹；本次运行内最多等 30 分钟，等不到
+    /// 就放弃（下次启动/回前台会再查）
+    private func presentWhenIdle(_ info: AppUpdateInfo) {
+        deferredPromptTask?.cancel()
+        deferredPromptTask = Task { @MainActor in
+            for _ in 0..<30 {
+                if Task.isCancelled { return }
+                if !PlaybackEngine.anyAudibleIntent {
+                    if self.promptInfo == nil,
+                       info.build != self.dismissedBuild {
+                        self.promptInfo = info
+                    }
+                    return
+                }
+                try? await Task.sleep(
+                    nanoseconds: 60_000_000_000)
+            }
+        }
+    }
+
+    func dismissPrompt() {
+        if let info = promptInfo {
+            dismissedBuild = info.build
+        }
+        promptInfo = nil
+    }
+
+    /// 一键更新：增量匹配就下载合并、弹分享交
+    /// SideStore；增量缺失/失败回落镜像全量直链。
+    /// 进度走 statusText 弹窗，不冻界面
+    func startUpdate(_ info: AppUpdateInfo) {
+        promptInfo = nil
+        guard !updating else { return }
+        let deltaReady = info.hasDelta
+            && info.deltaFromBuild == AppUpdate.currentBuild
+        guard deltaReady else {
+            openFullDownload(info)
+            return
+        }
+        updating = true
+        statusText = "下载增量包… 0%"
+        Task { @MainActor in
+            defer {
+                self.updating = false
+            }
+            do {
+                let url = try await AppUpdate.downloadDeltaIPA(
+                    info
+                ) { status in
+                    Task { @MainActor in
+                        // 用户点了「后台进行」后不再顶回弹窗
+                        if AppUpdateChecker.shared.statusText != nil {
+                            AppUpdateChecker.shared.statusText = status
+                        }
+                    }
+                }
+                self.statusText = nil
+                DiaryStore.shared.add(
+                    "自动更新：增量包已合并 "
+                        + "\(info.version)(\(info.build))，"
+                        + "交 SideStore 覆盖安装")
+                Self.presentShare(url)
+            } catch {
+                self.statusText = nil
+                DiaryStore.shared.add(
+                    "自动更新：增量失败（"
+                        + error.localizedDescription
+                        + "），回落全量直链")
+                self.openFullDownload(info)
+            }
+        }
+    }
+
+    private func openFullDownload(_ info: AppUpdateInfo) {
+        guard let url = AppUpdate.fullDownloadURL(info) else {
+            return
+        }
+        UIApplication.shared.open(url)
+    }
+
+    private static func presentShare(_ url: URL) {
+        guard let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive })
+                ?? UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene }).first,
+              let root = scene.windows.first(where: { $0.isKeyWindow })?
+                .rootViewController
+        else { return }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        let sheet = UIActivityViewController(
+            activityItems: [url], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = top.view
+        sheet.popoverPresentationController?.sourceRect = CGRect(
+            x: top.view.bounds.midX, y: top.view.bounds.midY,
+            width: 1, height: 1)
+        top.present(sheet, animated: true)
+    }
+}

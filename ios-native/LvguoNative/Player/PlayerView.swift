@@ -1189,6 +1189,10 @@ struct PlayerPage: View {
     /// 查几拍内连着重装烧预算
     @State private var lastFailedReloadAt: Date?
     @State private var switching = false
+    /// 在途相邻集预取（218 切集闪退竞态）：新一轮预取/
+    /// 切集/选集先取消上一轮，旧任务迟到不许再给已切
+    /// 走的目标预开影子解码器
+    @State private var prefetchTask: Task<Void, Never>?
     /// 切集装载在途（2.2.1 线 B）：applySwitched 发
     /// 起 isSwitch 装载时置真、引擎落定（ready /
     /// failed / idle）即清——在途期间中央加载浮层
@@ -3183,6 +3187,10 @@ struct PlayerPage: View {
             return
         }
         switching = true
+        // 218：切集/选集先取消在途预取，旧任务醒来不再
+        // 给旧目标预开影子（见 prefetchNeighborEpisodes）
+        prefetchTask?.cancel()
+        prefetchTask = nil
         defer { switching = false }
         saveProgressNow()
         session.lastError = nil
@@ -3387,9 +3395,16 @@ struct PlayerPage: View {
         let index = session.index
         let canNext = session.canNext
         let canPrevious = session.canPrevious
-        Task {
+        // 218 切集闪退竞态：预取可取消且带集号守门——
+        // 旧版裸 Task 无取消无守门，快速切集后旧任务
+        // 醒来会给正在播的集/已切走的集再预开影子，
+        // 多份解码叠加。每步回来都验「还是这一集」
+        prefetchTask?.cancel()
+        prefetchTask = Task {
             if canNext {
                 await onPrefetch(session, index + 1)
+                guard !Task.isCancelled,
+                      session.index == index else { return }
                 // 下一集预热（2.2.1 线 B）：取址缓存命
                 // 中才做——变体门控提前跑完、代理头部
                 // 提前缓冲，切集时这两段不再现等；未
@@ -3409,6 +3424,8 @@ struct PlayerPage: View {
                     )
                 }
             }
+            guard !Task.isCancelled,
+                  session.index == index else { return }
             if canPrevious { await onPrefetch(session, index - 1) }
         }
     }
@@ -3433,6 +3450,10 @@ struct PlayerPage: View {
             return
         }
         switching = true
+        // 218：切集/选集先取消在途预取，旧任务醒来不再
+        // 给旧目标预开影子（见 prefetchNeighborEpisodes）
+        prefetchTask?.cancel()
+        prefetchTask = nil
         defer { switching = false }
         saveProgressNow()
         session.lastError = nil

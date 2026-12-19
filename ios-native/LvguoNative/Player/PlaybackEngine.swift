@@ -4879,6 +4879,16 @@ final class PlaybackEngine: ObservableObject {
     }
     private static var audibleRegistry: [WeakEngineBox] = []
 
+    /// 有无引擎正在播/打算播（218 自动更新提示用）：
+    /// 更新弹窗不许打断播放，停播后再弹。判据与出声
+    /// 仲裁同口径只看 intentToPlay（影子恒假不误伤）
+    static var anyAudibleIntent: Bool {
+        audibleRegistry.removeAll { $0.engine == nil }
+        return audibleRegistry.contains {
+            $0.engine?.intentToPlay == true
+        }
+    }
+
     private static func registerForAudibleArbitration(
         _ engine: PlaybackEngine
     ) {
@@ -6431,6 +6441,17 @@ final class PlaybackEngine: ObservableObject {
             releaseEpisodeShadow(reason: "换目标")
         }
         guard phase == .ready, !didShutdown else { return }
+        // 218 切集闪退竞态：预取任务迟到时目标可能已是
+        // 正在播的这一集（快速切集后旧任务醒来）——给
+        // 当前集再预开一份解码器纯属叠内存/叠解码，
+        // 短剧连续切集时多份 HEVC 解码叠加最像闪退链。
+        // 当前集一律不预开
+        if let current = currentRequest,
+           Self.episodeShadowKey(for: current) == key {
+            DiaryStore.shared.add(
+                "切集影子预开跳过：目标已是当前集（预取迟到）")
+            return
+        }
         guard let kernel = predictedShadowKernel(for: request)
         else { return }
         shadowState = .preparing
@@ -6647,7 +6668,11 @@ final class PlaybackEngine: ObservableObject {
             DispatchQueue.main.async {
                 guard let self,
                       self.shadowState == .preparing,
-                      self.shadowKernel == .avplayer
+                      self.shadowKernel == .avplayer,
+                      // 218：条目身份必须对上当前影子，换目标后
+                      // 旧条目的迟到 KVO 不许把新影子误标就绪
+                      // 或误释放
+                      self.shadowItem === item
                 else { return }
                 switch item.status {
                 case .readyToPlay:
@@ -7555,6 +7580,13 @@ final class PlaybackEngine: ObservableObject {
                     request, generation: generation
                 ) {
                     return
+                } else {
+                    // 218 切集闪退竞态：同集影子还在 preparing
+                    // 时旧版不释放就现开第二份——日记 #543
+                    // 实证同集两份 CENC 解密 + 双 AVPlayer
+                    // 同时装载。现开前先拆影子，同一集同一
+                    // 时刻只许一份解码
+                    releaseEpisodeShadow(reason: "同集现开先拆影子")
                 }
             } else if shadowKernel == .avplayer, loadWasSwitch {
                 releaseEpisodeShadow(reason: "切集目标变更")
@@ -8106,6 +8138,10 @@ final class PlaybackEngine: ObservableObject {
                 resetShadowSlot()
                 shadowTakeoverPending = true
                 shadowTakeoverStartedAt = loadStartedAt
+            } else {
+                // 218：同集软件影子未就绪同系统内核口径，
+                // 现开前先拆，不让两份 FFmpeg 会话同集并跑
+                releaseEpisodeShadow(reason: "同集现开先拆影子")
             }
         }
         releaseSoftwareProxy()

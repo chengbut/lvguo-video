@@ -1134,6 +1134,29 @@ fun LvguoApp(
                 manual = false, autoDownload = true, silent = true,
             )
         }
+        // 回前台复查更新（455，手机/TV 同路）：电视常开、
+        // 手机 App 常驻后台时冷启动那一次查不到后来的
+        // 新版。ON_START 才算真回前台（弹窗/PiP 的
+        // ON_RESUME 不算），控制器内 1 小时节流+忙时不查，
+        // 静默检查有新版才自动下载弹窗
+        val updateLifecycleOwner =
+            androidx.lifecycle.compose.LocalLifecycleOwner.current
+        androidx.compose.runtime.DisposableEffect(
+            updateLifecycleOwner, updateFlow,
+        ) {
+            val observer =
+                androidx.lifecycle.LifecycleEventObserver { _, event ->
+                    if (event ==
+                        androidx.lifecycle.Lifecycle.Event.ON_START
+                    ) {
+                        updateFlow.autoCheckIfDue()
+                    }
+                }
+            updateLifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                updateLifecycleOwner.lifecycle.removeObserver(observer)
+            }
+        }
         // 312 登录期间不弹更新安装（日记 #259 更新安装器
         // 在登录页打开时拉起、把登录冲掉）；下载照常后台跑，
         // 登录结束弹窗再出现

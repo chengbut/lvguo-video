@@ -14,6 +14,8 @@ struct LvguoNativeApp: App {
     @StateObject private var downloadPreferencesStore: DownloadPreferencesStore
     @StateObject private var danmakuPreferencesStore: DanmakuPreferencesStore
     @StateObject private var coverBlurState: CoverBlurState
+    /// 启动/回前台自动检查更新（218），弹窗挂根视图
+    @ObservedObject private var updateChecker = AppUpdateChecker.shared
 
     init() {
         // 崩溃取证（2.3.0 闪退修复）：MetricKit 订阅越早越好——
@@ -213,6 +215,11 @@ struct LvguoNativeApp: App {
                     })
         }
         DeviceHeartbeat.shared.start()
+        // 自动检查更新（218）：冷启动延迟 8 秒静默查，
+        // 有新版且没在播放才弹一键更新提示
+        Task { @MainActor in
+            AppUpdateChecker.shared.checkAfterLaunch()
+        }
     }
 
     var body: some Scene {
@@ -227,12 +234,62 @@ struct LvguoNativeApp: App {
                 .environmentObject(downloadPreferencesStore)
                 .environmentObject(danmakuPreferencesStore)
                 .environmentObject(coverBlurState)
+                // 自动更新提示（218）：有新版才弹，一键更新
+                // 走增量合并交 SideStore 或镜像全量直链，
+                // 覆盖安装不丢数据；播放中由检查器延迟到
+                // 停播后再弹，不打断观看
+                .alert(
+                    "发现新版本 "
+                        + (updateChecker.promptInfo?.version ?? "")
+                        + "（"
+                        + (updateChecker.promptInfo?.build ?? "")
+                        + "）",
+                    isPresented: Binding(
+                        get: { updateChecker.promptInfo != nil },
+                        set: { shown in
+                            if !shown {
+                                updateChecker.dismissPrompt()
+                            }
+                        })
+                ) {
+                    Button("立即更新") {
+                        if let info = updateChecker.promptInfo {
+                            updateChecker.startUpdate(info)
+                        }
+                    }
+                    Button("稍后", role: .cancel) {
+                        updateChecker.dismissPrompt()
+                    }
+                } message: {
+                    Text("当前 "
+                        + AppUpdate.currentVersion + "（"
+                        + AppUpdate.currentBuild
+                        + "）。覆盖安装，数据与设置保留。")
+                }
+                .alert(
+                    "正在更新",
+                    isPresented: Binding(
+                        get: { updateChecker.statusText != nil },
+                        set: { shown in
+                            if !shown {
+                                updateChecker.statusText = nil
+                            }
+                        })
+                ) {
+                    Button("后台进行", role: .cancel) {
+                        updateChecker.statusText = nil
+                    }
+                } message: {
+                    Text(updateChecker.statusText ?? "")
+                }
                 // 日记上报回前台补检（2.2.7）：回到前台
                 // 时有待发标记立即补发，不等下次冷启动
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
                         DeviceHeartbeat.shared
                             .setForeground(true)
+                        // 回前台复查更新（218，自带 1 小时节流）
+                        AppUpdateChecker.shared.checkOnForeground()
                         Task { @MainActor in
                             DiaryUploader.shared.noteForegroundActive()
                         }
