@@ -77,3 +77,4 @@ jobs:
           name: lvguo-native-ios-unsigned
           path: ios-native/lvguo-native-unsigned.ipa
           if-no-files-found: error
+          retention-days: 3
