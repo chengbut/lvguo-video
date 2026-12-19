@@ -652,6 +652,7 @@ private final class DeltaDownloader: NSObject,
 }
 
 import Combine
+import SwiftUI
 import UIKit
 
 /// 启动/回前台自动检查更新（218）：旧版只有设置页
@@ -826,5 +827,65 @@ final class AppUpdateChecker: ObservableObject {
             x: top.view.bounds.midX, y: top.view.bounds.midY,
             width: 1, height: 1)
         top.present(sheet, animated: true)
+    }
+}
+
+/// 自动更新两个弹窗（218）：独立 ViewModifier，
+/// 不许内联进根视图长链——SwiftUI 类型检查会超时
+/// （CI #327 双 macOS 都倒在这）。有新版才弹提示，
+/// 增量下载进度弹窗可转后台
+struct AppUpdateAlerts: ViewModifier {
+    @ObservedObject var checker: AppUpdateChecker
+
+    private var promptTitle: String {
+        guard let info = checker.promptInfo else {
+            return "发现新版本"
+        }
+        return "发现新版本 \(info.version)（\(info.build)）"
+    }
+
+    private var promptMessage: String {
+        "当前 " + AppUpdate.currentVersion + "（"
+            + AppUpdate.currentBuild
+            + "）。覆盖安装，数据与设置保留。"
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .alert(promptTitle, isPresented: promptBinding) {
+                Button("立即更新") {
+                    if let info = checker.promptInfo {
+                        checker.startUpdate(info)
+                    }
+                }
+                Button("稍后", role: .cancel) {
+                    checker.dismissPrompt()
+                }
+            } message: {
+                Text(promptMessage)
+            }
+            .alert("正在更新", isPresented: statusBinding) {
+                Button("后台进行", role: .cancel) {
+                    checker.statusText = nil
+                }
+            } message: {
+                Text(checker.statusText ?? "")
+            }
+    }
+
+    private var promptBinding: Binding<Bool> {
+        Binding(
+            get: { checker.promptInfo != nil },
+            set: { shown in
+                if !shown { checker.dismissPrompt() }
+            })
+    }
+
+    private var statusBinding: Binding<Bool> {
+        Binding(
+            get: { checker.statusText != nil },
+            set: { shown in
+                if !shown { checker.statusText = nil }
+            })
     }
 }
