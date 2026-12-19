@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "description": "腾讯视频官方会员源：一端登录三端共用、VIP、一个设备位、官方历史",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "4f8d1c2fc1ccde81ce6a3552fd02797068922dfb654e3e507557693aa5f7bf34",
-      "size": 107025
+      "sha256": "555d6e8bc9aef8d90ee72d279641ba848309b583c1df59038433f63ebd439d79",
+      "size": 109890
     },
     {
       "id": "iqiyi",
