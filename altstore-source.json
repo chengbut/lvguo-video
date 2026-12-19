@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "194",
-          "date": "2026-12-18",
+          "buildVersion": "216",
+          "date": "2026-12-20",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned.ipa",
-          "localizedDescription": "2.7.0(194)：含192 cookie持久/embed失败不自动回退官方页/榜单保底，193爱优腾拆三源承接登录历史，194编译修复；真机未验",
-          "size": 15951256,
+          "localizedDescription": "2.7.0(216)：含215腾讯三页补回收，216加密封面解密+原图回退（黄果封面）、回收进度锁关闭、cookie保守去重、网页400与refreshVip日记；真机未验",
+          "size": 16089179,
           "version": "2.7.0"
         },
         {
