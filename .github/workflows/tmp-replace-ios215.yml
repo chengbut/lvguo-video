@@ -1,0 +1,19 @@
+name: tmp-replace-ios215
+on: workflow_dispatch
+permissions:
+  contents: write
+  actions: read
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download iOS 215 artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api repos/${{ github.repository }}/actions/artifacts/17310894964/zip > artifact.zip
+          unzip -o artifact.zip
+          ls -l
+          cp lvguo-native-unsigned.ipa lvguo-2.7.0-ios-unsigned.ipa
+          sha256sum lvguo-2.7.0-ios-unsigned.ipa
+          gh release upload v2.7.0 lvguo-2.7.0-ios-unsigned.ipa --clobber --repo ${{ github.repository }}
