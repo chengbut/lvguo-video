@@ -94,6 +94,9 @@ struct WebPlaybackView: View {
     /// 自动连播新集安静起播（原生口径：用户正
     /// 沉浸观看，控件不因切集弹出来）
     @State private var quietStart = false
+    /// 方向请求代次：落定重试凭它作废——关页/
+    /// 上锁后旧重试醒来不许再把方向拽回横屏
+    @State private var orientationToken = 0
 
     init(target: WebPlaybackTarget) {
         _target = State(initialValue: target)
@@ -233,8 +236,26 @@ struct WebPlaybackView: View {
     }
 
 
+    /// 方向请求（224 修横屏被拒）：请求写法与原生
+    /// PlayerPage.toggleFullscreen 同一套
+    /// requestGeometryUpdate，两页还共用同一个
+    /// fullScreenCover，差别只在时机——原生是呈现
+    /// 落定后用户点按才请求（真机能转横屏，修复轮
+    /// 12 还治过「切换横屏后控件消失」），本页旧版
+    /// 在 SwiftUI onAppear 里请求，那是转场刚开始、
+    /// cover 还没接管方向判定，系统按底下竖屏的根
+    /// 界面判，日记 #557 即「None of the requested
+    /// orientations are supported... Supported:
+    /// portrait」。所以进页请求改等呈现落定
+    /// （handlePresentationSettled），这里请求前先
+    /// 让根与顶层控制器重报支持方向，免得系统拿
+    /// 转场期缓存的旧判定回绝。发起即记一行并带
+    /// 顶层当下支持的方向（原生发起/失败成对同口
+    /// 径）：有发起无失败 = 已请求成功，若顶层仍
+    /// 只报 portrait 也当场看得见，不用猜
     private func requestOrientation(
-        _ mask: UIInterfaceOrientationMask
+        _ mask: UIInterfaceOrientationMask,
+        reason: String
     ) {
         let scenes: [UIWindowScene] =
             UIApplication.shared.connectedScenes
@@ -244,6 +265,21 @@ struct WebPlaybackView: View {
                 $0.activationState == .foregroundActive
             } ?? scenes.first
         guard let scene else { return }
+        var top = scene.keyWindow?.rootViewController
+        top?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        top?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        let supported = top.map {
+            orientationMaskText(
+                $0.supportedInterfaceOrientations)
+        } ?? "无顶层控制器"
+        DiaryStore.shared.add(
+            "网页播放方向已请求（目标："
+                + orientationTargetText(mask)
+                + "，" + reason
+                + "，顶层支持：" + supported + "）")
         scene.requestGeometryUpdate(
             UIWindowScene.GeometryPreferences.iOS(
                 interfaceOrientations: mask)
@@ -251,8 +287,71 @@ struct WebPlaybackView: View {
             // 系统拒绝（方向锁定等）进日记，
             // 锁方向没生效时分得清（原生同口径）
             DiaryStore.shared.add(
-                "网页播放方向请求未生效："
-                    + error.localizedDescription)
+                "网页播放方向请求未生效（" + reason
+                    + "）：" + error.localizedDescription)
+        }
+    }
+
+    private func orientationMaskText(
+        _ mask: UIInterfaceOrientationMask
+    ) -> String {
+        var parts: [String] = []
+        if mask.contains(.portrait) {
+            parts.append("portrait")
+        }
+        if mask.contains(.landscapeLeft) {
+            parts.append("landscapeLeft")
+        }
+        if mask.contains(.landscapeRight) {
+            parts.append("landscapeRight")
+        }
+        if mask.contains(.portraitUpsideDown) {
+            parts.append("portraitUpsideDown")
+        }
+        return parts.isEmpty
+            ? "空" : parts.joined(separator: ",")
+    }
+
+    private func orientationTargetText(
+        _ mask: UIInterfaceOrientationMask
+    ) -> String {
+        switch mask {
+        case .landscape: return "横屏"
+        case .portrait: return "竖屏"
+        case .allButUpsideDown: return "不限(除倒置)"
+        default: return orientationMaskText(mask)
+        }
+    }
+
+    /// 呈现落定才请求横屏（224）：WebPresentation-
+    /// Settled 的子控制器 viewDidAppear 在 cover
+    /// 转场结束时才回调，这时 cover 已是方向判定
+    /// 的顶层，与原生点按请求处在同一状态。落定后
+    /// 0.6 秒仍竖屏再请求一次且只一次——转场收尾
+    /// 与方向判定交接若差一拍，第一次仍可能被旧
+    /// 判定回绝；代次令牌管作废，关页/上锁/换了
+    /// 新一轮落定，旧重试醒来直接放弃。需重登/无
+    /// hints 的页 wantsLandscape 为假、照常竖屏，
+    /// 锁定态也不抢（系统全屏播放器退回来会再走
+    /// 一次落定，锁着的方向不许被它拽走；没锁时
+    /// 这条正好把横屏要回来）
+    private func handlePresentationSettled() {
+        guard wantsLandscape, !locked else { return }
+        orientationToken += 1
+        let token = orientationToken
+        requestOrientation(.landscape, reason: "呈现落定")
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 600_000_000)
+            guard token == orientationToken,
+                  wantsLandscape, !locked
+            else { return }
+            let now = currentOrientationMask()
+            guard now == .portrait
+                    || now == .portraitUpsideDown
+            else { return }
+            requestOrientation(
+                .landscape, reason: "落定后仍竖屏重试")
         }
     }
 
@@ -594,7 +693,9 @@ struct WebPlaybackView: View {
             scheduleChromeHide()
         }
         if wantsLandscape, !locked {
-            requestOrientation(.landscape)
+            // 切集时呈现早已落定，与原生点按同一
+            // 状态，直接请求不用等落定回调
+            requestOrientation(.landscape, reason: "切集")
         }
     }
 
@@ -611,13 +712,17 @@ struct WebPlaybackView: View {
     /// 边缘返回手势是 UIKit 层装的，锁定态
     /// 仍可能滑出，记为已知缺口
     private func setLocked(_ value: Bool) {
+        // 锁的意图比在途的落定重试新，先作废重试
+        orientationToken += 1
         if value {
             showSpeedPanel = false
-            requestOrientation(currentOrientationMask())
+            requestOrientation(
+                currentOrientationMask(), reason: "上锁")
         } else {
             requestOrientation(
                 wantsLandscape
-                    ? .landscape : .allButUpsideDown)
+                    ? .landscape : .allButUpsideDown,
+                reason: "解锁")
         }
     }
 
@@ -724,18 +829,28 @@ struct WebPlaybackView: View {
         }
         UIApplication.shared.isIdleTimerDisabled = true
         scheduleChromeHide()
-        if wantsLandscape {
-            requestOrientation(.landscape)
-        }
+        // 横屏不在这里请求（224）：onAppear 是转场
+        // 刚开始、cover 还没接管方向判定，#557 就
+        // 是在这被按竖屏根界面回绝的。改等
+        // WebPresentationSettled 的 viewDidAppear
+        // （呈现落定），见 handlePresentationSettled
     }
     private func onDisappearAction() {
+        // 先作废在途的落定重试，关页后旧重试不许
+        // 把已恢复的方向再拽回横屏
+        orientationToken += 1
         UIApplication.shared.isIdleTimerDisabled = false
         if wantsLandscape {
-            requestOrientation(.portrait)
+            // 竖屏根界面本就支持，退场转场期请求也
+            // 不会被回绝；系统全屏播放器盖住本页时
+            // onDisappear 同样会走这条，退回来时落定
+            // 回调再把横屏要回来，两条不打架
+            requestOrientation(.portrait, reason: "退场")
         } else if locked {
             // 锁定态被边缘手势滑出：方向钉子拔掉，
             // 不把整个 App 锁死在一个朝向
-            requestOrientation(.allButUpsideDown)
+            requestOrientation(
+                .allButUpsideDown, reason: "锁定态退场")
         }
     }
 
@@ -919,6 +1034,14 @@ struct WebPlaybackView: View {
         .coverSwipeBack(onDismiss: {
             closeTracker.note("边缘手势")
         })
+        // 呈现落定信号（224）：零尺寸子控制器，
+        // viewDidAppear 即 cover 转场结束，横屏
+        // 请求等它，见 handlePresentationSettled
+        .background(
+            WebPresentationSettled(
+                onSettled: handlePresentationSettled)
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false))
         .onChange(of: gestureMode) { old, new in
             // 锁的方向同步（223 缝合）：界面互斥
             // 归手势层，进出锁定在这里钉/拔方向，
@@ -931,5 +1054,49 @@ struct WebPlaybackView: View {
         }
         .onAppear(perform: onAppearAction)
         .onDisappear(perform: onDisappearAction)
+    }
+}
+
+/// 呈现落定信号（224）：SwiftUI onAppear 在 cover
+/// 转场刚开始就回调，那时方向判定还在底下的竖屏
+/// 根界面手里，横屏请求必被回绝（日记 #557）。
+/// 零尺寸子控制器的 viewDidAppear 等转场结束才来，
+/// 形态照 EdgeSwipeBackInstaller 的现成写法（它
+/// 同样靠 viewDidAppear 装边缘手势），不发明新桥。
+/// 系统全屏播放器（爱奇艺系统接管那层）盖住本页
+/// 再退回来也会再走一次 viewDidAppear，横屏顺势
+/// 要回来；播放形态/线路/inline 一概不碰，这里
+/// 只报「本页又成顶层了」这一件事
+private struct WebPresentationSettled:
+    UIViewControllerRepresentable
+{
+    var onSettled: () -> Void
+
+    func makeUIViewController(context: Context)
+        -> SettledVC
+    {
+        let vc = SettledVC()
+        vc.onSettled = onSettled
+        return vc
+    }
+
+    func updateUIViewController(
+        _ vc: SettledVC, context: Context
+    ) {
+        vc.onSettled = onSettled
+    }
+
+    final class SettledVC: UIViewController {
+        var onSettled: (() -> Void)?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            // 挪到下一拍再回调：viewDidAppear 还在
+            // UIKit 转场收尾的调用栈里，方向请求和
+            // @State 写入都不跟它挤同一拍
+            DispatchQueue.main.async { [weak self] in
+                self?.onSettled?()
+            }
+        }
     }
 }

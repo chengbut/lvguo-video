@@ -432,6 +432,13 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         /// 来源模块 id：解密准备的 moov 拉取按它取
         /// 单独代理设置（与正式取流同口径）
         var sourceId: String = ""
+        /// 本地流尝试（localStream 官方流）：根文件
+        /// 请求开始/在途字节诊断与字节存活记账只对
+        /// 它开——日记 #555/#557 腾讯系统内核探路
+        /// 2 字节后静默挂死，日志只在请求完成时记、
+        /// 在途字节是盲区；红果等原生源不记、不改
+        /// 任何时序（见 LocalStreamByteLiveness）
+        var isLocalStreamAttempt = false
     }
 
     /// 整表加载（播放列表）：先下完、改写地址、再整表回给播放器，
@@ -480,6 +487,35 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         /// 块推进 chunk 长度。嗅探缓冲整段回放时
         /// 同样从此偏移起算，不错位
         var nextRespondOffset: Int64 = 0
+        /// 根媒体文件请求（本地流诊断用）：渐进
+        /// MP4 的根文件与 HLS 分片在此分开，请求
+        /// 开始/在途字节行只记根文件，不刷分片
+        var isRootFile = false
+        /// 本条目内根文件请求序号（1 起，诊断行
+        /// 对照开始/在途/完成用；非根文件恒 0）
+        var rootRequestNumber = 0
+        /// 本任务已从网络收到的字节（本地流在途
+        /// 诊断用；respondedBytes 是已回播放器的，
+        /// 嗅探攒住/封顶丢掉的都在差额里）
+        var receivedBytes: Int64 = 0
+    }
+
+    /// 本地流资源代理的字节存活（日记 #555/#557）：
+    /// 按资源 key 累计本条目全部流式请求已收字节与
+    /// 最近一字节时刻，引擎的首帧看门狗/加载兜底据
+    /// 它判「字节还在进、只是慢」延长等待，与软件
+    /// 内核读 LocalFileServer.proxyLiveness 同口径。
+    /// 只记 isLocalStreamAttempt 条目，其余条目查询
+    /// 恒空。诊断节流计数也同住这里：请求开始与
+    /// 在途字节行都封顶，播长片不刷日记环
+    struct LocalStreamByteLiveness {
+        var receivedBytes: Int64 = 0
+        var lastByteAt: Date?
+        /// 当前在途流式请求数（查询当刻数 pending）
+        var activeRequests = 0
+        var rootRequests = 0
+        var inFlightLogs = 0
+        var lastInFlightLogAt: Date?
     }
 
     /// 分片内存缓存（网飞猫长片 seek 无感）：长片
@@ -546,6 +582,26 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
     /// 每种只记一行：contentInformation 实际填了什么 UTI
     /// 是 Cannot Open 排查的关键证据，不能靠猜）
     private var contentTypeLogged: Set<String> = []
+    /// 本地流字节存活表（资源 key → 累计），
+    /// unregister/shutdown 随条目清掉
+    private var localStreamLivenessByKey:
+        [String: LocalStreamByteLiveness] = [:]
+
+    /// 查本地流字节存活（引擎看门狗用）：累计字节
+    /// 与最近字节时刻读表，在途请求数当刻数
+    /// pending（任务结束即摘表，不单独维护计数防
+    /// 漂移）。非本地流/未知 key 回空存活
+    func localStreamLiveness(
+        for key: String
+    ) -> LocalStreamByteLiveness {
+        lock.lock()
+        defer { lock.unlock() }
+        var liveness = localStreamLivenessByKey[key]
+            ?? LocalStreamByteLiveness()
+        liveness.activeRequests = pending.values
+            .filter { $0.key == key }.count
+        return liveness
+    }
 
     private func logContentTypeOnce(key: String, kind: String, line: String) {
         lock.lock()
@@ -667,6 +723,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         containers.removeValue(forKey: key)
         segmentTimelines.removeValue(forKey: key)
         segmentOKCounts.removeValue(forKey: key)
+        localStreamLivenessByKey.removeValue(forKey: key)
         contentTypeLogged = contentTypeLogged.filter { !$0.hasPrefix(key) }
         lock.unlock()
         staleTasks.forEach { $0.cancel() }
@@ -700,6 +757,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         decryptors.removeAll()
         roles.removeAll()
         containers.removeAll()
+        localStreamLivenessByKey.removeAll()
         let session = sessionStorage
         sessionStorage = nil
         lock.unlock()
@@ -966,9 +1024,38 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         // 明文/不支持转直通）再放行，不攒缓冲
         var decryptor: CENCResourceDecryptor?
         var decryptSession: CENCTransformSession?
-        let isDecryptRoot = isRootRequest(url, entry: entry)
+        let isRootFile = isRootRequest(url, entry: entry)
             || (entry.baseURL?.path.isEmpty == true
                 && url.path == "/")
+        let isDecryptRoot = isRootFile
+        // 本地流根文件请求开始诊断（日记 #555/
+        // #557）：旧版只在请求完成时落一行，探路
+        // 2 字节后挂死的请求在日记里和「从没发出
+        // 过」长一个样。开始即记偏移与请求长，挂
+        // 在哪一步一眼可见。低频：每条目前 6 个根
+        // 请求逐个记（起播的探路/moov/正文都在这
+        // 个窗口里），之后每 25 个记一个，长片拖
+        // 动/缓冲的 Range 请求不刷日记环
+        var rootRequestNumber = 0
+        var rootStartLine: String?
+        if entry.isLocalStreamAttempt, isRootFile {
+            var liveness = localStreamLivenessByKey[key]
+                ?? LocalStreamByteLiveness()
+            liveness.rootRequests += 1
+            rootRequestNumber = liveness.rootRequests
+            localStreamLivenessByKey[key] = liveness
+            if rootRequestNumber <= 6
+                || rootRequestNumber % 25 == 0 {
+                rootStartLine =
+                    "根文件请求开始：\(Self.classify(realURL))"
+                    + "（第 \(rootRequestNumber) 个根请求 · "
+                    + "偏移 \(requestedFrom) · "
+                    + (requestedLength > 0
+                        ? "请求长 \(requestedLength) 字节"
+                        : "至文件尾")
+                    + "）"
+            }
+        }
         if !entry.decryptionKeyHex.isEmpty, isDecryptRoot {
             // 外层 lock 已持有（202 核验 P0）：
             // NSLock 不可重入，内层再 lock 必死锁
@@ -993,9 +1080,14 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             cacheBuffer: cacheable ? Data() : nil,
             cacheURL: cacheable ? realURL : nil,
             decryptSession: decryptSession,
-            nextRespondOffset: requestedFrom
+            nextRespondOffset: requestedFrom,
+            isRootFile: isRootFile,
+            rootRequestNumber: rootRequestNumber
         )
         lock.unlock()
+        if let rootStartLine {
+            DiaryStore.shared.add(rootStartLine)
+        }
         if let decryptor, !decryptor.isReady {
             let taskId = task.taskIdentifier
             decryptor.prepare { [weak self] in
@@ -1440,6 +1532,51 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         lock.unlock()
         if isWhole || isPrefetch { return }
         guard var state else { return }
+        // 本地流字节存活 + 根文件在途字节诊断（日记
+        // #555/#557）：收到一块记一笔累计与时刻（看
+        // 门狗延长判据），在途行低频落日记——首块
+        // 先落一行（探路几字节也看得见），之后同条
+        // 目至少隔 4 秒一行、总共至多 12 行（覆盖
+        // 起播约一分钟，正常播放的持续进字节不刷
+        // 日记环）。行内带本请求已收与条目累计：
+        // 「请求开始后在途停在 2 字节」和「字节在
+        // 涨只是慢」就此可分
+        if state.entry.isLocalStreamAttempt {
+            state.receivedBytes += Int64(data.count)
+            var inFlightLine: String?
+            lock.lock()
+            if pending[dataTask.taskIdentifier]?.request
+                === state.request {
+                var liveness =
+                    localStreamLivenessByKey[state.key]
+                    ?? LocalStreamByteLiveness()
+                liveness.receivedBytes += Int64(data.count)
+                liveness.lastByteAt = Date()
+                let now = Date()
+                if state.isRootFile,
+                   liveness.inFlightLogs < 12,
+                   liveness.lastInFlightLogAt.map({
+                       now.timeIntervalSince($0) >= 4
+                   }) ?? true {
+                    liveness.inFlightLogs += 1
+                    liveness.lastInFlightLogAt = now
+                    let active = pending.values
+                        .filter { $0.key == state.key }.count
+                    inFlightLine =
+                        "根文件在途字节：第 "
+                        + "\(state.rootRequestNumber) 个根请求"
+                        + "（偏移 \(state.requestedFrom)）"
+                        + "本请求已收 \(state.receivedBytes) 字节"
+                        + " · 本条目累计 \(liveness.receivedBytes) 字节"
+                        + " · 在途 \(active) 个请求"
+                }
+                localStreamLivenessByKey[state.key] = liveness
+            }
+            lock.unlock()
+            if let inFlightLine {
+                DiaryStore.shared.add(inFlightLine)
+            }
+        }
 
         var chunk = data
         if !state.sniffDecided {
@@ -5156,6 +5293,27 @@ final class PlaybackEngine: ObservableObject {
     /// 或呈现网页），问过不再问；链重置与播成功
     /// 时清零
     private var chainLocalFinalAskDone = false
+    /// 本地流静默挂死后钉住软件内核（日记 #555/
+    /// #557）：探针实证流活着、系统内核却首帧超
+    /// 时静默挂死（腾讯 http MP4 探路 2 字节后无
+    /// 任何回调），问题在 AVPlayer 对这条流的打开
+    /// 本身，不在节点——旧版换核逻辑只认明确拒收/
+    /// 带密钥，挂死进恢复链轮换四条同档 CDN、每
+    /// 条白等 8 秒，FFmpeg 始终没上场。置位后本
+    /// 链一切打开（恢复重载、终局询问拿回的新线）
+    /// 直走软件内核，恢复链不切同档备用、不轮换
+    /// 变体；软件内核首帧前再败即终局问会话层回
+    /// 网页。只由本地流（isLocalStreamAttempt）
+    /// 的挂死定性置位，链重置与播成功时清零，红
+    /// 果等原生源的链永远碰不到它
+    private var chainLocalStreamSoftwarePinned = false
+    /// 本链已发出的本地流终局询问次数（撞上限与
+    /// 钉核终局共用计数）：会话层契约是同集只重
+    /// 取一次、再败回网页，引擎侧封顶 2 次——第
+    /// 一次可能拿回新线，第二次会话层额度已尽必
+    /// 呈现网页；封顶防会话层异常回新线时引擎无
+    /// 限问下去。链重置与播成功时清零
+    private var chainLocalStreamFinalAsks = 0
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -5429,6 +5587,11 @@ final class PlaybackEngine: ObservableObject {
     }
     /// 格式探针（直链计划）：结果供失败分类与失败页文案
     private var probeVerdict: MediaFormatProbe.Verdict?
+    /// 探针结论对应的地址：probeVerdict 跨链内重
+    /// 开保留、门控还可能改选别的变体，本地流挂
+    /// 死定性要认「探的就是当前地址」才算流活着
+    /// 的证据，不拿上一条线的 206 替这条线作证
+    private var probeVerdictURL: String?
     private var activeProbe: MediaFormatProbe?
     /// 本次 load 是否由恢复阶梯触发：恢复链内的 load
     /// 不重置格式失败计数与定性（新签名地址每轮都不同，
@@ -5523,6 +5686,12 @@ final class PlaybackEngine: ObservableObject {
     /// 原先无人登记，新一次 load 开始时统一 cancel，
     /// 避免恢复重开一轮就多挂一轮远端下载
     private var auditProbes: [MP4StructureProbe] = []
+    /// 本地流门控决策后停探针的代次（日记 #555/
+    /// #557）：取消在途探针还不够——探针结论送达
+    /// 口在 decide 返回后会 startNextProbes 补探
+    /// 队列里的下一组，队列也得认停。代次对不上
+    /// 的新装载不受影响
+    private var auditProbesStoppedGeneration: Int?
     /// 变体审计（修复轮 9）：本次 load 的审计目标是否
     /// 已覆盖所选地址——覆盖时格式探针完成回调不再
     /// 单独起结构探针（审计探针的完整结构行会落盘，
@@ -6122,6 +6291,8 @@ final class PlaybackEngine: ObservableObject {
             chainForceSoftwareDecode = false
             chainRecoverySteps = 0
             chainLocalFinalAskDone = false
+            chainLocalStreamSoftwarePinned = false
+            chainLocalStreamFinalAsks = 0
             // 切后台硬解快照随新链清除（日记 310/311）：
             // 新播放的新会话没跨过后台，旧快照不许毒
             // 到它（链内重开不经此块，快照保留）
@@ -6132,6 +6303,7 @@ final class PlaybackEngine: ObservableObject {
             formatFailureRetries = 0
             chainFormatFatal = false
             probeVerdict = nil
+            probeVerdictURL = nil
             triedSoftwareThisChain = false
             triedAVPlayerThisChain = false
             chainSuccessRecorded = false
@@ -6196,6 +6368,7 @@ final class PlaybackEngine: ObservableObject {
                 guard let self, generation == self.loadGeneration else { return }
                 if let verdict {
                     self.probeVerdict = verdict
+                    self.probeVerdictURL = url.absoluteString
                     DiaryStore.shared.add(verdict.diaryLine)
                     // MP4 结构探针（修复轮 6）：解析 ftyp
                     // 品牌 / moov 位置 / 轨道编码，解释
@@ -6295,10 +6468,22 @@ final class PlaybackEngine: ObservableObject {
                 )
                 return
             }
-            probeAllVariants(
-                targets: auditTargets, sourceId: request.sourceId,
-                generation: generation, completion: nil
-            )
+            if request.isLocalStreamAttempt {
+                // 本地流没走门控（单档位、同档备用不
+                // 进审计目标）时结构探针纯属后台日记，
+                // 还和起播抢同一 CDN——与门控决策后停
+                // 探针同一口径，直接不发；16 字节格式
+                // 探针照常跑，流活着的证据靠它
+                DiaryStore.shared.add(
+                    "变体审计：本地流未走门控，不发后台"
+                        + "结构探针（不与播放抢同一 CDN）"
+                )
+            } else {
+                probeAllVariants(
+                    targets: auditTargets, sourceId: request.sourceId,
+                    generation: generation, completion: nil
+                )
+            }
         }
         openWithRouting(request, generation: generation)
     }
@@ -6340,6 +6525,22 @@ final class PlaybackEngine: ObservableObject {
     /// 一落定，内核记忆按它所属来源记）
     private func openWithRouting(_ request: PlaybackRequest, generation: Int) {
         currentRequest = request
+        // 本地流钉核优先于一切路由（日记 #555/
+        // #557）：本链系统内核已静默挂死实证，恢复
+        // 重载与终局询问拿回的新线都直走 FFmpeg，
+        // 不再让新线先撞一轮 AVPlayer 挂死。本地流
+        // 无密钥、必有直链地址，下面的 CENC/记忆分
+        // 支本就轮不到它，这里只把顺序钉死
+        if chainLocalStreamSoftwarePinned,
+           request.isLocalStreamAttempt,
+           request.url != nil {
+            DiaryStore.shared.add(
+                "路由：本地流本链已钉住软件内核"
+                    + "（系统内核静默挂死实证），直走 FFmpeg"
+            )
+            startSoftwareKernel(request, generation: generation)
+            return
+        }
         // 红果优先系统播放器（2026-12-18 主人定）：
         // 带 CENC 密钥的远端直链先走系统内核，资源
         // 代理本地解密等长转明文喂 AVPlayer（见
@@ -6775,7 +6976,9 @@ final class PlaybackEngine: ObservableObject {
                     playlistText: request.playlistText,
                     decryptionKeyHex: decryptable
                         ? request.decryptionKeyHex : "",
-                    sourceId: request.sourceId
+                    sourceId: request.sourceId,
+                    isLocalStreamAttempt:
+                        request.isLocalStreamAttempt
                 ), sourceId: request.sourceId
             )
             let assetURL: URL
@@ -7285,6 +7488,14 @@ final class PlaybackEngine: ObservableObject {
         }
         var probesInFlight = 0
         func startNextProbes() {
+            // 本地流门控已决策停探针（见 runVariantGate
+            // 的 decide）：队列里排着的组也不许再起——
+            // 结论送达口是 decide 返回后才调到这里的，
+            // 只取消在途探针拦不住补探
+            if auditProbesStoppedGeneration == generation {
+                probeQueue.removeAll()
+                return
+            }
             while probesInFlight < 2, !probeQueue.isEmpty {
                 let (group, url) = probeQueue.removeFirst()
                 guard let first = group.first else { continue }
@@ -7361,6 +7572,30 @@ final class PlaybackEngine: ObservableObject {
             // 门控决策点（2.2.2 线 C 起播计时）：快速
             // 决策与等齐结论最终都经此收口
             self.stageGateDecidedAt = Date()
+            // 本地流决策后停结构探针（日记 #555/
+            // #557）：旧版其余审计转后台继续多步
+            // Range 步进，和播放器抢同一 CDN 的连接
+            // 与带宽——腾讯挂死现场探针在后台续跑，
+            // 是不是帮凶说不清，但决策已定、结论只剩
+            // 日记价值，不值得让它和起播同抢一条线。
+            // 只限本地流：红果等原生源的后台审计还
+            // 担着结论缓存回写与 hvc1 路由，行为不
+            // 动。取消在途 + 记停探代次拦队列补探，
+            // 迟到结论随 cancel 不回调
+            if request.isLocalStreamAttempt {
+                self.auditProbesStoppedGeneration = generation
+                if !self.auditProbes.isEmpty {
+                    DiaryStore.shared.add(
+                        "变体审计：本地流门控已决策，停掉其余"
+                            + "结构探针（在途取消、队列不再补探，"
+                            + "不与播放抢同一 CDN）"
+                    )
+                }
+                for probe in self.auditProbes {
+                    probe.cancel()
+                }
+                self.auditProbes.removeAll()
+            }
             if allEncrypted {
                 self.allVariantsEncrypted = true
                 let count = targets.filter { Self.isHTTP($0.url) }.count
@@ -9190,6 +9425,12 @@ final class PlaybackEngine: ObservableObject {
         chainForceSoftwareDecode = false
         chainRecoverySteps = 0
         chainLocalFinalAskDone = false
+        // 钉核随成功清零（与软解标记同口径，真播成
+        // 功即视为新链）：软件内核已按来源记进内核
+        // 记忆，本集后续恢复照样先走软件，不靠钉核
+        // 续命，也不把一次挂死带进后面的集
+        chainLocalStreamSoftwarePinned = false
+        chainLocalStreamFinalAsks = 0
         // 链起点随成功续命（2.2.6 线 5 修 2）：旧版
         // chainStartedAt 只在新播放重置，长播放中
         // 途出故障时链龄早已超过 75 秒、首个失败即
@@ -9707,14 +9948,39 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
-    /// 加载看门狗：30 秒没就绪且毫无进度 → 超时失败，不许无限转圈
-    private func scheduleLoadTimeout(generation: Int) {
+    /// 加载看门狗：30 秒没就绪且毫无进度 → 超时失败，不许无限转圈。
+    /// 本地流字节存活顺延（日记 #555/#557，与软件
+    /// 内核加载兜底同口径）：首帧看门狗因资源代理
+    /// 在进字节一路延长时，本兜底不许 30 秒抢先误
+    /// 杀——到点先查同一份字节存活，还在进就顺延
+    /// 8 秒、最多 3 次，字节停了照旧落锤
+    private func scheduleLoadTimeout(
+        generation: Int, deferrals: Int = 0
+    ) {
         guard !didShutdown, !loadRetired else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+        let delay: TimeInterval = deferrals == 0 ? 30 : 8
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.didShutdown, !self.loadRetired,
                   generation == self.loadGeneration,
                   self.phase == .loading,
                   self.player.currentItem?.status != .readyToPlay else { return }
+            if deferrals < 3,
+               let liveness = self.localStreamByteLiveness(),
+               liveness.activeRequests > 0,
+               liveness.receivedBytes > 0,
+               let lastByteAt = liveness.lastByteAt,
+               Date().timeIntervalSince(lastByteAt) <= 5 {
+                DiaryStore.shared.add(
+                    "加载看门狗：本地流系统内核仍在进字节"
+                        + "（资源代理已收 \(liveness.receivedBytes) 字节），"
+                        + "顺延（第 \(deferrals + 1) 次）"
+                )
+                self.scheduleLoadTimeout(
+                    generation: generation,
+                    deferrals: deferrals + 1
+                )
+                return
+            }
             self.timedOut = true
             self.handleFailure(
                 reason: self.loadWasSwitch ? "swap_no_start" : "open_exception",
@@ -9932,6 +10198,35 @@ final class PlaybackEngine: ObservableObject {
                         stormSampleStart = nil
                         continue
                     }
+                }
+                // 本地流系统内核字节存活延长（日记
+                // #555/#557）：旧版延长只给了软件内核，
+                // AVPlayer 这边 8 秒硬切——字节明明在
+                // 进、只是 moov 大/节点慢的流和探路
+                // 2 字节后静默挂死的流吃同一刀。现在
+                // 查资源代理的字节存活（口径与软件侧
+                // 一致：在途、有字节、最近字节在 5 秒
+                // 内），在进就延长一轮、共用 3 次上
+                // 限；挂死形态最近字节早已过期，不延
+                // 长，照旧 8 秒落锤进挂死定性换核
+                if self.firstFrameWatchdogExtensions < 3,
+                   let liveness = self.localStreamByteLiveness(),
+                   liveness.activeRequests > 0,
+                   liveness.receivedBytes > 0,
+                   let lastByteAt = liveness.lastByteAt,
+                   Date().timeIntervalSince(lastByteAt) <= 5 {
+                    self.firstFrameWatchdogExtensions += 1
+                    DiaryStore.shared.add(
+                        "起播首帧看门狗：本地流系统内核仍在"
+                            + "进字节（资源代理已收 "
+                            + "\(liveness.receivedBytes) 字节 · "
+                            + "在途 \(liveness.activeRequests) 个请求），"
+                            + "延长等待（第 \(self.firstFrameWatchdogExtensions) 次）"
+                    )
+                    waitStart = Date()
+                    stormSampleBytes = -1
+                    stormSampleStart = nil
+                    continue
                 }
                 // 切后台硬解失效（日记 310/311）：会话
                 // 跨后台后硬解错误已爆发、无首帧，根源
@@ -10558,6 +10853,22 @@ final class PlaybackEngine: ObservableObject {
             startSoftwareKernel(routed, generation: loadGeneration)
             return
         }
+        // 本地流静默挂死与钉核终局（日记 #555/
+        // #557）：两支都排在变体排除记账之前——挂
+        // 死的地址没罪（探针活着），记进排除集只会
+        // 让终局询问拿回的新线计划被轮换改选；钉核
+        // 终局同理不记账、不轮换。非本地流两支都在
+        // 标记守卫处落空，红果等原生源分毫不动
+        if swapToSoftwareAfterLocalStreamSilentHang(
+            raw: raw, generation: generation ?? loadGeneration
+        ) {
+            return
+        }
+        if finishPinnedLocalStreamFailure(
+            reason: reason, raw: raw
+        ) {
+            return
+        }
         // 变体轮换记账（2.2.5 线 A）：本次打开在出首
         // 帧前失败（首帧看门狗/加载兜底/内核报错都
         // 汇到这里），把实际打开的所选变体地址记入
@@ -11154,26 +11465,171 @@ final class PlaybackEngine: ObservableObject {
         return Self.deterministicLocalStreamFailure(raw)
     }
 
+    /// 本地流系统内核的字节存活（看门狗/加载兜底/
+    /// 挂死定性共用）：只在系统内核经资源代理打开
+    /// 本地流时有信号，直连（无凭据头/代理失败记
+    /// 忆）与非本地流回 nil，调用方维持原判
+    private func localStreamByteLiveness()
+        -> PlaybackResourceLoader.LocalStreamByteLiveness? {
+        guard activeKernel == .avplayer,
+              currentLoadUsedProxy,
+              currentRequest?.isLocalStreamAttempt == true,
+              let loaderKey else { return nil }
+        return resourceLoader.localStreamLiveness(for: loaderKey)
+    }
+
+    /// 本地流静默挂死换核（日记 #555/#557）：探针
+    /// 实证当前地址活着（格式探针 200/206，或资源
+    /// 代理真收过字节——腾讯探路那 2 字节也算），
+    /// 系统内核却首帧超时/加载超时、期间无任何失
+    /// 败回调，就是 AVPlayer 打开这条流本身挂死，
+    /// 不是节点死。旧版换核只认明确拒收（格式类/
+    /// -12881）与带密钥，挂死进恢复链把四条同档
+    /// CDN 逐条白等 8 秒，FFmpeg 始终没上场。现在
+    /// 同地址直接换软件内核并钉住本链（见
+    /// chainLocalStreamSoftwarePinned），不记变体
+    /// 排除——地址没罪，记了只会让后面的新线计划
+    /// 被轮换改选。明确错误（403/ATS/格式拒收）不
+    /// 经这里：那是数据面证据，照旧快切线/换核档；
+    /// 小窗切直连后的超时也不经这里（已播过的条目
+    /// 有自己的回退口径）。返回是否已接管
+    private func swapToSoftwareAfterLocalStreamSilentHang(
+        raw: String, generation: Int
+    ) -> Bool {
+        guard activeKernel == .avplayer,
+              !chainLocalStreamSoftwarePinned,
+              !firstFrameEvidenceSeen,
+              !pipDirectSwapDone,
+              let request = currentRequest,
+              request.isLocalStreamAttempt,
+              !request.isLocal,
+              let url = request.url,
+              raw.hasPrefix("起播首帧超时")
+                || raw == "加载超时（30 秒没有开始播放）",
+              localStreamDeterministicLabel(raw) == nil
+        else { return false }
+        let evidence: String
+        if let verdict = probeVerdict,
+           probeVerdictURL == url.absoluteString,
+           verdict.status == 200 || verdict.status == 206 {
+            evidence = "格式探针 \(verdict.status) 活着"
+                + "（\(verdict.container)）"
+        } else if let liveness = localStreamByteLiveness(),
+                  liveness.receivedBytes > 0 {
+            evidence = "资源代理已收 "
+                + "\(liveness.receivedBytes) 字节"
+        } else {
+            // 没证据证明流活着：可能是节点真死/极慢，
+            // 照旧进恢复链切备用线路，不钉核
+            return false
+        }
+        chainLocalStreamSoftwarePinned = true
+        let snapshot = localStreamByteLiveness().map {
+            "资源代理累计 \($0.receivedBytes) 字节 · "
+                + "在途 \($0.activeRequests) 个请求"
+        } ?? "直连打开，无代理字节账"
+        DiaryStore.shared.add(
+            "路由：本地流静默挂死定性（\(evidence)，"
+                + "系统内核首帧超时且无失败回调；\(snapshot)），"
+                + "同地址直接换 FFmpeg 软件内核，"
+                + "本链钉住软件内核、不轮换同档线"
+        )
+        var routed = request
+        if currentTime > 1 {
+            routed.startPosition = currentTime
+        }
+        startSoftwareKernel(routed, generation: generation)
+        return true
+    }
+
+    /// 钉核链的软件内核首帧前失败终局（日记 #555/
+    /// #557）：系统内核挂死、FFmpeg 也打不开这条
+    /// 流（看门狗内的解码重建/软解阶梯已先行试
+    /// 过，汇到 handleFailure 的多半是明确打开失
+    /// 败或阶梯耗尽），不再轮换同档线/换变体烧预
+    /// 算，直接问会话层终局——同集只重取一次的契
+    /// 约下，要么拿回新线（仍钉着软件内核开），要
+    /// 么会话层呈现网页线。已出首帧的失败不经这
+    /// 里（播得动的流中途出事照旧恢复链）；切后台
+    /// 硬解失效也放行回既有阶梯（后台不烧终局，
+    /// 回前台软解）。返回是否已接管
+    private func finishPinnedLocalStreamFailure(
+        reason: String, raw: String
+    ) -> Bool {
+        guard chainLocalStreamSoftwarePinned,
+              activeKernel == .software,
+              !firstFrameEvidenceSeen,
+              currentRequest?.isLocalStreamAttempt == true
+        else { return false }
+        // 系统内核那只 30 秒加载兜底与软件会话同代
+        // 次，换核后到点仍会落锤（phase 还在
+        // loading、主播放器已无条目）——那是旧内核
+        // 的迟到账，软件内核有自己的 30 秒兜底，不
+        // 许它把正在打开的 FFmpeg 打进终局
+        if raw == "加载超时（30 秒没有开始播放）" {
+            DiaryStore.shared.add(
+                "恢复链：本地流已换软件内核，系统内核的"
+                    + " 30 秒加载兜底迟到落锤已忽略"
+            )
+            return true
+        }
+        if backgroundHardwareDecodeFailed,
+           !Self.failureLooksLikeHTTP403Strict(raw) {
+            return false
+        }
+        DiaryStore.shared.add(
+            "恢复链：本地流双内核首帧前全败"
+                + "（系统内核静默挂死，软件内核：\(raw)），"
+                + "不轮换同档线，终局先问会话层回网页"
+        )
+        if beginLocalFinalAsk(
+            reason: reason, raw: raw,
+            cap: "双内核首帧前全败的终局",
+            allowRepeat: true
+        ) {
+            return true
+        }
+        // 终局询问额度已尽/无会话 handler：落失败
+        // 页（失败页还有「回网页播放」钮），不回恢复
+        // 链轮换同档线
+        failNow(reason: reason, raw: raw)
+        return true
+    }
+
     /// 本地流撞恢复上限时的终局询问：还没问过会
     /// 话层就跳过剩余备用直接问一次（会话层重取
     /// 一次新线，或按契约呈现网页线），回真表示
     /// 本轮已接管、别落失败页。非本地流/已问过/
-    /// 无会话 handler 回假，上限口径原样不动
+    /// 无会话 handler 回假，上限口径原样不动。
+    /// allowRepeat 只给钉核终局：第一次询问可能拿
+    /// 回新线，新线软件内核再败时还得问第二次，
+    /// 会话层同集重取额度已尽、这次必呈现网页；
+    /// 总次数封顶 2（chainLocalStreamFinalAsks）
     private func beginLocalFinalAsk(
-        reason: String, raw: String, cap: String
+        reason: String, raw: String, cap: String,
+        allowRepeat: Bool = false
     ) -> Bool {
         guard currentRequest?.isLocalStreamAttempt
                 == true,
-              !chainLocalFinalAskDone,
+              allowRepeat || !chainLocalFinalAskDone,
+              chainLocalStreamFinalAsks < 2,
               onRecover != nil else { return false }
         chainLocalFinalAskDone = true
+        chainLocalStreamFinalAsks += 1
         DiaryStore.shared.add(
-            "恢复链：本地流撞\(cap)，落页前先问会话层一次（重取新线或回网页）")
+            "恢复链：本地流撞\(cap)，落页前先问会话层"
+                + "（第 \(chainLocalStreamFinalAsks) 次终局询问，"
+                + "重取新线或回网页）")
         loadingMessage = "正在切换播放线路"
         phase = .loading
+        // 取址序号恒 1：播放页 onRecover 在序号 >3
+        // 时先换画质变体、根本不问会话层——终局询
+        // 问要的正是会话层的重取/回网页，旧版传
+        // recoveryAttempts，撞 6 次上限进来的询问
+        // 会被换档截胡，网页线永远轮不到
         scheduleRecovery(
             reason: reason, raw: raw,
-            attempt: max(recoveryAttempts, 1),
+            attempt: 1,
             finalLocalAsk: true)
         return true
     }
@@ -11424,6 +11880,7 @@ final class PlaybackEngine: ObservableObject {
             // 重试不切（同计划确认语义，见
             // chainSkipRotationOnce）；装载已作废不切
             if !finalLocalAsk,
+               !self.chainLocalStreamSoftwarePinned,
                !self.chainSkipRotationOnce,
                !self.chainFormatFatal,
                !self.loadRetired,
@@ -11490,7 +11947,19 @@ final class PlaybackEngine: ObservableObject {
                 // 费标记。轮换结果记入
                 // chainLastRecoveryRotated 驱动加载
                 // 文案（审查修复）
-                if self.chainSkipRotationOnce {
+                if self.chainLocalStreamSoftwarePinned {
+                    // 钉核链不轮换（日记 #555/#557）：终
+                    // 局询问拿回的新线按会话层选定的样子
+                    // 原样装载（仍直走软件内核），不切同
+                    // 档备用、不换变体——同档 CDN 在挂死
+                    // 定性里已被判为同一堵墙
+                    self.chainSkipRotationOnce = false
+                    self.chainLastRecoveryRotated = false
+                    DiaryStore.shared.add(
+                        "恢复链：本地流钉核链拿回新线，原样"
+                            + "装载（不切同档备用、不轮换变体）"
+                    )
+                } else if self.chainSkipRotationOnce {
                     self.chainSkipRotationOnce = false
                     self.chainLastRecoveryRotated = false
                 } else if let switched = self.backupSwitchRequest(
