@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.1.10",
-      "description": "腾讯视频源 1.1.10 候选:会话活后普通集getinfo本地取流通,但官方CDN全http/IP被iOS ATS拦,源标cleartext/requiresCleartextProxy+https优先+诊断proto计数,不硬改协议;cookie导出根治678条膨胀(domains只留primary,导出只带会话设备名);SVIP仍no-stream;device-unverified",
+      "version": "1.1.11",
+      "description": "腾讯视频源 1.1.11（日记 #558 同改）：qrHints version 改回 1，iOS 登录提示只认 1、源写 2 整份被丢回落通用兜底，只是腾讯兜底恰好能出登录页没当场露馅；选择器/注入脚本/视口/整组证据字段一个不丢，播放 hints version=2 宿主认没动。proto 诊断挪到 cat 旁边，之前被 220 字截断吞掉从没露过脸。试看门控/取流/线路全原样，SVIP 仍 no-stream；device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "ffed951f5f89110d24668bca7c71beb0a1679be94189f962a09834babb684bb8",
-      "size": 136588
+      "sha256": "671b5dba3cb64ad7492b39616b1bc727e9fa93ff29367397ad9898d364b62602",
+      "size": 137064
     },
     {
       "id": "iqiyi",
