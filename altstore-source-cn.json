@@ -18,7 +18,7 @@
         {
           "buildVersion": "220",
           "date": "2026-12-20",
-          "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned.ipa",
+          "downloadURL": "https://frosty-canyon-node.enzonic.dev/files/lvguo-ios-latest.ipa?v=9aa7acdde1b2",
           "localizedDescription": "2.7.0(220)：更新主线切自建镜像 Enzonic（全量包应用内下载+大小/哈希校验，镜像直链带内容指纹破 CDN 旧包缓存，坏了自动切 gh-proxy/GitHub），含218静默查更新与切集竞态修复；真机未验",
           "size": 16118752,
           "version": "2.7.0"
