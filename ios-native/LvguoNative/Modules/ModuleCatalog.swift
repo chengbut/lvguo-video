@@ -184,7 +184,7 @@ enum ModuleCatalog {
         if url.hasPrefix(repoRawPrefix) {
             urls.append(
                 repoRawRefsPrefix
-                    + url.dropFirst(repoRawPrefix.count) + bust)
+                    + String(url.dropFirst(repoRawPrefix.count)) + bust)
         }
         urls.append(url + bust)
         return urls
