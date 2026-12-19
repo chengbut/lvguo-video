@@ -660,7 +660,13 @@ extension WebNativeHintsScript {
       // 重试。无 video 先点播放钮/中央，
       // 先保证能播，其他再修
       if(!v){clickPlayTarget(null);return;}
-      if(!v.paused&&!v.ended){
+      // 227 爱奇艺桌面页空壳：video 在场、没
+      // 暂停标记，却 readyState=0 又无
+      // currentSrc，旧版当「正在播」早退，播
+      // 放钮永远没人点。真在播要么有数据要么
+      // 有源，空壳往下走点播放目标（限流照旧）
+      if(!v.paused&&!v.ended
+         &&(v.readyState>=1||v.currentSrc)){
         ensureAudible(v);return;}
       try{var pr=v.play();
         if(pr&&pr.catch)pr.catch(function(){
@@ -681,7 +687,9 @@ extension WebNativeHintsScript {
           }catch(e){}
         });
       }catch(e){}
-      if(v.paused)clickPlayTarget(v);
+      if(v.paused
+         ||(v.readyState<1&&!v.currentSrc))
+        clickPlayTarget(v);
     }
     var qualityDone=false,qualityRounds=0;
     var qualityClicks={},qualityStartAt=Date.now();

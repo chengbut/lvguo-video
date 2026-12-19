@@ -319,7 +319,23 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// 图层重建控制器时在 buildController 里补上，
     /// 状态回调里再调 refreshAutoStart() 复核
     var autoStartEnabled = false {
-        didSet { refreshAutoStart() }
+        didSet {
+            // 227 崩溃修：后台赋值捕获新值投主队
+            // 列，不在后台直摸控制器；主线程照旧
+            // 同步刷新
+            let value = autoStartEnabled
+            if Thread.isMainThread {
+                controller?
+                    .canStartPictureInPictureAutomaticallyFromInline
+                    = value
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.controller?
+                        .canStartPictureInPictureAutomaticallyFromInline
+                        = value
+                }
+            }
+        }
     }
     private var controller: AVPictureInPictureController?
     private let playbackProxy = SoftwarePiPPlaybackDelegateProxy()
@@ -402,6 +418,15 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// 的是已不在画面里的旧图层，继续用必然落空。
     /// 小窗进行中不重建（不亲手拆正在播的小窗）
     func refreshController() {
+        // 主线程守卫（227）：拆建控制器只许主线
+        // 程，后台调进来投主队列重跑，不再靠
+        // dispatchPrecondition 断言杀进程
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshController()
+            }
+            return
+        }
         guard let source = sourceProvider?() else {
             // 源取不到但手里还有控制器（修复轮 18 埋点）：
             // 它绑的图层可能已是旧图层——只在进入缺失
@@ -577,10 +602,20 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         source: (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer,
                  tap: SoftwarePiPFrameTap)
     ) {
-        // 拆建入口主线程断言（2.3.0 闪退修复）：拆建只许主线程——
-        // 调用方全是主线程上下文（入窗回调/@MainActor 内核回调/
-        // SwiftUI 更新/start），断言是防后人从非主线程调进来
-        dispatchPrecondition(condition: .onQueue(.main))
+        // 拆建只许主线程（2.3.0 闪退修复；227
+        // 把断言换守卫）：dispatchPrecondition
+        // 在非主线程直接 SIGTRAP 杀进程，226
+        // 回网页后的崩溃正是这个形态——守卫投
+        // 主队列重跑，效果一样但不崩
+        if !Thread.isMainThread {
+            DiaryStore.shared.add(
+                "软件内核小窗：建控制器被后台调用，"
+                    + "投主线程重跑（227 崩溃修）")
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshController()
+            }
+            return
+        }
         teardownController()
         builtFormatToken = source.tap.formatToken
         formatWaitLogged = false
@@ -659,8 +694,24 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     }
 
     private func teardownController() {
-        // 拆建入口主线程断言（2.3.0 闪退修复，与 buildController 同口径）
-        dispatchPrecondition(condition: .onQueue(.main))
+        // 主线程守卫（227，与 buildController 同
+        // 口径）：旧版 dispatchPrecondition 断言
+        // 在后台直接 SIGTRAP，现投主队列重跑。
+        // 强捕获到执行完，桥被页释放也拆得干净
+        if !Thread.isMainThread {
+            DiaryStore.shared.add(
+                "软件内核小窗 teardown 被后台调用，"
+                    + "投主线程重跑（227 崩溃修）")
+            DispatchQueue.main.async {
+                self.teardownController()
+            }
+            return
+        }
+        DiaryStore.shared.add(
+            "软件内核小窗 teardown：控制器="
+                + (controller == nil ? "空" : "在")
+                + " · 小窗进行中=\(isActive)"
+                + "（227 崩溃取证）")
         startWatchdog?.cancel()
         startWatchdog = nil
         startRequestInFlight = false
@@ -747,14 +798,29 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// 控制器被系统短暂续命时也不会在非播放界面
     /// 退后台自动进小窗
     func disableAutoStartForTeardown() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                self.disableAutoStartForTeardown()
+            }
+            return
+        }
         controller?.canStartPictureInPictureAutomaticallyFromInline
             = false
     }
 
     /// 把自动启动标志以本 App 设置为准刷到当前控制器
     func refreshAutoStart() {
+        let value = autoStartEnabled
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.controller?
+                    .canStartPictureInPictureAutomaticallyFromInline
+                    = value
+            }
+            return
+        }
         controller?.canStartPictureInPictureAutomaticallyFromInline
-            = autoStartEnabled
+            = value
     }
 
     /// 场景未激活挂起（2.2.10，与系统内核桥同口径、
@@ -1033,6 +1099,13 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     }
 
     func stop() {
+        // 主线程守卫（227 崩溃修，与系统桥同口
+        // 径）：后台恢复结论调进来时投主队列，
+        // 强捕获到执行完
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.stop() }
+            return
+        }
         DiaryStore.shared.add("软件内核小窗停止请求")
         clearSceneDeferredStart()
         sceneRetryInFlight = false
@@ -1117,6 +1190,12 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     }
 
     func runDeferredTeardown() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                self.runDeferredTeardown()
+            }
+            return
+        }
         let handler = deferredTeardownHandler
         deferredTeardownHandler = nil
         handler?()
@@ -2103,7 +2182,60 @@ final class FFmpegDiaryLogHandler: LogHandler {
     /// 得知解码面正在发生什么（首帧看门狗注释里已注
     /// 明此限制）
     private var hardwareDecodeErrorCount = 0
+    /// 本会话 FFmpeg http 类日志行数与末行分类
+    /// （227 腾讯取证）：info 封顶与折叠会把传
+    /// 输行压没，计数在节流之前做，引擎终局时
+    /// 一行报清「FFmpeg 自己 http 到底走到了
+    /// 哪一步」。末行只留分类，原文不另存
+    private var httpLineCount = 0
+    private var lastHttpLineClass = "无"
     private static let infoLimit = 100
+
+    /// http 日志汇总（227）：行数 + 末行分类
+    var httpLogSummary: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return "FFmpeg http日志 \(httpLineCount) 行"
+            + " · 末行分类=\(lastHttpLineClass)"
+    }
+
+    private static func httpLineClass(
+        _ lower: String
+    ) -> String? {
+        if lower.contains("opening '")
+            || lower.contains("opening \"") {
+            return "opening打开"
+        }
+        if lower.contains("http error")
+            || lower.contains("server returned") {
+            return "HTTP错误"
+        }
+        if lower.contains("redirect") {
+            return "重定向"
+        }
+        if lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("certificate") {
+            return "TLS"
+        }
+        if lower.contains("connection")
+            || lower.contains("tcp")
+            || lower.contains("timed out")
+            || lower.contains("timeout") {
+            return "连接"
+        }
+        if lower.contains("seek")
+            || lower.contains("range") {
+            return "seek/Range"
+        }
+        if lower.contains("moov")
+            || lower.contains("invalid data")
+            || lower.contains("could not find codec") {
+            return "解封装"
+        }
+        if lower.contains("http") { return "http其他" }
+        return nil
+    }
 
     /// 硬解错误计数查询（2.2.13）：锁内读，引擎卡顿
     /// 定性用（见 PlaybackEngine.handleSoftwareStall）
@@ -2127,6 +2259,8 @@ final class FFmpegDiaryLogHandler: LogHandler {
         sessionActive = true
         infoForwarded = 0
         hardwareDecodeErrorCount = 0
+        httpLineCount = 0
+        lastHttpLineClass = "无"
         writtenFoldKeys.removeAll()
         foldHeads.removeAll()
         lock.unlock()
@@ -2160,6 +2294,13 @@ final class FFmpegDiaryLogHandler: LogHandler {
         lock.lock()
         defer { lock.unlock() }
         guard sessionActive else { return }
+        // http 行计数在 info 封顶/折叠之前（227）
+        if isFFmpeg,
+           let lineClass = Self.httpLineClass(
+               message.description.lowercased()) {
+            httpLineCount += 1
+            lastHttpLineClass = lineClass
+        }
         if isFFmpeg {
             if level == .info {
                 guard infoForwarded < Self.infoLimit else { return }

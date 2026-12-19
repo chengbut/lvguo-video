@@ -5,6 +5,78 @@ import WebKit
 import CryptoKit
 import Network
 
+/// 网页播放容器（227 爱奇艺真视口）：226 的
+/// meta viewport 路 WebKit 没吃——日记实测
+/// innerWidth=750、meta=width=1280 明明在场，
+/// 官方 JS 读到的仍是设备宽，桌面线等于只换
+/// 了 UA。这版给 WebView 真 bounds：桌面线
+/// bounds 宽恒为线路声明宽（1280）、高=容器
+/// 高/scale，再用 transform 整体缩放塞回屏
+/// 幕。WebKit 按 bounds 算布局视口，transform
+/// 只影响呈现不影响 innerWidth，触摸坐标由
+/// UIKit 随变换换算。移动线 identity、frame
+/// 铺满容器，与 226 之前逐字同形态；其余平
+/// 台永远移动形态，分毫不动
+final class WebPlaybackContainerView: UIView {
+    let webView: WKWebView
+    /// 桌面线声明宽（0=移动线/其余平台）
+    private(set) var desktopWidth: CGFloat = 0
+
+    init(webView: WKWebView) {
+        self.webView = webView
+        super.init(frame: .zero)
+        backgroundColor = .black
+        clipsToBounds = true
+        addSubview(webView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 切形态（主线程）：桌面给声明宽，移动给
+    /// 0。容器还没尺寸时桌面线预置 1280x720
+    /// bounds——首载赶在 SwiftUI 布局之前 load()
+    /// 的话，页面第一拍读到的也得是桌面宽，
+    /// 不能先按 0/设备宽排版再被拉宽
+    func applyDesktopWidth(_ width: CGFloat) {
+        desktopWidth = width
+        if width > 0, bounds.width <= 0 {
+            webView.transform = .identity
+            webView.bounds = CGRect(
+                x: 0, y: 0, width: width, height: 720)
+            webView.center = CGPoint(
+                x: width / 2, y: 360)
+        }
+        setNeedsLayout()
+        if bounds.width > 0 { layoutIfNeeded() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.height > 0
+        else { return }
+        if desktopWidth > 0 {
+            let scale = bounds.width / desktopWidth
+            // 先撤变换再定 bounds/center：带变换设
+            // frame 的结果未定义，bounds+center+
+            // transform 三步分开才稳
+            webView.transform = .identity
+            webView.bounds = CGRect(
+                x: 0, y: 0, width: desktopWidth,
+                height: bounds.height / scale)
+            webView.center = CGPoint(
+                x: bounds.midX, y: bounds.midY)
+            webView.transform = CGAffineTransform(
+                scaleX: scale, y: scale)
+        } else {
+            webView.transform = .identity
+            webView.frame = bounds
+        }
+    }
+}
+
 struct WebPlaybackWebView: UIViewRepresentable {
     let target: WebPlaybackTarget
     let reloadToken: Int
@@ -61,7 +133,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
         return coordinator
     }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIView(
+        context: Context
+    ) -> WebPlaybackContainerView {
         // 201 优酷无声音量键无反应：网页播放从
         // 未激活音频会话（启动只配 category，
         // 激活只在原生播放器路径），直达继续播
@@ -96,25 +170,19 @@ struct WebPlaybackWebView: UIViewRepresentable {
             !target.usesInlineHostControls
         // 无感自动播放：不要求用户手势才出声出画
         configuration.mediaTypesRequiringUserActionForPlayback = []
-        // 爱奇艺 www 桌面视口（日记 #558）：最先
-        // 装、document-start 跑，赶在官方 JS 读
-        // innerWidth 决定播放器形态之前把 meta
-        // viewport 钉成线路声明宽（1280）。脚本
-        // 自己按主机+UA 形态双门控——只有 www
-        // 且桌面 UA 才动手，lite/m 站、移动 UA
-        // 重定向落 www、passport 等子域全不碰，
-        // 所以切线不用换脚本，腾讯/优酷连装都不
-        // 装。不走 preferredContentMode=.desktop：
-        // 那是整 WebView 一档、切 lite 时换不回
-        // 来，还会跟 meta 抢排版口径，登录页
-        // 1280 早就是 meta 这条路验过的
+        // 爱奇艺脚本错误环形缓冲（227）：226 的
+        // meta viewport 注入已删——日记实测
+        // innerWidth=750 而 meta=width=1280 在
+        // 场，WebKit 没吃，视口改走容器真 bounds
+        // （WebPlaybackContainerView）。document-
+        // start 最先装错误监听，官方 JS 早期抛的
+        // 错才抓得住；综合探针读前 3 条，消息截
+        // 断、文件名只留主机，完整地址不进缓冲
         if target.accountId == "iqiyi" {
             configuration.userContentController
                 .addUserScript(WKUserScript(
                     source: Coordinator
-                        .iqiyiDesktopViewportJS(
-                            width: target
-                                .iqiyiDesktopViewportWidth),
+                        .iqiyiErrorRingJS,
                     injectionTime: .atDocumentStart,
                     forMainFrameOnly: true))
         }
@@ -264,15 +332,33 @@ struct WebPlaybackWebView: UIViewRepresentable {
         webView.backgroundColor = .black
         webView.scrollView.backgroundColor = .black
         context.coordinator.webView = webView
+        let container = WebPlaybackContainerView(
+            webView: webView)
+        context.coordinator.containerView = container
         context.coordinator.loadedToken = reloadToken
         // 首载走 beginInitialLoad（189）：爱优腾
-        // 先等会话注入再加载 embed 认 VIP 最高清
+        // 先等会话注入再加载 embed 认 VIP 最高清；
+        // 形态在里面 load() 前定（227 真 bounds）
         context.coordinator.beginInitialLoad(
             webView, target: target)
-        return webView
+        return container
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {
+    /// 容器铺满提议尺寸（227）：纯 UIView 无内
+    /// 在尺寸，明说吃满，免得 ZStack 里缩成一团
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: WebPlaybackContainerView,
+        context: Context
+    ) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func updateUIView(
+        _ container: WebPlaybackContainerView,
+        context: Context
+    ) {
+        let uiView = container.webView
         context.coordinator.target = target
         context.coordinator.onLoading = onLoading
         context.coordinator.onError = onError
@@ -325,14 +411,18 @@ struct WebPlaybackWebView: UIViewRepresentable {
             } else {
                 uiView.customUserAgent =
                     target.effectiveUserAgent
+                context.coordinator.applyLineShape(
+                    url: target.url, route: target.route)
                 uiView.load(URLRequest(url: target.url))
             }
         }
     }
 
     static func dismantleUIView(
-        _ uiView: WKWebView, coordinator: Coordinator
+        _ container: WebPlaybackContainerView,
+        coordinator: Coordinator
     ) {
+        let uiView = container.webView
         uiView.configuration.userContentController
             .removeScriptMessageHandler(
                 forName: "lvguoNativeHints")
@@ -429,6 +519,14 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// （191 #487 兜底）：防终止-重载循环
         private var contentProcessRecovered = false
         weak var webView: WKWebView?
+        /// 真视口容器（227）：applyLineShape 在
+        /// 每次 load() 前经它定桌面/移动形态
+        weak var containerView: WebPlaybackContainerView?
+        /// 当前是否桌面形态 + 探针令牌：切线即
+        /// 推进令牌，旧线的 8/16 秒探针不许落到
+        /// 新页上记账
+        private var desktopShapeActive = false
+        private var iqiyiProbeToken = 0
         var loadedToken = 0
         var autoplayInjected = false
         var hasNativeHints = false
@@ -551,47 +649,262 @@ struct WebPlaybackWebView: UIViewRepresentable {
         }catch(e){}})();
         """#
 
-        /// 爱奇艺 www 桌面视口注入（日记 #558）：
-        /// meta viewport 钉成 width=线路声明宽，
-        /// 不带 initial-scale（同 iOS 登录页
-        /// applyViewport 验过的写法，带上会跟
-        /// width 抢口径）。双门控在脚本里：主机
-        /// www/裸域且 navigator UA 是桌面串才动
-        /// 手——lite/m 站、移动 UA 落 www、登录
-        /// 子域都不碰，切线不用换脚本。document-
-        /// start 先钉一次，官方自己的 meta 随后
-        /// 才被解析出来，所以 500ms 轮询 60 秒
-        /// 对账：留第一份改成目标宽、多余的删掉，
-        /// 页面 JS 中途改回去也会被钉回来；60 秒
-        /// 后停，不跟长播的页面一直抢
-        static func iqiyiDesktopViewportJS(
-            width: Int
-        ) -> String {
-            let clamped = min(max(width, 800), 2560)
-            return """
-            (function(){try{
-            if(window.__lvguoIqViewport)return;
-            window.__lvguoIqViewport=1;
-            var host=(location.hostname||'').toLowerCase();
-            if(host!=='www.iqiyi.com'&&host!=='iqiyi.com')return;
-            if(!/Windows NT|Macintosh/.test(navigator.userAgent||''))return;
-            var want='width=\(clamped)';
-            function apply(){try{
-              var metas=document.querySelectorAll('meta[name="viewport"]');
-              var meta=metas[0];
-              if(!meta){meta=document.createElement('meta');meta.name='viewport';
-                (document.head||document.documentElement).appendChild(meta);}
-              for(var i=1;i<metas.length;i++){try{metas[i].remove();}catch(e){}}
-              if(meta.getAttribute('content')!==want)
-                meta.setAttribute('content',want);
-            }catch(e){}}
-            apply();
-            document.addEventListener('DOMContentLoaded',apply);
-            var ticks=0;
-            var timer=setInterval(function(){apply();
-              if(++ticks>=120)clearInterval(timer);},500);
-            }catch(e){}})();
-            """
+        /// 脚本错误环形缓冲（227）：document-start
+        /// 装，只记消息前 120 字 + 文件主机 + 行号，
+        /// 完整地址与查询不进缓冲；资源加载失败
+        /// （target 是元素）只记标签与主机。环上限
+        /// 12 条，综合探针读前 3 条——早期错最有
+        /// 定性价值，后面的连锁错不刷日记
+        static let iqiyiErrorRingJS: String = #"""
+        (function(){try{if(window.__lvguoErrRing)return;window.__lvguoErrRing=[];
+        function hostOf(u){try{return new URL(u,location.href).hostname||'?';}catch(e){return '?';}}
+        function push(s){try{var r=window.__lvguoErrRing;if(r.length<12)r.push(String(s).slice(0,160));}catch(e){}}
+        window.addEventListener('error',function(e){try{
+          if(e&&e.target&&e.target!==window&&e.target.tagName){
+            push('资源失败 '+e.target.tagName+'@'+hostOf(e.target.src||e.target.href||''));return;}
+          push(((e&&e.message)||'error').slice(0,120)+' @'+hostOf((e&&e.filename)||'')+':'+((e&&e.lineno)||0));
+        }catch(x){}},true);
+        window.addEventListener('unhandledrejection',function(e){try{
+          var r=e&&e.reason;push('promise拒绝 '+String((r&&r.message)||r||'').slice(0,120));
+        }catch(x){}});
+        }catch(e){}})();
+        """#
+
+        /// 线路形态落地（227 真视口）：首载/切线/
+        /// 回退原页/新窗四处 load() 前都调这一口，
+        /// 不各写一份。爱奇艺 www page 线给容器桌
+        /// 面宽（bounds 真 1280 + transform 缩
+        /// 放），lite/m、embed、passport 等子域与
+        /// 其余平台一律还原 identity——切 lite 不
+        /// 还原的话 m 页会顶着桌面宽排版，196 的半
+        /// 屏空白当场回来。形态只认线路（主机+路
+        /// 线），UA 在各调用点已先按线定好；源一
+        /// 处桌面 UA 都没给时日记形态行会如实报
+        func applyLineShape(url: URL, route: String) {
+            iqiyiProbeToken += 1
+            guard let target,
+                  target.accountId == "iqiyi",
+                  WebPlaybackTarget
+                    .isIqiyiDesktopPageLine(
+                        route: route, url: url)
+            else {
+                if desktopShapeActive {
+                    DiaryStore.shared.add(
+                        "爱奇艺视口：还原移动形态"
+                            + "（identity，"
+                            + (url.host ?? "?")
+                            + " 路线="
+                            + (route.isEmpty
+                                ? "未声明" : route)
+                            + "）")
+                }
+                desktopShapeActive = false
+                containerView?.applyDesktopWidth(0)
+                return
+            }
+            let width = CGFloat(
+                target.iqiyiDesktopViewportWidth)
+            desktopShapeActive = true
+            containerView?.applyDesktopWidth(width)
+            let bounds = containerView?.webView.bounds
+            DiaryStore.shared.add(
+                "爱奇艺视口：桌面真 bounds"
+                    + " \(Int(bounds?.width ?? width))"
+                    + "x\(Int(bounds?.height ?? 720))"
+                    + " + transform 缩放（226 的 meta"
+                    + " 路 WebKit 没吃，innerWidth 恒"
+                    + "设备宽；这版布局视口就是声明宽）")
+        }
+
+        /// 桌面线综合探针（227）：didFinish/8 秒/
+        /// 16 秒各一行，没命中也写无——旧探针只有
+        /// 形态一行，桌面页真加载了却不出正片时，
+        /// 分不清是播放器没挂、MediaSource 不支
+        /// 持、脚本早期抛错还是登录墙被藏元素盖
+        /// 住。一行带齐：title、readyState、真视
+        /// 口、platform/触点、MSE 能力、video 实
+        /// 况（currentSrc 只记主机）、容器命中与
+        /// 文本、报错/登录钮可见与被藏两档、脚本
+        /// 错误前 3 条、资源按主机计数。cookie 与
+        /// 完整 URL 不进日记，页面文本过脱敏
+        private static let iqiyiDesktopProbeJS: String = #"""
+        (function(){try{
+        var o={};
+        function txt(el,n){try{return String((el&&(el.innerText||el.textContent))||'').replace(/\s+/g,' ').trim().slice(0,n||80);}catch(e){return '';}}
+        function vis(el){try{var r=el.getBoundingClientRect();var s=getComputedStyle(el);
+          return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>0;}catch(e){return false;}}
+        function hostOf(u){try{return u?new URL(u,location.href).hostname:'无';}catch(e){return '无';}}
+        o.host=location.hostname||'无';
+        o.title=String(document.title||'').slice(0,80)||'无';
+        o.ready=document.readyState||'无';
+        o.iw=window.innerWidth||0;o.ih=window.innerHeight||0;
+        o.platform=(navigator.platform||'无');
+        o.touch=(navigator.maxTouchPoints==null?-1:navigator.maxTouchPoints);
+        o.ms=typeof MediaSource!=='undefined'?'有':'无';
+        o.mms=typeof ManagedMediaSource!=='undefined'?'有':'无';
+        try{o.canplay=document.createElement('video').canPlayType('application/vnd.apple.mpegurl')||'空';}catch(e){o.canplay='无';}
+        var vs=[].slice.call(document.querySelectorAll('video'));
+        o.vcount=vs.length;
+        var v=null,best=-1;
+        vs.forEach(function(x){var r=x.getBoundingClientRect();var a=r.width*r.height;if(a>best){best=a;v=x;}});
+        if(v){var r=v.getBoundingClientRect();
+          o.vsrc=hostOf(v.currentSrc||v.src||'');
+          o.vnet=v.networkState;o.vready=v.readyState;
+          o.verr=(v.error&&v.error.code)?v.error.code:0;
+          o.vrect=Math.round(r.width)+'x'+Math.round(r.height)+'@'+Math.round(r.left)+','+Math.round(r.top);
+          o.vdur=(isFinite(v.duration)&&v.duration>0)?Math.round(v.duration):-1;
+        }else{o.vsrc='无';o.vnet=-1;o.vready=-1;o.verr=0;o.vrect='无';o.vdur=-1;}
+        var sels=__SELECTORS__;o.cont='无';o.contCount=0;o.contText='无';o.contVis='无';
+        for(var i=0;i<sels.length;i++){try{
+          var els=document.querySelectorAll(sels[i]);
+          if(!els.length)continue;
+          var pick=null;
+          for(var j=0;j<els.length;j++){if(vis(els[j])){pick=els[j];break;}}
+          o.cont=sels[i];o.contCount=els.length;
+          o.contVis=pick?'可见':'全被藏';
+          o.contText=txt(pick||els[0],80)||'无';
+          break;
+        }catch(e){}}
+        o.errVis=0;o.errHid=0;o.loginVis=0;o.loginHid=0;
+        var cands=[].slice.call(document.querySelectorAll('a,button,[role="button"],[class*="login"],[class*="Login"],[class*="error"],[class*="Error"],[class*="trial"],[class*="vip"]')).slice(0,500);
+        cands.forEach(function(el){try{
+          var t=txt(el,60);var c=String(el.className||'')+' '+String(el.id||'');
+          var isLogin=(t.length<=24&&/登录|login/i.test(t))||/login/i.test(c);
+          var isErr=/错误|失败|异常|繁忙|不存在|无法播放|试看|error/i.test(t)||/error/i.test(c);
+          if(isLogin){if(vis(el))o.loginVis++;else o.loginHid++;}
+          if(isErr){if(vis(el))o.errVis++;else o.errHid++;}
+        }catch(e){}});
+        o.scriptErrs=(window.__lvguoErrRing||[]).slice(0,3);
+        o.scriptErrTotal=(window.__lvguoErrRing||[]).length;
+        var counts={};
+        try{performance.getEntriesByType('resource').forEach(function(e){
+          var h=hostOf(e.name);counts[h]=(counts[h]||0)+1;});}catch(e){}
+        var hosts=Object.keys(counts).sort(function(a,b){return counts[b]-counts[a];}).slice(0,8);
+        o.perf=hosts.length?hosts.map(function(h){return h+'='+counts[h];}).join(','):'无';
+        return JSON.stringify(o);
+        }catch(e){return 'probeErr';}})()
+        """#
+
+        private func probeIqiyiDesktop(
+            _ webView: WKWebView, timing: String
+        ) {
+            guard desktopShapeActive, !dismantled,
+                  let target,
+                  target.accountId == "iqiyi"
+            else { return }
+            var selectors = target.effectiveHints?
+                .playerSelectors ?? []
+            selectors += [
+                "#player", "#flashbox",
+                "#iqiyiPlayer", ".iqp-player",
+                "[id*=\"player\"]",
+                "[class*=\"player-wrap\"]",
+                "[class*=\"player-container\"]",
+                "[class*=\"Player\"]",
+            ]
+            let selectorsJSON = (try? JSONSerialization
+                .data(withJSONObject: selectors))
+                .flatMap { String(data: $0, encoding: .utf8) }
+                ?? "[]"
+            let script = Self.iqiyiDesktopProbeJS
+                .replacingOccurrences(
+                    of: "__SELECTORS__",
+                    with: selectorsJSON)
+            let lineName = lineDisplayName
+            webView.evaluateJavaScript(script) {
+                result, _ in
+                guard let text = result as? String,
+                      text != "probeErr",
+                      let data = text.data(using: .utf8),
+                      let o = (try? JSONSerialization
+                        .jsonObject(with: data))
+                        as? [String: Any]
+                else {
+                    DiaryStore.shared.add(
+                        "爱奇艺桌面探针(\(timing))："
+                            + "探针没回报（页面可能已切走"
+                            + "或 JS 上下文没了）")
+                    return
+                }
+                func s(_ key: String) -> String {
+                    let value = o[key] as? String ?? ""
+                    return value.isEmpty ? "无" : value
+                }
+                func n(_ key: String) -> Int {
+                    (o[key] as? NSNumber)?.intValue ?? -1
+                }
+                let errors = (o["scriptErrs"]
+                    as? [String] ?? []).map {
+                    Self.sanitizedPageText($0, limit: 100)
+                }
+                var line: String =
+                    "爱奇艺桌面探针(\(timing))："
+                line += "线路=" + lineName
+                line += " 落点=" + s("host")
+                line += " title="
+                    + Self.sanitizedPageText(
+                        s("title"), limit: 80)
+                line += " readyState=" + s("ready")
+                line += " innerWidth=\(n("iw"))"
+                line += " innerHeight=\(n("ih"))"
+                line += " platform=" + s("platform")
+                line += " maxTouchPoints=\(n("touch"))"
+                line += " MediaSource=" + s("ms")
+                line += " ManagedMediaSource=" + s("mms")
+                line += " canPlayType(mpegurl)="
+                    + s("canplay")
+                line += " video=\(n("vcount"))"
+                line += " currentSrc主机=" + s("vsrc")
+                line += " networkState=\(n("vnet"))"
+                line += " videoReady=\(n("vready"))"
+                line += " error.code=\(n("verr"))"
+                line += " 时长=\(n("vdur"))"
+                line += " 矩形=" + s("vrect")
+                line += " 容器=" + s("cont")
+                line += "(\(n("contCount"))个/"
+                    + s("contVis") + ")"
+                line += " 容器文本="
+                    + Self.sanitizedPageText(
+                        s("contText"), limit: 80)
+                line += " 报错可见\(n("errVis"))"
+                    + "/被藏\(n("errHid"))"
+                line += " 登录钮可见\(n("loginVis"))"
+                    + "/被藏\(n("loginHid"))"
+                line += " 脚本错误共"
+                    + "\(max(0, n("scriptErrTotal")))条"
+                line += errors.isEmpty
+                    ? "(无)"
+                    : "前\(errors.count)条="
+                        + errors.joined(separator: " | ")
+                line += " 资源主机=" + s("perf")
+                DiaryStore.shared.add(line)
+            }
+        }
+
+        /// 桌面线探针三拍（227）：didFinish 立刻
+        /// 一行，8/16 秒各补一行——官方播放器常
+        /// 晚挂载，didFinish 那拍 video=0 不算定
+        /// 性。令牌防切线后旧拍落到新页
+        private func scheduleIqiyiDesktopProbes(
+            _ webView: WKWebView
+        ) {
+            guard desktopShapeActive else { return }
+            probeIqiyiDesktop(webView, timing: "didFinish")
+            let token = iqiyiProbeToken
+            for seconds in [8.0, 16.0] {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + seconds
+                ) { [weak self, weak webView] in
+                    guard let self, let webView,
+                          token == self.iqiyiProbeToken,
+                          self.desktopShapeActive,
+                          !self.dismantled
+                    else { return }
+                    self.probeIqiyiDesktop(
+                        webView,
+                        timing: "\(Int(seconds))秒")
+                }
+            }
         }
 
         /// 爱奇艺线路形态日记·拟载（日记 #558）：
@@ -609,11 +922,12 @@ struct WebPlaybackWebView: UIViewRepresentable {
             let userAgent = currentUserAgent.isEmpty
                 ? target.effectiveUserAgent
                 : currentUserAgent
+            // 227：视口形态只认线路（同
+            // applyLineShape），UA 形态单列一栏，
+            // 两件分开报不互相遮
             let desktop = WebPlaybackTarget
                 .isIqiyiDesktopPageLine(
                     route: routeText, url: url)
-                && WebPlaybackTarget
-                    .isDesktopUserAgent(userAgent)
             var line: String = "爱奇艺线路形态(拟载)："
             line += what
             line += " 线路=" + lineDisplayName
@@ -624,8 +938,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 + WebPlaybackTarget
                     .userAgentShape(userAgent)
             line += desktop
-                ? " 视口=注\(target.iqiyiDesktopViewportWidth)"
-                : " 视口=设备宽(不注)"
+                ? " 视口=真bounds\(target.iqiyiDesktopViewportWidth)"
+                : " 视口=设备宽(identity)"
             DiaryStore.shared.add(line)
         }
 
@@ -633,8 +947,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 页面里读真落点、navigator UA 形态和
         /// innerWidth。桌面线真加载的判据是三件
         /// 齐——落点 www、UA 桌面、innerWidth
-        /// >=1000（meta 1280 生效时就是 1280，
-        /// 横竖屏都不变）；缺哪件日记直接写明，
+        /// >=1000（227 真 bounds 生效时就是
+        /// 1280，横竖屏都不变，meta 那栏只剩官
+        /// 方自己的）；缺哪件日记直接写明，
         /// 试看再出现时不用猜是没放行、被重定向
         /// m 站还是视口没钉住
         private static let iqiyiShapeProbeJS: String = #"""
@@ -1855,6 +2170,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 logIqiyiPlannedShape(
                     "回退原页", url: url, routeText: "page")
             }
+            applyLineShape(url: url, route: "page")
             autoplayInjected = false
             webView.load(URLRequest(url: url))
         }
@@ -2069,6 +2385,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
             logIqiyiPlannedShape(
                 "切线", url: next.url,
                 routeText: nextRouteText)
+            applyLineShape(
+                url: next.url, route: nextRouteText)
             onError(nil)
             onLoading(true)
             onFallback()
@@ -2218,6 +2536,11 @@ struct WebPlaybackWebView: UIViewRepresentable {
             logIqiyiPlannedShape(
                 "首载", url: target.url,
                 routeText: target.route)
+            // 227：首载桌面线在会话注入等待之前就
+            // 预置真 bounds（容器无尺寸时 1280x720），
+            // load() 那一拍页面读到的必是桌面宽
+            applyLineShape(
+                url: target.url, route: target.route)
             let needsSession = ["tencent", "iqiyi",
                                 "youku"]
                 .contains(target.accountId)
@@ -3528,6 +3851,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     logIqiyiPlannedShape(
                         "新窗", url: url, routeText: "")
                 }
+                applyLineShape(url: url, route: "")
                 webView.load(URLRequest(url: url))
             }
             return nil
@@ -3617,6 +3941,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 成紧跟着读真落点/UA 形态/innerWidth，
             // 桌面页真加载没一行定性，不靠猜
             probeIqiyiLineShape(webView)
+            scheduleIqiyiDesktopProbes(webView)
             // 看守补装（202 腾讯不出画面）：页面
             // 加载完成却未播、且本轮看守已过期
             // （装载距今 >44 秒兜底已收工或从未

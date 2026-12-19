@@ -267,6 +267,284 @@ enum Host403MemoryStore {
     }
 }
 
+/// 本地流涓流记忆（227 腾讯）：定速已坐实
+/// （约 1KB/s、1024 字节块、每请求垫 1 秒），
+/// 原因没查实之前不赌形态修法，先让主人别
+/// 每集白等。同平台同形态（协议+主机形态+
+/// 容器扩展）涓流一次记一小时，期间点集取
+/// 到同形态流直接回网页，不再装进播放器撞
+/// 一遍；手动重试才放行再试本地（一次性令
+/// 牌，见 retryFromUI）。形态变了（源换
+/// https 域名/HLS）键就不同，不误伤新线
+enum LocalStreamTrickleMemory {
+    private static let store = TimestampMemoryStore(
+        fileName: "local-stream-trickle-memory.json",
+        ttl: 3600
+    )
+    private static let lock = NSLock()
+    private static var manualRetryPlatforms:
+        [String: Date] = [:]
+
+    /// 形态键：平台|协议|IP或域名|扩展名。地
+    /// 址、主机名、签名都不进键
+    static func shapeKey(
+        platform: String, url: URL?
+    ) -> String {
+        guard let url else { return "" }
+        let ext = url.pathExtension.lowercased()
+        var key = platform.isEmpty ? "未知平台" : platform
+        key += "|" + (url.scheme?.lowercased() ?? "?")
+        key += "|" + (IPLiteralTLS.isIPLiteralHost(
+            url.host) ? "IP" : "域名")
+        key += "|" + (ext.isEmpty ? "无扩展" : ext)
+        return key
+    }
+
+    static func record(for request: PlaybackRequest) {
+        store.record(shapeKey(
+            platform: request.platformId,
+            url: request.url))
+    }
+
+    /// 同平台同形态是否在一小时涓流记忆内
+    static func isBlocked(
+        platform: String, url: URL?
+    ) -> Bool {
+        store.contains(shapeKey(
+            platform: platform, url: url))
+    }
+
+    /// 手动重试放行（一次性，2 分钟内消费）：
+    /// 主人亲手点重试就是要再试本地，记忆不许
+    /// 把人拦在门外；自动点集/连播/恢复链都
+    /// 拿不到这个令牌
+    static func allowManualRetry(platform: String) {
+        guard !platform.isEmpty else { return }
+        lock.lock()
+        manualRetryPlatforms[platform] = Date()
+        lock.unlock()
+    }
+
+    static func consumeManualRetry(
+        platform: String
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let at = manualRetryPlatforms
+            .removeValue(forKey: platform)
+        else { return false }
+        return Date().timeIntervalSince(at) < 120
+    }
+}
+
+/// 干净探针（227 腾讯定速取证）：涓流命中、
+/// 旧代理任务全取消之后，回网页的同时后台
+/// 跑一次——闭区间 bytes=0-262143、5 秒封
+/// 顶、只带源声明的头（UA/Referer/语言/
+/// Origin，宿主补的 Cookie 不带，更不发给
+/// IP），不并发、不补指纹头。每平台每小时
+/// 最多一次，结果只进日记：闭区间也 1KB/s
+/// 就是节点对这条连接/账号定速，闭区间涌
+/// 入才轮到怀疑开放尾形态。探针不挡看网页，
+/// 失败也只记一行
+final class LocalStreamCleanProbe: NSObject,
+    URLSessionDataDelegate {
+    private static let hourly = TimestampMemoryStore(
+        fileName: "local-stream-probe-memory.json",
+        ttl: 3600
+    )
+    private let platform: String
+    private let shape: String
+    private let lock = NSLock()
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var startedAt = Date()
+    private var responseAt: Date?
+    private var firstByteAt: Date?
+    private var totalBytes: Int64 = 0
+    private var chunks: [Int] = []
+    private var status = 0
+    private var finished = false
+    /// 会话强持有 delegate，但会话本身要有人持
+    /// 着才活到回调；探针自持到收尾
+    private var selfHold: LocalStreamCleanProbe?
+
+    private init(platform: String, shape: String) {
+        self.platform = platform
+        self.shape = shape
+    }
+
+    static func runIfDue(request: PlaybackRequest) {
+        guard let url = request.url,
+              url.scheme == "http" || url.scheme == "https"
+        else { return }
+        let platform = request.platformId.isEmpty
+            ? "未知平台" : request.platformId
+        guard !hourly.contains(platform) else {
+            DiaryStore.shared.add(
+                "干净探针：\(platform) 一小时内已探过，"
+                    + "本轮不重复打")
+            return
+        }
+        hourly.record(platform)
+        let probe = LocalStreamCleanProbe(
+            platform: platform,
+            shape: LocalStreamTrickleMemory.shapeKey(
+                platform: platform, url: url))
+        probe.start(url: url, request: request)
+    }
+
+    private func start(
+        url: URL, request: PlaybackRequest
+    ) {
+        selfHold = self
+        var probeRequest = URLRequest(url: url)
+        // 只用源声明的头：localStream 契约清洗
+        // 后只剩这四类，Cookie 是宿主后来补的，
+        // 探针一律不带
+        let declared: Set<String> = [
+            "user-agent", "referer",
+            "accept-language", "origin",
+        ]
+        var sentNames: [String] = []
+        for (name, value) in request.headers
+        where declared.contains(name.lowercased()) {
+            probeRequest.setValue(
+                value, forHTTPHeaderField: name)
+            sentNames.append(name)
+        }
+        probeRequest.setValue(
+            "bytes=0-262143",
+            forHTTPHeaderField: "Range")
+        probeRequest.cachePolicy =
+            .reloadIgnoringLocalCacheData
+        probeRequest.timeoutInterval = 6
+        let configuration =
+            URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 1
+        // 网络通道与播放代理一致（用户配了代理
+        // 时探针绕开它，结论就对不上播放实况）
+        ProxySettings.configure(
+            configuration,
+            effective: ProxySettings.effective(
+                forModule: request.sourceId.isEmpty
+                    ? nil : request.sourceId))
+        let session = URLSession(
+            configuration: configuration,
+            delegate: self, delegateQueue: nil)
+        self.session = session
+        startedAt = Date()
+        let task = session.dataTask(with: probeRequest)
+        self.task = task
+        DiaryStore.shared.add(
+            "干净探针：\(platform) 旧任务已全取消，"
+                + "后台闭区间 bytes=0-262143 探一次"
+                + "（形态 \(shape) · 头="
+                + (sentNames.isEmpty
+                    ? "无"
+                    : sentNames.sorted()
+                        .joined(separator: "/"))
+                + "/Range · 不带 Cookie · 5 秒封顶，"
+                + "不挡回网页）")
+        task.resume()
+        DispatchQueue.global().asyncAfter(
+            deadline: .now() + 5
+        ) { [weak self] in
+            self?.task?.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler:
+            @escaping (URLSession.ResponseDisposition)
+                -> Void
+    ) {
+        lock.lock()
+        responseAt = Date()
+        status = (response as? HTTPURLResponse)?
+            .statusCode ?? 0
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        lock.lock()
+        if firstByteAt == nil { firstByteAt = Date() }
+        totalBytes += Int64(data.count)
+        if chunks.count < 64 { chunks.append(data.count) }
+        let done = totalBytes >= 262144
+        lock.unlock()
+        if done { dataTask.cancel() }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let elapsed = Date().timeIntervalSince(startedAt)
+        let ttfb = firstByteAt.map {
+            Int($0.timeIntervalSince(startedAt) * 1000)
+        }
+        let responseMs = responseAt.map {
+            Int($0.timeIntervalSince(startedAt) * 1000)
+        }
+        let bytes = totalBytes
+        let chunkList = chunks
+        let statusCode = status
+        lock.unlock()
+        let sinceFirst = firstByteAt.map {
+            Date().timeIntervalSince($0)
+        } ?? 0
+        let rate = sinceFirst > 0.2
+            ? Int(Double(bytes) / sinceFirst) : 0
+        var line: String = "干净探针结果：\(platform)"
+        line += " 状态=\(statusCode)"
+        line += " 响应="
+            + (responseMs.map { "\($0)ms" } ?? "无")
+        line += " TTFB="
+            + (ttfb.map { "\($0)ms" } ?? "无字节")
+        line += " 总字节=\(bytes)"
+        line += " 均速=\(rate) B/s"
+        line += " 历时="
+            + String(format: "%.1f", elapsed) + "秒"
+        line += " 块=\(chunkList.count)个"
+        line += chunkList.isEmpty
+            ? "(无)"
+            : "(" + chunkList.prefix(12)
+                .map(String.init)
+                .joined(separator: ",")
+                + (chunkList.count > 12 ? ",…" : "")
+                + " · 最大\(chunkList.max() ?? 0))"
+        if let error {
+            let nsError = error as NSError
+            line += nsError.code == NSURLErrorCancelled
+                ? (bytes >= 262144
+                    ? " · 闭区间收满"
+                    : " · 5秒封顶取消")
+                : " · 错误 \(nsError.domain) \(nsError.code)"
+        }
+        line += " · 闭区间+源声明头+无Cookie，"
+            + "与播放涓流同地址对照"
+        DiaryStore.shared.add(line)
+        session.invalidateAndCancel()
+        selfHold = nil
+    }
+}
+
 /// CENC 系统内核解密失败记忆（2026-12-18 主人定
 /// 红果优先系统播放器）：解密准备判定不支持
 /// （saiz/saio 无 senc、fMP4、方案未知）或解密后
@@ -531,6 +809,13 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         var chunkCount = 0
         var maxChunkBytes = 0
         var lastChunkBytes = 0
+        /// 文件头 64 字节（227）：偏移 0 的根请
+        /// 求攒满 64 即解析 box 类型与大小落一
+        /// 行——moov 在头还是 mdat 先行（moov 在
+        /// 尾），决定播放器起播要不要再发尾部
+        /// Range，定速下这一步的代价完全不同
+        var headBytes = Data()
+        var headLogged = false
     }
 
     /// 分片内存缓存（网飞猫长片 seek 无感）：长片
@@ -601,6 +886,92 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
     /// unregister/shutdown 随条目清掉
     private var localStreamLivenessByKey:
         [String: LocalStreamByteLiveness] = [:]
+    /// 本地流根请求的 metrics 上下文（227）：
+    /// didFinishCollecting 在任务收尾后才来，
+    /// pending 那时已摘表，建任务时先记下序号
+    /// 与偏移，metrics 到时对账落行
+    private var metricsContextByTask:
+        [Int: (number: Int, offset: Int64)] = [:]
+
+    /// 取消某条目的全部在途代理任务（227）：
+    /// 恢复链换线/回网页之前先停旧任务，旧连
+    /// 接还在涓流时新请求与它抢同一节点的定
+    /// 速额度，干净探针的结论也会被旧任务污
+    /// 染。摘表+取消+以取消错误收尾资源请
+    /// 求，AVFoundation 干净收场；回取消个数
+    @discardableResult
+    func cancelStreamTasks(for key: String) -> Int {
+        lock.lock()
+        var tasks: [URLSessionDataTask] = []
+        var requests: [AVAssetResourceLoadingRequest] = []
+        for (id, state) in pending where state.key == key {
+            pending.removeValue(forKey: id)
+            requests.append(state.request)
+            if let task = activeTasks.removeValue(forKey: id) {
+                tasks.append(task)
+            }
+        }
+        for (id, prefetch) in prefetches
+        where prefetch.key == key {
+            prefetches.removeValue(forKey: id)
+            if let task = activeTasks.removeValue(forKey: id) {
+                tasks.append(task)
+            }
+        }
+        lock.unlock()
+        tasks.forEach { $0.cancel() }
+        let error = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCancelled)
+        requests.forEach {
+            $0.finishLoading(with: error)
+        }
+        if !tasks.isEmpty {
+            DiaryStore.shared.add(
+                "资源代理：已取消旧任务 \(tasks.count) 个"
+                    + "（恢复链先停旧连接再换线/回网页）")
+        }
+        return tasks.count
+    }
+
+    /// URLSessionTaskMetrics（227 定速取证）：
+    /// DNS/建连/TLS/请求发出/首字节/收尾各时
+    /// 间点 + isProxyConnection——「建连快、
+    /// 正文定速」与「代理通道在限速」就此可
+    /// 分。只记本地流前 6 个根请求，地址不进
+    /// 日记
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        lock.lock()
+        let context = metricsContextByTask
+            .removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        guard let context,
+              let t = metrics.transactionMetrics.last
+        else { return }
+        let start = metrics.taskInterval.start
+        func ms(_ date: Date?) -> String {
+            guard let date else { return "无" }
+            return "\(Int(date.timeIntervalSince(start) * 1000))ms"
+        }
+        var line: String = "根文件metrics：第 "
+        line += "\(context.number) 个根请求"
+        line += "（偏移 \(context.offset)）"
+        line += " DNS=" + ms(t.domainLookupEndDate)
+        line += " 建连=" + ms(t.connectEndDate)
+        line += " TLS=" + ms(t.secureConnectionEndDate)
+        line += " 请求发出=" + ms(t.requestEndDate)
+        line += " 首字节=" + ms(t.responseStartDate)
+        line += " 收尾=" + ms(t.responseEndDate)
+        line += " isProxyConnection=\(t.isProxyConnection)"
+        line += " 复用连接=\(t.isReusedConnection)"
+        line += " 协议=" + (t.networkProtocolName ?? "无")
+        line += " 收正文=\(t.countOfResponseBodyBytesReceived)字节"
+        DiaryStore.shared.add(line)
+    }
 
     /// 查本地流字节存活（引擎看门狗用）：累计字节
     /// 与最近字节时刻读表，在途请求数当刻数
@@ -633,6 +1004,70 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
     /// 认定资产是播放列表，是 Cannot Open 的头号嫌疑。
     static let playlistContentType =
         UTType(filenameExtension: "m3u8")?.identifier ?? "com.apple.mpegurl"
+
+    /// 响应头白名单取值（227）：缺了写无，值
+    /// 截 80 字防 Via 一类长串刷日记
+    static func whitelistHeader(
+        _ http: HTTPURLResponse, _ name: String
+    ) -> String {
+        guard let value = http.value(
+            forHTTPHeaderField: name), !value.isEmpty
+        else { return "无" }
+        return String(value.prefix(80))
+    }
+
+    /// 文件头 box 解析（227）：64 字节里按
+    /// size/type 逐只走，走不动就停并写明下一
+    /// 只在哪个偏移。moov 没在头里、mdat 先行
+    /// = moov 多半在尾，播放器起播还要发尾部
+    /// Range
+    static func describeHeadBoxes(_ head: Data) -> String {
+        let bytes = [UInt8](head.prefix(64))
+        guard bytes.count >= 8 else {
+            return "头不足 8 字节（\(bytes.count)）"
+        }
+        func u32(_ at: Int) -> UInt64 {
+            var value: UInt64 = 0
+            for i in 0..<4 {
+                value = value << 8
+                    | UInt64(bytes[at + i])
+            }
+            return value
+        }
+        var parts: [String] = []
+        var offset = 0
+        var sawMoov = false
+        var sawMdat = false
+        while offset + 8 <= bytes.count, parts.count < 6 {
+            var size = u32(offset)
+            let typeBytes = bytes[(offset + 4)..<(offset + 8)]
+            let type = typeBytes.allSatisfy {
+                $0 >= 32 && $0 < 127
+            } ? String(
+                bytes: Array(typeBytes), encoding: .ascii) ?? "?"
+                : "非ASCII"
+            if type == "moov" { sawMoov = true }
+            if type == "mdat" { sawMdat = true }
+            if size == 1, offset + 16 <= bytes.count {
+                size = u32(offset + 8) << 32
+                    | u32(offset + 12)
+            }
+            parts.append(
+                "\(type)@\(offset)+"
+                    + (size == 0 ? "至尾" : "\(size)"))
+            guard size >= 8,
+                  size <= UInt64(Int.max - offset)
+            else { break }
+            offset += Int(size)
+        }
+        var text = parts.joined(separator: " ")
+        text += sawMoov
+            ? " · moov在头"
+            : (sawMdat
+                ? " · mdat先行、moov不在头64字节(多半在尾)"
+                : " · 头64字节无moov无mdat")
+        return text
+    }
 
     /// 诊断用地址分类：只给路径类型与主机名，
     /// 不带路径明细、查询与签名参数。
@@ -1070,6 +1505,37 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
                         ? "Range开放尾" : "无Range全量")
                 let headerNames = entry.headers.keys
                     .sorted().joined(separator: "/")
+                // Referer 只记主机形态、UA 只记类
+                // 别（227）：定速查因要知道发出去
+                // 的身份形态，完整值不进日记
+                let referer = entry.headers.first {
+                    $0.key.lowercased() == "referer"
+                }?.value ?? ""
+                let refererShape = referer.isEmpty
+                    ? "无"
+                    : (URL(string: referer)?.host
+                        ?? "非URL")
+                let userAgent = entry.headers.first {
+                    $0.key.lowercased() == "user-agent"
+                }?.value ?? ""
+                let uaShape: String
+                if userAgent.isEmpty {
+                    uaShape = "无(URLSession默认)"
+                } else if userAgent.contains("Windows NT")
+                    || userAgent.contains("Macintosh") {
+                    uaShape = "桌面浏览器"
+                } else if userAgent.contains("iPhone")
+                    || userAgent.contains("Android")
+                    || userAgent.contains("Mobile") {
+                    uaShape = "移动浏览器"
+                } else if userAgent.lowercased()
+                    .contains("ffmpeg")
+                    || userAgent.lowercased()
+                        .contains("lavf") {
+                    uaShape = "FFmpeg"
+                } else {
+                    uaShape = "其他"
+                }
                 rootStartLine =
                     "根文件请求开始：\(Self.classify(realURL))"
                     + "（第 \(rootRequestNumber) 个根请求 · "
@@ -1081,6 +1547,8 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
                     + "\(rangeForm) · 头="
                     + (headerNames.isEmpty ? "无" : headerNames)
                     + "/Accept-Encoding:identity"
+                    + " · Referer主机=\(refererShape)"
+                    + " · UA类别=\(uaShape)"
                     + " · \(realURL.scheme ?? "?")）"
             }
         }
@@ -1112,6 +1580,13 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             isRootFile: isRootFile,
             rootRequestNumber: rootRequestNumber
         )
+        if entry.isLocalStreamAttempt, isRootFile,
+           rootRequestNumber > 0,
+           rootRequestNumber <= 6 {
+            metricsContextByTask[task.taskIdentifier] =
+                (number: rootRequestNumber,
+                 offset: requestedFrom)
+        }
         lock.unlock()
         if let rootStartLine {
             DiaryStore.shared.add(rootStartLine)
@@ -1380,20 +1855,31 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
                 forHTTPHeaderField: "Content-Range") ?? "无"
             let server = http.value(
                 forHTTPHeaderField: "Server") ?? "无"
-            DiaryStore.shared.add(
+            var responseLine: String =
                 "根文件响应：第 \(state.rootRequestNumber) 个根请求"
-                    + "（偏移 \(state.requestedFrom)）"
-                    + "状态 \(http.statusCode)"
-                    + " · 响应耗时 "
-                    + "\(Int(Date().timeIntervalSince(state.startedAt) * 1000))ms"
-                    + " · Content-Range \(contentRange)"
-                    + " · 本段长 \(http.expectedContentLength)"
-                    + " · Accept-Ranges "
-                    + (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "无")
-                    + " · 编码 "
-                    + (http.value(forHTTPHeaderField: "Content-Encoding") ?? "无")
-                    + " · Server \(server)"
-            )
+            responseLine += "（偏移 \(state.requestedFrom)）"
+            responseLine += "状态 \(http.statusCode)"
+            responseLine += " · 响应耗时 "
+                + "\(Int(Date().timeIntervalSince(state.startedAt) * 1000))ms"
+            responseLine += " · Content-Range \(contentRange)"
+            responseLine += " · 本段长 \(http.expectedContentLength)"
+            responseLine += " · 编码 "
+                + (http.value(forHTTPHeaderField: "Content-Encoding") ?? "无")
+            responseLine += " · Server \(server)"
+            // 响应头白名单（227）：缓存层与连接形
+            // 态是定速在哪一层的直接证据，只记这
+            // 五样，值截 80 字
+            responseLine += " · X-Cache "
+                + Self.whitelistHeader(http, "X-Cache")
+            responseLine += " · Age "
+                + Self.whitelistHeader(http, "Age")
+            responseLine += " · Via "
+                + Self.whitelistHeader(http, "Via")
+            responseLine += " · Connection "
+                + Self.whitelistHeader(http, "Connection")
+            responseLine += " · Accept-Ranges "
+                + Self.whitelistHeader(http, "Accept-Ranges")
+            DiaryStore.shared.add(responseLine)
         }
         // 服务器没理会 Range（回 200 而非 206）：喂数据时先
         // 丢掉 requestedFrom 个字节，把偏移对齐回去，否则
@@ -1599,6 +2085,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         if state.entry.isLocalStreamAttempt {
             state.receivedBytes += Int64(data.count)
             var inFlightLine: String?
+            var headLine: String?
             lock.lock()
             if pending[dataTask.taskIdentifier]?.request
                 === state.request {
@@ -1615,6 +2102,23 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
                 liveness.maxChunkBytes = max(
                     liveness.maxChunkBytes, data.count)
                 liveness.lastChunkBytes = data.count
+                // 文件头 64 字节（227）：只收偏移
+                // 0 的根请求，攒满解析一次 box
+                if state.isRootFile,
+                   state.requestedFrom == 0,
+                   !liveness.headLogged {
+                    if liveness.headBytes.count < 64 {
+                        liveness.headBytes.append(
+                            data.prefix(
+                                64 - liveness.headBytes.count))
+                    }
+                    if liveness.headBytes.count >= 64 {
+                        liveness.headLogged = true
+                        headLine = "根文件头64字节："
+                            + Self.describeHeadBoxes(
+                                liveness.headBytes)
+                    }
+                }
                 if state.isRootFile,
                    liveness.inFlightLogs < 12,
                    liveness.lastInFlightLogAt.map({
@@ -1651,6 +2155,9 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             lock.unlock()
             if let inFlightLine {
                 DiaryStore.shared.add(inFlightLine)
+            }
+            if let headLine {
+                DiaryStore.shared.add(headLine)
             }
         }
 
@@ -10089,7 +10596,7 @@ final class PlaybackEngine: ObservableObject {
             // 就此两边同口径）
             if let trickle = self.localStreamTrickleVerdict() {
                 DiaryStore.shared.add(
-                    "加载看门狗：\(trickle)，不顺延，进入恢复链换传输"
+                    "加载看门狗：\(trickle)，不顺延，跳过传输阶梯直接回网页"
                 )
                 self.timedOut = true
                 self.handleFailure(
@@ -10296,18 +10803,19 @@ final class PlaybackEngine: ObservableObject {
                     stormSampleBytes = -1
                     stormSampleStart = nil
                 }
-                guard waited >= 8 else { continue }
-                // 本地流吞吐判据（#562），排在一切存
-                // 活延长之前：字节新鲜不等于够播，定
-                // 速 1024 B/s 的涓流旧判据会一路延长
-                // 到播放页 30 秒看门狗抢先落失败页。
-                // 命中即按挂死进恢复链（传输阶梯：
-                // AVPlayer 直连对照 → FFmpeg 自有
-                // http → 终局回网页），不再等
+                // 本地流吞吐判据每拍查（#562 立、227
+                // 提速）：226 把判据排在 waited>=8 后
+                // 面，首字节后 4 秒均速早已定性，硬
+                // 是又陪等 4 秒才落锤。现 0.4 秒一拍
+                // 就查，判据本身以首字节为零点满 4
+                // 秒、均速不足 32KB/s 才命中，慢建连
+                // 不吃误判。命中跳过传输阶梯直接回
+                // 网页（见 handleFailure 涓流支），阶
+                // 梯只留静默挂死
                 if let trickle = self.localStreamTrickleVerdict() {
                     self.firstFrameTimeoutsThisChain += 1
                     DiaryStore.shared.add(
-                        "起播首帧看门狗：\(trickle)，进入恢复链换传输"
+                        "起播首帧看门狗：\(trickle)，不等 8 秒，跳过传输阶梯直接回网页"
                     )
                     self.handleFailure(
                         reason: self.loadWasSwitch
@@ -10317,6 +10825,7 @@ final class PlaybackEngine: ObservableObject {
                     )
                     return
                 }
+                guard waited >= 8 else { continue }
                 // 无解码表面悬停（2.3.3，问题 1）：#97
                 // 实证——推荐流影子预开时 LazyVStack 离
                 // 屏格子不实例化，SoftwarePlayerSurface
@@ -11022,6 +11531,21 @@ final class PlaybackEngine: ObservableObject {
         // 让终局询问拿回的新线计划被轮换改选；钉核
         // 终局同理不记账、不轮换。非本地流两支都在
         // 标记守卫处落空，红果等原生源分毫不动
+        // 涓流直接回网页（227）：226 让涓流走传
+        // 输阶梯（AVPlayer 直连对照 → FFmpeg 自
+        // 有 http），真机连验下来每级都只是再白
+        // 等一轮，主人凌晨陪试同一集。定速坐实、
+        // 原因没查实，就不拿主人时间赌形态修
+        // 法——涓流命中先记一小时记忆、取消旧代
+        // 理任务、后台跑干净探针取证，终局询问
+        // 交会话层；记忆在场时会话层取到同形态
+        // 流直接回网页，不会原样重播。阶梯从此
+        // 只留静默挂死（无字节/无回调，那是传输
+        // 换得动的形态）
+        if finishTrickleLocalStreamFailure(
+            reason: reason, raw: raw) {
+            return
+        }
         if swapToSoftwareAfterLocalStreamSilentHang(
             raw: raw, generation: generation ?? loadGeneration
         ) {
@@ -11700,6 +12224,46 @@ final class PlaybackEngine: ObservableObject {
             + " · 传输 \(String(format: "%.1f", event.transferDuration)) 秒"
     }
 
+    /// 涓流终局（227）：记记忆、停旧任务、探
+    /// 针取证、交会话层回网页，四步同刻做完，
+    /// 主人只等首字节后约 4 秒。只认吞吐判据
+    /// 原文，静默挂死与明确错误不经这里
+    private func finishTrickleLocalStreamFailure(
+        reason: String, raw: String
+    ) -> Bool {
+        guard raw.hasPrefix("本地流涓流挂死"),
+              let request = currentRequest,
+              request.isLocalStreamAttempt,
+              !firstFrameEvidenceSeen
+        else { return false }
+        LocalStreamTrickleMemory.record(for: request)
+        if let loaderKey {
+            resourceLoader.cancelStreamTasks(
+                for: loaderKey)
+        }
+        DiaryStore.shared.add(
+            "恢复链：涓流定性，跳过传输阶梯直接回网页"
+                + "（同平台同形态记一小时，期间点集"
+                + "直接网页、手动重试才再试本地；"
+                + "形态="
+                + LocalStreamTrickleMemory.shapeKey(
+                    platform: request.platformId,
+                    url: request.url)
+                + "）")
+        // 旧任务全取消后才探，探针与回网页并行，
+        // 不挡主人看网页
+        LocalStreamCleanProbe.runIfDue(request: request)
+        if beginLocalFinalAsk(
+            reason: reason, raw: raw,
+            cap: "涓流直接回网页的终局",
+            allowRepeat: true
+        ) {
+            return true
+        }
+        failNow(reason: reason, raw: raw)
+        return true
+    }
+
     /// 本地流静默挂死换核（日记 #555/#557）：探针
     /// 实证当前地址活着（格式探针 200/206，或资源
     /// 代理真收过字节——腾讯探路那 2 字节也算），
@@ -11724,8 +12288,10 @@ final class PlaybackEngine: ObservableObject {
         // 报错只证明这条传输不通）才钉 FFmpeg。
         // 首次失败仍只认超时/涓流类：明确 403/ATS
         // 是数据面证据，照旧快切线，不经这里
+        // 227：涓流不再进阶梯（handleFailure
+        // 涓流支先接走直接回网页），这里只剩静
+        // 默挂死——首帧超时/加载超时且无定速证据
         let hangClass = raw.hasPrefix("起播首帧超时")
-            || raw.hasPrefix("本地流涓流挂死")
             || raw == "加载超时（30 秒没有开始播放）"
         let directRetryFailed = chainLocalStreamHangSeen
             && chainLocalStreamAVDirectTried
@@ -11855,8 +12421,10 @@ final class PlaybackEngine: ObservableObject {
         }
         DiaryStore.shared.add(
             "恢复链：本地流双内核首帧前全败"
-                + "（系统内核静默挂死，软件内核：\(raw)），"
-                + "不轮换同档线，终局先问会话层回网页"
+                + "（系统内核静默挂死，软件内核：\(raw)；"
+                + FFmpegDiaryLogHandler.shared
+                    .httpLogSummary
+                + "），不轮换同档线，终局先问会话层回网页"
         )
         if beginLocalFinalAsk(
             reason: reason, raw: raw,
@@ -12106,6 +12674,15 @@ final class PlaybackEngine: ObservableObject {
     ) {
         recovering = true
         chainRecoverySteps += 1
+        // 恢复链先取消旧代理任务（227）：换线/
+        // 重取址之前旧连接还占着节点定速额度、
+        // 还会往已作废条目回填字节。只动本地流
+        // 条目，红果等原生源的恢复节奏分毫不动
+        if currentRequest?.isLocalStreamAttempt == true,
+           let loaderKey {
+            resourceLoader.cancelStreamTasks(
+                for: loaderKey)
+        }
         // 代次校验（修复轮 14，H6）：任务捕获当前
         // loadGeneration，退避醒来与取址回来后各校验
         // 一次——代次已变（用户切了集、新 load 已复位
@@ -12663,12 +13240,48 @@ final class PlaybackEngine: ObservableObject {
     }
 
     private func failNow(reason: String, raw: String) {
+        // 串行到主线程（227 崩溃修，226 回网页收口
+        // 后 SIGTRAP 两次：libdispatch←Pegasus←
+        // 应用，队列断言）。时序实证：presentWeb
+        // AfterPlayer 先同步撤页，引擎随后在后台恢
+        // 复任务里跑到这里（本类无 @MainActor，恢
+        // 复/看门狗 Task 全在全局执行器），主线程
+        // onDisappear 同时拆小窗桥、关引擎——后台
+        // 线程直摸 AVPictureInPictureController
+        // 与拆除并发，系统队列断言直接杀进程。
+        // 非主线程投主队列重跑整函数，主线程调用
+        // 方保持同步（失败页时序不漂移）
+        if !Thread.isMainThread {
+            DiaryStore.shared.add(
+                "failNow 入口：线程=后台 · 页在场="
+                    + "\(playerPageAttached) · 已关停="
+                    + "\(didShutdown) · \(reason)，"
+                    + "投主线程重跑（227 崩溃修）")
+            DispatchQueue.main.async { [weak self] in
+                self?.failNow(reason: reason, raw: raw)
+            }
+            return
+        }
+        DiaryStore.shared.add(
+            "failNow 入口：线程=主 · 页在场="
+                + "\(playerPageAttached) · 已关停="
+                + "\(didShutdown) · 小窗续播="
+                + "\(softwarePipActive) · \(reason)")
+        // 已关停直接落空（227）：shutdown() 已推进
+        // 代次、取消任务、拆内核，迟到的恢复结论
+        // 再跑终局只会摸已拆除的桥与条目。旧版这
+        // 里无守卫，页已退出守卫又排在
+        // onTerminalFailure 后面——守卫还没轮到，
+        // 桥先被后台线程 stop 了
+        guard !didShutdown else {
+            DiaryStore.shared.add(
+                "failNow 落空：引擎已关停，迟到终局"
+                    + "不摸已拆除的桥与条目（\(reason)）")
+            return
+        }
         // 链终局即结束租约（2.3.7，R1）：不再恢复，
         // 后台时间不必再留
         endPlaybackBackgroundLease()
-        // 终局失败通知（2.3.0，症状 4 H1）：页面侧据此
-        // 关小窗/把灵动岛置暂停态——与页面是否在前台无关
-        onTerminalFailure?()
         // 后台链分流（2.2.17）：本链是后台装载发起
         //（推荐流预热/影子链）且未被前台接管时，终
         // 局失败只记日记+释放自身，绝不落失败页——
@@ -12728,6 +13341,15 @@ final class PlaybackEngine: ObservableObject {
             )
             return
         }
+        // 终局失败通知（2.3.0，症状 4 H1；227 挪
+        // 位）：页面侧据此关小窗/把灵动岛置暂停
+        // 态。旧版在函数头、排在页已退出守卫前
+        // 面，页已撤、桥正在拆时后台恢复结论一到
+        // 就先 stop 两桥，正是 226 两次 SIGTRAP 的
+        // 时序。现只在真落失败页之前发：页已退出
+        // 的整链作废、后台装载链都不碰小窗（后台
+        // 链本来就不该关前台的窗）
+        onTerminalFailure?()
         // 落失败页即终局（优化轮 ⑮）：取消未醒的恢
         // 复任务，防失败页出现后恢复链又把播放拉回
         // 转圈（无限转圈的另一半根源）
@@ -12846,6 +13468,17 @@ final class PlaybackEngine: ObservableObject {
         // 手动重试即播放意图（failNow 已清意图，
         // 不立则重试装载成暂停态还要再点播放）
         intentToPlay = true
+        // 227：手动重试是涓流记忆的唯一放行口
+        // ——主人亲手点重试就再试一次本地，自动
+        // 路径拿不到令牌
+        if let request = currentRequest,
+           request.isLocalStreamAttempt {
+            LocalStreamTrickleMemory.allowManualRetry(
+                platform: request.platformId)
+            DiaryStore.shared.add(
+                "手动重试：涓流记忆放行一次，"
+                    + "本轮再试本地流")
+        }
         recoveryAttempts = 0
         recoveryRefreshes = 0
         recovering = false

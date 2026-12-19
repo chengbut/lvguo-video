@@ -713,8 +713,42 @@ enum LocalStreamPlayback {
         // 对本地流生效，红果等原生源的 403 掷骰
         // 子等待节奏不受影响
         request.isLocalStreamAttempt = true
-        return request.applyingHost403Preference(
+        let prepared = request.applyingHost403Preference(
             logContext: "localStream起播")
+        // 涓流记忆把关（227 腾讯）：同平台同形
+        // 态一小时内涓流过，点集直接回网页，不
+        // 再装进播放器白等 4 秒加恢复链。形态按
+        // 最终选线算（403 偏好换过线就认换后的
+        // 形态）；手动重试令牌在场才放行再试本
+        // 地。回 nil 由调用方呈现网页线，进度原
+        // 样带过去
+        if LocalStreamTrickleMemory.isBlocked(
+            platform: accountId, url: prepared.url) {
+            if LocalStreamTrickleMemory
+                .consumeManualRetry(platform: accountId) {
+                DiaryStore.shared.add(
+                    "localStream涓流记忆在场，手动重试"
+                        + "放行再试本地 平台=" + accountId
+                        + " 形态="
+                        + LocalStreamTrickleMemory
+                            .shapeKey(
+                                platform: accountId,
+                                url: prepared.url))
+            } else {
+                DiaryStore.shared.add(
+                    "localStream同形态涓流记忆内，点集"
+                        + "直接回网页 平台=" + accountId
+                        + " 形态="
+                        + LocalStreamTrickleMemory
+                            .shapeKey(
+                                platform: accountId,
+                                url: prepared.url)
+                        + "（一小时内定速坐实，手动重试"
+                        + "才再试本地）")
+                return nil
+            }
+        }
+        return prepared
     }
 
     private static func sanitizedHeaders(

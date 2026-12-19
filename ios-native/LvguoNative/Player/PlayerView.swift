@@ -75,13 +75,86 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     /// 后台不自动变小窗」）。手动路保留作兜底。
     var autoStartEnabled = false {
         didSet {
-            controller?.canStartPictureInPictureAutomaticallyFromInline
-                = autoStartEnabled
+            // 227 崩溃修：后台赋值时捕获新值投主
+            // 队列，不在后台直摸控制器（Pegasus
+            // 队列断言）；捕获值而非重读属性，连续
+            // 两次赋值也不会把先到的改成后到的
+            let value = autoStartEnabled
+            if Thread.isMainThread {
+                controller?
+                    .canStartPictureInPictureAutomaticallyFromInline
+                    = value
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.controller?
+                        .canStartPictureInPictureAutomaticallyFromInline
+                        = value
+                }
+            }
         }
+    }
+    /// 退休的旧控制器（227，照软件桥退休池）：
+    /// 拆除/换层时摘 delegate 后连 KVO 一起进
+    /// 池、2 秒后再放。旧版 teardown 当场
+    /// controller=nil，系统对旧控制器的评估/
+    /// 停止回调可能仍在途，立即释放会让回调落
+    /// 到已释放对象上——226 回网页后 SIGTRAP
+    /// 的另一半。软件桥滞留 15 秒是为等新控制
+    /// 器评估，系统桥拆除后没有新控制器要等，
+    /// 2 秒够在途回调落地
+    private var retiredControllers:
+        [(controller: AVPictureInPictureController,
+          observation: NSKeyValueObservation?)] = []
+    private var retireReleaseWork: DispatchWorkItem?
+
+    /// 旧控制器进退休池（主线程调用）：先摘自
+    /// 动启动与 delegate（桥不再收旧控制器的回
+    /// 调），控制器本体与 KVO 续命 2 秒
+    private func retireCurrentController(
+        reason: String
+    ) {
+        guard let old = controller else { return }
+        old.canStartPictureInPictureAutomaticallyFromInline
+            = false
+        old.delegate = nil
+        retiredControllers.append(
+            (controller: old,
+             observation: possibleObservation))
+        controller = nil
+        possibleObservation = nil
+        DiaryStore.shared.add(
+            "系统内核小窗：控制器进退休池（\(reason)，"
+                + "摘 delegate，2 秒后放，池内 "
+                + "\(retiredControllers.count) 只）")
+        retireReleaseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  !self.retiredControllers.isEmpty
+            else { return }
+            let count = self.retiredControllers.count
+            self.retiredControllers.removeAll()
+            self.retireReleaseWork = nil
+            DiaryStore.shared.add(
+                "系统内核小窗：已释放 \(count) 只"
+                    + "退休控制器（2 秒到时）")
+        }
+        retireReleaseWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 2, execute: work)
     }
 
     func attach(to layer: AVPlayerLayer) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.attach(to: layer)
+            }
+            return
+        }
         if controller?.playerLayer === layer { return }
+        // 换层重建先退休旧控制器（227）：旧版直
+        // 接覆盖 controller，旧控制器当场释放，
+        // 在途系统回调无处落地
+        retireCurrentController(reason: "换层重建")
         guard let created = AVPictureInPictureController(playerLayer: layer) else {
             return
         }
@@ -308,6 +381,14 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     }
 
     func stop() {
+        // 主线程守卫（227 崩溃修）：终局失败/恢
+        // 复链可能在后台任务里调进来，控制器只
+        // 许主线程摸。强捕获 self 到主队列执行
+        // 完为止，桥中途被页释放也停得掉
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.stop() }
+            return
+        }
         DiaryStore.shared.add("系统内核小窗停止请求")
         startRequestInFlight = false
         pendingStart = false
@@ -333,6 +414,15 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     /// 播放器正在释放的窗口期被系统回调。小窗进行中
     /// 不拆（引擎与桥由 PlaybackKeepAlive 托管续命）
     func teardown() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.teardown() }
+            return
+        }
+        DiaryStore.shared.add(
+            "系统内核小窗 teardown：控制器="
+                + (controller == nil ? "空" : "在")
+                + " · 小窗进行中=\(isActiveOrStarting)"
+                + "（227 崩溃取证）")
         guard !isActiveOrStarting else { return }
         startWatchdog?.cancel()
         startWatchdog = nil
@@ -343,15 +433,29 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         pendingWatchdog?.cancel()
         pendingWatchdog = nil
         pendingStart = false
+        // 延迟释放（227，照软件桥退休池）：摘自
+        // 动小窗标志与 delegate 后进池 2 秒再放
+        // ——标志还开着会在非播放界面退后台时被
+        // 系统拿去自动进小窗（小窗规则：只限播
+        // 放界面），当场释放则在途系统回调落到
+        // 已释放对象上
+        retireCurrentController(reason: "播放页拆除")
         possibleObservation = nil
-        // 拆除先摘自动小窗标志：控制器可能被系统短暂
-        // 续命，标志还开着会在非播放界面退后台时被
-        // 系统拿去自动进小窗（小窗规则：只限播放界面）
+        isPossible = false
+    }
+
+    /// 拆除时摘自动小窗标志（227，与软件桥同
+    /// 口径补齐）：只摘控制器上的标志、不动
+    /// autoStartEnabled 属性。主线程守卫同 stop
+    func disableAutoStartForTeardown() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                self.disableAutoStartForTeardown()
+            }
+            return
+        }
         controller?.canStartPictureInPictureAutomaticallyFromInline
             = false
-        controller?.delegate = nil
-        controller = nil
-        isPossible = false
     }
 
     func pictureInPictureControllerWillStartPictureInPicture(
