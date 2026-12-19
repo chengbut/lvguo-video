@@ -1,12 +1,12 @@
 {
   "id": "taiav",
   "name": "Taiav",
-  "version": "1.1.9",
+  "version": "1.1.10",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-1.1.9.zip",
-  "sha256": "efb5062a7e6a6b8835999708e83ac8a24e1b401636da362051ddc8532e79984d",
-  "size": 21472,
-  "released_at": "2026-12-15T15:12:55.850542+00:00",
-  "note": "1.1.9：搜索stale直返/perBase3s+失败线冷却/标题索引联想/不逐条补抓详情；含1.1.8-1.1.5全部优化"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-1.1.10.zip",
+  "sha256": "bf9942426adf003305b3ba95dbc3248d47dc5e8c184c8654dd1ba423e27e387d",
+  "size": 24397,
+  "released_at": "2026-12-19T14:31:45.758670+00:00",
+  "note": "1.1.10：请求预算动态分/后续页到底短缓存/API捞流与锚点解析不串卡/hots分类详情去重复回源；含1.1.9及更早全部优化；device-unverified"
 }

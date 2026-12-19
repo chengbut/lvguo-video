@@ -6,7 +6,9 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-latest.json
 
-当前版本 1.1.9，sha256 `efb5062a7e6a6b8835999708e83ac8a24e1b401636da362051ddc8532e79984d`。
+当前版本 1.1.10，sha256 `bf9942426adf003305b3ba95dbc3248d47dc5e8c184c8654dd1ba423e27e387d`。
+
+1.1.10：请求预算按剩余线路动态分（三线都试到）、后续页真 404 首线认定到底并短缓存、取流 API 未知字段捞 m3u8 且页面地址不再当播放地址、链接锚点兜底解析不串卡、hots/分类/详情去重复回源、播放列表保留 data:/skd: 并归一相对地址。本地 28 项 mock 全过，device-unverified（真机未验）。
 
 1.1.9：搜索 stale 直返、perBase 3s+失败线冷却、本地标题索引联想、不触发逐条补抓详情。
 
