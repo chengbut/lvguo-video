@@ -42,13 +42,13 @@
     },
     {
       "adult": false,
-      "description": "抖音短剧 1.0.15 官方推荐评论",
+      "description": "抖音短剧 1.0.16 取流认集账号熔断（device-unverified）",
       "id": "douyin",
       "name": "抖音短剧",
-      "sha256": "4567227ec7749da95437f5eb16cacdb5db727ea0143647bf63a48231f4b3c90a",
-      "size": 109689,
+      "sha256": "efe32c4e3de6e5034499ed7698e026656f9a7f48e55266540f7bb95bb5ec59f1",
+      "size": 119805,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-      "version": "1.0.15"
+      "version": "1.0.16"
     },
     {
       "id": "xifan",
