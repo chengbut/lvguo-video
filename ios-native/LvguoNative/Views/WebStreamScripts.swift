@@ -753,6 +753,49 @@ function errScore(t){
   if(/试看|开通/.test(t))return 50;
   return 10;
 }
+// 命中文案常只是半句（#556/#558 爱奇艺恒报
+// 「试看6分钟，看完整版请」）：后半句在兄弟
+// 按钮里，父容器子节点多/太长又被上面的过滤
+// 挡掉。不是截断长度的问题，那行才 12 字。
+// 这里只沿最近三层祖先补紧跟在命中处后面的
+// 一小段，且后段开头得有动作词（登录/打开/
+// 开通/下载/App…）才收——「请」后面是登录
+// 还是去 App，正是分清死会话和 m 站形态的
+// 那半句；推荐/选集/评论这类一出现就截住，
+// 不把整页往日记里搬。账号类清洗仍在宿主
+// sanitizedPageText，这里不读头像/昵称节点
+function withWallContext(el,t){
+  try{
+    var need=/(请先|请|需要|需|，|,|：|:|、)$/
+        .test(t)
+      ||(/(试看|开通)/.test(t)&&t.length<=60);
+    if(!need)return t;
+    var node=el;
+    for(var d=0;d<3&&node&&node.parentElement;d++){
+      node=node.parentElement;
+      // 祖先已经是整页量级就别读 innerText
+      // （强制布局贵，上下文也必然是噪声）
+      if((node.textContent||'').length>3000)continue;
+      var txt=clean(node.innerText||'');
+      var at=txt.indexOf(t);
+      if(at<0)continue;
+      var after=txt.slice(at+t.length)
+        .replace(/^[\s|·>》]+/,'');
+      if(after.length<2)continue;
+      var stop=after.search(
+        /相关推荐|为你推荐|猜你喜欢|选集|剧集列表|评论|简介|演职|热播|榜单/);
+      if(stop===0)continue;
+      if(stop>0)after=after.slice(0,stop);
+      after=after.slice(0,40).trim();
+      // 后段开头没动作词多半是无关邻居，宁可
+      // 只要原句，也不拼一句假上下文误导判读
+      if(!/(登录|打开|开通|下载|App|APP|客户端|会员|观看|完整版|重试|刷新|返回|VIP|注册|扫码)/
+           .test(after.slice(0,24)))continue;
+      return t+' '+after;
+    }
+  }catch(e){}
+  return t;
+}
 function errorSnippets(){
   var out=[],seen={};
   try{
@@ -766,8 +809,16 @@ function errorSnippets(){
       if(!ERR.test(raw))continue;
       if(!visible(el))continue;
       var t=clean(el.innerText||raw);
-      if(t.length<4||t.length>180||!ERR.test(t))
-        continue;
+      if(t.length<4||!ERR.test(t))continue;
+      if(t.length>180){
+        // 单元素太长旧版整条丢：截命中处附近，
+        // 错误码/试看那句别陪着长容器一起没
+        var mm=t.match(ERR);
+        var mat=mm?t.indexOf(mm[0]):0;
+        t=clean(t.slice(Math.max(0,mat-30),
+          mat+140));
+      }
+      t=withWallContext(el,t).slice(0,220);
       if(seen[t])continue;
       seen[t]=1;out.push(t);
       if(out.length>=40)break;
@@ -801,9 +852,14 @@ function errorSnippets(){
   }
   return kept;
 }
-// 登录钮观察（保守）：可见、文案就是「登录」
-// 的可点元素才算。页头被藏边框藏掉时看不见
-// 就不报，宁漏不误
+// 登录钮观察（保守）：可见、文案整段就是登录
+// 入口的可点元素才算。旧版只认「登录/立即
+// 登录」，爱奇艺试看墙的按钮若写「登录观看/
+// 登录/注册」就永远凑不成强轮（#556/#558 一条
+// 观察没报）；补这几个整段等值的入口文案，
+// 仍不做子串匹配——简介/评论里带登录二字的
+// 长文案进不来，可点与尺寸门槛也没放宽。
+// 页头被藏边框藏掉时看不见就不报，宁漏不误
 function loginButtonSeen(){
   try{
     if(document.querySelector(
@@ -814,7 +870,10 @@ function loginButtonSeen(){
       var el=els[i];
       var t=clean(el.textContent||'')
         .replace(/ /g,'');
-      if(t!=='登录'&&t!=='立即登录')continue;
+      if(['登录','立即登录','去登录','登录/注册',
+          '登录注册','登录观看','登录后观看',
+          '立即登录观看','登录看全集']
+          .indexOf(t)<0)continue;
       if(!visible(el))continue;
       var r=el.getBoundingClientRect();
       if(r.width>200||r.height>90)continue;
@@ -872,6 +931,13 @@ function pageProbe(){
   var o=frameInfo();
   o.errors=errs;
   o.paywall=pay;
+  // 试看墙专属标记（「试看6分钟」这类带时长/
+  // 已结束的），跟泛付费墙分开报：爱奇艺强轮
+  // 只认它，活会话非 VIP 页上的「开通会员」
+  // 横幅不算试看墙，裁决侧拿它收紧判据
+  o.trialWall=errs.some(function(t){
+    return /试看\s*\d|试看已?结束|试看时间|只能试看|免费试看/
+      .test(t);});
   o.loginBtn=loginButtonSeen();
   o.loggedIn=loggedInEvidence();
   o.password=!!document.querySelector(

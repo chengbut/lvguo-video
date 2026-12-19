@@ -487,6 +487,12 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private var officialErrorSeen = false
         private var loggedErrorTexts = Set<String>()
         private var loginObservationLogged = false
+        /// 本页记过的登录探针状态组合（登录钮/试看
+        /// 墙/头像）：每种组合记一行，轮次再多也
+        /// 就几行。#558 爱奇艺一条观察没报，日记
+        /// 分不清是没登录钮、没认出墙还是头像一票
+        /// 否决了——这行就是来分这个的
+        private var loginProbeStates = Set<String>()
         private var qualityProbeDone = false
         private var diagCounter = 0
         private var diagPending:
@@ -2084,9 +2090,13 @@ struct WebPlaybackWebView: UIViewRepresentable {
 
         /// 页面文案脱敏：错误码要留（70013069.4
         /// 这类别再只活在截图里），账号类长数字/
-        /// 邮箱/链接/长串一律抹掉，再截断
+        /// 邮箱/链接/长串一律抹掉，再截断。上限
+        /// 220 与探针 JS 对齐（旧版 JS 给 180、
+        /// 这里砍 160，尾巴无声没了）；真截断了
+        /// 补省略号，日记里分得清原文就到这还是
+        /// 被宿主砍的
         static func sanitizedPageText(
-            _ raw: String, limit: Int = 160
+            _ raw: String, limit: Int = 220
         ) -> String {
             var text = raw
                 .replacingOccurrences(
@@ -2117,12 +2127,20 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 // 占位 i 对应 codes 原序第 count-1-i，
                 // 下面恢复时按这个对账
             }
+            // 账号规则分两条：带冒号的标签后面整
+            // 段抹（昵称是中文也跑不掉），没冒号的
+            // 只抹标识形长串。旧版一条 \S+ 通吃，
+            // 「请用微信扫码登录」会被吃到句尾，
+            // 正是试看墙最要看的那半句
             let rules: [(String, String)] = [
                 ("https?://\\S+", "[链接]"),
                 ("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+",
                  "[邮箱]"),
+                ("(?i)(qq|账号|手机号?|微信号?|uin|skey"
+                    + "|token|昵称|用户名|会员名)"
+                    + "\\s*[:：]\\s*\\S+", "[账号]"),
                 ("(?i)(qq|账号|手机|微信|uin|skey|token)"
-                    + "[:： ]*\\S+", "[账号]"),
+                    + "\\s*[A-Za-z0-9_\\-]{4,}", "[账号]"),
                 ("[0-9]{9,}", "[长数字]"),
                 ("[A-Za-z0-9_\\-]{20,}", "[串]"),
             ]
@@ -2137,7 +2155,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 text = text.replacingOccurrences(
                     of: placeholder, with: codes[index])
             }
-            return String(text.prefix(limit))
+            return text.count > limit
+                ? String(text.prefix(limit)) + "…"
+                : text
         }
 
         /// 发探针并收齐各 frame 回报（固定收集窗，
@@ -2313,6 +2333,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 frame["loginBtn"] as? Bool ?? false
             let paywall = frame["paywall"]
                 as? [String] ?? []
+            let trialWall =
+                frame["trialWall"] as? Bool ?? false
             let loggedIn =
                 frame["loggedIn"] as? Bool ?? false
             // 无信息轮（什么都没看见，页头多半被
@@ -2326,11 +2348,43 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 trialOrPaywallTextVisible:
                     !paywall.isEmpty,
                 loggedInEvidenceVisible: loggedIn,
+                trialWallTextVisible: trialWall,
                 observedAt: Date(),
                 probePoint: timing + "/" + lineDisplayName)
             Task { @MainActor in
                 SessionSyncCoordinator.shared
                     .noteWebLoginObservation(observation)
+            }
+            // 付费墙在场就记探针看见了什么，每种
+            // 状态组合一行（#558）：强轮凑不齐时
+            // 也能分清卡在登录钮、试看墙还是头像
+            // 否决，不用再靠猜页面形态
+            // 日记引文优先试看墙那句，别让同页的
+            // 开通横幅抢了「请」后面那半句的位置
+            let wallText = paywall.first {
+                $0.contains("试看")
+            } ?? paywall.first ?? ""
+            if !paywall.isEmpty {
+                let state = "钮\(loginBtn ? 1 : 0)"
+                    + "墙\(trialWall ? 1 : 0)"
+                    + "头像\(loggedIn ? 1 : 0)"
+                if loginProbeStates.insert(state).inserted {
+                    DiaryStore.shared.add(
+                        "网页登录态探针：平台="
+                            + target.accountId
+                            + " 线路=" + lineDisplayName
+                            + " host=" + host
+                            + " 时机=" + timing
+                            + " 登录钮="
+                            + (loginBtn ? "有" : "无")
+                            + " 试看墙="
+                            + (trialWall ? "有" : "无")
+                            + " 付费墙文案=有 头像证据="
+                            + (loggedIn ? "有" : "无")
+                            + " 文案="
+                            + Self.sanitizedPageText(
+                                wallText))
+                }
             }
             guard loginBtn, !paywall.isEmpty,
                   !loggedIn, !loginObservationLogged
@@ -2342,9 +2396,10 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     + " 线路=" + lineDisplayName
                     + " host=" + host
                     + " 时机=" + timing
+                    + " 试看墙=" + (trialWall ? "有" : "无")
                     + " 文案="
                     + Self.sanitizedPageText(
-                        paywall.first ?? "", limit: 120)
+                        wallText)
                     + "（逐轮已报会话裁决，本行不下结论）")
         }
 
@@ -2501,6 +2556,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             }
             loggedErrorTexts = []
             loginObservationLogged = false
+            loginProbeStates = []
             qualityProbeDone = false
             loadStartedAt = Date()
             stallToken += 1

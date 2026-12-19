@@ -1319,6 +1319,13 @@ struct LoginQrHints: Equatable {
     /// 宿主通用兜底（非 qrHints 源）：无源选择器，
     /// 只认通用登录文案，不写平台专属逻辑
     var isGeneric: Bool = false
+    /// 源 hints 没被采纳的原因（通用兜底时才有，
+    /// 只进日记）：日记 #558 爱奇艺写 version=2
+    /// 整份被静默丢掉，主人三次登录页没二维码，
+    /// 日记只看得见一排 0，分不清源没给还是宿主
+    /// 拒了。只记门控结论与版本号这类标量，不记
+    /// 选择器/脚本/账号内容
+    var sourceRejection: String = ""
 
     var isEmpty: Bool {
         !isGeneric && qrSelectors.isEmpty
@@ -1413,26 +1420,49 @@ struct LoginQrHints: Equatable {
         loginPage dict: [String: Any],
         expectedPlatform: String = ""
     ) -> LoginQrHints? {
+        parseResult(
+            loginPage: dict,
+            expectedPlatform: expectedPlatform).hints
+    }
+
+    /// parse 的带因版本：hints 为 nil 时 rejection
+    /// 说明每份源 hints 栽在哪道门上（源压根没给
+    /// 也明说），forLoginPage 塞进通用兜底带去
+    /// 日记，别再静默回落
+    private static func parseResult(
+        loginPage dict: [String: Any],
+        expectedPlatform: String = ""
+    ) -> (hints: LoginQrHints?, rejection: String) {
         if (dict["autoOpenQr"] as? Bool) == false
             || (dict["qrFirst"] as? Bool) == false {
-            return nil
+            return (nil, "顶层 autoOpenQr/qrFirst=false")
         }
+        var rejections: [String] = []
         for key in ["qrHints", "loginQrHints"] {
             guard let hintsDict = dict[key]
-                as? [String: Any], !hintsDict.isEmpty,
-                // 自动点按是强动作：顶层或 hints
-                // 须显式 autoOpenQr/qrFirst=true
-                // 才认，缺失按关处理回落手动登录
-                (dict["autoOpenQr"] as? Bool) == true
+                as? [String: Any], !hintsDict.isEmpty
+            else { continue }
+            // 自动点按是强动作：顶层或 hints
+            // 须显式 autoOpenQr/qrFirst=true
+            // 才认，缺失按关处理回落手动登录
+            guard (dict["autoOpenQr"] as? Bool) == true
                     || (dict["qrFirst"] as? Bool) == true
                     || (hintsDict["autoOpenQr"]
                         as? Bool) == true
                     || (hintsDict["qrFirst"]
-                        as? Bool) == true,
-                var parsed = parseOne(
-                    hintsDict,
-                    expectedPlatform: expectedPlatform)
-            else { continue }
+                        as? Bool) == true
+            else {
+                rejections.append(
+                    key + "=没显式 autoOpenQr/qrFirst")
+                continue
+            }
+            let one = parseOne(
+                hintsDict,
+                expectedPlatform: expectedPlatform)
+            guard var parsed = one.hints else {
+                rejections.append(key + "=" + one.rejection)
+                continue
+            }
             // 1.1.2 顶层别名兜底：injectScript/
             // loginCss/viewport 顶层与 hints 内
             // 同值，hints 内缺失才取顶层
@@ -1471,9 +1501,11 @@ struct LoginQrHints: Equatable {
                         max(width, 800), 1600)
                 }
             }
-            return parsed
+            return (parsed, "")
         }
-        return nil
+        return (nil, rejections.isEmpty
+            ? "源没给 qrHints/loginQrHints"
+            : rejections.joined(separator: "；"))
     }
 
     /// 三重门控解析（调用方统一口径）：manifest
@@ -1487,12 +1519,36 @@ struct LoginQrHints: Equatable {
         loginURL: URL,
         expectedPlatform: String = ""
     ) -> LoginQrHints? {
-        guard let manifest, manifest.hasQrLoginHints,
-              loginURL.scheme?.lowercased() == "https",
-              let host = loginURL.host,
+        gatedResult(
+            loginPage: dict, manifest: manifest,
+            loginURL: loginURL,
+            expectedPlatform: expectedPlatform).hints
+    }
+
+    /// gated 的带因版本：三重门控哪道没过也记
+    /// 原因（域名只记 host 本身，登录页 host 本
+    /// 就在日记里；不记路径/查询串）
+    private static func gatedResult(
+        loginPage dict: [String: Any],
+        manifest: ModuleManifest?,
+        loginURL: URL,
+        expectedPlatform: String = ""
+    ) -> (hints: LoginQrHints?, rejection: String) {
+        guard let manifest else {
+            return (nil, "无 manifest")
+        }
+        guard manifest.hasQrLoginHints else {
+            return (nil, "manifest 没声明 qrLoginHints 能力")
+        }
+        guard loginURL.scheme?.lowercased() == "https"
+        else { return (nil, "登录页非 https") }
+        guard let host = loginURL.host,
               manifest.allowsHost(host)
-        else { return nil }
-        return parse(
+        else {
+            return (nil, "登录页域名不在清单内("
+                + (loginURL.host ?? "无 host") + ")")
+        }
+        return parseResult(
             loginPage: dict,
             expectedPlatform: expectedPlatform)
     }
@@ -1547,36 +1603,55 @@ struct LoginQrHints: Equatable {
         loginURL: URL,
         expectedPlatform: String = ""
     ) -> LoginQrHints {
-        gated(
+        let result = gatedResult(
             loginPage: dict, manifest: manifest,
             loginURL: loginURL,
             expectedPlatform: expectedPlatform)
-            ?? generic(
-                loginPage: dict,
-                expectedPlatform: expectedPlatform)
+        if let hints = result.hints { return hints }
+        var fallback = generic(
+            loginPage: dict,
+            expectedPlatform: expectedPlatform)
+        fallback.sourceRejection = result.rejection
+        return fallback
     }
 
     private static func parseOne(
         _ dict: [String: Any],
         expectedPlatform: String
-    ) -> LoginQrHints? {
-        // 版本语义未知不猜：只认 version=1
-        guard JSON.dictInt(dict["version"]) == 1
-        else { return nil }
+    ) -> (hints: LoginQrHints?, rejection: String) {
+        // 认 version 1 和 2，与播放 hints 同口径
+        // （日记 #558：爱奇艺/腾讯 qrHints 写 2，
+        // 这里只认 1 就把选择器/注入脚本/视口/
+        // 整组证据全丢了，主人三次登录页没二维
+        // 码；2 的字段就是本函数已解析的这套，
+        // 安卓解析压根不看 version）。再往上的
+        // 版本语义未知仍不猜，但被拒要留话
+        let version = JSON.dictInt(dict["version"])
+        guard version == 1 || version == 2 else {
+            return (nil, "version=\(version) 不支持(只认1/2)")
+        }
         // 已登录守卫的 hints 侧信号：autoOpenQr/
         // qrFirst 显式 false = 不要自动调二维码
         if (dict["autoOpenQr"] as? Bool) == false
             || (dict["qrFirst"] as? Bool) == false {
-            return nil
+            return (nil, "hints 内 autoOpenQr/qrFirst=false")
         }
         var hints = LoginQrHints()
-        hints.version = 1
+        hints.version = version
         hints.platform = JSON.dictString(dict["platform"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !expectedPlatform.isEmpty,
            !hints.platform.isEmpty,
            hints.platform != expectedPlatform {
-            return nil
+            // 平台名是源输入：只留短标识形，别把
+            // 任意长串带进日记
+            let got = String(hints.platform.prefix(24))
+                .filter {
+                    $0.isLetter || $0.isNumber
+                        || $0 == "-" || $0 == "_"
+                }
+            return (nil, "平台不符(源写" + got
+                + "，槽位" + expectedPlatform + ")")
         }
         hints.platformName = JSON.dictString(
             dict["platformName"])
@@ -1687,13 +1762,13 @@ struct LoginQrHints: Equatable {
             // 登录态（保护账号第一）
             if JSON.dictBool(poll["probe"])
                 || JSON.dictBool(poll["backgroundProbe"]) {
-                return nil
+                return (nil, "pollHint 要探活，整份拒绝")
             }
             let mode = JSON.dictString(poll["mode"])
                 .lowercased()
             if !mode.isEmpty,
                mode != "observe-page-cookie" {
-                return nil
+                return (nil, "pollHint.mode 不是只观察页面")
             }
             let interval = JSON.dictInt(poll["intervalMs"])
             if interval > 0 {
@@ -1701,7 +1776,9 @@ struct LoginQrHints: Equatable {
                     max(interval, 1000), 5000)
             }
         }
-        return hints.isEmpty ? nil : hints
+        return hints.isEmpty
+            ? (nil, "内容是空壳(无选择器/文案/脚本)")
+            : (hints, "")
     }
 }
 

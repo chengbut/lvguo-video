@@ -29,6 +29,11 @@ struct WebLoginObservation {
     var loginButtonVisible: Bool
     var trialOrPaywallTextVisible: Bool
     var loggedInEvidenceVisible: Bool
+    /// 试看墙专属文案（「试看6分钟」这类带时长/
+    /// 已结束的，探针与泛付费墙分开报）：爱奇艺
+    /// 强轮只认它，「开通会员」横幅活会话非 VIP
+    /// 页上也有，拿它凑强轮会误杀
+    var trialWallTextVisible: Bool = false
     /// 观察时刻（默认上报时刻；探针攒着补报时
     /// 传真实观察时刻，裁决的轮次间隔按它算）
     var observedAt: Date = Date()
@@ -793,6 +798,22 @@ final class SessionSyncCoordinator: ObservableObject {
             "vqq_openid",
         ]
 
+    /// 死会话账本认的关键 cookie 名（按平台）：
+    /// 爱奇艺取源 REQUIRED_COOKIE_NAMES 的
+    /// P00001/P00002/P00003（P00001 是身份本体，
+    /// 真重登必换值）。原始过期旁账仍只做腾讯，
+    /// 不走这里——爱奇艺官方有效期口径没验过，
+    /// 不平移
+    private nonisolated static func keyCookieNames(
+        for platform: String
+    ) -> Set<String> {
+        switch platform {
+        case "tencent": return tencentKeyCookieNames
+        case "iqiyi": return ["P00001", "P00002", "P00003"]
+        default: return []
+        }
+    }
+
     /// 未登录观察串（模块:平台 → 近 10 分钟的
     /// 强/弱轮次）：只存内存，重启清零宁可漏报
     private var loggedOutStreaks:
@@ -817,12 +838,20 @@ final class SessionSyncCoordinator: ObservableObject {
     ///   墙加慢页头是最像未登录的活会话场景，
     ///   间隔要求就是给页头留出渲染出头像、
     ///   一票否决的机会
-    /// 只处理腾讯：爱奇艺优酷的页面形态没验过，
-    /// 判据不能平移，探针报上来也直接丢
+    /// 处理腾讯和爱奇艺，优酷页面形态没验过仍
+    /// 不平移。爱奇艺（#556/#558 m 站「试看
+    /// 6分钟」恒试看、一条观察没报）强轮比腾讯
+    /// 再收一格：必须试看墙专属文案在场，泛付费
+    /// 墙/开通横幅只算弱轮。m 站对活会话可能也
+    /// 只给试看（去 App 形态还没取证），所以试看
+    /// 墙单独永远不成立——可点登录钮持续在场、
+    /// 无头像否决、多轮加间隔三样齐了才回传，
+    /// 活会话页头出头像就会把串清掉
     func noteWebLoginObservation(
         _ observation: WebLoginObservation
     ) {
-        guard observation.platform == "tencent",
+        guard ["tencent", "iqiyi"]
+                .contains(observation.platform),
               !observation.moduleId.isEmpty else { return }
         let key = observation.moduleId + ":"
             + observation.platform
@@ -847,7 +876,9 @@ final class SessionSyncCoordinator: ObservableObject {
         streak.append(observation)
         loggedOutStreaks[key] = streak
         let strong = streak.filter {
-            $0.trialOrPaywallTextVisible
+            observation.platform == "iqiyi"
+                ? $0.trialWallTextVisible
+                : $0.trialOrPaywallTextVisible
         }
         guard let first = streak.first,
               let last = streak.last else { return }
@@ -969,8 +1000,9 @@ final class SessionSyncCoordinator: ObservableObject {
     }
 
     private nonisolated static func keyCookieHashes(
-        header: String
+        header: String, platform: String
     ) -> Set<String> {
+        let names = keyCookieNames(for: platform)
         var hashes: Set<String> = []
         for pair in header.split(separator: ";") {
             let parts = pair.split(
@@ -980,7 +1012,7 @@ final class SessionSyncCoordinator: ObservableObject {
                 in: .whitespaces)
             let value = parts[1].trimmingCharacters(
                 in: .whitespaces)
-            guard tencentKeyCookieNames.contains(name),
+            guard names.contains(name),
                   !value.isEmpty else { continue }
             hashes.insert(Self.pairHash(
                 name: name, value: value))
@@ -1003,11 +1035,12 @@ final class SessionSyncCoordinator: ObservableObject {
         recordHeader: String
     ) async {
         var hashes = Self.keyCookieHashes(
-            header: recordHeader)
+            header: recordHeader, platform: platform)
+        let names = Self.keyCookieNames(for: platform)
         let store = ModuleWebDataStore.store(
             for: moduleId).httpCookieStore
         for cookie in await store.allCookies()
-        where Self.tencentKeyCookieNames
+        where names
             .contains(cookie.name) && !cookie.value.isEmpty {
             hashes.insert(Self.pairHash(
                 name: cookie.name, value: cookie.value))
@@ -1026,11 +1059,12 @@ final class SessionSyncCoordinator: ObservableObject {
         _ header: String, moduleId: String,
         platform: String
     ) -> Bool {
-        guard platform == "tencent",
+        guard !Self.keyCookieNames(for: platform).isEmpty,
               let dead = deadSessionKeyHashes[
                   moduleId + ":" + platform],
               !dead.isEmpty else { return false }
-        let current = Self.keyCookieHashes(header: header)
+        let current = Self.keyCookieHashes(
+            header: header, platform: platform)
         return !current.isEmpty
             && current.isSubset(of: Set(dead))
     }
@@ -1056,7 +1090,7 @@ final class SessionSyncCoordinator: ObservableObject {
         moduleId: String, platform: String,
         cookieHeader: String
     ) -> Bool {
-        guard platform == "tencent",
+        guard !Self.keyCookieNames(for: platform).isEmpty,
               deadSessionKeyHashes[
                   moduleId + ":" + platform] != nil
         else { return false }
@@ -1068,7 +1102,7 @@ final class SessionSyncCoordinator: ObservableObject {
             return true
         }
         let current = Self.keyCookieHashes(
-            header: cookieHeader)
+            header: cookieHeader, platform: platform)
         if !current.isEmpty {
             clearDeadSession(
                 moduleId: moduleId, platform: platform)

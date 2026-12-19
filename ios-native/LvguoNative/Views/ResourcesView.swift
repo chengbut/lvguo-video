@@ -3228,8 +3228,18 @@ struct ModuleLoginWebView: UIViewRepresentable {
                 let injectScriptText = hints.injectScript.isEmpty
                     ? "无（宿主声明式点按）"
                     : "有（登录页内执行，宿主停自点）"
+                // 来源与被拒原因进日记（#558）：
+                // 通用兜底旧版也报「生效」加一排 0，
+                // 看不出源 hints 是被 version 门丢了
+                // 还是压根没给
                 var hintsDiary =
                     "登录二维码提示生效：平台 \(platformText)"
+                hintsDiary += hints.isGeneric
+                    ? "，来源 通用兜底(源 hints 没采纳："
+                        + (hints.sourceRejection.isEmpty
+                           ? "调用方没给源 hints"
+                           : hints.sourceRejection) + ")"
+                    : "，来源 源 qrHints v\(hints.version)"
                 hintsDiary +=
                     "，入口选择器 \(hints.loginTriggerSelectors.count)"
                 hintsDiary +=
