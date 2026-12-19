@@ -1,0 +1,112 @@
+name: tmp-replace-ios227
+# One-shot (same pattern as tmp-replace-ios222): take the iOS 227
+# dual IPAs from CI HEAD run 50549574949 and replace/add the
+# v2.7.0 release assets (full + noext per RELEASE.md).
+# Triggered by the push that adds this file; delete it right after.
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-rewrite]
+    paths:
+      - '.github/workflows/tmp-replace-ios227.yml'
+permissions:
+  contents: write
+  actions: read
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Replace iOS 227 release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${{ github.repository }}/actions/runs/50549574949/artifacts?per_page=20" \
+            --jq '.artifacts[] | select(.name=="lvguo-native-ios-unsigned") | .id' > ids.txt
+          cat ids.txt
+          test "$(wc -l < ids.txt)" -eq 2
+          i=0
+          while read -r id; do
+            i=$((i+1))
+            mkdir -p "art$i"
+            gh api "repos/${{ github.repository }}/actions/artifacts/$id/zip" > "art$i.zip"
+            unzip -q -o "art$i.zip" -d "art$i"
+            echo "artifact $id -> art$i"
+            ls -l "art$i"
+          done < ids.txt
+          python3 - <<'PY'
+          import plistlib, zipfile, pathlib, sys
+          infos = {}
+          for d in ('art1', 'art2'):
+              ipa = pathlib.Path(d) / 'lvguo-native-unsigned.ipa'
+              with zipfile.ZipFile(ipa) as z:
+                  names = z.namelist()
+                  pl = [n for n in names if n.count('/') == 2
+                        and n.endswith('.app/Info.plist')][0]
+                  p = plistlib.loads(z.read(pl))
+              infos[d] = p
+              print(d, {k: p.get(k) for k in
+                    ('CFBundleShortVersionString','CFBundleVersion',
+                     'DTXcode','DTXcodeBuild','DTSDKName','DTSDKBuild',
+                     'DTCompiler','BuildMachineOSBuild')})
+          # macos-26 carries the newest Xcode/SDK (Liquid Glass needs
+          # iOS 26 SDK); DTXcode is a numeric string like 2630
+          def key(d):
+              p = infos[d]
+              try: x = int(p.get('DTXcode') or 0)
+              except ValueError: x = 0
+              return (x, str(p.get('DTSDKBuild') or ''))
+          chosen = max(infos, key=key)
+          other = 'art2' if chosen == 'art1' else 'art1'
+          assert key(chosen) > key(other), f'cannot tell runners apart: {infos}'
+          print('chosen newest-Xcode artifact dir:', chosen)
+          pathlib.Path('chosen.txt').write_text(chosen)
+          PY
+          CHOSEN=$(cat chosen.txt)
+          cp "$CHOSEN/lvguo-native-unsigned.ipa" lvguo-2.7.0-ios-unsigned.ipa
+          cp "$CHOSEN/lvguo-native-unsigned-noext.ipa" lvguo-2.7.0-ios-unsigned-noext.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile
+          for fn, want_appex in (('lvguo-2.7.0-ios-unsigned.ipa', True),
+                                 ('lvguo-2.7.0-ios-unsigned-noext.ipa', False)):
+              with zipfile.ZipFile(fn) as z:
+                  names = z.namelist()
+                  pl = [n for n in names if n.count('/') == 2
+                        and n.endswith('.app/Info.plist')][0]
+                  p = plistlib.loads(z.read(pl))
+              appex = sorted({n.split('.appex')[0] + '.appex'
+                              for n in names if '.appex/' in n})
+              print(fn, 'version=', p.get('CFBundleShortVersionString'),
+                    'build=', p.get('CFBundleVersion'),
+                    'bundle=', p.get('CFBundleIdentifier'),
+                    'DTXcode=', p.get('DTXcode'), 'SDK=', p.get('DTSDKName'),
+                    'appex=', appex)
+              assert str(p.get('CFBundleShortVersionString')) == '2.7.0'
+              assert str(p.get('CFBundleVersion')) == '227'
+              assert bool(appex) == want_appex, (fn, appex)
+              assert not any('.appex' in n for n in names) or want_appex
+          PY
+          for f in lvguo-2.7.0-ios-unsigned.ipa lvguo-2.7.0-ios-unsigned-noext.ipa; do
+            echo "$f size=$(stat -c %s "$f") sha256=$(sha256sum "$f" | awk '{print $1}')"
+          done
+          gh release upload v2.7.0 \
+            lvguo-2.7.0-ios-unsigned.ipa \
+            lvguo-2.7.0-ios-unsigned-noext.ipa \
+            --clobber --repo ${{ github.repository }}
+          gh release view v2.7.0 --repo ${{ github.repository }} \
+            --json assets > assets.json
+          python3 - <<'PY'
+          import json, hashlib, pathlib
+          assets = {a['name']: a for a in json.load(open('assets.json'))['assets']}
+          print('release assets:', sorted(assets))
+          for fn in ('lvguo-2.7.0-ios-unsigned.ipa',
+                     'lvguo-2.7.0-ios-unsigned-noext.ipa'):
+              data = pathlib.Path(fn).read_bytes()
+              sha = hashlib.sha256(data).hexdigest()
+              a = assets[fn]
+              print(f"readback {fn} size={a['size']} digest={a.get('digest')} url={a.get('url')}")
+              assert a['size'] == len(data), (fn, a['size'], len(data))
+              if a.get('digest'):
+                  assert a['digest'] == f'sha256:{sha}', (fn, a['digest'], sha)
+              print(f"::notice::IOS227 {fn} size={len(data)} sha256={sha}")
+          PY
