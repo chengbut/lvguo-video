@@ -1,0 +1,56 @@
+name: tmp-replace-ios219
+# One-shot (same pattern as tmp-replace-ios216): take the already-built
+# iOS 219 IPA from CI baca893 run 50530742030 (macos-26 artifact) and replace the v2.7.0
+# release asset, so the SideStore source can point at a public link.
+# Triggered by the push that adds this file; delete it right after.
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-rewrite]
+    paths:
+      - '.github/workflows/tmp-replace-ios219.yml'
+permissions:
+  contents: write
+  actions: read
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Replace iOS 219 release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/17326748421/zip > artifact.zip
+          unzip -o artifact.zip
+          ls -l lvguo-native-unsigned.ipa
+          cp lvguo-native-unsigned.ipa lvguo-2.7.0-ios-unsigned.ipa
+          # Verify the IPA really is build 219 / 2.7.0 before touching the release
+          rm -rf _check && mkdir _check
+          unzip -q -o lvguo-2.7.0-ios-unsigned.ipa -d _check 'Payload/*.app/Info.plist'
+          PLIST=$(ls _check/Payload/*.app/Info.plist)
+          python3 - "$PLIST" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], 'rb') as f:
+              p = plistlib.load(f)
+          ver = str(p.get('CFBundleShortVersionString'))
+          build = str(p.get('CFBundleVersion'))
+          print(f'IPA version={ver} build={build} bundle={p.get("CFBundleIdentifier")}')
+          assert ver == '2.7.0', f'unexpected version {ver}'
+          assert build == '219', f'unexpected build {build}'
+          PY
+          SIZE=$(stat -c %s lvguo-2.7.0-ios-unsigned.ipa)
+          SHA=$(sha256sum lvguo-2.7.0-ios-unsigned.ipa | awk '{print $1}')
+          echo "IPA size=$SIZE sha256=$SHA"
+          gh release upload v2.7.0 lvguo-2.7.0-ios-unsigned.ipa --clobber --repo ${{ github.repository }}
+          # Read the asset back: upload returning 0 is not proof the asset is right
+          REMOTE=$(gh release view v2.7.0 --repo ${{ github.repository }} --json assets --jq '.assets[] | select(.name=="lvguo-2.7.0-ios-unsigned.ipa") | "\(.size) \(.digest // "")"')
+          echo "release asset readback: $REMOTE"
+          REMOTE_SIZE=$(printf '%s' "$REMOTE" | awk '{print $1}')
+          if [ "$REMOTE_SIZE" != "$SIZE" ]; then
+            echo "::error::release asset size $REMOTE_SIZE != local IPA size $SIZE"
+            exit 1
+          fi
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "iOS 219 IPA -> v2.7.0/lvguo-2.7.0-ios-unsigned.ipa size=$SIZE sha256=$SHA" >> "$GITHUB_STEP_SUMMARY"
+          fi
