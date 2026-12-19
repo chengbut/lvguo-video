@@ -113,12 +113,12 @@
     {
       "id": "youku",
       "name": "youku",
-      "version": "1.1.1",
-      "description": "优酷官方会员源：一端登录三端共用、VIP、一个设备位、官方历史",
+      "version": "1.1.2",
+      "description": "优酷源 1.1.2 诊断版：本地流从没成功过，这版给点播本来就发的那一次取流请求装上诊断行（官方错误码/流字段/逐集权益/负缓存标记，零新增探测、请求形态没改），修登录提示 version 改回 1、cookie 七域膨胀、逐集 VIP、失效同步、墓碑复活、原页节目上下文、试看守卫。能播的 embed 线一项没动，不承诺本地正片。device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/youku.zip",
-      "sha256": "aa2a8b9936da3693f5ab1e3bf1b2f8a25b94129f539fc3937956c1184081a4e7",
-      "size": 104677
+      "sha256": "ec294f04590cd0318dd10eef0093f076d309aa968af9f32675b3e12a00b87ff9",
+      "size": 113533
     }
   ]
 }
