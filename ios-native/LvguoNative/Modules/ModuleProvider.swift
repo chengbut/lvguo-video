@@ -598,7 +598,29 @@ struct ModuleProvider {
             let message = (dict["reason"] as? String)
                 ?? (dict["error"] as? String)
                 ?? "模块账号入口返回失败"
-            return ["message": message]
+            // 212：失败信封保留 reason/diag/
+            // fallback，旧版只留 message 把源
+            // 诊断分类全丢，日记只剩短码
+            var failure: [String: Any] =
+                ["message": message]
+            for key in ["reason", "diag",
+                        "fallback", "officialMsg"] {
+                if let value = dict[key] {
+                    failure[key] = value
+                }
+            }
+            if let data = dict["data"]
+                as? [String: Any] {
+                for key in ["reason", "diag",
+                            "fallback",
+                            "officialMsg"]
+                where failure[key] == nil {
+                    if let value = data[key] {
+                        failure[key] = value
+                    }
+                }
+            }
+            return failure
         }
         return dict["data"] ?? dict
     }

@@ -246,6 +246,16 @@ enum LocalStreamPlayback {
         let raw = await provider.accountEntry(
             action: "localStream", payload: payload,
             timeout: 25)
+        // 212 诊断留痕：源 diag.diaryLine（官方
+        // 响应状态/错误码/关键字段有无）必须进
+        // 日记，旧版只记 reason 短码、分类被
+        // unwrap 丢掉，日记分不清没认 VIP/签名
+        // 被拒/解析漏流。成功失败都记，脱敏限长
+        if let line = diagDiaryLine(raw) {
+            DiaryStore.shared.add(
+                "localStream诊断 平台=" + accountId
+                    + " " + line)
+        }
         guard let data = ModuleProvider
             .unwrapAccountEnvelope(raw)
             as? [String: Any] else {
@@ -465,6 +475,99 @@ enum LocalStreamPlayback {
             return 720
         }
         return 0
+    }
+
+    /// 从源返回各层认 diag.diaryLine：顶层
+    /// diag、data.diag、data.data.diag 都认
+    /// （信封形状漂移不丢诊断）；无 diaryLine
+    /// 时按白名单标量字段拼一行，分类照样
+    /// 进日记。只记标量，地址/长串脱敏
+    private static func diagDiaryLine(
+        _ raw: Any?
+    ) -> String? {
+        var dicts: [[String: Any]] = []
+        if let dict = raw as? [String: Any] {
+            dicts.append(dict)
+            if let data = dict["data"]
+                as? [String: Any] {
+                dicts.append(data)
+                if let inner = data["data"]
+                    as? [String: Any] {
+                    dicts.append(inner)
+                }
+            }
+        }
+        for dict in dicts {
+            guard let diag = dict["diag"]
+                as? [String: Any] else { continue }
+            let line = JSON.dictString(
+                diag["diaryLine"])
+            if !line.isEmpty {
+                return sanitizedDiag(line)
+            }
+            let keys = ["status", "httpStatus",
+                        "ret", "code", "errCode",
+                        "reason", "charge", "exem",
+                        "hasVkey", "vkeyPresent",
+                        "vipKnown", "isVip",
+                        "trial", "durationSec",
+                        "streamCount", "msg",
+                        "officialMsg"]
+            var parts: [String] = []
+            for key in keys {
+                guard let value = diag[key]
+                else { continue }
+                if let number = value as? NSNumber {
+                    parts.append(
+                        key + "=\(number)")
+                } else if let flag = value as? Bool {
+                    parts.append(
+                        key + "=\(flag)")
+                } else if let text = value
+                    as? String, !text.isEmpty {
+                    parts.append(key + "=" + text)
+                }
+            }
+            if !parts.isEmpty {
+                return sanitizedDiag(
+                    parts.joined(separator: " "))
+            }
+        }
+        return nil
+    }
+
+    /// 诊断行脱敏：剥 URL 与长令牌串、压空白
+    /// 限长，账号凭据/cookie/token 不进日记
+    private static func sanitizedDiag(
+        _ text: String
+    ) -> String {
+        var cleaned = text
+        if let regex = try? NSRegularExpression(
+            pattern: "https?://\\S+") {
+            cleaned = regex.stringByReplacingMatches(
+                in: cleaned,
+                range: NSRange(
+                    cleaned.startIndex...,
+                    in: cleaned),
+                withTemplate: "[url]")
+        }
+        if let regex = try? NSRegularExpression(
+            pattern: "[A-Za-z0-9_\\-]{40,}") {
+            cleaned = regex.stringByReplacingMatches(
+                in: cleaned,
+                range: NSRange(
+                    cleaned.startIndex...,
+                    in: cleaned),
+                withTemplate: "[long]")
+        }
+        cleaned = cleaned
+            .replacingOccurrences(
+                of: "\n", with: " ")
+            .replacingOccurrences(
+                of: "\r", with: " ")
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(320))
     }
 
     private static func safeReason(

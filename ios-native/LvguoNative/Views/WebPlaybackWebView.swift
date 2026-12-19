@@ -320,6 +320,16 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// nil=仍在主线，JS 自行判定不干预
         private var hintsLineRoute: String? = nil
         private var lineSwitching = false
+        /// 切线宽限（212 腾讯误报）：切线/回退
+        /// load 后旧导航的中断错误晚到，
+        /// lineSwitching 已同步置回 false，
+        /// cancelled/帧框中断/连接中断被当真
+        /// 失败摆「播放页加载失败·网络连接已
+        /// 中断」，新页其实已加载。切线起 4 秒
+        /// 内中断类错误不判失败，真卡住看守
+        /// 16/25 秒给出口
+        private var switchGraceUntil =
+            Date.distantPast
         /// 主路线已首次加载完成：之后的页内导航
         /// （登录/选集/付费墙）失败不再 yank 回
         /// 原页，只有空白看守还能触发回退
@@ -1504,6 +1514,31 @@ struct WebPlaybackWebView: UIViewRepresentable {
             webView.load(URLRequest(url: url))
         }
 
+        /// 标记切线宽限起点（212）：随后旧导航
+        /// 中断错误不判失败，见 switchGraceUntil
+        private func markSwitchGrace() {
+            switchGraceUntil = Date()
+                .addingTimeInterval(4)
+        }
+
+        /// 中断类错误判定（212）：cancelled、
+        /// 连接中断、帧框加载已中断
+        /// （WebKitErrorDomain 102）
+        private func isInterruptionError(
+            _ error: Error
+        ) -> Bool {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain {
+                return nsError.code
+                    == NSURLErrorCancelled
+                    || nsError.code
+                    == NSURLErrorNetworkConnectionLost
+            }
+            return nsError.domain
+                == "WebKitErrorDomain"
+                && nsError.code == 102
+        }
+
         /// 多线路聚合切线（198）：按 priority
         /// 串行试下一条 playable 线，每线只试
         /// 一次、playable=false 永不试（腾讯受
@@ -1673,6 +1708,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             onError(nil)
             onLoading(true)
             onFallback()
+            markSwitchGrace()
             webView.load(URLRequest(url: next.url))
             lineSwitching = false
             return true
@@ -1758,6 +1794,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             onError(nil)
             onLoading(true)
             onFallback()
+            markSwitchGrace()
             loadFallbackPage(webView, url: fallback)
             return true
         }
@@ -2475,6 +2512,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             onError(nil)
             onLoading(true)
             onFallback()
+            markSwitchGrace()
             loadFallbackPage(webView, url: fallback)
             return true
         }
@@ -2879,13 +2917,20 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 不摆错误页、不自动回退打官方页；真卡住
             // 由 16/25 秒看守给出口（与 provisional
             // 同口径，旧版只 provisional 认 cancelled）
-            let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain,
-               nsError.code == NSURLErrorCancelled {
-                DiaryStore.shared.add(
-                    "内嵌网页播放页加载中断（cancelled），"
-                        + "不判失败不回退")
-                return
+            if isInterruptionError(error) {
+                // 212 切线宽限内中断不判失败；
+                // cancelled 任何时候都不判
+                let nsError = error as NSError
+                if nsError.code
+                    == NSURLErrorCancelled
+                    || Date() < switchGraceUntil {
+                    DiaryStore.shared.add(
+                        "内嵌网页播放页加载中断，"
+                            + "不判失败不回退"
+                            + "（\(nsError.domain)"
+                            + " \(nsError.code)）")
+                    return
+                }
             }
             if tryFallback(webView, reason: "加载失败") {
                 return
@@ -2904,10 +2949,18 @@ struct WebPlaybackWebView: UIViewRepresentable {
         ) {
             // 被拦的深链跳转也会走到这里（cancelled），
             // 不是真失败，不摆错误页
-            let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain,
-               nsError.code == NSURLErrorCancelled {
-                return
+            if isInterruptionError(error) {
+                let nsError = error as NSError
+                if nsError.code
+                    == NSURLErrorCancelled
+                    || Date() < switchGraceUntil {
+                    DiaryStore.shared.add(
+                        "内嵌网页播放页初始加载中断，"
+                            + "不判失败不回退"
+                            + "（\(nsError.domain)"
+                            + " \(nsError.code)）")
+                    return
+                }
             }
             if tryFallback(webView, reason: "初始加载失败") {
                 return
