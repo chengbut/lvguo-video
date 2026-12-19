@@ -22,6 +22,19 @@ struct WebPlaybackWebView: UIViewRepresentable {
     /// 页内有官方报错/付费墙文案（222）：视图据此
     /// 把 25 秒重试遮罩降级成底部小出口，不盖证据
     var onOfficialError: (Bool) -> Void = { _ in }
+    /// 判完正片/试看/分段的播放回报（223）：
+    /// 续播跳转与 ended 自动连播吃它，控件
+    /// 状态通道照旧只喂底栏数值
+    var onPlaybackReport:
+        (WebPlaybackReport) -> Void = { _ in }
+    /// 画质探针实测 videoHeight（223）：底栏
+    /// 只读显示档位，菜单没证明不摆可点钮
+    var onVideoHeight: (Int) -> Void = { _ in }
+    /// 裸开兜底在场（223 缝合）：协调器撤了
+    /// 藏边框/锁滚动、官方页原样呈现时透出来，
+    /// 视图据此不挂手势层——手势面盖上就滚
+    /// 不到播放器，裸开的意义当场没了
+    var onBareMode: (Bool) -> Void = { _ in }
     var closeTracker: WebPlaybackCloseTracker? = nil
 
     var effectiveHints: WebNativeHints? {
@@ -37,6 +50,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
         coordinator.onStalled = onStalled
         coordinator.onControlState = onControlState
         coordinator.onOfficialError = onOfficialError
+        coordinator.onPlaybackReport = onPlaybackReport
+        coordinator.onVideoHeight = onVideoHeight
+        coordinator.onBareMode = onBareMode
         coordinator.closeTracker = closeTracker
         coordinator.target = target
         coordinator.fallbackURL = target.fallbackURL
@@ -244,6 +260,11 @@ struct WebPlaybackWebView: UIViewRepresentable {
         context.coordinator.onStalled = onStalled
         context.coordinator.onControlState = onControlState
         context.coordinator.onOfficialError = onOfficialError
+        context.coordinator.onPlaybackReport =
+            onPlaybackReport
+        context.coordinator.onVideoHeight =
+            onVideoHeight
+        context.coordinator.onBareMode = onBareMode
         context.coordinator.closeTracker = closeTracker
         if context.coordinator.controlToken
             != controlToken {
@@ -254,7 +275,14 @@ struct WebPlaybackWebView: UIViewRepresentable {
         }
         if context.coordinator.loadedToken != reloadToken {
             context.coordinator.loadedToken = reloadToken
-            context.coordinator.bareMode = false
+            if context.coordinator.bareMode {
+                context.coordinator.bareMode = false
+                // 视图 retry 时已同步清过，这里
+                // 异步补报兜底（updateUIView 里
+                // 直接写 @State 会撞视图更新期）
+                let notify = onBareMode
+                DispatchQueue.main.async { notify(false) }
+            }
             // 刷新前停声防双声残留（181）
             context.coordinator.stopAllMedia(in: uiView)
             // 待手动回退（195）：重试/刷新直达官方
@@ -319,6 +347,14 @@ struct WebPlaybackWebView: UIViewRepresentable {
             (Double, Double, Bool, Double) -> Void =
                 { _, _, _, _ in }
         var onOfficialError: (Bool) -> Void = { _ in }
+        var onPlaybackReport:
+            (WebPlaybackReport) -> Void = { _ in }
+        var onVideoHeight: (Int) -> Void = { _ in }
+        var onBareMode: (Bool) -> Void = { _ in }
+        /// ended 去重（223）：主/子 frame 可能各
+        /// 报一次集尾，3 秒内只认第一次，防自动
+        /// 连播双触发连跳两集
+        private var lastEndedAt = Date.distantPast
         var closeTracker: WebPlaybackCloseTracker?
         var controlToken = 0
         /// 真开始播（JS playing 事件）：卡死看守
@@ -737,17 +773,21 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 预期/已知正片差太远的是广告/预告，
         /// 不进续播点也不写历史。节流后回调
         /// onWebProgress 落历史
+        /// 返回本跳是否正片（223）：续播跳转/
+        /// ended 连播/手势层共用这一判定，试看
+        /// 与短广告为假——不连播、不跳续播
+        @discardableResult
         func noteWebProgress(
             pos: Double, dur: Double, force: Bool,
             trial: Bool = false,
             historyDuration: Double = 0
-        ) {
+        ) -> Bool {
             // 页内回报净化（181 合并核验）：inf/NaN
             // 时长旧守门放行（inf>100 且 pos<=inf），
             // 后续 Int 转换/续播点直接崩或钉死
             let rawPos = sanitizedSeconds(pos)
             let dur = sanitizedSeconds(dur)
-            guard dur > 100 else { return }
+            guard dur > 100 else { return false }
             let pos: Double = min(rawPos, dur)
             let expected = Self.effectiveExpected(target)
             // 试看过滤（不错写历史）：与可信预期
@@ -792,7 +832,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 // 旧版误报试看唤顶栏；无标记短时长
                 // 不调度、不误判
                 if trial { scheduleTrialStallIfNeeded() }
-                return
+                return false
             }
             // 正片时长确认：清试看状态，后续候选
             // 按正片口径判定
@@ -818,15 +858,17 @@ struct WebPlaybackWebView: UIViewRepresentable {
             captureWebPosition = pos
             captureWebDuration = historyDuration > 0
                 ? historyDuration : dur
+            // 正片已确认：没接历史回写/被节流
+            // 都照样报正片，判定与回写是两件事
             guard let target,
                   let onWebProgress = target.onWebProgress
-            else { return }
+            else { return true }
             let now = Date()
             guard force
                     || abs(pos - lastProgressPos) >= 4
                     || now.timeIntervalSince(
                         lastProgressAt) >= 10
-            else { return }
+            else { return true }
             lastProgressPos = pos
             lastProgressAt = now
             if !progressLogged {
@@ -840,6 +882,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 pos,
                 historyDuration > 0
                     ? historyDuration : dur)
+            return true
         }
 
         /// 关页补报最后已知进度（181）
@@ -1004,15 +1047,39 @@ struct WebPlaybackWebView: UIViewRepresentable {
                        ? expectedDur
                        : progressOffset + rawDur)
                     : 0
-                noteWebProgress(
+                let trialFlag: Bool =
+                    (body["trial"] as? Bool) ?? false
+                let isMain: Bool = noteWebProgress(
                     pos: effPos,
                     dur: historyDur > 0
                         ? historyDur : dur,
                     force: event == "pause"
                         || event == "ended",
-                    trial: (body["trial"] as? Bool)
-                        ?? false,
+                    trial: trialFlag,
                     historyDuration: historyDur)
+                // 判完再报视图（223）：ended 多
+                // frame 双报在这里去重，视图只收
+                // 一次集尾；pos/dur 用控件口径
+                // （分段=本段，整集=整集）
+                var reportEvent = event
+                if event == "ended" {
+                    if Date().timeIntervalSince(
+                        lastEndedAt) < 3 {
+                        reportEvent = "ended-duplicate"
+                    } else {
+                        lastEndedAt = Date()
+                    }
+                }
+                if dur > 60, dur.isFinite,
+                   dur <= 6 * 3600 {
+                    onPlaybackReport(WebPlaybackReport(
+                        event: reportEvent,
+                        pos: segmentMode ? pos : effPos,
+                        dur: segmentMode ? rawDur : dur,
+                        isMainContent: isMain,
+                        trial: trialFlag,
+                        segmentMode: segmentMode))
+                }
                 return
             }
             guard message.name == "lvguoNativeHints",
@@ -1831,6 +1898,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             bareRetryTried = true
             bareMode = true
             bareAt = Date()
+            onBareMode(true)
             DiaryStore.shared.add(
                 "内嵌网页播放无画面，裸开兜底撤"
                     + "藏边框干预先出画面 平台="
@@ -2343,6 +2411,15 @@ struct WebPlaybackWebView: UIViewRepresentable {
                         + " frame=无相关回报(\(frames.count)个frame)"
                         + " 菜单钮=无 档位=无 videoHeight=0")
                 return
+            }
+            // 实测高度回视图只读显示（223）：取
+            // 各 frame 最大值（正片 video 最高，
+            // 角落小窗/广告不抢），0 不回
+            let heights: [Int] = relevant.compactMap {
+                ($0["videoHeight"] as? NSNumber)?.intValue
+            }
+            if let height = heights.max(), height > 0 {
+                onVideoHeight(height)
             }
             for frame in relevant.prefix(4) {
                 let items = frame["items"]

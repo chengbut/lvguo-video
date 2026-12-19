@@ -2394,6 +2394,54 @@ struct DramaDetailView: View {
                     initialResolve: nil))
             }
         }
+        // 集表与切集（223）：网页层选集/上下集/
+        // 自动连播按集号重走 resolveMedia 再经
+        // 本函数装配新 target（预期时长/进度
+        // 回写/截流/集表全带上，cookie 库按
+        // moduleId 不变）。已在网页线就留在网页
+        // 线切集，不每集重走 localStream——点集
+        // 那次本地流已经没成，连播中途横跳原生
+        // 只会打断观看；想回本地线关页重进即可。
+        // 切集起始 0 同原生 switchCaptured 口径，
+        // 不预取邻集（防风控，每集一次请求）
+        target.episodeLabels = chapters.map(\.episodeLabel)
+        target.episodeIndex = index
+        target.resolveEpisode = { [self] targetIndex in
+            guard chapters.indices.contains(targetIndex)
+            else { return .failed("没有这一集") }
+            do {
+                let plan = try await provider
+                    .resolveMedia(
+                        drama: drama,
+                        chapter: chapters[targetIndex],
+                        index: targetIndex,
+                        total: chapters.count)
+                if plan.lockedInfo != nil {
+                    return .failed("该集已锁定")
+                }
+                guard let ext = plan.external else {
+                    DiaryStore.shared.add(
+                        "网页切集无 external：源没给"
+                            + "网页播放地址，留在本集")
+                    return .failed(
+                        "这一集源没给网页播放地址")
+                }
+                guard let next = makeWebTarget(
+                    plan: plan, ext: ext, drama: drama,
+                    chapters: chapters,
+                    index: targetIndex, start: 0)
+                else {
+                    return .failed(
+                        "源没有返回可打开的播放地址")
+                }
+                return .target(next)
+            } catch {
+                if error.lockedEpisodeInfo != nil {
+                    return .failed("该集已锁定")
+                }
+                return .failed(error.localizedDescription)
+            }
+        }
         return target
     }
 

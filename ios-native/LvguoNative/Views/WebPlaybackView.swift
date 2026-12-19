@@ -4,11 +4,34 @@ import UIKit
 /// 内嵌网页无感播放页：全屏官方播放页（与登录共
 /// 用模块持久化 cookie 库），自动播放、页面试图
 /// 拉起官方 App 的深链一律拦下留在页内；顶部只
-/// 留关闭/标题/刷新/官方 App 兜底，播放控件用
-/// 官方页自己的（画质/选集/弹幕都在页内）
+/// 留关闭/标题/刷新/官方 App 兜底。223 起宿主
+/// 控件看齐原生：顶底玻璃胶囊、进度独占一行加
+/// 拖动气泡、倍速面板、选集/上下集/自动连播、
+/// 续播跳转、防误触锁加方向钉死；画质只有探针
+/// 实测高度只读显示，官方菜单没证明不摆假钮
+///
+/// G 路手势层已挂上（223 缝合）：WebGestureLayer
+/// 在 body 里 WebView 之后、错误遮罩之前，永远
+/// 挂着但只在 isMainFeature 为真时渲染——不靠
+/// 条件挂载，正片翻假时它自己的 onChange 才
+/// 有机会收倍速、清锁、退网页操作模式。锁只
+/// 留一套：WebGestureMode 管界面互斥（手势/
+/// 网页操作/锁定，锁钮和解锁钮都在手势层），
+/// 本视图 setLocked(_:) 只在 mode 变化时同步
+/// 方向钉死/恢复与关面板，F 路原先自带的锁钮
+/// 层已撤。命令一律走 sendControl(_:)（seek
+/// 去重、userSeeked 记账、自动隐藏计时都在
+/// 那里），显隐走 showBars()/hideBars()，长按
+/// 倍速不写 settings.speed（那是面板的记忆档）
 struct WebPlaybackView: View {
-    let target: WebPlaybackTarget
+    /// 当前集 target（223 改 @State）：选集/上下
+    /// 集/自动连播换 target 并按 id 重建 WebView，
+    /// cookie 库按 moduleId 共用不变，旧集拆除时
+    /// 照常补报最后进度
+    @State private var target: WebPlaybackTarget
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var settings:
+        SettingsStore
     @State private var loading = true
     @State private var errorText: String?
     @State private var reloadToken = 0
@@ -41,9 +64,39 @@ struct WebPlaybackView: View {
     @State private var officialErrorVisible = false
     @State private var closeTracker =
         WebPlaybackCloseTracker()
+    /// 223 控件升级状态：倍速面板/选集/切集
+    /// 在途/防误触锁/探针画质/正片与分段判定
+    /// （协调器判完回报，手势层也吃这几份）/
+    /// 本集最远位置（ended 位置被官方重置时
+    /// 仍分得清真集尾）/续播与初始倍速账本
+    @State private var showSpeedPanel = false
+    @State private var showEpisodes = false
+    @State private var switching = false
+    @State private var switchToken = 0
+    /// 手势层模式（223 缝合，锁的唯一账本）：
+    /// 界面互斥归它管，locked 只是它的投影，
+    /// 方向钉死在 onChange 里跟 setLocked 同步
+    @State private var gestureMode: WebGestureMode =
+        .gestures
+    /// 裸开兜底在场（协调器透出来）：官方页
+    /// 原样呈现要能滚能点，手势层不挂
+    @State private var bareMode = false
+    /// 正片回报过期令牌：每跳回报作废上一轮
+    /// 过期检查，见 noteReportFreshness()
+    @State private var mainReportToken = 0
+    @State private var videoHeight = 0
+    @State private var isMainContent = false
+    @State private var segmentMode = false
+    @State private var maxPosSeen = 0.0
+    @State private var resumeScheduled = false
+    @State private var userSeeked = false
+    @State private var rateApplied = false
+    /// 自动连播新集安静起播（原生口径：用户正
+    /// 沉浸观看，控件不因切集弹出来）
+    @State private var quietStart = false
 
     init(target: WebPlaybackTarget) {
-        self.target = target
+        _target = State(initialValue: target)
         // 有 hints/无边框的网页播放进页即只剩画面：
         // 顶栏初始就藏（顶部小把手可唤出关闭/刷新），
         // 不摆加载提示、不等开播才撤栏（178）
@@ -63,6 +116,47 @@ struct WebPlaybackView: View {
     // 网页播放一律横屏：竖屏 16:9 只能是中间
     // 一条+上下大黑边，横屏才铺满；失效也一样
     private var wantsLandscape: Bool { autoHideChrome }
+
+    /// 页内播放（223）：与 WebView 的
+    /// allowsInlineMediaPlayback 同一口径。选集/
+    /// 连播/续播跳转只在这层开——系统全屏接管
+    /// 时（爱奇艺有 hints 且不截流）宿主在底下
+    /// 换集/seek 只会跟系统播放器打架，它能播
+    /// 的形态一项不动
+    private var inlinePlayback: Bool {
+        target.effectiveHints == nil
+            || target.captureEnabled
+            || target.needsRelogin
+            || target.usesInlineHostControls
+    }
+    private var showsEpisodes: Bool {
+        inlinePlayback && target.hasEpisodeTable
+    }
+    private var locked: Bool {
+        gestureMode == .locked
+    }
+    /// 手势层正片门（223 缝合）：回报判定的
+    /// isMainContent 还不够——叠已起播（加载期
+    /// 页面要自由）、无官方报错/付费墙、无
+    /// 宿主错误卡、非需重登（登录页要能点）、
+    /// 非裸开（官方页原样呈现要能滚到播放器）。
+    /// 任一不满足手势层整层缺席，官方页触摸
+    /// 原样直达；广告/试看靠回报判假，中插
+    /// 广告把回报打停时靠过期检查翻假
+    private var isMainFeature: Bool {
+        isMainContent && webPlaying
+            && !officialErrorVisible
+            && errorText == nil
+            && !target.needsRelogin
+            && !bareMode
+    }
+    private var canPrevious: Bool {
+        target.episodeIndex > 0
+    }
+    private var canNext: Bool {
+        target.episodeIndex
+            < target.episodeLabels.count - 1
+    }
 
     private func showToast(_ text: String) {
         toastToken += 1
@@ -105,8 +199,10 @@ struct WebPlaybackView: View {
             guard token == controlsToken else {
                 return
             }
-            // 暂停/拖动中不藏控件，用户正操作
-            if webPaused || scrubbing {
+            // 暂停/拖动/倍速面板开着不藏控件，
+            // 用户正操作（原生面板守门同口径）
+            if webPaused || scrubbing
+                || showSpeedPanel {
                 scheduleControlsHide()
                 return
             }
@@ -117,6 +213,9 @@ struct WebPlaybackView: View {
     }
 
     private func sendControl(_ command: String) {
+        if command.hasPrefix("seek") {
+            userSeeked = true
+        }
         // 208 seek去重：同值500ms内只发一次，
         // toggle/rate连点不受影响
         if command.hasPrefix("seekFrac") {
@@ -147,7 +246,14 @@ struct WebPlaybackView: View {
         guard let scene else { return }
         scene.requestGeometryUpdate(
             UIWindowScene.GeometryPreferences.iOS(
-                interfaceOrientations: mask)) { _ in }
+                interfaceOrientations: mask)
+        ) { error in
+            // 系统拒绝（方向锁定等）进日记，
+            // 锁方向没生效时分得清（原生同口径）
+            DiaryStore.shared.add(
+                "网页播放方向请求未生效："
+                    + error.localizedDescription)
+        }
     }
 
     private func handleControlState(
@@ -166,8 +272,9 @@ struct WebPlaybackView: View {
             let firstDur = webDur <= 0
             webDur = dur
             // 208 优酷底栏接通：时长晚到时
-            // 整行再亮4秒，不等把手被发现
-            if firstDur {
+            // 整行再亮4秒，不等把手被发现；
+            // 自动连播/锁定态不弹（223）
+            if firstDur, !quietStart, !locked {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     showControls = true
                 }
@@ -177,6 +284,16 @@ struct WebPlaybackView: View {
         if webPaused != paused { webPaused = paused }
         if rate > 0, abs(webRate - rate) >= 0.01 {
             webRate = rate
+        }
+        // 初始倍速跟原生设置走（223）：原生页
+        // 选的倍速进网页也认，每集只申一次，
+        // 之后 JS wantRate 每跳重申压官方重置
+        if !rateApplied, dur > 60 {
+            rateApplied = true
+            if abs(settings.speed - 1) > 0.01 {
+                webRate = settings.speed
+                sendControl("rate:\(settings.speed)")
+            }
         }
     }
 
@@ -192,10 +309,14 @@ struct WebPlaybackView: View {
                 showChrome = false
             }
         }
-        withAnimation(.easeInOut(duration: 0.25)) {
-            showControls = true
+        if quietStart {
+            quietStart = false
+        } else if !locked {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showControls = true
+            }
+            scheduleControlsHide()
         }
-        scheduleControlsHide()
     }
 
     private func handleStalled() {
@@ -209,6 +330,315 @@ struct WebPlaybackView: View {
         showToast("加载较慢，可刷新或打开官方 App")
     }
 
+
+    // MARK: 223 回报：续播跳转 / 连播 / 切集 / 锁
+
+    private func handleReport(
+        _ report: WebPlaybackReport
+    ) {
+        if isMainContent != report.isMainContent {
+            isMainContent = report.isMainContent
+        }
+        if segmentMode != report.segmentMode {
+            segmentMode = report.segmentMode
+        }
+        if report.isMainContent,
+           report.pos > maxPosSeen {
+            maxPosSeen = report.pos
+        }
+        noteReportFreshness()
+        if report.event == "ended" {
+            handleEnded(report)
+            return
+        }
+        maybeScheduleResume(report)
+    }
+
+    /// 正片状态过期（223 缝合补强）：回报约
+    /// 1 秒一跳（900ms 节流 + 在播时每秒补跳，
+    /// 缓冲卡住也照发），所以在播时 4 秒没
+    /// 回报不是抖动，是正片 video 不在了——
+    /// 中插广告同元素换 src 后时长 <=60、宿主
+    /// 侧整段过滤不回报，或页面跳走/播放器被
+    /// 拆。4 秒容得下 GC/切线的一两跳丢失，
+    /// 广告最多被手势层盖 4 秒就撤。暂停不
+    /// 过期：JS 暂停时本来就不发跳（interval
+    /// 只喂在播、timeupdate 也停），拿暂停当
+    /// 中断会在用户暂停 4 秒后把手势和锁一起
+    /// 撤掉；暂停回报到场即作废本轮检查，检查
+    /// 醒来时再看一次 webPaused，盖住乐观暂停
+    /// 先于回报的那点窗口。已知盖不住的一种：
+    /// 广告是独立 video 且正片元素暂停留在
+    /// 页里，bestVideo 仍认正片、广告的
+    /// timeupdate 会替正片继续发暂停回报，
+    /// 那时手势层还在场，靠「网页操作」逃生
+    /// 门和底栏，记为已知缺口不假装解决了
+    private func noteReportFreshness() {
+        mainReportToken += 1
+        let token = mainReportToken
+        guard !webPaused else { return }
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 4_000_000_000)
+            guard token == mainReportToken,
+                  !webPaused, isMainContent
+            else { return }
+            isMainContent = false
+            DiaryStore.shared.add(
+                "网页正片回报中断4秒，手势层撤下"
+                    + "（中插广告/播放器被拆嫌疑）"
+                    + " 平台=" + target.accountId)
+        }
+    }
+
+    /// 正片状态清零（223 缝合）：retry/刷新/
+    /// 换集时旧页的正片判定一秒都不许带进
+    /// 新页，手势层等新页自己的回报再上场；
+    /// 过期令牌一并作废，旧检查醒来不误撤
+    private func clearMainContent() {
+        mainReportToken += 1
+        isMainContent = false
+    }
+
+    /// 网页续播跳转（223）：historyStart 以前只供
+    /// 截流切原生，留网页播就从头或靠官方自己续。
+    /// 正片确认后（协调器判定：时长吻合预期、非
+    /// 试看嫌疑）等 2.5 秒让官方先续——官方已续
+    /// 到接近历史位或更远就不跳，别来回打架；
+    /// 还停在开头附近才 seek 一次并记日记。分段
+    /// 下发（优酷）让开：seekFrac 只能跳本段，
+    /// 跳了也不是整集位置。试看标记 + 中短时长
+    /// 双保险不跳（试看不写进度也不续播）
+    private func maybeScheduleResume(
+        _ report: WebPlaybackReport
+    ) {
+        guard !resumeScheduled, inlinePlayback,
+              target.historyStart > 1,
+              report.isMainContent,
+              !report.segmentMode,
+              !(report.trial && report.dur < 900),
+              report.dur > 100
+        else { return }
+        resumeScheduled = true
+        let targetId = target.id
+        let history = target.historyStart
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 2_500_000_000)
+            // 已切集/用户自己拖过/正拖着：续播
+            // 作废，用户的手比历史记录新
+            guard target.id == targetId, !userSeeked,
+                  !scrubbing, !segmentMode, webDur > 100
+            else { return }
+            let dur = webDur
+            let pos = webPos
+            var line: String = "网页续播 平台="
+            line += target.accountId
+            line += " 历史=\(Int(history))秒"
+            line += " 当前=\(Int(pos))秒"
+            line += " 时长=\(Int(dur))秒 "
+            if history >= dur - 20 {
+                DiaryStore.shared.add(
+                    line + "不跳(历史贴片尾)")
+                return
+            }
+            guard pos < history - 10 else {
+                DiaryStore.shared.add(
+                    line + "不跳(官方已续到附近或更远)")
+                return
+            }
+            webPos = history
+            maxPosSeen = max(maxPosSeen, history)
+            sendControl("seekFrac:\(history / dur)")
+            DiaryStore.shared.add(line + "已跳转一次")
+            showToast(
+                "已续播到 " + webTimeText(history))
+        }
+    }
+
+    /// 集尾自动连播（223，照原生口径）：设置
+    /// autoAdvance 开着才连，最后一集不弹失败
+    /// 式提示只唤控件。试看 ended 不连播（进度
+    /// 本就没写历史），分段 ended 是优酷段尾、
+    /// 官方播放器自己接下一段，宿主不插手。
+    /// 位置离片尾太远的 ended 按误报丢（页面
+    /// 可伪造；官方重置位置时拿本集最远位置
+    /// 对账，真看完的最远位置贴片尾）
+    private func handleEnded(
+        _ report: WebPlaybackReport
+    ) {
+        guard inlinePlayback else { return }
+        if report.segmentMode { return }
+        guard report.isMainContent,
+              !(report.trial && report.dur < 900)
+        else {
+            DiaryStore.shared.add(
+                "网页 ended 非正片(试看/广告)不连播"
+                    + " 平台=" + target.accountId
+                    + " dur=\(Int(report.dur))")
+            return
+        }
+        let furthest = max(report.pos, maxPosSeen)
+        guard report.dur > 100,
+              furthest >= report.dur - 90
+        else {
+            DiaryStore.shared.add(
+                "网页 ended 位置离片尾太远按误报丢"
+                    + " 平台=" + target.accountId
+                    + " pos=\(Int(furthest))"
+                    + " dur=\(Int(report.dur))")
+            return
+        }
+        guard settings.autoAdvance, showsEpisodes,
+              canNext
+        else {
+            // 不连播也给出口：控件唤出来，选集/
+            // 关闭都在手边，不留黑屏
+            if !locked { showBars() }
+            return
+        }
+        DiaryStore.shared.add(
+            "网页自动连播 平台=" + target.accountId
+                + " 第\(target.episodeIndex + 1)集播完"
+                + " 接下一集")
+        switchEpisode(
+            to: target.episodeIndex + 1, auto: true)
+    }
+
+    /// 切集（223）：取址在途不并发第二集，旧集
+    /// 照常播不先黑屏；失败原地 toast 留在旧集
+    /// （原生取址失败回滚集号同口径），成功换
+    /// target 重载。手动切集唤控件确认，自动
+    /// 连播安静起播
+    private func switchEpisode(to index: Int, auto: Bool) {
+        guard let resolve = target.resolveEpisode,
+              target.episodeLabels.indices
+                  .contains(index),
+              index != target.episodeIndex
+        else { return }
+        guard !switching else {
+            if !auto { showToast("正在切换，请稍候") }
+            return
+        }
+        switching = true
+        switchToken += 1
+        let token = switchToken
+        let label = target.episodeLabels[index]
+        if !auto {
+            showToast("正在切换到 " + label + "…")
+        }
+        Task { @MainActor in
+            let result = await resolve(index)
+            guard token == switchToken else { return }
+            switching = false
+            switch result {
+            case .failed(let message):
+                DiaryStore.shared.add(
+                    "网页切集失败留在本集 平台="
+                        + target.accountId
+                        + " 目标=" + label
+                        + " 原因=" + message)
+                showToast(message)
+                if auto, !locked { showBars() }
+            case .target(let next):
+                applyEpisode(next, auto: auto)
+            }
+        }
+    }
+
+    private func applyEpisode(
+        _ next: WebPlaybackTarget, auto: Bool
+    ) {
+        // 旧集关页原因记切集（拆除时补报进度
+        // 照常），新集换新账本，不串原因
+        closeTracker.note(auto ? "自动连播切集" : "切集")
+        closeTracker = WebPlaybackCloseTracker()
+        target = next
+        loading = true
+        errorText = nil
+        officialErrorVisible = false
+        webPos = 0
+        webDur = 0
+        webPaused = false
+        webPlaying = false
+        scrubbing = false
+        scrubFrac = 0
+        videoHeight = 0
+        clearMainContent()
+        // 新 WebView 裸开账本是新的，模式也回
+        // 干净的手势态（锁/网页操作不跨集，
+        // 方向钉子由 onChange 跟着拔）
+        bareMode = false
+        gestureMode = .gestures
+        segmentMode = false
+        maxPosSeen = 0
+        resumeScheduled = false
+        userSeeked = false
+        rateApplied = false
+        showSpeedPanel = false
+        quietStart = auto
+        DiaryStore.shared.add(
+            "网页切集 平台=" + next.accountId
+                + " 集=" + (next.episodeLabels.indices
+                    .contains(next.episodeIndex)
+                    ? next.episodeLabels[
+                        next.episodeIndex] : "?")
+                + " 方式=" + (auto ? "自动连播" : "手动"))
+        if !auto {
+            // 加载期顶栏在场（关闭/刷新出口），
+            // 起播后 handlePlaying 自己藏
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showChrome = true
+                showControls = true
+            }
+            scheduleChromeHide()
+        }
+        if wantsLandscape, !locked {
+            requestOrientation(.landscape)
+        }
+    }
+
+    /// 锁的方向同步（223 缝合后只剩这一半）：
+    /// 锁钮、解锁钮、藏控件、提示都在手势层，
+    /// mode 进出 .locked 时这里管方向——锁上
+    /// 钉死当前朝向（躺着看翻身不转屏）并关
+    /// 倍速面板，解锁恢复横屏请求。手势层
+    /// teardown 清锁（进广告/报错/换集）走的
+    /// 也是这条 onChange，方向钉子不会留残；
+    /// 显隐不在这里做，teardown 解锁若顺手
+    /// 唤控件会把底栏盖到广告上，只有用户
+    /// 自己点解锁钮那次由手势层唤回控件。
+    /// 边缘返回手势是 UIKit 层装的，锁定态
+    /// 仍可能滑出，记为已知缺口
+    private func setLocked(_ value: Bool) {
+        if value {
+            showSpeedPanel = false
+            requestOrientation(currentOrientationMask())
+        } else {
+            requestOrientation(
+                wantsLandscape
+                    ? .landscape : .allButUpsideDown)
+        }
+    }
+
+    private func currentOrientationMask()
+        -> UIInterfaceOrientationMask
+    {
+        let scenes: [UIWindowScene] =
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+        let scene: UIWindowScene? =
+            scenes.first {
+                $0.activationState == .foregroundActive
+            } ?? scenes.first
+        switch scene?.interfaceOrientation {
+        case .landscapeLeft: return .landscapeLeft
+        case .landscapeRight: return .landscapeRight
+        case .portraitUpsideDown:
+            return .portraitUpsideDown
+        default: return .portrait
+        }
+    }
 
     private func makeWebView() -> WebPlaybackWebView {
         WebPlaybackWebView(
@@ -226,11 +656,26 @@ struct WebPlaybackView: View {
             onOfficialError: {
                 officialErrorVisible = $0
             },
+            onPlaybackReport: handleReport,
+            onVideoHeight: { height in
+                if videoHeight != height {
+                    videoHeight = height
+                }
+            },
+            onBareMode: { bare in
+                if bareMode != bare { bareMode = bare }
+            },
             closeTracker: closeTracker)
     }
     private func retry() {
         errorText = nil
         officialErrorVisible = false
+        // 正片/裸开/模式全清（223 缝合）：
+        // 协调器刷新时 bareMode 本就复位，这里
+        // 同步视图侧，旧页判定不带进新页
+        clearMainContent()
+        bareMode = false
+        gestureMode = .gestures
         loading = true
         reloadToken += 1
     }
@@ -257,6 +702,16 @@ struct WebPlaybackView: View {
         scheduleChromeHide()
         scheduleControlsHide()
     }
+    /// 立即藏顶底栏（223，给 G 路单击显隐用）：
+    /// 计时令牌一并作废，旧计时醒来不重复动画
+    private func hideBars() {
+        chromeToken += 1
+        controlsToken += 1
+        withAnimation(.easeInOut(duration: 0.25)) {
+            showChrome = false
+            showControls = false
+        }
+    }
     private func showControlsBar() {
         withAnimation(.easeInOut(duration: 0.25)) {
             showControls = true
@@ -277,13 +732,78 @@ struct WebPlaybackView: View {
         UIApplication.shared.isIdleTimerDisabled = false
         if wantsLandscape {
             requestOrientation(.portrait)
+        } else if locked {
+            // 锁定态被边缘手势滑出：方向钉子拔掉，
+            // 不把整个 App 锁死在一个朝向
+            requestOrientation(.allButUpsideDown)
         }
+    }
+
+    /// 手势层装配（223 缝合，独立函数防 body
+    /// type-check 超时，206 拆分同因）
+    private func makeGestureLayer() -> WebGestureLayer {
+        WebGestureLayer(
+            isMainFeature: isMainFeature,
+            position: webPos,
+            duration: webDur,
+            paused: webPaused,
+            rate: webRate,
+            controlsVisible: showControls,
+            panelOpen: showSpeedPanel
+                || showEpisodes,
+            mode: $gestureMode,
+            onSeekBy: { delta in
+                if webDur > 0 {
+                    webPos = min(
+                        max(0, webPos + delta),
+                        webDur)
+                }
+                sendControl("seekBy:\(delta)")
+            },
+            onSeekTo: { seconds in
+                guard webDur > 0 else { return }
+                webPos = min(
+                    seconds,
+                    max(0, webDur - 0.5))
+                sendControl(
+                    "seekFrac:\(seconds / webDur)")
+            },
+            onTogglePlayPause: {
+                webPaused.toggle()
+                sendControl("toggle")
+            },
+            onSetRate: { rate in
+                webRate = rate
+                sendControl("rate:\(rate)")
+            },
+            onSetControlsVisible: { visible in
+                if visible {
+                    showBars()
+                } else {
+                    hideBars()
+                }
+            })
     }
 
     var body: some View {
         ZStack(alignment: .top) {
             ZStack {
+                // 按集 id 重建（223）：换 target 即
+                // 拆除旧 WebView（补报进度+停声）
+                // 再载新集，数据存储同 moduleId
                 makeWebView()
+                    .id(target.id)
+                // 手势层（223 缝合）：WebView 之上、
+                // 错误遮罩与顶底胶囊之下。永远挂着、
+                // 靠 isMainFeature 门控渲染，翻假时
+                // 它自己收倍速清锁；面板开着时全屏
+                // 手势让行（倍速面板和选集都算）。
+                // 命令全走 sendControl 并乐观更新
+                // 位置/暂停，回报滞后那 1 秒底栏
+                // 不回跳；长按倍速只发 rate 命令、
+                // 不写 settings.speed，松手手势层
+                // 负责把起手倍速还回去
+                makeGestureLayer()
                 if let errorText {
                     if officialErrorVisible {
                         WebErrorExitBar(
@@ -302,39 +822,113 @@ struct WebPlaybackView: View {
                     }
                 }
             }
-            WebChromeOverlay(
-                title: target.title,
-                platform: target.platform,
-                hasApp: target.appURL != nil,
-                showChrome: showChrome,
-                onClose: {
-                    closeTracker.note("顶栏关闭")
-                    dismiss()
-                },
-                onRefresh: refresh,
-                onOpenApp: openApp,
-                onShow: showBars,
-                onTapBar: scheduleChromeHide)
-            if webDur > 0 || webPlaying {
-                WebControlsBar(
-                    paused: $webPaused, pos: $webPos,
-                    dur: $webDur, rate: $webRate,
-                    scrubbing: $scrubbing,
-                    scrubFrac: $scrubFrac,
-                    show: $showControls,
-                    onCommand: sendControl,
-                    onShow: showControlsBar)
+            // 顶底栏连把手只在手势模式在场（223
+            // 缝合）：锁后只剩解锁钮，网页操作时
+            // 顶部把手正盖在倒计时药丸上、底部
+            // 把手也挡官方控件，整组撤下才干净
+            if gestureMode == .gestures {
+                WebChromeOverlay(
+                    title: target.title,
+                    platform: target.platform,
+                    hasApp: target.appURL != nil,
+                    showChrome: showChrome,
+                    onClose: {
+                        closeTracker.note("顶栏关闭")
+                        dismiss()
+                    },
+                    onRefresh: refresh,
+                    onOpenApp: openApp,
+                    onShow: showBars,
+                    onTapBar: scheduleChromeHide)
+                if webDur > 0 || webPlaying {
+                    WebControlsBar(
+                        paused: $webPaused, pos: $webPos,
+                        dur: $webDur, rate: $webRate,
+                        scrubbing: $scrubbing,
+                        scrubFrac: $scrubFrac,
+                        show: $showControls,
+                        hasEpisodes: showsEpisodes,
+                        canPrevious: canPrevious,
+                        canNext: canNext,
+                        switching: switching,
+                        videoHeight: videoHeight,
+                        onCommand: sendControl,
+                        onShow: showControlsBar,
+                        onPrevious: {
+                            switchEpisode(
+                                to: target.episodeIndex - 1,
+                                auto: false)
+                        },
+                        onNext: {
+                            switchEpisode(
+                                to: target.episodeIndex + 1,
+                                auto: false)
+                        },
+                        onEpisodes: {
+                            showEpisodes = true
+                        },
+                        onSpeed: {
+                            showSpeedPanel = true
+                            scheduleControlsHide()
+                        })
+                }
+            }
+            if showSpeedPanel, gestureMode == .gestures {
+                WebSpeedPanel(
+                    rate: webRate,
+                    onSelect: { speed in
+                        webRate = speed
+                        // 倍速进原生设置（223）：原生
+                        // 页与网页页共用一档记忆
+                        settings.speed = speed
+                        sendControl("rate:\(speed)")
+                        showSpeedPanel = false
+                    },
+                    onClose: {
+                        showSpeedPanel = false
+                        scheduleControlsHide()
+                    })
             }
         }
         .background(Color.black)
+        .overlay {
+            // 拖进度预览气泡居中（原生同位），
+            // 松手才 seek，气泡只报目标
+            if scrubbing, webDur > 0 {
+                WebScrubBubble(
+                    target: scrubFrac * webDur,
+                    dur: webDur)
+            }
+        }
         .overlay(alignment: .bottom) {
             if let toast {
                 WebToastView(text: toast)
+                    .padding(.bottom, 84)
+            }
+        }
+        .sheet(isPresented: $showEpisodes) {
+            // 选集面板直接复用原生（223）：打开
+            // 即定位当前集，点选关面板再切集
+            EpisodeGridSheet(
+                labels: target.episodeLabels,
+                current: target.episodeIndex
+            ) { index in
+                switchEpisode(to: index, auto: false)
             }
         }
         .coverSwipeBack(onDismiss: {
             closeTracker.note("边缘手势")
         })
+        .onChange(of: gestureMode) { old, new in
+            // 锁的方向同步（223 缝合）：界面互斥
+            // 归手势层，进出锁定在这里钉/拔方向，
+            // teardown 清锁同样走这条不留残
+            if new == .locked {
+                setLocked(true)
+            } else if old == .locked {
+                setLocked(false)
+            }
+        }
         .onAppear(perform: onAppearAction)
         .onDisappear(perform: onDisappearAction)
     }

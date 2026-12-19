@@ -596,6 +596,53 @@ struct HistoryView: View {
                     resolve: nil)
             }
         }
+        // 集表与切集（223）：历史续播入口同样
+        // 有完整集表（续播前已取详情），选集/
+        // 上下集/自动连播与详情入口同口径，
+        // 不用降级。已在网页线留在网页线切集、
+        // 起始 0、不预取邻集，理由见详情页
+        // makeWebTarget；进度回写仍按原历史条目
+        // 推进集号，关页续播接得上新集
+        target.episodeLabels = chapters.map(\.episodeLabel)
+        target.episodeIndex = index
+        target.resolveEpisode = { [self] targetIndex in
+            guard chapters.indices.contains(targetIndex)
+            else { return .failed("没有这一集") }
+            do {
+                let plan = try await provider
+                    .resolveMedia(
+                        drama: drama,
+                        chapter: chapters[targetIndex],
+                        index: targetIndex,
+                        total: chapters.count)
+                if plan.lockedInfo != nil {
+                    return .failed("该集已锁定")
+                }
+                guard let ext = plan.external else {
+                    DiaryStore.shared.add(
+                        "历史网页切集无 external：源"
+                            + "没给网页地址，留在本集")
+                    return .failed(
+                        "这一集源没给网页播放地址")
+                }
+                guard let next = makeWebTarget(
+                    provider: provider, plan: plan,
+                    ext: ext, drama: drama,
+                    chapters: chapters,
+                    index: targetIndex, start: 0,
+                    entry: entry)
+                else {
+                    return .failed(
+                        "源没有返回可打开的播放地址")
+                }
+                return .target(next)
+            } catch {
+                if error.lockedEpisodeInfo != nil {
+                    return .failed("该集已锁定")
+                }
+                return .failed(error.localizedDescription)
+            }
+        }
         return target
     }
 

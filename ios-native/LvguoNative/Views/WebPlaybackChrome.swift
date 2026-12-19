@@ -47,16 +47,12 @@ private struct WebChromeIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(Color.white)
-                .frame(width: 32, height: 32)
-                .background(
-                    Color.white.opacity(0.12),
-                    in: Circle())
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WebPressButtonStyle())
         .accessibilityLabel(label)
     }
 }
@@ -67,9 +63,12 @@ private struct WebChromeTitle: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(title)
-                .font(.headline)
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(Color.white)
                 .lineLimit(1)
+                .shadow(
+                    color: Color.black.opacity(0.6),
+                    radius: 4)
             if !platform.isEmpty {
                 Text(platform)
                     .font(.caption)
@@ -81,6 +80,12 @@ private struct WebChromeTitle: View {
     }
 }
 
+/// 顶栏（223 看齐原生 topBar 胶囊合并）：左右两个
+/// 玻璃胶囊——左 = 关闭 + 标题/平台，右 = 刷新 +
+/// 官方 App。旧版整行渐变罩 + 每个钮各自圆底，
+/// 与原生一眼两套东西。胶囊高随标题两行自适应
+/// （原生单行 44，这里平台小字保留），横屏标题
+/// 限宽防长剧名把右胶囊挤出屏
 private struct WebTopChromeBar: View {
     let title: String
     let platform: String
@@ -90,38 +95,60 @@ private struct WebTopChromeBar: View {
     let onOpenApp: () -> Void
     let onTapBar: () -> Void
 
-    private static let gradient: LinearGradient =
-        LinearGradient(
-            colors: [Color.black.opacity(0.72),
-                     Color.black.opacity(0)],
-            startPoint: .top, endPoint: .bottom)
-
     var body: some View {
-        HStack(spacing: 12) {
-            WebChromeIconButton(
-                systemName: "xmark", label: "关闭",
-                action: onClose)
-            WebChromeTitle(
-                title: title, platform: platform)
-            Spacer()
-            WebChromeIconButton(
-                systemName: "arrow.clockwise",
-                label: "刷新", action: onRefresh)
-            if hasApp {
-                Button("官方App", action: onOpenApp)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(
-                        Color.accentColor, in: Capsule())
-                    .buttonStyle(.plain)
+        GeometryReader { proxy in
+            let landscape: Bool =
+                proxy.size.width > proxy.size.height
+            let titleMax: CGFloat? = landscape
+                ? max(200, proxy.size.width * 0.45)
+                : nil
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    WebChromeIconButton(
+                        systemName: "xmark",
+                        label: "关闭", action: onClose)
+                    WebChromeTitle(
+                        title: title, platform: platform)
+                        .frame(
+                            maxWidth: titleMax,
+                            alignment: .leading)
+                }
+                .padding(.leading, 2)
+                .padding(.trailing, 14)
+                .padding(.vertical, 4)
+                .glassEffect(.clear, in: Capsule())
+                Spacer()
+                HStack(spacing: 2) {
+                    WebChromeIconButton(
+                        systemName: "arrow.clockwise",
+                        label: "刷新", action: onRefresh)
+                    if hasApp {
+                        Button("官方App", action: onOpenApp)
+                            .font(
+                                .subheadline
+                                    .weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                            .buttonStyle(
+                                WebPressButtonStyle())
+                    }
+                }
+                .padding(.horizontal, 2)
+                .padding(.vertical, 4)
+                .glassEffect(.clear, in: Capsule())
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .frame(
+                maxWidth: .infinity,
+                maxHeight: .infinity,
+                alignment: .top)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 12)
-        .background(Self.gradient)
+        // 栏区任意点按重置自动隐藏计时（原生
+        // chrome 同口径）；GeometryReader 本身
+        // 不吃触摸，只有胶囊命中才算
         .simultaneousGesture(
             TapGesture().onEnded { onTapBar() })
     }

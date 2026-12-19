@@ -62,6 +62,28 @@ struct WebPlaybackTarget: Identifiable {
     /// 只认源取流出口，网页兜底时禁止宿主自行
     /// 截流猜流切原生（源契约 intercept=false）
     var suppressCapture: Bool = false
+    /// 集表与切集（223）：调用方（详情/历史的
+    /// makeWebTarget）把集表标签、当前集号和
+    /// 「按集号取新 target」的回调一起装进来，
+    /// 网页层选集/上下集/自动连播共用这一口子。
+    /// 切集就是换 target 重载，cookie 库按
+    /// moduleId 共用不变，每集一次取址请求，
+    /// 不预取邻集（external 源预取等于提前发
+    /// 取流请求，防风控同原生 captured 会话）。
+    /// 没装集表的入口（如单集/无集表源）标签为空，
+    /// 网页层不出选集钮、不连播，如实降级
+    var episodeLabels: [String] = []
+    var episodeIndex: Int = -1
+    var resolveEpisode:
+        (@MainActor (Int) async
+            -> WebEpisodeResolution)? = nil
+
+    var hasEpisodeTable: Bool {
+        resolveEpisode != nil
+            && episodeLabels.count > 1
+            && episodeLabels.indices
+                .contains(episodeIndex)
+    }
     /// inline + 宿主自绘控件的平台集合（204 优酷
     /// 定版，222 腾讯照走）：这层只管 allowsInline/
     /// hints.fullscreen/全屏与 PiP 封堵/模板自动全屏。
@@ -563,4 +585,32 @@ final class WebPlaybackCloseTracker {
         // 自动动作也不改口
         if reason.isEmpty { reason = value }
     }
+}
+
+/// 切集取址结果（223）：失败带人话原因（锁集/
+/// 源没回播放地址/取址错误原文），网页层原地
+/// toast 不切走，旧集照常播，不静默吞
+enum WebEpisodeResolution {
+    case target(WebPlaybackTarget)
+    case failed(String)
+}
+
+/// 页内播放回报（223）：协调器判完正片/试看/
+/// 分段再报给视图，视图据此做续播跳转、ended
+/// 自动连播和手势层状态，不在视图里再判一遍
+/// 时长口径。pos/dur 与控件口径一致——优酷分段
+/// 时是本段位置/时长，整集时是整集值；
+/// isMainContent 是 noteWebProgress 的正片判定
+/// （时长吻合预期、非试看嫌疑、非短广告），
+/// trial 是页内试看标记原文，segmentMode 是
+/// 优酷分段下发（分段 ended 是段尾不是集尾，
+/// 分段里 seekFrac 也到不了整集位置，连播和
+/// 续播跳转都得让开）
+struct WebPlaybackReport {
+    let event: String
+    let pos: Double
+    let dur: Double
+    let isMainContent: Bool
+    let trial: Bool
+    let segmentMode: Bool
 }
