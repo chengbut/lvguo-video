@@ -94,17 +94,35 @@ final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
             crash.terminationReason ?? "无", limit: 200
         )
         let frames = Self.attributedThreadFrames(crash.callStackTree)
+        // 崩溃时版本（221，日记 #545/#546 教训）：日志
+        // 缓冲跨版本、标题版本是上报时版本，两窗崩溃
+        // 到底是哪个 build 只能靠时间线猜。MetricKit
+        // 诊断自带崩溃时 applicationVersion，必须落行
+        let crashVersion = crash.applicationVersion
+        // NSException 原因（221）：SIGABRT 多为未捕获
+        // ObjC 异常（KVO/条目重复挂载等），exceptionReason
+        // 给异常名与 composedMessage，是定位 abort 的
+        // 第一证据；旧版没记，只剩无符号帧偏移
+        var exceptionText = ""
+        if let reason = crash.exceptionReason {
+            let composed = Self.truncated(
+                reason.composedMessage, limit: 160)
+            exceptionText = " · ObjC异常 \(reason.exceptionName)"
+                + "：\(composed)"
+        }
         let summary = "崩溃取证（MetricKit）：信号 \(signal)"
             + " · 异常类型 \(exceptionType) · 异常码 \(exceptionCode)"
+            + " · 崩溃时版本 \(crashVersion)"
+            + exceptionText
             + " · 终止原因 \(termination)"
             + " · 帧 \(frames)"
         // 去重键带 App build：同签名崩溃在新版再
         // 发生要重新记（旧版键永久留存，修没修好
         // 都再也看不到）；同版同签名仍只记一次
-        let build = Bundle.main.object(
-            forInfoDictionaryKey: "CFBundleVersion"
-        ) as? String ?? "?"
-        let dedupKey = "\(build)|\(signal)|\(exceptionType)"
+        // 去重键用崩溃时版本而非当前版本（221）：
+        // 升级后补记的旧版崩溃与新版同签名崩溃是两
+        // 件事，不能互相吞掉
+        let dedupKey = "\(crashVersion)|\(signal)|\(exceptionType)"
             + "|\(exceptionCode)|\(frames)"
         guard !keys.contains(dedupKey) else { return false }
         keys.append(dedupKey)

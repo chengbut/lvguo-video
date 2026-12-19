@@ -70,11 +70,33 @@ jobs:
           cp -R "$APP_PATH" Payload/
           /usr/bin/zip -9 -qry lvguo-native-unsigned.ipa Payload
           ls -lh lvguo-native-unsigned.ipa
+          # 221 去扩展版：LvguoWidgets 只承载灵动岛
+          # Live Activity，LiveContainer+SideStore
+          # 签名时「应用包含扩展」弹窗有时出不来会
+          # 卡死安装。去扩展包剥掉 PlugIns，播放不受
+          # 影响（Activity.request 失败已 catch），
+          # 只丢灵动岛；与全量包同出、主人二选一
+          rm -rf Payload/LvguoNative.app/PlugIns
+          rm -f lvguo-native-unsigned-noext.ipa
+          /usr/bin/zip -9 -qry lvguo-native-unsigned-noext.ipa Payload
+          ls -lh lvguo-native-unsigned-noext.ipa
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: lvguo-native-ios-unsigned
-          path: ios-native/lvguo-native-unsigned.ipa
+          path: |
+            ios-native/lvguo-native-unsigned.ipa
+            ios-native/lvguo-native-unsigned-noext.ipa
           if-no-files-found: error
           retention-days: 3
+
+      # 221：dSYM 留存 30 天，崩溃帧偏移靠它符号化
+      # （IPA 本身符号已剥离）。找不到不算构建失败
+      - name: Upload dSYM
+        uses: actions/upload-artifact@v4
+        with:
+          name: lvguo-native-ios-dsym
+          path: ios-native/build/DerivedData/Build/Products/Release-iphoneos/*.dSYM
+          if-no-files-found: warn
+          retention-days: 30

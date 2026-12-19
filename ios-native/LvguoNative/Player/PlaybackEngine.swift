@@ -7666,6 +7666,14 @@ final class PlaybackEngine: ObservableObject {
         // 与画面时钟差更明显；timeDomain 延迟低、同步稳
         item.audioTimePitchAlgorithm = .timeDomain
         applyVideoEQ(to: item)
+        // 221：旧条目观察先显式失效再挂新条目。旧版
+        // 靠 NSKeyValueObservation 赋值替换时自动失效，
+        // 但失效时机在新观察已挂上之后，快速重开
+        // （切集/恢复重载）时旧条目迟到 KVO 与新条目
+        // 观察短暂并存；显式先拆，同一时刻只许一份
+        // 条目观察（与 218 影子 KVO 身份守门同口径）
+        itemStatusObservation?.invalidate()
+        presentationObservation?.invalidate()
         itemStatusObservation = item.observe(\AVPlayerItem.status, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async {
                 guard let self, generation == self.loadGeneration else { return }

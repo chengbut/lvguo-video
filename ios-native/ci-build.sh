@@ -27,6 +27,10 @@ BUILD_ARGS=(
   CODE_SIGNING_ALLOWED=NO
   CODE_SIGNING_REQUIRED=NO
   CODE_SIGN_IDENTITY=""
+  # 221：出 dSYM。崩溃日记只有帧偏移（#545/#546），
+  # IPA 文本符号已剥离、CI 又不留 dSYM，偏移无从
+  # 符号化；dSYM 随 CI artifact 上传留存
+  DEBUG_INFORMATION_FORMAT=dwarf-with-dsym
 )
 # 日记令牌内置（预备）：workflow 把仓库 secret 映射
 # 到同名环境变量时，经构建设置注入 Info.plist 的
