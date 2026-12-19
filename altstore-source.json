@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "225",
+          "buildVersion": "226",
           "date": "2026-12-20",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned-noext.ipa",
-          "localizedDescription": "2.7.0(225)爱奇艺小件：登录二维码hints认version1/2并记被拒原因、探针认试看墙判据保守、官方文案补后半句。含224。腾讯涓流修复在下一版；真机未验",
-          "size": 16296256,
+          "localizedDescription": "2.7.0(226)：腾讯本地流按吞吐判涓流（CDN定速约1KB/s仿真坐实不在代理）、AVPlayer直连对照再FFmpeg自有http、终局自动回网页不落失败页；爱奇艺www桌面线桌面UA+1280视口，lite保持移动。真机未验",
+          "size": 16311624,
           "version": "2.7.0"
         },
         {
