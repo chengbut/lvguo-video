@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "218",
+          "buildVersion": "219",
           "date": "2026-12-20",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned.ipa",
-          "localizedDescription": "2.7.0(218)：含216加密封面解密+回收进度锁+cookie保守去重+400日记，217设备实时心跳，218启动/前台静默查更新一键提示（播放中延后）+切集影子预开竞态修复；真机未验",
-          "size": 16106540,
+          "localizedDescription": "2.7.0(219)：更新主线切自建镜像 Enzonic（全量包应用内下载+大小/哈希校验，镜像坏了自动切 gh-proxy/GitHub），含218静默查更新一键提示与切集竞态修复；真机未验",
+          "size": 16120768,
           "version": "2.7.0"
         },
         {
