@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.15",
+  "version": "1.0.16",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.15.zip",
-  "sha256": "4567227ec7749da95437f5eb16cacdb5db727ea0143647bf63a48231f4b3c90a",
-  "size": 109689,
-  "released_at": "2026-12-15T22:40:41.795599+00:00",
-  "note": "1.0.15首页官方推荐+评论好使：短剧module/feed小剧场精选官方推荐优先、短视频tab/feed官方参数，refresh_index从1递增，缓存登录分桶，refresh换批+seen去重首屏不重复，首屏补齐过滤广告直播，warmup双首屏；评论字段齐全、缓存60s+prefetch预取、风控冷却不扇出、发表回正式评论透传官方拒绝文案。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.16.zip",
+  "sha256": "efe32c4e3de6e5034499ed7698e026656f9a7f48e55266540f7bb95bb5ec59f1",
+  "size": 119805,
+  "released_at": "2026-12-19T15:18:14.826460+00:00",
+  "note": "1.0.16审计修复（device-unverified）：取流认集不播错集、付费门控在缓存前分账号、账号层熔断记账防打账号、推荐换批连续、评论不假成功、画质梯子保最优。本地mock 40/40，真机待验。"
 }

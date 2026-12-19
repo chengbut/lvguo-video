@@ -1,4 +1,4 @@
-# 抖音短剧源（douyin）1.0.15
+# 抖音短剧源（douyin）1.0.16（device-unverified）
 
 绿果模块：对齐抖音官方网页接口的短剧源。
 
@@ -16,9 +16,9 @@
 - 弹幕、源保护：限速、风控熔断停扇出、播放永不熔断、业务拒绝不扇出
 
 ## 包信息
-- version: 1.0.15
-- sha256: 4567227ec7749da95437f5eb16cacdb5db727ea0143647bf63a48231f4b3c90a
-- size: 109689 bytes
+- version: 1.0.16
+- sha256: efe32c4e3de6e5034499ed7698e026656f9a7f48e55266540f7bb95bb5ec59f1
+- size: 119805 bytes
 - zip 结构: douyin/main.js + douyin/manifest.json（单层目录）
 
 ## 未验项
@@ -38,3 +38,9 @@
 - 短剧/短视频严格区分（1.0.14）：短剧目录/搜索/推荐只回 series/mix 整剧（contentType=drama），短视频模式 recommendations('shortVideo')/shortVideoFeed/catalogPage shortVideo 走 tab/feed 只回单 aweme（contentType=shortVideo、showEpisodeBar=false）；删除点赞/收藏/分享动作及计数状态，头像 authorAvatar/avatar 双写；关注保留，新增 myProfile/followingList/followerList/unfollowAuthor。
 
 - 首页官方推荐+评论好使（1.0.15）：短剧首页 module/feed 小剧场精选（tag_id=300214）官方推荐优先、短视频 tab/feed 补官方 raw_data 等参数；refresh_index 从1递增、pull_type 首拉0后续2；目录/推荐/榜单缓存登录分桶（dy-cat3）；catalogPage({refresh:true})/recommendations cursor.refresh 绕缓存换批 + seen 去重补拉，首屏不重复、不洗牌保持官方顺序；首屏<5条热榜/tag补齐（官方在前）；过滤广告/直播卡；warmup 预热短剧+短视频首屏；返回 recommendSource/personalized/refreshIndex、条目 recommendRank。评论：字段补齐（头像/昵称/相对时间/IP/点赞数/回复数/图片/表情/嵌套回复）；comment/list 官方参数 insert_ids/rcFT；分页去重、cursor不前进停；缓存 fresh60s/stale10分钟 + prefetchShortComments 预取首屏（宿主进详情/刷到条目时调用，打开评论零等待）；风控 verify 冷却5分钟不扇出回stale、频控冷却2分钟、未登录明确提示；发表 enterFrom 区分 recommend/video_detail、成功回正式评论 item、业务拒绝透传官方文案、连点3秒去重。
+
+- 审计修复（1.0.16，device-unverified）：三份静态审计有代码证据的问题。取流认集（内嵌不借预览集、整剧分享页不用正则捞集、无ID节点不放行）、残缺分集只短缓存60秒、付费门控移到取流缓存之前且缓存分账号加代次（登出/换号失效）、preview_only等试看字段判锁而付费剧免费集不误锁、过期地址剔除不缓存。账号层接入核心熔断：历史推送数尝试次数且首个拒绝即停、追剧补推指数退避加永久拒绝长退避、同步空/失败都记账、发码验码风控冷却落盘（不误报已发送）、探活失败也算探过、非200不吸收轮换、导入/重登从空jar起步并清账号残留、评论冷却落盘带账号、写操作必须200+JSON+业务码0才算成功。推荐换批号进游标翻页连续、缓存和游标分账号、短视频不再用小剧场兜底（堵短剧交叉缝）、补拉失败回已有条目、seen保留最近500。画质瘦身前按短边保每档最优、无宽高不假标最高档、字符串码率与bytevc1认全、弹幕独立熔断。本地mock 40场景改前4过改后40过，仿真不等于真机。
+
+## 1.0.16 未验项
+- device-unverified：没打任何真实网络请求。真机需验：非首集播放认集、付费剧免费集与锁集提示、推荐刷新翻页连续、短视频流纯净度、评论发表与冷却、追剧/历史同步、登录保活不互踢。
+- 短视频 mix_info 误杀（普通视频进合集被丢）、广告/直播字段覆盖、mobile路线存废、分集cursor口径等依赖真实样本，本轮没按猜测改，见 REPORT.md。
