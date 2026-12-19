@@ -425,14 +425,22 @@ object UpdateChecker {
                 size = size,
                 sha256 = sha256,
                 updatedAt = pkg.optString("updated_at").trim(),
-                mirrorUrl = "$ENZONIC_BASE/files/$stableFile",
+                // ?v=<sha 前 12 位> 破 CDN 缓存：稳定名
+                // 带 max-age=14400，2026-12-20 实测清单
+                // 已是新版、文件还 HIT 到 4 小时前的旧包
+                // （大小对不上会被校验拦下切原线路，但
+                // 镜像等于白切）；带上内容指纹每版都是
+                // 新缓存键，Range 续传照常（实测 206）。
+                mirrorUrl = "$ENZONIC_BASE/files/$stableFile" +
+                    "?v=" + sha256.take(12),
             ),
         )
     }
 
     /**
      * 镜像直链白名单：只认 Enzonic 精确主机 + /files/
-     * 下两个稳定名（https、无端口无查询串花样）。
+     * 下两个稳定名（https、无端口；查询串只许
+     * ?v=<12 位十六进制内容指纹>）。
      */
     fun isTrustedMirrorUrl(url: String): Boolean {
         val parsed = runCatching { URL(url) }.getOrNull()
@@ -440,7 +448,8 @@ object UpdateChecker {
         return parsed.protocol == "https" &&
             parsed.host == ENZONIC_HOST &&
             parsed.port == -1 &&
-            parsed.query == null &&
+            (parsed.query == null ||
+                parsed.query.matches(Regex("v=[0-9a-f]{12}"))) &&
             ENZONIC_FILES.values.any {
                 parsed.path == "/files/$it"
             }

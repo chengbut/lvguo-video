@@ -120,7 +120,11 @@ enum AppUpdate {
               sha.allSatisfy({ $0.isHexDigit })
         else { return info }
         var updated = info
-        updated.mirrorURL = "\(enzonicBase)/files/\(enzonicIOSFile)"
+        // ?v=<sha 前 12 位> 破 CDN 缓存：稳定名带
+        // 4 小时缓存，实测清单新了文件还能 HIT 到
+        // 旧包；内容指纹让每版都是新缓存键
+        updated.mirrorURL = "\(enzonicBase)/files/"
+            + "\(enzonicIOSFile)?v=\(sha.prefix(12))"
         updated.mirrorSHA256 = sha
         return updated
     }
