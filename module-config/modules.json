@@ -22,13 +22,13 @@
     },
     {
       "adult": true,
-      "description": "2048AI短剧：TV分页防超时（预算7s上限10s/每页24条/缓存15分钟），搜索提速与源保护，取流双代理线，官方变化自适应，动态分类+三榜单",
+      "description": "2048AI短剧。v1.0.17 取流与稳定性：双代理线优先、签名直连垫底，单线抖动同线重试，空响应不进缓存回 stale，429 熔断与线路冷却落盘，榜单兜底共用预算；TV分页防超时、搜索提速与源保护、动态分类/三榜单、官方变化自适应。",
       "id": "ai2048",
       "name": "2048AI短剧",
-      "sha256": "baf0475939279dd36a46d22db082c8b8dc29d5f92a61714e6cd05da7df7e3793",
-      "size": 15008,
+      "sha256": "aef6d25ea69ad9a0ee4bbfeb222be908ecad84eaf2ed148587df9de400126280",
+      "size": 18116,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
-      "version": "1.0.16"
+      "version": "1.0.17"
     },
     {
       "adult": true,
