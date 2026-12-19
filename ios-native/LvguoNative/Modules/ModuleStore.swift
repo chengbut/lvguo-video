@@ -158,6 +158,11 @@ final class ModuleStore: ObservableObject {
                          slots: $0.accountSlots.map(\.id))
                     }
                 })
+        // 加密封面注册表同口径整表刷新（216）：
+        // 更新/卸载/停用都经 reload，旧协议不残留
+        CoverCryptoRegistry.refresh(
+            loaded.filter { $0.enabled && $0.isUsable }
+                .compactMap { $0.manifest?.coverCrypto })
         // 版本变化失效 provider/池与账号/评论缓存：
         // 磁盘上源已换新代码时不拿旧 provider 顶
         // （finishInstall 已清的这里重复清无害）；

@@ -261,9 +261,25 @@ final class CoverImageCache {
                 if Task.isCancelled {
                     Self.downloadGate.release()
                 } else {
-                    let downloaded = await Self.downloadDecoded(
-                        url, maxPixelSize: maxPixelSize
+                    var downloaded = await Self.downloadDecoded(
+                        url, maxPixelSize: maxPixelSize,
+                        logFailure: false
                     )
+                    if downloaded == nil,
+                       let fallback =
+                           CoverCryptoRegistry.fallback(for: url),
+                       fallback != url {
+                        // 候选拉不到/解不出回退原图一次
+                        // （216 coverFallback，同样解密）；
+                        // 明文仍按候选地址落盘，下次直接
+                        // 命中缓存不重复走回退
+                        downloaded = await Self.downloadDecoded(
+                            fallback,
+                            maxPixelSize: maxPixelSize,
+                            logFailure: true)
+                    } else if downloaded == nil {
+                        Self.noteCoverFailure(url)
+                    }
                     Self.downloadGate.release()
                     if let downloaded {
                         image = downloaded.image
@@ -360,20 +376,78 @@ final class CoverImageCache {
 
     /// 下载并解码判定一体：HTTP 成功但解不出图
     /// （AVIF/错误页/截断）也换变体重试。单图
-    /// 12MB 封顶（封面正常远小于此），超限放弃
+    /// 12MB 封顶（封面正常远小于此），超限放弃。
+    /// 加密封面（216）：先试原数据解码，失败且
+    /// host 在 coverCrypto 注册表里再解密重试，
+    /// 返回的永远是明文，密文不进磁盘缓存
     private static func downloadDecoded(
-        _ url: URL, maxPixelSize: CGFloat
+        _ url: URL, maxPixelSize: CGFloat,
+        logFailure: Bool = true
     ) async -> (data: Data, image: UIImage)? {
+        var lastStatus: Int?
+        var lastBytes = 0
+        var triedDecrypt = false
         for variant in requestVariants(for: url) {
-            guard let data = await downloadOnce(url, variant: variant),
-                  let image = downsampledImage(
-                      data: data, maxPixelSize: maxPixelSize
-                  ) else {
-                continue
+            let result = await downloadOnce(url, variant: variant)
+            lastStatus = result.status ?? lastStatus
+            lastBytes = max(lastBytes, result.bytes)
+            guard let data = result.data else { continue }
+            if let image = downsampledImage(
+                data: data, maxPixelSize: maxPixelSize) {
+                return (data, image)
             }
-            return (data, image)
+            if let proto = CoverCryptoRegistry
+                .protocolFor(host: url.host) {
+                triedDecrypt = true
+                if let plain = proto.decrypt(data),
+                   let image = downsampledImage(
+                       data: plain,
+                       maxPixelSize: maxPixelSize) {
+                    return (plain, image)
+                }
+            }
+        }
+        if logFailure {
+            CoverFailureDiary.note(
+                host: url.host ?? "", status: lastStatus,
+                bytes: lastBytes, decrypted: triedDecrypt)
+        } else {
+            // 有回退可走时先不记：最终失败由回退
+            // 那次或 noteCoverFailure 记，不双计
+            stashFailure(
+                url, status: lastStatus, bytes: lastBytes,
+                decrypted: triedDecrypt)
         }
         return nil
+    }
+
+    /// 无回退条目的失败证据暂存（downloadDecoded
+    /// 先压着，load 确认没回退再记一条）
+    private static let failureLock = NSLock()
+    private static var stashedFailures:
+        [String: (status: Int?, bytes: Int, decrypted: Bool)] = [:]
+
+    private static func stashFailure(
+        _ url: URL, status: Int?, bytes: Int, decrypted: Bool
+    ) {
+        failureLock.lock()
+        if stashedFailures.count >= 256 {
+            stashedFailures.removeAll()
+        }
+        stashedFailures[url.absoluteString] =
+            (status, bytes, decrypted)
+        failureLock.unlock()
+    }
+
+    private static func noteCoverFailure(_ url: URL) {
+        failureLock.lock()
+        let stashed = stashedFailures
+            .removeValue(forKey: url.absoluteString)
+        failureLock.unlock()
+        CoverFailureDiary.note(
+            host: url.host ?? "", status: stashed?.status,
+            bytes: stashed?.bytes ?? 0,
+            decrypted: stashed?.decrypted ?? false)
     }
 
     /// 封面会话：挂 IP 字面量证书放行 delegate
@@ -412,9 +486,15 @@ final class CoverImageCache {
         return session
     }
 
+    private struct CoverDownload {
+        var data: Data?
+        var status: Int?
+        var bytes: Int = 0
+    }
+
     private static func downloadOnce(
         _ url: URL, variant: CoverRequestVariant
-    ) async -> Data? {
+    ) async -> CoverDownload {
         let limit = 12 << 20
         var request = URLRequest(url: url)
         // 8 秒超时对齐安卓：旧版无超时，死连接格子
@@ -440,14 +520,19 @@ final class CoverImageCache {
         // CPU 全耗在拼字节上、封面迟迟不上屏
         guard let (data, response) = try? await coverSession()
             .data(for: request) else {
-            return nil
+            return CoverDownload()
         }
-        if let http = response as? HTTPURLResponse,
-           !(200..<300).contains(http.statusCode) {
-            return nil
+        let status = (response as? HTTPURLResponse)?.statusCode
+        var result = CoverDownload(
+            status: status, bytes: data.count)
+        if let status, !(200..<300).contains(status) {
+            return result
         }
-        guard !data.isEmpty, data.count <= limit else { return nil }
-        return data
+        guard !data.isEmpty, data.count <= limit else {
+            return result
+        }
+        result.data = data
+        return result
     }
 
     /// 预取代次：新一轮预取取代旧轮未开始的排队

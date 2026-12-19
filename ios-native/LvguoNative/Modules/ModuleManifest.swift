@@ -28,6 +28,10 @@ struct ModuleManifest: Equatable {
     /// noPrefetch）：宿主不预拉相邻分类/下一页，
     /// 尊重源防封口径，不额外打官方接口
     var noPrefetch: Bool = false
+    /// 加密封面协议（216 manifest.coverCrypto）：
+    /// 官方图床只下发密文的源声明官方公开协议，
+    /// 宿主按图片域注册后 CoverLoader 解密
+    var coverCrypto: CoverCryptoProtocol? = nil
     /// Go 侧为 *bool：缺失即校验失败，原生侧用 Optional 保留这一语义
     var adult: Bool? = nil
     var mediaAuthPaths: [String] = []
@@ -424,6 +428,9 @@ struct ModuleManifest: Equatable {
         "antiRiskQuota", "negativeCache",
         "reportPlaybackRisk", "vipSelfHealQuery",
         "cookieHarvestContract",
+        // 加密封面（216 宿主已消费 manifest.
+        // coverCrypto），登记防未知能力日记
+        "coverCrypto",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -582,6 +589,11 @@ struct ModuleManifest: Equatable {
             slot.vipKnown = false
             slot.vipExpiresAt = 0
             return slot
+        }
+        manifest.coverCrypto =
+            CoverCryptoProtocol.parse(dict["coverCrypto"])
+        if let proto = manifest.coverCrypto {
+            CoverCryptoRegistry.register(proto)
         }
         manifest.registerAccountSlots()
         try manifest.validate()

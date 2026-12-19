@@ -212,6 +212,20 @@ struct DramaItem: Identifiable, Equatable {
                 break
             }
         }
+        // 加密封面（216）：条目回退原图登记进
+        // 注册表，CoverLoader 候选拉不到时回退
+        // 一次；条目自带 coverCrypto 作 manifest
+        // 未注册到时的兜底（同协议重复登记无害）
+        if !item.coverURL.isEmpty {
+            CoverCryptoRegistry.registerFallback(
+                cover: item.coverURL,
+                fallback: JSON.nativeText(
+                    dict["coverFallback"]))
+            if let proto = CoverCryptoProtocol.parse(
+                dict["coverCrypto"]) {
+                CoverCryptoRegistry.register(proto)
+            }
+        }
         for key in episodeKeys {
             if dict[key] != nil {
                 item.totalEpisodes = JSON.dictInt(dict[key])
