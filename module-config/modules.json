@@ -12,13 +12,13 @@
     },
     {
       "adult": true,
-      "description": "2.1.10 黄果短剧：接口抖动重试换线不烧预算，iOS 不再误选 hevc 省流备线，主线/备线带名字；国内子域直连优先，发布页多源发现，接口改版降级网页解析，源保护限速熔断，720p HLS",
+      "description": "2.1.11 黄果短剧：官方加密封面走 WebP 候选+coverCrypto 解密声明+原图回退，需宿主 216+，device-unverified；接口抖动重试换线不烧预算，iOS 不误选 hevc 省流备线，发布页多源发现，接口改版降级网页解析",
       "id": "hgai",
       "name": "黄果短剧",
-      "sha256": "c32e3c66fbaa7f2df75fabc6385d08fb469a368cccd65419509b16401ecd1a2d",
-      "size": 19483,
+      "sha256": "4355827e839dd8bf050bcc4cf8de60c2a6e410a24dda2218ef3444d562a16dd2",
+      "size": 20926,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
-      "version": "2.1.10"
+      "version": "2.1.11"
     },
     {
       "adult": true,
