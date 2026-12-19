@@ -1,12 +1,12 @@
 {
   "id": "hgai",
   "name": "黄果短剧",
-  "version": "2.1.9",
+  "version": "2.1.10",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai-2.1.9.zip",
-  "sha256": "da2e9cd986a998504e9b79f07500a2aa26a2e7f4ee176242c042800b5c32a172",
-  "size": 16821,
-  "released_at": "2026-12-15T15:04:56.485571+00:00",
-  "note": "2.1.9：搜索提速，缓存30分钟/免限速/首线3s总封顶8s/空结果仅短词网页兜底/每页20条"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai-2.1.10.zip",
+  "sha256": "c32e3c66fbaa7f2df75fabc6385d08fb469a368cccd65419509b16401ecd1a2d",
+  "size": 19483,
+  "released_at": "2026-12-19T13:40:05.153120+00:00",
+  "note": "2.1.10：接口抖动重试换线不烧预算，iOS 不再误选 hevc 省流备线，主线/备线带名字"
 }
