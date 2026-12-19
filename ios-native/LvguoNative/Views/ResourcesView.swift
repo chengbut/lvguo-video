@@ -915,6 +915,10 @@ struct ResourcesView: View {
         let moduleId = lastLoginModuleId
         lastLoginModuleId = nil
         let payload = lastLoginSession?.payload
+        // 补回收页库里是宿主垫过期的旧 cookie，
+        // 原始过期旁账只认真登录关页（222）
+        let wasHarvestOnly =
+            lastLoginSession?.harvestOnly ?? false
         // payload 已取出（值拷贝），清登录页 cookie
         // 库与快照，不留旧会话给下次 pullSession
         lastLoginSession?.discard()
@@ -951,6 +955,24 @@ struct ResourcesView: View {
                 payload: payload)
             if (session?["loggedIn"] as? Bool) == true {
                 Haptics.success()
+                // 222 与我的页同口径：真登录记原始
+                // 过期旁账、销死会话账，从资源页登
+                // 录也不漏
+                let slotId = payload?["accountId"]
+                    as? String ?? ""
+                if !wasHarvestOnly, !slotId.isEmpty {
+                    SessionSyncCoordinator.shared
+                        .noteRawCookieExpiry(
+                            moduleId: moduleId,
+                            platform: slotId,
+                            structuredCookies:
+                                payload?["cookies"]
+                                    as? [[String: Any]] ?? [])
+                    SessionSyncCoordinator.shared
+                        .clearDeadSession(
+                            moduleId: moduleId,
+                            platform: slotId)
+                }
                 // 登录后自动同步一次历史（只认 history
                 // 能力，无账号同步的源不触发）；同步
                 // 结果前缀登录成功，一条文案说清
@@ -1221,7 +1243,7 @@ struct ResourcesView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         Button {
-                            Task { await loadCatalog() }
+                            Task { await loadCatalog(manual: true) }
                         } label: {
                             capsuleLabel("重试", systemImage: "arrow.clockwise")
                         }
@@ -1236,7 +1258,7 @@ struct ResourcesView: View {
                         Text("仓库里暂时没有模块。")
                             .foregroundStyle(.secondary)
                         Button {
-                            Task { await loadCatalog() }
+                            Task { await loadCatalog(manual: true) }
                         } label: {
                             capsuleLabel("重试", systemImage: "arrow.clockwise")
                         }
@@ -1287,10 +1309,10 @@ struct ResourcesView: View {
                     if showRefresh {
                         Spacer()
                         Button {
-                            Task { await loadCatalog() }
+                            Task { await loadCatalog(manual: true) }
                         } label: {
                             capsuleLabel(
-                                catalogLoading ? "刷新中" : "刷新清单",
+                                catalogLoading ? "刷新中（等慢线）" : "刷新清单",
                                 systemImage: "arrow.clockwise",
                                 busy: catalogLoading
                             )
@@ -1392,10 +1414,13 @@ struct ResourcesView: View {
         }
     }
 
-    /// 拉仓库清单：直连与镜像的竞速在数据层
-    /// ModuleCatalog.fetch 里，这里只管状态。关面板
-    /// 触发的取消不算失败，不往界面上留假错误
-    private func loadCatalog() async {
+    /// 拉仓库清单：线路竞速、宽限与取新都在数据层
+    /// ModuleCatalog.fetch 里，这里只管状态。manual
+    /// 区分用户点了刷新/重试（人就在等，宽限放长到
+    /// 能等慢镜像）和面板打开的自动拉（短宽限，别
+    /// 拖面板）。关面板触发的取消不算失败，不往界
+    /// 面上留假错误
+    private func loadCatalog(manual: Bool = false) async {
         // generation 收口：关面板重开/连点重试时
         // 新轮作废旧轮，旧轮结果（哪怕迟到成功）
         // 不覆盖新轮状态；本任务被取消就放弃
@@ -1410,7 +1435,7 @@ struct ResourcesView: View {
             }
         }
         do {
-            let modules = try await ModuleCatalog.fetch()
+            let modules = try await ModuleCatalog.fetch(manual: manual)
             guard generation == catalogGeneration,
                   !Task.isCancelled else { return }
             catalogModules = modules

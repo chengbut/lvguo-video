@@ -4,6 +4,39 @@ import CommonCrypto
 import CryptoKit
 import Security
 
+/// 网页登录态一轮观察（222 C 路，B 路播放探针
+/// 逐轮上报、SessionSync 统一裁决）：探针只报
+/// 这一轮页面上看见了什么，不下「已失效」结论
+/// ——失效标记版本+1 会同步三端，误杀代价是
+/// 三端一起标失效，判据只能有一处说了算。
+/// 字段口径：
+/// - loginButtonVisible：页头/播放区有可点的
+///   「登录」入口（宿主 hints 藏掉的节点不算
+///   看见，探针按实际渲染报）
+/// - trialOrPaywallTextVisible：试看/开通类
+///   文案（试看3分钟、特惠开通、开通会员看
+///   完整版等），和登录按钮凑成强证据
+/// - loggedInEvidenceVisible：头像/昵称/个人
+///   中心入口等已登录证据，出现即一票否决
+///   并清掉之前的未登录观察串
+/// - pageHost：这一轮页面实际 host（桌面线/
+///   移动线靠它分），日记和回传 payload 都带
+/// 不带任何 cookie、账号名或页面原文
+struct WebLoginObservation {
+    var moduleId: String
+    var platform: String
+    var pageHost: String
+    var loginButtonVisible: Bool
+    var trialOrPaywallTextVisible: Bool
+    var loggedInEvidenceVisible: Bool
+    /// 观察时刻（默认上报时刻；探针攒着补报时
+    /// 传真实观察时刻，裁决的轮次间隔按它算）
+    var observedAt: Date = Date()
+    /// 观察点标识（日记排障用，如 playback-start/
+    /// playback-stall/close），不参与裁决
+    var probePoint: String = ""
+}
+
 /// 三端会话同步宿主通用层（源契约 HOST-SESSION-
 /// SYNC，triple 1.1.0 起）：宿主只提供通用接口——
 /// 独立随机同步密钥的加密存取、跟着绿果账号走的
@@ -501,7 +534,8 @@ final class SessionSyncCoordinator: ObservableObject {
     /// dirty 待补推，墓碑不丢
     @discardableResult
     private func exportAndPushNow(
-        provider: ModuleProvider, force: Bool = false
+        provider: ModuleProvider, force: Bool = false,
+        bypassFingerprintPlatforms: Set<String> = []
     ) async -> Bool {
         // 密钥信封没同步到位（旧版升级后还没重新
         // 登录绿果账号/服务端还没上 /session-key）
@@ -560,11 +594,75 @@ final class SessionSyncCoordinator: ObservableObject {
                     slotId: platform)
             }
         }
+        // 重新登录暂扣 + 死会话复活安全网（222）：
+        // 两类记录这一轮不 PUT，但 dirty 保留、
+        // 返回不算全部确认。暂扣见 beginReloginHold
+        //（一条龙中间墓碑不推，只推最终结果）；
+        // 死会话是页面观察已判失效的那组关键
+        // cookie 又以 active 冒出来——关页
+        // pullSession 带回同一组 cookie 时源会把
+        // expired 覆盖回 active（pullSessionFor
+        // 证据齐全即落 active），不拦就是三端
+        // 刚标失效又被自己复活。拦下并排队重标
+        // 失效；关键 cookie 换过值（真重登）的
+        // active 不受影响，判定见 deadSessionKeyHashes
+        var withheld = 0
+        var resurrectedPlatforms: [String] = []
+        let pushable = records.filter { record in
+            let platform = JSON.dictString(
+                record["platform"])
+            guard !platform.isEmpty else { return true }
+            let state = JSON.dictString(record["state"])
+            if state == "active" {
+                // 死会话检查先于暂扣释放：暂扣期间
+                // 冒出的假 active 不能把暂扣骗开
+                if isDeadSessionRecord(
+                    record, moduleId: manifest.id,
+                    platform: platform) {
+                    withheld += 1
+                    resurrectedPlatforms.append(platform)
+                    return false
+                }
+                // 暂扣期间出现 active = 新登录已
+                // 落地（或别路采纳了更新会话），
+                // 暂扣使命完成，立刻放行推新会话
+                if reloginHoldActive(
+                    moduleId: manifest.id,
+                    platform: platform) {
+                    clearReloginHold(
+                        moduleId: manifest.id,
+                        platform: platform)
+                    DiaryStore.shared.add(
+                        "重新登录暂扣释放：模块 \(manifest.id) 平台 \(platform) 已有新会话，中间墓碑没推过，只推最终会话")
+                }
+                return true
+            }
+            if reloginHoldActive(
+                moduleId: manifest.id,
+                platform: platform) {
+                withheld += 1
+                let holdKey = manifest.id + ":" + platform
+                if reloginHoldLogged.insert(holdKey)
+                    .inserted {
+                    DiaryStore.shared.add(
+                        "重新登录暂扣：模块 \(manifest.id) 平台 \(platform) 退出墓碑先不推，等登录结果只推最终会话")
+                }
+                return false
+            }
+            return true
+        }
+        if withheld > 0 { markDirty(manifest.id) }
+        for platform in resurrectedPlatforms {
+            DiaryStore.shared.add(
+                "死会话复活拦截：模块 \(manifest.id) 平台 \(platform) 已判失效的那组 cookie 又以已登录导出，本轮不推、排队重标失效")
+            scheduleDeadSessionReexpire(
+                provider: provider, platform: platform)
+        }
         // 推送节流（190）：全 active 且 20 秒内
         // 刚推过就合并到尾随一轮（dirty 记账、
         // 到点补推），状态刷新连环触发不再几秒
         // 一 PUT；含墓碑/失效立刻推，防复活优先
-        let allActive = records.allSatisfy {
+        let allActive = pushable.allSatisfy {
             JSON.dictString($0["state"]) == "active"
         }
         if !force, allActive,
@@ -583,7 +681,7 @@ final class SessionSyncCoordinator: ObservableObject {
             markDirty(manifest.id)
             return false
         }
-        for record in records {
+        for record in pushable {
             let platform = JSON.dictString(record["platform"])
             guard !platform.isEmpty else { continue }
             // 同一记录（内容指纹一致）不重复 PUT：
@@ -601,7 +699,16 @@ final class SessionSyncCoordinator: ObservableObject {
             let printKey = username + ":" + canonicalId
                 + ":" + platform
             let fingerprint = Self.recordFingerprint(record)
-            if !force, !fingerprint.isEmpty,
+            // 失效观察单独绕指纹（222）：cookie
+            // 没变、变的只是状态时，记录指纹理论上
+            // 也变，但源回包不带 shouldExport、
+            // 409 又记过指纹这类边角不能让失效
+            // 标记被去重吞掉；只绕这一个平台，
+            // 不连带把另几家也强推一遍
+            if !force,
+               !bypassFingerprintPlatforms
+                   .contains(platform),
+               !fingerprint.isEmpty,
                pushedFingerprints[printKey] == fingerprint {
                 continue
             }
@@ -657,14 +764,611 @@ final class SessionSyncCoordinator: ObservableObject {
             }
         }
         DiaryStore.shared.add(
-            "会话同步推送：模块 \(manifest.id) 记录 \(records.count) 条，成功 \(pushed) 条，服务端已有更新 \(stale) 条")
+            "会话同步推送：模块 \(manifest.id) 记录 \(records.count) 条，成功 \(pushed) 条，服务端已有更新 \(stale) 条"
+                + (withheld > 0
+                    ? "，暂扣/拦截 \(withheld) 条待最终结果" : ""))
         if stale > 0,
            Date().timeIntervalSince(lastStalePullAt) >= 60 {
             lastStalePullAt = Date()
             await pullNow(force: true)
         }
         if failed == 0 { syncNotice = nil }
-        return failed == 0
+        // 暂扣/拦截的记录不算已确认：dirty 留着，
+        // 暂扣释放或重标失效后补推最终状态
+        return failed == 0 && withheld == 0
+    }
+
+    // MARK: - 页面登录态观察回传（222，死会话不再无声）
+
+    /// 腾讯关键会话 cookie 名（源 LOGIN_COOKIE_
+    /// GROUPS 的证据名）：死会话识别和原始过期
+    /// 旁账只看这几条。设备/统计名（guid、
+    /// pgv_si 等）页面随手就轮换，拿它们判
+    /// 「还是不是那组会话」必误判，所以这里
+    /// 故意不用 WebCookieSlim 的保护名单
+    private nonisolated static let tencentKeyCookieNames:
+        Set<String> = [
+            "main_login", "vqq_vuserid",
+            "vqq_access_token", "vqq_vusession",
+            "vqq_openid",
+        ]
+
+    /// 未登录观察串（模块:平台 → 近 10 分钟的
+    /// 强/弱轮次）：只存内存，重启清零宁可漏报
+    private var loggedOutStreaks:
+        [String: [WebLoginObservation]] = [:]
+    /// 已回传失效的平台冷却（内存）：源已标
+    /// expired 后 localSessionRecord 本就挡住
+    /// 重复回传，这层只防同一场播放里探针
+    /// 高频轮次把 export 打成串
+    private var loggedOutReportedAt: [String: Date] = [:]
+
+    /// B 路探针逐轮上报入口（起播后、停滞时、
+    /// 关页前都可报，不只关页）。裁决保守到
+    /// 宁可漏报：失效版本+1 同步三端，误杀
+    /// 一次三端一起掉登录。
+    /// - 强轮：登录按钮 + 试看/开通文案，无头像
+    /// - 弱轮：只有登录按钮，无头像（页头 JS
+    ///   没渲染完也会闪这个，单独永远不算）
+    /// - 头像等已登录证据出现：一票否决，清串
+    /// - 触发：强轮 ≥2 且首尾间隔 ≥10 秒，或
+    ///   强轮 ≥1 + 总轮次 ≥3 且间隔 ≥15 秒；
+    ///   纯弱轮攒多少都不触发。SVIP 集的付费
+    ///   墙加慢页头是最像未登录的活会话场景，
+    ///   间隔要求就是给页头留出渲染出头像、
+    ///   一票否决的机会
+    /// 只处理腾讯：爱奇艺优酷的页面形态没验过，
+    /// 判据不能平移，探针报上来也直接丢
+    func noteWebLoginObservation(
+        _ observation: WebLoginObservation
+    ) {
+        guard observation.platform == "tencent",
+              !observation.moduleId.isEmpty else { return }
+        let key = observation.moduleId + ":"
+            + observation.platform
+        if observation.loggedInEvidenceVisible {
+            loggedOutStreaks.removeValue(forKey: key)
+            return
+        }
+        guard observation.loginButtonVisible else {
+            // 没登录按钮也没头像：页面可能还没
+            // 渲染或被 hints 藏了页头，无信息轮
+            // 不计数也不清串
+            return
+        }
+        if let reported = loggedOutReportedAt[key],
+           Date().timeIntervalSince(reported) < 3600 {
+            return
+        }
+        var streak = (loggedOutStreaks[key] ?? []).filter {
+            observation.observedAt.timeIntervalSince(
+                $0.observedAt) < 600
+        }
+        streak.append(observation)
+        loggedOutStreaks[key] = streak
+        let strong = streak.filter {
+            $0.trialOrPaywallTextVisible
+        }
+        guard let first = streak.first,
+              let last = streak.last else { return }
+        let span = last.observedAt.timeIntervalSince(
+            first.observedAt)
+        let confirmed = (strong.count >= 2 && span >= 10)
+            || (strong.count >= 1 && streak.count >= 3
+                && span >= 15)
+        guard confirmed else { return }
+        loggedOutStreaks.removeValue(forKey: key)
+        loggedOutReportedAt[key] = Date()
+        let hosts = Array(Set(streak.map(\.pageHost)))
+            .filter { !$0.isEmpty }.sorted()
+        DiaryStore.shared.add(
+            "页面登录态观察：模块 \(observation.moduleId) 平台 \(observation.platform) 未登录证据成立（强轮\(strong.count)/共\(streak.count)轮，间隔\(Int(span))秒，host \(hosts.joined(separator: ","))），回传源标失效")
+        Task { @MainActor in
+            await self.reportObservedLoggedOut(
+                moduleId: observation.moduleId,
+                platform: observation.platform,
+                hosts: hosts,
+                strongRounds: strong.count,
+                totalRounds: streak.count,
+                spanSeconds: Int(span),
+                probePoint: observation.probePoint)
+        }
+    }
+
+    /// 失效观察回传源：走 pullSession payload
+    /// 通道（源 pullSessionFor 见 observedLoggedOut
+    /// 即 markSessionExpired，版本+1），但不等
+    /// 关页拼车——关页那趟有 cookie 指纹去重
+    /// （DramaDetailView 同指纹直接跳过），失效
+    /// 观察搭那趟车会被去重吞掉，起播后确认了
+    /// 就单独发。payload 故意不带 cookie：源在
+    /// 读 cookie 之前就处理失效，带了只会多一
+    /// 条把死会话续上的路。
+    /// 两个源侧边角宿主得补上（1.1.10 实查）：
+    /// pullSession 的失效回包不带 sessionSync.
+    /// shouldExport，靠源提示推永远推不出去，
+    /// 这里回传完自己强制 export；export 对
+    /// 本平台绕指纹去重，cookie 没变的失效标记
+    /// 不能被「记录没变」吞掉
+    private func reportObservedLoggedOut(
+        moduleId: String, platform: String,
+        hosts: [String], strongRounds: Int,
+        totalRounds: Int, spanSeconds: Int,
+        probePoint: String
+    ) async {
+        guard let provider = moduleStore?.provider(
+            for: moduleId) else { return }
+        // 本地不是 active 就没什么可标的：已失效/
+        // 已退出/没登录过都到此为止，不制造失效
+        // 记录去顶别端的真登录
+        guard let local = await localSessionRecord(
+            provider: provider, platform: platform),
+            JSON.dictString(local["state"]) == "active"
+        else {
+            DiaryStore.shared.add(
+                "页面登录态观察：模块 \(moduleId) 平台 \(platform) 本地非已登录状态，失效回传跳过")
+            return
+        }
+        // 先记死会话关键 cookie 的哈希账再回传：
+        // 关页 pullSession 稍后可能把同一组
+        // cookie 交回源复活 active，拦截要靠
+        // 这本账认出它（见 shouldSuppress 和
+        // export 安全网）。只存哈希，不存值
+        await rememberDeadSession(
+            moduleId: moduleId, platform: platform,
+            recordHeader: JSON.dictString(local["cookie"]))
+        let result = await provider.pullSession(payload: [
+            "accountId": platform,
+            "platform": platform,
+            "observedLoggedOut": true,
+            "observedHosts": hosts,
+            "observedAt": Int64(
+                Date().timeIntervalSince1970 * 1000),
+            "observation": [
+                "strongRounds": strongRounds,
+                "totalRounds": totalRounds,
+                "spanSeconds": spanSeconds,
+                "probePoint": probePoint,
+                "loginButton": true,
+                "trialOrPaywallText": strongRounds > 0,
+            ] as [String: Any],
+        ])
+        let expired = (result?["sessionExpired"] as? Bool)
+            == true
+            || (result?["needsRelogin"] as? Bool) == true
+        DiaryStore.shared.add(
+            "页面登录态观察回传：模块 \(moduleId) 平台 \(platform) 源\(expired ? "已标失效，账号页会出重新登录" : "回包未确认失效，仍强制同步一次对账")")
+        ModuleProvider.clearSlotSnapshot(
+            moduleId: moduleId, slotId: platform)
+        importRevision += 1
+        if OwnAccountStore.shared.isLoggedIn {
+            await exportAndPushNow(
+                provider: provider,
+                bypassFingerprintPlatforms: [platform])
+        } else {
+            markDirty(moduleId)
+        }
+    }
+
+    /// 死会话关键 cookie 哈希账（模块:平台 →
+    /// 名=值 的 SHA256 集合）：失效那组会话的
+    /// 身份证。真重登关键 cookie 必换值，哈希
+    /// 对不上就自动放行；同一组 cookie 被关页
+    /// 回传/导出再冒出来则认得出
+    private var deadSessionKeyHashes: [String: [String]] {
+        get {
+            (UserDefaults.standard.dictionary(
+                forKey: "sessionSyncDeadKeyHashes")
+                ?? [:]).compactMapValues { $0 as? [String] }
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue,
+                forKey: "sessionSyncDeadKeyHashes")
+        }
+    }
+
+    private nonisolated static func keyCookieHashes(
+        header: String
+    ) -> Set<String> {
+        var hashes: Set<String> = []
+        for pair in header.split(separator: ";") {
+            let parts = pair.split(
+                separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let name = parts[0].trimmingCharacters(
+                in: .whitespaces)
+            let value = parts[1].trimmingCharacters(
+                in: .whitespaces)
+            guard tencentKeyCookieNames.contains(name),
+                  !value.isEmpty else { continue }
+            hashes.insert(Self.pairHash(
+                name: name, value: value))
+        }
+        return hashes
+    }
+
+    private nonisolated static func pairHash(
+        name: String, value: String
+    ) -> String {
+        SHA256.hash(data: Data((name + "=" + value).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 失效确认时记账：网页库现存关键 cookie 和
+    /// 源存档 cookie 取并集（两处可能各新各的），
+    /// 哪一处稍后被交回都认得出
+    private func rememberDeadSession(
+        moduleId: String, platform: String,
+        recordHeader: String
+    ) async {
+        var hashes = Self.keyCookieHashes(
+            header: recordHeader)
+        let store = ModuleWebDataStore.store(
+            for: moduleId).httpCookieStore
+        for cookie in await store.allCookies()
+        where Self.tencentKeyCookieNames
+            .contains(cookie.name) && !cookie.value.isEmpty {
+            hashes.insert(Self.pairHash(
+                name: cookie.name, value: cookie.value))
+        }
+        guard !hashes.isEmpty else { return }
+        var all = deadSessionKeyHashes
+        all[moduleId + ":" + platform] = Array(hashes)
+        deadSessionKeyHashes = all
+    }
+
+    /// 这串 cookie 是不是已判失效的那组：关键
+    /// cookie 哈希非空且全在死账里。出现任何
+    /// 一个死账外的新关键值（页内重登/官方
+    /// 轮换令牌）就不是死会话，放行
+    private func isDeadSessionHeader(
+        _ header: String, moduleId: String,
+        platform: String
+    ) -> Bool {
+        guard platform == "tencent",
+              let dead = deadSessionKeyHashes[
+                  moduleId + ":" + platform],
+              !dead.isEmpty else { return false }
+        let current = Self.keyCookieHashes(header: header)
+        return !current.isEmpty
+            && current.isSubset(of: Set(dead))
+    }
+
+    private func isDeadSessionRecord(
+        _ record: [String: Any], moduleId: String,
+        platform: String
+    ) -> Bool {
+        isDeadSessionHeader(
+            JSON.dictString(record["cookie"]),
+            moduleId: moduleId, platform: platform)
+    }
+
+    /// 关页 cookie 回传前的拦截口（给协调者缝
+    /// DramaDetailView.reportWebSessionIfNeeded：
+    /// pullSession 前问一句，true 就整趟跳过）。
+    /// 没缝上也有 export 安全网兜底，但版本会
+    /// 多抖两截（失效+1、假复活+1、重标+1），
+    /// 缝上最干净。关键 cookie 换过值时这里
+    /// 顺手销死账，页内扫码重登的关页回传
+    /// 不会被旧账挡住
+    func shouldSuppressWebSessionReport(
+        moduleId: String, platform: String,
+        cookieHeader: String
+    ) -> Bool {
+        guard platform == "tencent",
+              deadSessionKeyHashes[
+                  moduleId + ":" + platform] != nil
+        else { return false }
+        if isDeadSessionHeader(
+            cookieHeader, moduleId: moduleId,
+            platform: platform) {
+            DiaryStore.shared.add(
+                "关页会话回传拦截：模块 \(moduleId) 平台 \(platform) 还是已判失效的那组 cookie，不交回源复活")
+            return true
+        }
+        let current = Self.keyCookieHashes(
+            header: cookieHeader)
+        if !current.isEmpty {
+            clearDeadSession(
+                moduleId: moduleId, platform: platform)
+        }
+        return false
+    }
+
+    /// 真登录/退出后销死账（登录关页调用）
+    func clearDeadSession(
+        moduleId: String, platform: String
+    ) {
+        var all = deadSessionKeyHashes
+        if all.removeValue(
+            forKey: moduleId + ":" + platform) != nil {
+            deadSessionKeyHashes = all
+        }
+        loggedOutReportedAt.removeValue(
+            forKey: moduleId + ":" + platform)
+        loggedOutStreaks.removeValue(
+            forKey: moduleId + ":" + platform)
+    }
+
+    /// export 安全网的后半截：死会话被关页
+    /// cookie 复活成 active 后，等本轮 export
+    /// 收尾再重标失效并绕指纹推最终状态。
+    /// 不走 reportObservedLoggedOut 的 active
+    /// 检查之外的逻辑——那条路本来就要求本地
+    /// active，这里正好是假 active
+    private func scheduleDeadSessionReexpire(
+        provider: ModuleProvider, platform: String
+    ) {
+        let moduleId = provider.manifest.id
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 1_000_000_000)
+            await self.reportObservedLoggedOut(
+                moduleId: moduleId, platform: platform,
+                hosts: [], strongRounds: 0,
+                totalRounds: 0, spanSeconds: 0,
+                probePoint: "dead-session-resurrected")
+        }
+    }
+
+    // MARK: - 重新登录暂扣（222，一条龙只推最终会话）
+
+    /// 暂扣中的平台（模块:平台 → 暂扣开始时刻，
+    /// 只存内存）：重新登录要先退出，退出在
+    /// provider 里就自动推墓碑，MineView 拦不住；
+    /// 暂扣设在 export 这一层，中间墓碑不 PUT，
+    /// 另两端不会先被踢下线再等新会话。15 分钟
+    /// 自动过期（扫码绰绰有余），过期/取消/失败
+    /// 都补推墓碑，墓碑只是迟到、不会丢——dirty
+    /// 全程留着，进程被杀下次回前台 flushDirty
+    /// 也会补上
+    private var reloginHolds: [String: Date] = [:]
+    private var reloginHoldLogged: Set<String> = []
+
+    func beginReloginHold(
+        moduleId: String, platform: String
+    ) {
+        let key = moduleId + ":" + platform
+        let started = Date()
+        reloginHolds[key] = started
+        reloginHoldLogged.remove(key)
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 900_000_000_000)
+            // 还是同一轮暂扣才收尾：期间重开过
+            // 暂扣的话旧计时器不许提前释放新的
+            guard self.reloginHolds[key] == started
+            else { return }
+            self.clearReloginHold(
+                moduleId: moduleId, platform: platform)
+            DiaryStore.shared.add(
+                "重新登录暂扣到期：模块 \(moduleId) 平台 \(platform) 15分钟没等到登录结果，补推当前状态")
+            if let provider = self.moduleStore?
+                .provider(for: moduleId) {
+                self.exportAndPush(provider: provider)
+            }
+        }
+    }
+
+    private func reloginHoldActive(
+        moduleId: String, platform: String
+    ) -> Bool {
+        let key = moduleId + ":" + platform
+        guard let started = reloginHolds[key]
+        else { return false }
+        if Date().timeIntervalSince(started) >= 900 {
+            clearReloginHold(
+                moduleId: moduleId, platform: platform)
+            return false
+        }
+        return true
+    }
+
+    private func clearReloginHold(
+        moduleId: String, platform: String
+    ) {
+        reloginHolds.removeValue(
+            forKey: moduleId + ":" + platform)
+        reloginHoldLogged.remove(
+            moduleId + ":" + platform)
+    }
+
+    /// 登录关页/流程没开成时收尾暂扣：有暂扣
+    /// 才动作，释放后推当前最终状态——登上了
+    /// 推新会话（export 见 active 本也会自动
+    /// 释放），没登上补推墓碑，另两端该退还得退
+    func endReloginHold(
+        moduleId: String, platform: String,
+        provider: ModuleProvider?
+    ) {
+        guard !platform.isEmpty,
+              reloginHolds[moduleId + ":" + platform]
+                  != nil else { return }
+        clearReloginHold(
+            moduleId: moduleId, platform: platform)
+        DiaryStore.shared.add(
+            "重新登录暂扣结束：模块 \(moduleId) 平台 \(platform) 推最终状态")
+        if let provider {
+            exportAndPush(provider: provider)
+        } else {
+            markDirty(moduleId)
+        }
+    }
+
+    // MARK: - 原始过期旁账（222，180 天垫期不再装活）
+
+    /// 注入把本地过期垫到至少 180 天是为了不被
+    /// 系统清掉、留住页内续命机会，这条保留；
+    /// 但垫完之后本地 cookie 永远不过期，临期
+    /// 和 stale 就没依据了。旁账存官方给的原始
+    /// 过期时刻：登录关页抓关键 cookie 的
+    /// expiresMs（那一刻库里还是官方原样），
+    /// 注入时记源记录的 cookieExpiresAt 和宿主
+    /// 自己垫的值，之后每次枚举网页库时，关键
+    /// cookie 的过期只要不是宿主垫的那个值，
+    /// 就是官方页内刷新过的新有效期，更新旁账。
+    /// 旁账只存名和时刻，不存值；它只驱动账号
+    /// 页提示，绝不直接标失效——官方给短有效期
+    /// 加页内续命是常态，拿它标失效必误杀活
+    /// 会话，标失效只认页面观察
+    private nonisolated var rawExpiryLedger:
+        [String: [String: Any]] {
+        get {
+            (UserDefaults.standard.dictionary(
+                forKey: "sessionSyncRawExpiry")
+                ?? [:]).compactMapValues {
+                    $0 as? [String: Any]
+                }
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: "sessionSyncRawExpiry")
+        }
+    }
+
+    /// 登录成功关页时记原始过期（MineView/
+    /// ResourcesView 共用）：只认关键 cookie 名，
+    /// 游客短命 cookie 进账会把提示拉成天天
+    /// 误报。无过期的会话 cookie 不记——官方
+    /// 若全给会话 cookie，这本账就是空的、提示
+    /// 永不触发，宁可没提示不编有效期
+    func noteRawCookieExpiry(
+        moduleId: String, platform: String,
+        structuredCookies: [[String: Any]]
+    ) {
+        guard platform == "tencent",
+              !structuredCookies.isEmpty else { return }
+        var keyExpiries: [String: Int64] = [:]
+        for item in structuredCookies {
+            let name = JSON.dictString(item["name"])
+            guard Self.tencentKeyCookieNames
+                .contains(name) else { continue }
+            var ms = JSON.dictInt64(
+                item["expiresMs"] ?? item["expiresAt"])
+            if ms > 0, ms < 10_000_000_000 { ms *= 1000 }
+            guard ms > 0 else { continue }
+            // 同名多域取最晚：提示口径从宽
+            keyExpiries[name] = max(
+                keyExpiries[name] ?? 0, ms)
+        }
+        guard !keyExpiries.isEmpty else {
+            DiaryStore.shared.add(
+                "原始过期旁账：模块 \(moduleId) 平台 \(platform) 登录 cookie 关键名都没带过期时刻，临期提示无依据不启用")
+            return
+        }
+        var ledger = rawExpiryLedger
+        let key = moduleId + ":" + platform
+        var entry = ledger[key] ?? [:]
+        entry["keyExpiries"] = keyExpiries.mapValues {
+            NSNumber(value: $0)
+        }
+        entry["capturedAtMs"] = NSNumber(
+            value: Int64(
+                Date().timeIntervalSince1970 * 1000))
+        ledger[key] = entry
+        rawExpiryLedger = ledger
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let latest = keyExpiries.values.max() ?? 0
+        DiaryStore.shared.add(
+            "原始过期旁账：模块 \(moduleId) 平台 \(platform) 记下关键 cookie \(keyExpiries.count) 条官方有效期，最晚一条约 \(max(0, (latest - nowMs) / 86_400_000)) 天后到期")
+    }
+
+    /// 注入时记源记录过期和宿主垫的值：垫的值
+    /// 是以后分辨「官方刷新过」还是「宿主垫的」
+    /// 的唯一依据，不记就没法更新旁账
+    private func noteInjectedExpiry(
+        moduleId: String, platform: String,
+        recordExpiresMs: Int64, paddedExpiry: Date
+    ) {
+        guard platform == "tencent" else { return }
+        var ledger = rawExpiryLedger
+        let key = moduleId + ":" + platform
+        var entry = ledger[key] ?? [:]
+        entry["paddedExpiryMs"] = NSNumber(
+            value: Int64(
+                paddedExpiry.timeIntervalSince1970 * 1000))
+        if recordExpiresMs > 0 {
+            entry["recordExpiresMs"] = NSNumber(
+                value: recordExpiresMs)
+        }
+        ledger[key] = entry
+        rawExpiryLedger = ledger
+    }
+
+    /// 枚举网页库时顺手更新旁账（去重那趟调用）：
+    /// 关键 cookie 的过期与宿主垫的值差超过
+    /// 2 分钟，即官方页内刷新过，记新有效期。
+    /// 垫的值本身绝不进 keyExpiries，否则旁账
+    /// 又变回「永远 180 天」
+    private func refreshRawExpiryFromStore(
+        moduleId: String, platform: String,
+        cookies: [HTTPCookie]
+    ) {
+        guard platform == "tencent" else { return }
+        var ledger = rawExpiryLedger
+        let key = moduleId + ":" + platform
+        var entry = ledger[key] ?? [:]
+        let paddedMs = JSON.dictInt64(
+            entry["paddedExpiryMs"])
+        var keyExpiries = (entry["keyExpiries"]
+            as? [String: Any] ?? [:]).compactMapValues {
+                ($0 as? NSNumber)?.int64Value
+            }
+        var changed = false
+        for cookie in cookies
+        where Self.tencentKeyCookieNames
+            .contains(cookie.name) {
+            guard let expires = cookie.expiresDate
+            else { continue }
+            let ms = Int64(
+                expires.timeIntervalSince1970 * 1000)
+            if paddedMs > 0,
+               abs(ms - paddedMs) <= 120_000 { continue }
+            if ms > (keyExpiries[cookie.name] ?? 0) {
+                keyExpiries[cookie.name] = ms
+                changed = true
+            }
+        }
+        guard changed else { return }
+        entry["keyExpiries"] = keyExpiries.mapValues {
+            NSNumber(value: $0)
+        }
+        ledger[key] = entry
+        rawExpiryLedger = ledger
+    }
+
+    /// 账号页临期/过期提示（只提示不标失效）：
+    /// 判据从严——关键 cookie 至少记到 2 条，
+    /// 且最晚一条也过了官方有效期还宽限 1 天，
+    /// 才说「已过有效期」；最晚一条 3 天内到期
+    /// 说临近。官方页内续命会经枚举更新旁账，
+    /// 所以常播的活会话不会攒出这个提示；真攒
+    /// 出来时也只是建议重新登录，点不点在用户
+    nonisolated func rawExpiryHint(
+        moduleId: String, platform: String
+    ) -> String? {
+        guard platform == "tencent",
+              let entry = rawExpiryLedger[
+                  moduleId + ":" + platform]
+        else { return nil }
+        let keyExpiries = (entry["keyExpiries"]
+            as? [String: Any] ?? [:]).compactMapValues {
+                ($0 as? NSNumber)?.int64Value
+            }
+        guard keyExpiries.count >= 2,
+              let latest = keyExpiries.values.max()
+        else { return nil }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let dayMs: Int64 = 86_400_000
+        if latest + dayMs <= nowMs {
+            return "登录凭证已过官方有效期，播放异常时请重新登录"
+        }
+        if latest - nowMs <= 3 * dayMs {
+            let days = max(1, (latest - nowMs) / dayMs)
+            return "登录凭证约 \(days) 天后到期，可提前重新登录"
+        }
+        return nil
     }
 
     // MARK: - 拉取导入（启动/回前台/绿果登录后）
@@ -799,6 +1503,7 @@ final class SessionSyncCoordinator: ObservableObject {
                     expiresMs: JSON.dictInt64(
                         record["cookieExpiresAt"]),
                     moduleId: module.id,
+                    platform: platform,
                     structured: record["cookies"]
                         as? [[String: Any]])
                 if injected > 0 {
@@ -844,16 +1549,62 @@ final class SessionSyncCoordinator: ObservableObject {
     /// 存 cookie。删前钥匙串备份并回读，删后逐条
     /// 核对受保护 cookie 的名+域+路径+值，少了或
     /// 变了从备份恢复；域名拿不到就整体不做，绝不
-    /// 猜范围（共用库里另两家的会话也在）。同一
-    /// 模块 6 小时最多跑一次，日记记前后条数
-    private var lastCookieSlimAt: [String: Date] = [:]
+    /// 猜范围（共用库里另两家的会话也在）。
+    ///
+    /// 触发条件（222，按日记 #554 实测定的）：
+    /// 216 的 6 小时限频只是单例内存里的一个
+    /// 字典，键只有模块 id，模块更新不清它、
+    /// 也不带版本——03:59 跑完 04:39 又跑，是
+    /// 因为中间装了 219、换了进程，限频随进程
+    /// 清零。也就是说旧限频从来没挡过路，去重
+    /// 自己就把 678 条清到了 113 条、桌面页也
+    /// 不再 400，这次不需要为它做任何绕过。
+    /// 真正要修的是两头：注入别再种胖（见
+    /// injectCookies 的最小覆盖集），限频落盘
+    /// 变成真的，免得每次启动都写一遍钥匙串
+    /// 备份加刷一行日记。落盘之后留两个触发：
+    /// - 库明显又胖了：可删的过期+同值重复 ≥60
+    ///   条，或域内 ≥250 条且可删 ≥25 条。阈值
+    ///   对着实测定的，病态库 678 条可删 565、
+    ///   清完 113 条上下，日常页面随手种的几条
+    ///   统计 cookie 触发不了，真膨胀也不用等
+    /// - 距上次成功去重满 6 小时（没跑过也算），
+    ///   平时节奏和原来一样
+    /// 枚举+规划本身便宜，进程内 10 分钟至多查
+    /// 一次（连切集不反复枚举，备份失败也不会
+    /// 二十秒一重试）；备份失败不记成功状态，
+    /// 下一轮检查还会再试。日记记触发原因和
+    /// 前后条数
+    private var lastCookieSlimCheckAt: [String: Date] = [:]
+    /// 去重落盘状态（模块 → 上次成功毫秒）
+    private var cookieSlimState: [String: String] {
+        get {
+            (UserDefaults.standard.dictionary(
+                forKey: "sessionSyncCookieSlimState")
+                ?? [:]).compactMapValues { $0 as? String }
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue,
+                forKey: "sessionSyncCookieSlimState")
+        }
+    }
+
+    private func noteCookieSlimDone(moduleId: String) {
+        var state = cookieSlimState
+        state[moduleId] =
+            "\(Int64(Date().timeIntervalSince1970 * 1000))"
+        cookieSlimState = state
+    }
+
     private func slimTencentWebCookies(
         moduleId: String
     ) async {
-        if let last = lastCookieSlimAt[moduleId],
-           Date().timeIntervalSince(last) < 6 * 3600 {
+        if let last = lastCookieSlimCheckAt[moduleId],
+           Date().timeIntervalSince(last) < 600 {
             return
         }
+        lastCookieSlimCheckAt[moduleId] = Date()
         guard let provider = moduleStore?.provider(
             for: moduleId) else { return }
         let domains = await cookieDomains(
@@ -864,17 +1615,37 @@ final class SessionSyncCoordinator: ObservableObject {
                     + " 腾讯声明域名拿不到，不猜范围")
             return
         }
-        lastCookieSlimAt[moduleId] = Date()
         let store = ModuleWebDataStore.store(
             for: moduleId).httpCookieStore
         let before = await store.allCookies()
         let scoped = before.filter {
             Self.domainInTree($0.domain, declared: domains)
         }
+        // 枚举都做了，顺手把官方页内刷新过的
+        // 关键 cookie 有效期记进原始过期旁账
+        refreshRawExpiryFromStore(
+            moduleId: moduleId, platform: "tencent",
+            cookies: scoped)
         let plan = WebCookieSlim.plan(scoped)
+        let savedAtMs = Int64(
+            cookieSlimState[moduleId] ?? "") ?? 0
+        let nowMs = Int64(
+            Date().timeIntervalSince1970 * 1000)
+        let reason: String
+        if plan.deletions.count >= 60
+            || (scoped.count >= 250
+                && plan.deletions.count >= 25) {
+            reason = "库又胖了（域内\(scoped.count)条"
+                + "可删\(plan.deletions.count)条）"
+        } else if nowMs - savedAtMs >= 6 * 3600 * 1000 {
+            reason = "满6小时"
+        } else {
+            return
+        }
         guard !plan.deletions.isEmpty else {
+            noteCookieSlimDone(moduleId: moduleId)
             DiaryStore.shared.add(
-                "网页cookie去重：模块 \(moduleId) 腾讯域内"
+                "网页cookie去重（\(reason)）：模块 \(moduleId) 腾讯域内"
                     + "\(scoped.count)条，过期0重复0"
                     + "（同名不同值\(plan.conflictedNames)名未动），"
                     + "库不胖在重复上")
@@ -934,7 +1705,8 @@ final class SessionSyncCoordinator: ObservableObject {
         let finalCount = (await store.allCookies()).filter {
             Self.domainInTree($0.domain, declared: domains)
         }.count
-        var line = "网页cookie去重：模块 \(moduleId) 腾讯域内"
+        noteCookieSlimDone(moduleId: moduleId)
+        var line = "网页cookie去重（\(reason)）：模块 \(moduleId) 腾讯域内"
             + "\(scoped.count)→\(finalCount)条"
             + "（过期\(plan.expiredCount)"
             + " 同值重复\(plan.duplicateCount)"
@@ -1390,6 +2162,7 @@ final class SessionSyncCoordinator: ObservableObject {
                     expiresMs: JSON.dictInt64(
                         local["cookieExpiresAt"]),
                     moduleId: manifest.id,
+                    platform: platform,
                     structured: local["cookies"]
                         as? [[String: Any]])
                 guard injected > 0 else {
@@ -1445,6 +2218,7 @@ final class SessionSyncCoordinator: ObservableObject {
                 expiresMs: JSON.dictInt64(
                     record["cookieExpiresAt"]),
                 moduleId: manifest.id,
+                platform: platform,
                 structured: record["cookies"]
                     as? [[String: Any]])
             guard injected > 0,
@@ -1711,10 +2485,31 @@ final class SessionSyncCoordinator: ObservableObject {
         return []
     }
 
+    /// 域名最小覆盖集（222）：去重后丢掉被集合
+    /// 里另一个域覆盖的子域。注入一律带前导点，
+    /// 父域 cookie 对全部子域生效，被丢的子域
+    /// 一份覆盖都不损失；兄弟根域互不覆盖，各
+    /// 留一份
+    private nonisolated static func minimalDomains(
+        _ domains: [String]
+    ) -> [String] {
+        var seen = Set<String>()
+        let unique = domains.filter {
+            !$0.isEmpty && seen.insert($0).inserted
+        }
+        return unique.filter { domain in
+            !unique.contains {
+                $0 != domain
+                    && domain.hasSuffix("." + $0)
+            }
+        }
+    }
+
     @discardableResult
     private func injectCookies(
         header: String, domains: [String],
         expiresMs: Int64, moduleId: String,
+        platform: String = "",
         structured: [[String: Any]]? = nil
     ) async -> Int {
         guard !domains.isEmpty,
@@ -1765,14 +2560,35 @@ final class SessionSyncCoordinator: ObservableObject {
             await store.deleteCookie(cookie)
         }
         var count = 0
+        var collapsed = 0
         var injectedNames = Set<String>()
         var injectedTuples = Set<String>()
-        // 结构化 cookie 保域保路径：逐条按原
-        // domain/domains 全表 + path 注入，目标域
-        // 必须在本平台声明域树内（源 domains 全
-        // 表供按域注入，只挂首域名会让子域页拿
-        // 不到会话；域外条目整条丢弃不串平台）
+        // 结构化 cookie 保路径、域收敛到最小覆盖
+        // 集（222）：旧版把 domains 当注入目标逐个
+        // 种，源旧版 domains 又是 9 域全表，113 名
+        // ×6 域=678 条就是这么来的，400 超长头源
+        // 头在这。源 1.1.10 起 domains 只留
+        // primary，但宿主不能只靠源守规矩——旧
+        // 存档、别端旧源导出的记录还会带全表。
+        // 规矩在宿主这层定死：目标域里被另一个
+        // 目标域覆盖的子域一律不种（种的时候全
+        // 带前导点，父域 cookie 子域本来就拿得到，
+        // 丢子域不丢任何覆盖），兄弟根域各留一
+        // 份。条目之间再对一次账：同名同路径同值
+        // 已经种在父域了，后面的子域条目跳过。
+        // harvestDomains 是回收清单，宿主从来不
+        // 读它当注入目标，这次核过全文件只有这一
+        // 处读 domains。域外条目整条丢弃不串平台
         if let structured, !structured.isEmpty {
+            struct Pending {
+                var name: String
+                var value: String
+                var domain: String
+                var path: String
+                var expiry: Date
+                var secure: Bool
+            }
+            var pending: [Pending] = []
             for item in structured {
                 let name = JSON.dictString(item["name"])
                     .trimmingCharacters(in: .whitespaces)
@@ -1795,7 +2611,11 @@ final class SessionSyncCoordinator: ObservableObject {
                     targets = [rawDomain]
                 }
                 guard !targets.isEmpty else { continue }
-                let path = JSON.dictString(item["path"])
+                let minimal = Self.minimalDomains(targets)
+                collapsed += targets.count - minimal.count
+                let rawPath = JSON.dictString(item["path"])
+                let path = rawPath.hasPrefix("/")
+                    ? rawPath : "/"
                 var itemExpiryMs = JSON.dictInt64(
                     item["expiresMs"]
                         ?? item["expiresAt"]
@@ -1809,41 +2629,61 @@ final class SessionSyncCoordinator: ObservableObject {
                         timeIntervalSince1970:
                             Double(itemExpiryMs) / 1000))
                     : expiry
-                for target in targets {
-                    let tuple = name + "|" + target
-                        + "|" + (path.hasPrefix("/")
-                            ? path : "/")
-                    guard injectedTuples.insert(tuple)
-                        .inserted else { continue }
-                    var properties:
-                        [HTTPCookiePropertyKey: Any] = [
-                        .name: name,
-                        .value: value,
-                        .domain: "." + target,
-                        .path: path.hasPrefix("/")
-                            ? path : "/",
-                        .expires: itemExpiry,
-                    ]
-                    if JSON.dictBool(item["secure"]) {
-                        properties[.secure] = "TRUE"
-                    }
-                    if let cookie = HTTPCookie(
-                        properties: properties) {
-                        await store.setCookie(cookie)
-                        count += 1
-                        injectedNames.insert(name)
-                    }
+                for target in minimal {
+                    pending.append(Pending(
+                        name: name, value: value,
+                        domain: target, path: path,
+                        expiry: itemExpiry,
+                        secure: JSON.dictBool(
+                            item["secure"])))
+                }
+            }
+            // 父域先种，子域条目才认得出已被覆盖
+            pending.sort {
+                $0.domain.count < $1.domain.count
+            }
+            var planted: [Pending] = []
+            for entry in pending {
+                if planted.contains(where: {
+                    $0.name == entry.name
+                        && $0.path == entry.path
+                        && $0.value == entry.value
+                        && (entry.domain == $0.domain
+                            || entry.domain.hasSuffix(
+                                "." + $0.domain))
+                }) {
+                    collapsed += 1
+                    continue
+                }
+                let tuple = entry.name + "|" + entry.domain
+                    + "|" + entry.path
+                guard injectedTuples.insert(tuple)
+                    .inserted else { continue }
+                var properties:
+                    [HTTPCookiePropertyKey: Any] = [
+                    .name: entry.name,
+                    .value: entry.value,
+                    .domain: "." + entry.domain,
+                    .path: entry.path,
+                    .expires: entry.expiry,
+                ]
+                if entry.secure {
+                    properties[.secure] = "TRUE"
+                }
+                if let cookie = HTTPCookie(
+                    properties: properties) {
+                    await store.setCookie(cookie)
+                    count += 1
+                    injectedNames.insert(entry.name)
+                    planted.append(entry)
                 }
             }
         }
         // header 补齐结构化没注入到的名（结构化
         // 条目域外被滤/缺项时不丢会话）：种到本
-        // 平台每个根域，不再全压第一个域名
-        let roots = normalized.filter { domain in
-            !normalized.contains {
-                $0 != domain && domain.hasSuffix("." + $0)
-            }
-        }
+        // 平台每个根域（声明域的最小覆盖集），
+        // 不再全压第一个域名、也不逐子域种
+        let roots = Self.minimalDomains(normalized)
         for pair in header.split(separator: ";") {
             let parts = pair.split(
                 separator: "=", maxSplits: 1)
@@ -1875,8 +2715,20 @@ final class SessionSyncCoordinator: ObservableObject {
                 }
             }
         }
+        // 垫期旁账：垫了多少、源记录原始过期是
+        // 多少都记下，临期提示才有依据（222）
+        noteInjectedExpiry(
+            moduleId: moduleId, platform: platform,
+            recordExpiresMs: expiresMs,
+            paddedExpiry: expiry)
         DiaryStore.shared.add(
-            "会话同步注入：模块 \(moduleId) 已按原域路径注入 cookie \(count) 条到网页库")
+            "会话同步注入：模块 \(moduleId)"
+                + (platform.isEmpty ? "" : " 平台 \(platform)")
+                + " 已注入 cookie \(count) 条（\(injectedNames.count) 名"
+                + (collapsed > 0
+                    ? "，domains 全表收敛省 \(collapsed) 条逐域重复"
+                    : "")
+                + "）到网页库")
         return count
     }
 

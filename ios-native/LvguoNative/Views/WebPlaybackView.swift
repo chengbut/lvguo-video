@@ -36,6 +36,11 @@ struct WebPlaybackView: View {
     @State private var webPlaying = false
     @State private var lastSeekCommand = ""
     @State private var lastSeekAt = Date.distantPast
+    /// 页内有官方报错/付费墙（222）：重试遮罩
+    /// 降级底部小出口，不盖错误码和登录入口
+    @State private var officialErrorVisible = false
+    @State private var closeTracker =
+        WebPlaybackCloseTracker()
 
     init(target: WebPlaybackTarget) {
         self.target = target
@@ -217,10 +222,15 @@ struct WebPlaybackView: View {
             onBlockedScheme: {},
             onFallback: {},
             onPlaying: handlePlaying,
-            onStalled: handleStalled)
+            onStalled: handleStalled,
+            onOfficialError: {
+                officialErrorVisible = $0
+            },
+            closeTracker: closeTracker)
     }
     private func retry() {
         errorText = nil
+        officialErrorVisible = false
         loading = true
         reloadToken += 1
     }
@@ -275,10 +285,21 @@ struct WebPlaybackView: View {
             ZStack {
                 makeWebView()
                 if let errorText {
-                    WebErrorOverlay(
-                        errorText: errorText,
-                        onRetry: retry,
-                        onWait: { self.errorText = nil })
+                    if officialErrorVisible {
+                        WebErrorExitBar(
+                            errorText: errorText,
+                            onRetry: retry,
+                            onWait: {
+                                self.errorText = nil
+                            })
+                    } else {
+                        WebErrorOverlay(
+                            errorText: errorText,
+                            onRetry: retry,
+                            onWait: {
+                                self.errorText = nil
+                            })
+                    }
                 }
             }
             WebChromeOverlay(
@@ -286,7 +307,10 @@ struct WebPlaybackView: View {
                 platform: target.platform,
                 hasApp: target.appURL != nil,
                 showChrome: showChrome,
-                onClose: { dismiss() },
+                onClose: {
+                    closeTracker.note("顶栏关闭")
+                    dismiss()
+                },
                 onRefresh: refresh,
                 onOpenApp: openApp,
                 onShow: showBars,
@@ -308,7 +332,9 @@ struct WebPlaybackView: View {
                 WebToastView(text: toast)
             }
         }
-        .coverSwipeBack()
+        .coverSwipeBack(onDismiss: {
+            closeTracker.note("边缘手势")
+        })
         .onAppear(perform: onAppearAction)
         .onDisappear(perform: onDisappearAction)
     }

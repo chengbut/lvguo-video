@@ -62,6 +62,19 @@ struct WebPlaybackTarget: Identifiable {
     /// 只认源取流出口，网页兜底时禁止宿主自行
     /// 截流猜流切原生（源契约 intercept=false）
     var suppressCapture: Bool = false
+    /// inline + 宿主自绘控件的平台集合（204 优酷
+    /// 定版，222 腾讯照走）：这层只管 allowsInline/
+    /// hints.fullscreen/全屏与 PiP 封堵/模板自动全屏。
+    /// 优酷三处分段专属（试看过滤、关页补报、分段
+    /// 进度累计）不在这层，腾讯整集时长不跟着扩；
+    /// 爱奇艺不在集合里，它能播的形态一项不动
+    static let inlineHostControlPlatforms:
+        Set<String> = ["youku", "tencent"]
+
+    var usesInlineHostControls: Bool {
+        Self.inlineHostControlPlatforms
+            .contains(accountId)
+    }
 
     /// 截流开关：只爱优腾三平台、非需重登（页内
     /// 登录中途不许被切走）、调用方已接回调才装
@@ -470,11 +483,12 @@ struct WebPlaybackTarget: Identifiable {
             hints.borderless = true
             if hints.route.isEmpty { hints.route = route }
         }
-        // 204 优酷定版网页播+宿主自绘控件：关
-        // hints 自动全屏，不进系统播放器抢走
-        // 快进/拖进度/倍速底栏；横屏由宿主
-        // wantsLandscape 请求，画面照样铺满
-        if accountId == "youku" {
+        // 204 优酷定版网页播+宿主自绘控件，222
+        // 腾讯照走：关 hints 自动全屏，不进系统
+        // 播放器抢走快进/拖进度/倍速底栏；横屏
+        // 由宿主 wantsLandscape 请求，画面照样
+        // 铺满。爱奇艺不在集合里，形态不动
+        if usesInlineHostControls {
             hints.fullscreen = false
         }
         // 需重登（181）：登录入口/付费墙不能被
@@ -534,5 +548,19 @@ struct WebPlaybackTarget: Identifiable {
         let minuteDoubleCount = value.contains("分钟")
             ? number(before: "分") * 60 : 0
         return total - minuteDoubleCount
+    }
+}
+
+/// 关页原因留痕盒（222）：视图侧（顶栏关闭/边缘
+/// 手势）先写原因再 dismiss，协调器拆除时读它记
+/// 一行日记；协调器自己知道的自动切原生也写这里。
+/// 用引用类型是因为 dismiss 后 SwiftUI 未必再跑
+/// updateUIView，@State 传不进协调器
+final class WebPlaybackCloseTracker {
+    var reason: String = ""
+    func note(_ value: String) {
+        // 先写者为准：顶栏关闭后拆除流程里再有
+        // 自动动作也不改口
+        if reason.isEmpty { reason = value }
     }
 }

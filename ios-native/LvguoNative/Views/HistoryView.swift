@@ -495,6 +495,9 @@ struct HistoryView: View {
         var latestPosition = 0.0
         var refreshAttempts = 0
         var webFallbackPresented = false
+        /// 本地流取流账（同详情页）：同集只重取
+        /// 一次、重取同址不重播，之后按契约回网页
+        var localTracker = LocalStreamFallbackTracker()
     }
 
     private func requestFromPlan(
@@ -581,7 +584,8 @@ struct HistoryView: View {
             let session = makeCapturedSession(
                 provider: provider, drama: drama,
                 chapters: chapters, startIndex: index,
-                entry: entry)
+                entry: entry,
+                start: request.startPosition)
             launch = nil
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 0.4
@@ -617,7 +621,9 @@ struct HistoryView: View {
         provider: ModuleProvider, drama: DramaItem,
         chapters: [ChapterItem], index: Int,
         start: Double, entry: StationHistoryEntry,
-        session: PlaybackSession
+        session: PlaybackSession,
+        box: CapturedBox? = nil,
+        allowLocalStream: Bool = true
     ) async -> (PlaybackRequest?, Bool) {
         guard chapters.indices.contains(index)
         else { return (nil, false) }
@@ -632,8 +638,24 @@ struct HistoryView: View {
             }
             if let ext = plan.external {
                 // 211 学红果：选集/连播/刷新先
-                // localStream 本地播，失败回网页
-                if let local = await LocalStreamPlayback
+                // localStream 本地播，失败回网页。
+                // 本轮同详情页补契约的另一半
+                // （fallback:"web"、只重取一次）：
+                // 旧版刷新时无条件再取流，续播入口
+                // 进的本地流全线失败后，源缓存原样
+                // 回同一批死地址重播，空转在本地页、
+                // 轮不到网页线。现在记账把关——同集
+                // 取满两次、或重取全是已失败地址，
+                // 就不再交给引擎，落到下面的网页线
+                // （同集同进度，start 原样带过去）
+                var webReason = allowLocalStream
+                    ? "本地取流未成" : "失败页回网页"
+                if allowLocalStream,
+                   box?.localTracker.canFetch(
+                       index: index) == false {
+                    webReason = "本地流重取一次后仍全线失败"
+                } else if allowLocalStream,
+                   let local = await LocalStreamPlayback
                     .attempt(
                         provider: provider, ext: ext,
                         drama: drama,
@@ -643,7 +665,13 @@ struct HistoryView: View {
                             + chapters[index]
                                 .episodeLabel,
                         start: start) {
-                    return (local, false)
+                    if let box,
+                       let giveUp = box.localTracker
+                           .accept(local, index: index) {
+                        webReason = giveUp
+                    } else {
+                        return (local, false)
+                    }
                 }
                 guard let target = makeWebTarget(
                     provider: provider, plan: plan,
@@ -657,8 +685,10 @@ struct HistoryView: View {
                 }
                 session.lastError = "正在打开网页播放…"
                 DiaryStore.shared.add(
-                    "历史本地取流未成切回网页播放：第 "
-                        + "\(chapters[index].episodeLabel) 集")
+                    "历史本地流回网页线：第 "
+                        + "\(chapters[index].episodeLabel) 集"
+                        + " 原因=\(webReason)"
+                        + " 进度=\(Int(start))秒原样带过去")
                 presentWebAfterPlayer(target)
                 return (nil, true)
             }
@@ -687,7 +717,9 @@ struct HistoryView: View {
         provider: ModuleProvider, drama: DramaItem,
         chapters: [ChapterItem], startIndex: Int,
         entry: StationHistoryEntry,
-        localStream: Bool = false
+        localStream: Bool = false,
+        start: Double = 0,
+        seedLocalRequest: PlaybackRequest? = nil
     ) -> PlaybackSession {
         let session = StationPlaybackFactory.makeSession(
             provider: provider, drama: drama,
@@ -698,6 +730,15 @@ struct HistoryView: View {
         session.canNext = startIndex < chapters.count - 1
         session.episodeLabels = chapters.map(\.episodeLabel)
         let box = CapturedBox()
+        // 续播点先进账：流一秒没播出来就全线失败
+        // 时 onProgress 不会来，旧版回网页进度归
+        // 零。续播那次取流也补进本地流账，失败后
+        // 只剩一次重取额度
+        box.latestPosition = start
+        if let seedLocalRequest {
+            box.localTracker.seed(
+                seedLocalRequest, index: startIndex)
+        }
         let baseProgress = session.onProgress
         let baseImmediate = session.onImmediateProgress
         session.onProgress = { session, position, duration in
@@ -725,10 +766,13 @@ struct HistoryView: View {
                     provider: provider, drama: drama,
                     chapters: chapters, index: target,
                     start: 0, entry: entry,
-                    session: session)
+                    session: session, box: box)
             if request != nil {
                 box.refreshAttempts = 0
                 box.webFallbackPresented = false
+                // 新集进度从零算，别把上一集的位置
+                // 带进新集的回网页续播点
+                box.latestPosition = 0
             }
             if request == nil, !presentedWeb {
                 session.index = oldIndex
@@ -748,8 +792,16 @@ struct HistoryView: View {
         }
         session.onRefresh = { [self] session in
             box.refreshAttempts += 1
+            // 截流会话前两次留给引擎恢复链第 3 次
+            // 回网页；本集已有本地流（续播种子或
+            // 选集后取的）则首次刷新即重取流，
+            // 失败回网页。只认建会话时的 localStream
+            // 会漏掉网页截流进、选集后才走本地流的集
+            let localActive = localStream
+                || box.localTracker.isActive(
+                    index: session.index)
             guard box.refreshAttempts
-                    >= (localStream ? 1 : 3),
+                    >= (localActive ? 1 : 3),
                   !box.webFallbackPresented
             else { return nil }
             let (request, presentedWeb) =
@@ -758,7 +810,8 @@ struct HistoryView: View {
                     chapters: chapters,
                     index: session.index,
                     start: box.latestPosition,
-                    entry: entry, session: session)
+                    entry: entry, session: session,
+                    box: box)
             if presentedWeb {
                 box.webFallbackPresented = true
                 DiaryStore.shared.add(
@@ -772,17 +825,25 @@ struct HistoryView: View {
         // onEpisodeWebFallback；失败页回网页钮走
         // onWebFallback。回流地址时重新呈现原生页
         let presentFallback: (
-            PlaybackSession, Int, Double
-        ) -> Void = { [self] session, target, start in
+            PlaybackSession, Int, Double, Bool
+        ) -> Void = { [self] session, target, start, allowLocal in
             Task { @MainActor in
                 let (request, presentedWeb) =
                     await resolveCapturedEpisode(
                         provider: provider, drama: drama,
                         chapters: chapters, index: target,
                         start: start, entry: entry,
-                        session: session)
+                        session: session, box: box,
+                        allowLocalStream: allowLocal)
                 if presentedWeb { return }
                 if let request {
+                    // 重新呈现的这集重新起账：进度认
+                    // 本次 start（切集为 0、同集为续播
+                    // 点），别把上一集位置带进回网页
+                    // 续播点；刷新计数也别沿用旧集
+                    box.refreshAttempts = 0
+                    box.webFallbackPresented = false
+                    box.latestPosition = start
                     session.index = target
                     session.canPrevious = target > 0
                     session.canNext =
@@ -804,12 +865,15 @@ struct HistoryView: View {
             }
         }
         session.onWebFallback = { session in
+            // 失败页「回网页播放」是明确选择：同
+            // 集不再试本地流，旧版在这里又取一次
+            // 流把人送回刚失败的原生页
             presentFallback(
                 session, session.index,
-                box.latestPosition)
+                box.latestPosition, false)
         }
         session.onEpisodeWebFallback = { session, target in
-            presentFallback(session, target, 0)
+            presentFallback(session, target, 0, true)
         }
         return session
     }
@@ -912,7 +976,9 @@ struct HistoryView: View {
                             chapters: chapters,
                             startIndex: index,
                             entry: entry,
-                            localStream: true)
+                            localStream: true,
+                            start: start,
+                            seedLocalRequest: local)
                         notice = nil
                         launch = .player(
                             request: local,

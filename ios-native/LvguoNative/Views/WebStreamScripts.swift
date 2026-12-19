@@ -487,7 +487,8 @@ setInterval(function(){
 /// 与截流 hook 独立——无 hints/需重登/非三平台
 /// 网页播放也要有 playing 信号给卡死看守、进
 /// 度给历史回写。只报位置/时长/事件名，不读
-/// 页面内容；5 秒节流，暂停/结束/离页补报
+/// 页面内容；约1秒一跳喂宿主控件（222，
+/// 历史回写节流在宿主侧），暂停/结束补报
 enum WebProgressScript {
     static let source: String = #"""
 (function(){
@@ -496,6 +497,7 @@ if(window.__lvguoProgressHook)return;
 window.__lvguoProgressHook=true;
 var lastSent=0,lastPos=-1,playingSent=false;
 var wantRate=0;
+var trialCache=false,trialCacheAt=0;
 function bestVideo(){
   // 208 在播+可见面积优先，不再只认最长
   // （暂停预览/残留长video抢命令与回报）
@@ -520,6 +522,15 @@ function seekEndOf(v){
   return 0;
 }
 function trialHere(){
+  // 222 进度加密到约1秒后试看扫描不能跟着
+  // 每秒跑（innerText 逼布局）：结果缓存4秒，
+  // 试看标记本来就不是秒级变化的东西
+  var nowT=Date.now();
+  if(nowT-trialCacheAt<4000)return trialCache;
+  trialCacheAt=nowT;trialCache=trialScan();
+  return trialCache;
+}
+function trialScan(){
   try{
     var scopes=document.querySelectorAll(
       '[class*="player"],[class*="txp"],'+
@@ -541,9 +552,12 @@ function send(event,force){
     var v=bestVideo();
     if(!v)return;
     var now=Date.now();
-    if(!force&&now-lastSent<5000
-       &&Math.abs((v.currentTime||0)-lastPos)<4)
-      return;
+    // 222 约1秒一跳（旧版位置动满4秒才报，
+    // 宿主底栏进度一跳一跳）：900ms 节流，
+    // 暂停/结束/回执照常 force。日记不刷屏
+    // 靠宿主侧（进度只记首达、历史回写仍按
+    // 4秒位置变化节流），这里加密只喂控件
+    if(!force&&now-lastSent<900)return;
     if(wantRate&&v.playbackRate!==wantRate){
       try{v.playbackRate=wantRate;}catch(e){}}
     lastSent=now;lastPos=v.currentTime||0;
@@ -577,6 +591,14 @@ document.addEventListener('visibilitychange',
 window.addEventListener('pagehide',function(){
   send('pause',true);
 });
+// 222 timeupdate 在 WKWebView 里频率不稳，
+// 在播时每秒补一跳，底栏走秒不跳秒；暂停不发
+setInterval(function(){
+  try{
+    var v=bestVideo();
+    if(v&&!v.paused)send('time',false);
+  }catch(e){}
+},1000);
 try{
   window.addEventListener('message',function(e){
     // 宿主控件通道（203 优酷快进等正常操作
@@ -659,6 +681,349 @@ try{
     }catch(err){}
   });
 }catch(e){}
+}catch(e){}
+})();
+"""#
+}
+
+/// 页面诊断探针（222 B 路日志补齐）：每 frame 装
+/// （腾讯 txp/优酷播放器常在子 frame，主框架探针
+/// 读不到跨域内层，216 的画质自动选清没回报过
+/// 就是这个嫌疑）。宿主发 lvguoDiagReq:<kind>:<id>，
+/// 各 frame 自查并转发子 frame，结果经 lvguoDiag
+/// 回宿主，宿主按 id 收齐再记日记/决定切线。
+/// 只读：不点击、不改页面、不藏登录入口和试看
+/// 限制；报错文案截断后交宿主再脱敏
+enum WebDiagnosticsScript {
+    static func source(hints: WebNativeHints?) -> String {
+        var payload: [String: Any] = [:]
+        payload["q"] = hints?.qualitySelectors ?? []
+        payload["qi"] = hints?.qualityItemSelectors ?? []
+        let json: String
+        if let data = try? JSONSerialization.data(
+            withJSONObject: payload),
+           let text = String(
+            data: data, encoding: .utf8) {
+            json = text
+                .replacingOccurrences(
+                    of: "</", with: "<\\/")
+        } else {
+            json = "{\"q\":[],\"qi\":[]}"
+        }
+        return template.replacingOccurrences(
+            of: "__DIAG_JSON__", with: json)
+    }
+
+    private static let template: String = #"""
+(function(){
+try{
+if(window.__lvguoDiagHook)return;
+window.__lvguoDiagHook=true;
+var H=__DIAG_JSON__;
+var seenReq={};
+function post(o){try{
+  window.webkit.messageHandlers.lvguoDiag
+    .postMessage(o);}catch(e){}}
+function clean(t){
+  return String(t||'').replace(/\s+/g,' ').trim();}
+function visible(el){
+  try{
+    var r=el.getBoundingClientRect();
+    if(r.width<=0||r.height<=0)return false;
+    var st=getComputedStyle(el);
+    return st.display!=='none'
+      &&st.visibility!=='hidden'
+      &&parseFloat(st.opacity||'1')>0.05;
+  }catch(e){return false;}
+}
+function frameInfo(){
+  return {main:(window.top===window),
+    host:(location.hostname||'')};
+}
+// 官方报错/付费墙文案：只收可见短文案，按
+// 错误码>不支持/加密>播放失败类>试看/开通>下载
+// 排序，下载横幅不抢错误码的位置。子串去重
+// 防父子元素同一句话报三遍
+var ERR=/(错误码|不支持|加密播放|播放失败|无法播放|内容已下线|视频不存在|页面不存在|访问受限|系统繁忙|试看|开通|下载)/;
+function errScore(t){
+  if(/错误码/.test(t))return 100;
+  if(/不支持|加密播放/.test(t))return 90;
+  if(/播放失败|无法播放|已下线|不存在|受限|繁忙/
+     .test(t))return 80;
+  if(/试看|开通/.test(t))return 50;
+  return 10;
+}
+function errorSnippets(){
+  var out=[],seen={};
+  try{
+    var els=document.querySelectorAll(
+      'div,span,p,h1,h2,h3,a,button,li,em,strong');
+    for(var i=0;i<els.length&&i<5000;i++){
+      var el=els[i];
+      if(el.children&&el.children.length>4)continue;
+      var raw=el.textContent||'';
+      if(raw.length<4||raw.length>240)continue;
+      if(!ERR.test(raw))continue;
+      if(!visible(el))continue;
+      var t=clean(el.innerText||raw);
+      if(t.length<4||t.length>180||!ERR.test(t))
+        continue;
+      if(seen[t])continue;
+      seen[t]=1;out.push(t);
+      if(out.length>=40)break;
+    }
+  }catch(e){}
+  if(!out.length){
+    // 兜底：正文可见文本里截命中处附近一小段
+    try{
+      var body=clean(document.body
+        ?document.body.innerText:'');
+      var m=body.match(ERR);
+      if(m){
+        var at=body.indexOf(m[0]);
+        out.push(clean(body.slice(
+          Math.max(0,at-40),at+100)));
+      }
+    }catch(e){}
+  }
+  out.sort(function(a,b){
+    var d=errScore(b)-errScore(a);
+    return d!==0?d:b.length-a.length;});
+  var kept=[];
+  for(var j=0;j<out.length&&kept.length<4;j++){
+    var dup=false;
+    for(var k=0;k<kept.length;k++){
+      if(kept[k].indexOf(out[j])>=0
+         ||out[j].indexOf(kept[k])>=0){
+        dup=true;break;}
+    }
+    if(!dup)kept.push(out[j]);
+  }
+  return kept;
+}
+// 登录钮观察（保守）：可见、文案就是「登录」
+// 的可点元素才算。页头被藏边框藏掉时看不见
+// 就不报，宁漏不误
+function loginButtonSeen(){
+  try{
+    if(document.querySelector(
+       'input[type="password"]'))return false;
+    var els=document.querySelectorAll(
+      'a,button,div,span,li');
+    for(var i=0;i<els.length&&i<5000;i++){
+      var el=els[i];
+      var t=clean(el.textContent||'')
+        .replace(/ /g,'');
+      if(t!=='登录'&&t!=='立即登录')continue;
+      if(!visible(el))continue;
+      var r=el.getBoundingClientRect();
+      if(r.width>200||r.height>90)continue;
+      var cls=String(el.className||'');
+      var clickable=el.tagName==='A'
+        ||el.tagName==='BUTTON'
+        ||/login|sign/i.test(cls)
+        ||el.getAttribute('role')==='button'
+        ||getComputedStyle(el).cursor==='pointer';
+      if(clickable)return true;
+    }
+  }catch(e){}
+  return false;
+}
+// 已登录证据（头像/个人中心）：给裁决侧一票
+// 否决用，页头慢渲染时登录钮会先闪一下，
+// 头像随后出来就能把误判掐掉。只认头像类
+// 节点和明确文案，「我的」这种导航词不算
+function loggedInEvidence(){
+  try{
+    var imgs=document.querySelectorAll(
+      'img,[class*="avatar"],[class*="Avatar"],'
+      +'[class*="headimg"],[class*="user_face"],'
+      +'[class*="mod_user"] img');
+    for(var i=0;i<imgs.length&&i<300;i++){
+      var el=imgs[i];
+      var tag=String(el.className||'')+' '
+        +String(el.id||'')+' '
+        +String(el.getAttribute
+          &&el.getAttribute('alt')||'');
+      if(!/avatar|headimg|user_face|face|头像/i
+           .test(tag))continue;
+      if(!visible(el))continue;
+      var r=el.getBoundingClientRect();
+      if(r.width>=16&&r.width<=120
+         &&r.height>=16&&r.height<=120)return true;
+    }
+    var els=document.querySelectorAll(
+      'a,button,div,span,li');
+    for(var j=0;j<els.length&&j<5000;j++){
+      var t=clean(els[j].textContent||'')
+        .replace(/ /g,'');
+      if(t==='个人中心'||t==='退出登录'
+         ||t==='切换账号'||t==='我的账号'){
+        if(visible(els[j]))return true;
+      }
+    }
+  }catch(e){}
+  return false;
+}
+function pageProbe(){
+  var errs=errorSnippets();
+  var pay=errs.filter(function(t){
+    return /试看|开通/.test(t);});
+  var o=frameInfo();
+  o.errors=errs;
+  o.paywall=pay;
+  o.loginBtn=loginButtonSeen();
+  o.loggedIn=loggedInEvidence();
+  o.password=!!document.querySelector(
+    'input[type="password"]');
+  return o;
+}
+function bestVideo(){
+  var vs=document.querySelectorAll('video');
+  var best=null,score=-1;
+  for(var i=0;i<vs.length;i++){
+    var v=vs[i];
+    var r=v.getBoundingClientRect();
+    var s=Math.max(0,r.width)*Math.max(0,r.height)
+      +(v.videoHeight?1e10:0)+(v.paused?0:1e9);
+    if(s>score){score=s;best=v;}
+  }
+  return best;
+}
+function isSelected(el){
+  var cls=String(el.className||'').toLowerCase();
+  return /(selected|active|current|checked)/
+      .test(cls)
+    ||(el.getAttribute
+       &&el.getAttribute('aria-selected')==='true');
+}
+// 画质探针（只读不点菜单）：菜单钮命中哪个
+// 声明选择器、档位文案在 DOM 里有没有（菜单
+// 没展开时档位常是隐藏节点，照读 textContent
+// 并另记可见数）、选中档、videoHeight
+function qualityProbe(){
+  var o=frameInfo();
+  var v=bestVideo();
+  o.videoHeight=v?(v.videoHeight||0):0;
+  o.videoWidth=v?(v.videoWidth||0):0;
+  o.hasVideo=!!v;
+  o.btnSelector='';o.btnVisible=false;o.btnText='';
+  var sels=H.q||[];
+  for(var i=0;i<sels.length&&!o.btnSelector;i++){
+    try{
+      var els=document.querySelectorAll(sels[i]);
+      if(!els.length)continue;
+      o.btnSelector=sels[i];
+      var pick=els[0];
+      for(var j=0;j<els.length;j++){
+        if(visible(els[j])){pick=els[j];break;}
+      }
+      o.btnVisible=visible(pick);
+      o.btnText=clean(pick.textContent||'')
+        .slice(0,24);
+    }catch(e){}
+  }
+  if(!o.btnSelector){
+    try{
+      var cands=document.querySelectorAll(
+        'button,div,span,a,li');
+      for(var c=0;c<cands.length&&c<5000;c++){
+        var ct=clean(cands[c].textContent||'');
+        if(ct.length>0&&ct.length<=12
+           &&/清晰度|画质/.test(ct)
+           &&visible(cands[c])){
+          o.btnSelector='通用文案';
+          o.btnVisible=true;o.btnText=ct;break;}
+      }
+    }catch(e){}
+  }
+  var items=[],seenText={},itemSel='';
+  var isels=H.qi||[];
+  for(var a=0;a<isels.length;a++){
+    try{
+      var nodes=document.querySelectorAll(isels[a]);
+      if(nodes.length&&!itemSel)itemSel=isels[a];
+      for(var b=0;b<nodes.length;b++){
+        var t=clean(nodes[b].textContent||'');
+        if(!t||t.length>30||seenText[t])continue;
+        seenText[t]=1;
+        items.push({text:t,
+          selected:isSelected(nodes[b]),
+          visible:visible(nodes[b])});
+        if(items.length>=12)break;
+      }
+    }catch(e){}
+    if(items.length>=12)break;
+  }
+  if(!items.length){
+    try{
+      var scopes=document.querySelectorAll(
+        'li,button,div,span,a');
+      for(var d=0;d<scopes.length&&d<5000;d++){
+        if(items.length>=12)break;
+        var gt=clean(scopes[d].textContent||'');
+        if(!gt||gt.length>16||seenText[gt])continue;
+        if(!/(4K|臻彩|蓝光|2160|1440|1080|超清|720|高清|480|360|流畅|标清)/
+            .test(gt))continue;
+        if(scopes[d].children
+           &&scopes[d].children.length>2)continue;
+        seenText[gt]=1;
+        items.push({text:gt,
+          selected:isSelected(scopes[d]),
+          visible:visible(scopes[d])});
+      }
+      if(items.length)itemSel='通用文案';
+    }catch(e){}
+  }
+  o.itemSelector=itemSel;
+  o.items=items;
+  return o;
+}
+window.addEventListener('message',function(e){
+  try{
+    if(typeof e.data!=='string'
+       ||e.data.indexOf('lvguoDiagReq:')!==0)
+      return;
+    var parts=e.data.split(':');
+    var kind=parts[1]||'',id=parts[2]||'';
+    if(!id||seenReq[id])return;
+    seenReq[id]=1;
+    document.querySelectorAll('iframe')
+      .forEach(function(fr){
+        try{fr.contentWindow.postMessage(
+          e.data,'*');}catch(err){}
+      });
+    var o=(kind==='quality')
+      ?qualityProbe():pageProbe();
+    o.kind=kind;o.id=id;
+    post(o);
+  }catch(err){}
+});
+// 全屏进出（222）：inline 平台本应被封堵，
+// 爱奇艺走系统全屏，日志两边都记，行为不变。
+// video 事件走捕获，document 事件补网页全屏
+function fs(detail){
+  var o=frameInfo();
+  o.kind='fullscreen';o.detail=detail;post(o);
+}
+document.addEventListener('webkitbeginfullscreen',
+  function(){fs('进系统全屏');},true);
+document.addEventListener('webkitendfullscreen',
+  function(){fs('退系统全屏');},true);
+document.addEventListener('webkitpresentationmodechanged',
+  function(e){
+    var m=(e.target&&e.target.webkitPresentationMode)
+      ||'';
+    fs('呈现模式='+m);
+  },true);
+document.addEventListener('fullscreenchange',
+  function(){
+    fs(document.fullscreenElement
+      ?'进网页全屏':'退网页全屏');});
+document.addEventListener('webkitfullscreenchange',
+  function(){
+    fs(document.webkitFullscreenElement
+      ?'进网页全屏(webkit)':'退网页全屏(webkit)');});
 }catch(e){}
 })();
 """#

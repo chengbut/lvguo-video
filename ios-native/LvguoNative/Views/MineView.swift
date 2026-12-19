@@ -75,6 +75,10 @@ struct MineView: View {
     @State private var pendingLogoutModule: InstalledModule?
     /// 正在退出登录的模块 id（按钮转圈防连点）
     @State private var loggingOutModuleId: String?
+    /// 待确认重新登录的平台（222）：已登录也留
+    /// 入口，但一条龙要先退出再扫码，先说清再走
+    @State private var pendingRelogin:
+        (module: InstalledModule, slot: ModuleAccountSlot)?
     /// 资源页全屏呈现（2.2.21）：资源页自带
     /// NavigationStack，不能走 entry 的 NavigationLink
     /// 嵌套进「我的」的栈（内栈会吞掉返回按钮）——
@@ -211,6 +215,33 @@ struct MineView: View {
                 }
             } message: {
                 Text("只退出该模块的账号会话，本机观看历史和收藏保留。")
+            }
+            // 重新登录确认（222）：会话半死时显示还
+            // 是已登录，入口不能被状态藏掉；流程先
+            // 退出清 cookie 再开扫码页，中间墓碑暂
+            // 扣不推，登上了只推新会话
+            .confirmationDialog(
+                "重新登录\(pendingRelogin?.slot.name ?? "")？",
+                isPresented: Binding(
+                    get: { pendingRelogin != nil },
+                    set: { if !$0 { pendingRelogin = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("退出并重新扫码登录") {
+                    if let pending = pendingRelogin {
+                        Task {
+                            await invokeSlotRelogin(
+                                pending.module, pending.slot)
+                        }
+                    }
+                    pendingRelogin = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingRelogin = nil
+                }
+            } message: {
+                Text("会先退出本机这组登录并清掉它的网页 cookie，再打开官方扫码页。登录成功前不会把退出同步到其他设备；中途取消的话，其他设备也会随之退出。本机历史和收藏保留。")
             }
             // 进页刷新顶部账号资料（2.2.20）：已登录
             // 就显示模块给的头像 + 账号名
@@ -941,7 +972,7 @@ struct MineView: View {
     ) -> some View {
         HStack(spacing: 8) {
             slotAvatarView(slot)
-            slotTextColumn(slot)
+            slotTextColumn(module, slot)
             Spacer(minLength: 8)
             slotActionButtons(module, slot)
         }
@@ -1021,7 +1052,7 @@ struct MineView: View {
 
     /// 昵称主行 + 平台名/登录态副行 + 会话提示
     private func slotTextColumn(
-        _ slot: ModuleAccountSlot
+        _ module: InstalledModule, _ slot: ModuleAccountSlot
     ) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(slotTitleText(slot))
@@ -1037,15 +1068,31 @@ struct MineView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            // 原始过期旁账提示（222）：本地 cookie
+            // 垫到 180 天永远不过期，官方有效期到
+            // 了只能靠旁账说一声。只提示、入口就在
+            // 右边菜单里，不标失效不误杀
+            if slot.loggedIn,
+               let hint = SessionSyncCoordinator.shared
+                   .rawExpiryHint(
+                       moduleId: module.id,
+                       platform: slot.id) {
+                Text(hint)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+            }
         }
     }
 
-    /// 逐平台按钮：已登录只留刷新同步+退出（不
-    /// 显示登录/重新登录）；会话真失效时源置
-    /// loggedIn=false+needsRelogin，才出「重新
-    /// 登录」。状态未确认也不摆登录，防已登录
-    /// 平台误显。刷新同步+同步历史逐平台统一
-    /// 一个按钮，不再摆整源行
+    /// 逐平台按钮：已登录留刷新同步，加一个次级
+    /// 菜单收重新登录和退出（222；旧版已登录只
+    /// 有退出，会话被官方踢了本地还显示已登录
+    /// 时，用户只能先退出再猜着登）。会话真失
+    /// 效时源置 loggedIn=false+needsRelogin，
+    /// 「重新登录」照旧作主按钮出现。状态未确认
+    /// 也不摆登录，防已登录平台误显。刷新同步+
+    /// 同步历史逐平台统一一个按钮，不再摆整源行
     @ViewBuilder
     private func slotActionButtons(
         _ module: InstalledModule, _ slot: ModuleAccountSlot
@@ -1061,16 +1108,40 @@ struct MineView: View {
             }
             .buttonStyle(.plain)
             .disabled(accountBusy)
-            Button {
-                Task { await invokeSlotLogout(module, slot) }
+            Menu {
+                Button {
+                    pendingRelogin = (module, slot)
+                } label: {
+                    Label(
+                        "重新登录",
+                        systemImage: "arrow.clockwise.circle")
+                }
+                Button(role: .destructive) {
+                    Task {
+                        await invokeSlotLogout(module, slot)
+                    }
+                } label: {
+                    Label(
+                        "退出",
+                        systemImage: "arrow.right.circle")
+                }
             } label: {
-                capsuleLabel(
-                    "退出", busy: busyAccountId == slot.id,
-                    busyTitle: "退出中…",
-                    destructive: true)
+                // 忙时菜单位转圈（退出/重新登录进行
+                // 中），不让用户以为没点上
+                Group {
+                    if busyAccountId == slot.id {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 20))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .disabled(accountBusy)
+            .accessibilityLabel("\(slot.name)账号更多操作")
         } else if profileKnown, slot.known {
             Button {
                 Task {
@@ -1243,6 +1314,73 @@ struct MineView: View {
         }
     }
 
+    /// 已登录重新登录一条龙（222）：暂扣中间
+    /// 墓碑 → 退出（provider 内清本平台网页
+    /// cookie，另两家不连带）→ 直接开登录页。
+    /// login 传 importFirst=false：刚退完就拉
+    /// 服务端，拉回来的是正要换掉的旧会话，
+    /// 版本裁决虽会挡下，白等一轮拉取还可能
+    /// 把墓碑补推触发出来；设备身份在源的墓碑
+    /// 里留着，登录页复用原名额，不占新设备位。
+    /// 页面没开成/退出未确认都立刻结束暂扣补
+    /// 推当前状态，绝不留一个退出同步不到其他
+    /// 设备的悬空态；开成了等关页收尾
+    private func invokeSlotRelogin(
+        _ module: InstalledModule, _ slot: ModuleAccountSlot
+    ) async {
+        guard let provider = moduleStore.provider(for: module.id)
+        else {
+            presentLoginNotice(
+                "模块「\(module.name)」当前不可用，无法重新登录\(slot.name)。")
+            return
+        }
+        busyAccountId = slot.id
+        defer { busyAccountId = nil }
+        DiaryStore.shared.add(
+            "重新登录一条龙：模块 \(module.id) 平台 \(slot.id) 开始（暂扣墓碑、退出、开扫码页）")
+        SessionSyncCoordinator.shared.beginReloginHold(
+            moduleId: module.id, platform: slot.id)
+        do {
+            let loggedOut = try await provider.logout(
+                accountId: slot.id)
+            guard loggedOut else {
+                SessionSyncCoordinator.shared
+                    .endReloginHold(
+                        moduleId: module.id,
+                        platform: slot.id,
+                        provider: provider)
+                await refreshLoginProfile(force: true)
+                presentLoginNotice(
+                    "\(slot.name)退出未确认，没打开登录页，请刷新状态后再试。")
+                return
+            }
+            ModuleProvider.clearSlotSnapshot(
+                moduleId: module.id, slotId: slot.id)
+            UserDefaults.standard.removeObject(
+                forKey: "webSessionReported:"
+                    + module.id + ":" + slot.id)
+            let result = try await provider.login(
+                accountId: slot.id, importFirst: false)
+            let opened = handleLoginResult(
+                result, module: module, accountId: slot.id)
+            if !opened {
+                SessionSyncCoordinator.shared
+                    .endReloginHold(
+                        moduleId: module.id,
+                        platform: slot.id,
+                        provider: provider)
+                await refreshLoginProfile(force: true)
+            }
+        } catch {
+            SessionSyncCoordinator.shared.endReloginHold(
+                moduleId: module.id, platform: slot.id,
+                provider: provider)
+            await refreshLoginProfile(force: true)
+            presentLoginNotice(
+                "\(slot.name)重新登录没走通：\(error)。当前状态已同步，可点登录重试。")
+        }
+    }
+
     /// 唤起模块自己的登录流程（与资源页同一通道）：
     /// 日记只记模块 id 与命令名，不记返回内容
     private func invokeLogin(_ module: InstalledModule) async {
@@ -1276,10 +1414,14 @@ struct MineView: View {
     /// 登录命令返回值的通用解读：共享解释器
     /// （LoginResultInterpreter，与资源页同口径：
     /// https+清单域名、qrHints 通用兜底）
+    /// 返回登录页是否真打开（或排队）：重新登录
+    /// 一条龙靠它决定暂扣留不留，页面没开成还
+    /// 暂扣墓碑就成了退出同步不到其他设备
+    @discardableResult
     private func handleLoginResult(
         _ result: Any?, module: InstalledModule,
         accountId: String = ""
-    ) {
+    ) -> Bool {
         switch LoginResultInterpreter.interpret(
             result, module: module, accountId: accountId) {
         case .alreadyLoggedIn:
@@ -1287,6 +1429,7 @@ struct MineView: View {
             presentLoginNotice(
                 "模块「\(module.name)」已登录，无需重复登录。")
             Task { await refreshLoginProfile(force: true) }
+            return false
         case .open(let target, let slotId):
             let slotName = accountSlots.first {
                 $0.id == slotId
@@ -1301,11 +1444,14 @@ struct MineView: View {
                 lastLoginSession = target.session
                 loginWebTarget = target
             }
+            return true
         case .message(let text):
             presentLoginNotice(text)
+            return false
         case .invoked:
             presentLoginNotice(
                 "模块「\(module.name)」的登录流程已唤起。")
+            return false
         }
     }
 
@@ -1567,6 +1713,10 @@ struct MineView: View {
         syncAfterLoginSlotId = ""
         syncAfterLoginSlotName = ""
         let payload = lastLoginSession?.payload
+        // 补回收页库里是宿主垫过期的旧 cookie，
+        // 原始过期旁账只认真登录关页（222）
+        let wasHarvestOnly =
+            lastLoginSession?.harvestOnly ?? false
         // payload 已取出（值拷贝），清登录页 cookie
         // 库与快照，不留旧会话给下次 pullSession
         lastLoginSession?.discard()
@@ -1623,6 +1773,26 @@ struct MineView: View {
             } else {
                 loggedIn = false
             }
+            // 222 收尾三件：真登录记原始过期旁账、
+            // 销死会话账（新关键 cookie 不该被旧账
+            // 挡）；重新登录暂扣无论成败都在这结束
+            // ——登上了推新会话，没登上补推墓碑
+            if loggedIn, !wasHarvestOnly, !slotId.isEmpty {
+                SessionSyncCoordinator.shared
+                    .noteRawCookieExpiry(
+                        moduleId: module.id,
+                        platform: slotId,
+                        structuredCookies:
+                            payload?["cookies"]
+                                as? [[String: Any]] ?? [])
+                SessionSyncCoordinator.shared
+                    .clearDeadSession(
+                        moduleId: module.id,
+                        platform: slotId)
+            }
+            SessionSyncCoordinator.shared.endReloginHold(
+                moduleId: module.id, platform: slotId,
+                provider: provider)
             if loggedIn {
                 Haptics.success()
                 // 登录后必推会话（181）+ 红果卡刷新

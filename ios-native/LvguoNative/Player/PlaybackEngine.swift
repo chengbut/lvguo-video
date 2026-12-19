@@ -91,6 +91,14 @@ struct PlaybackRequest {
     /// 锁集信息：有值时播放页不装载本请求，只出
     /// 简短提示「该集已锁定」（源不交叉、零弹窗）
     var lockedInfo: LockedEpisodeInfo? = nil
+    /// 本地流尝试标记（localStream 取的官方流，
+    /// 腾讯等）：确定性传输错误（ATS/TLS/404 类）
+    /// 对它立刻判死切线、不走退避与同址直连/软
+    /// 件内核白试，全线死了由会话层回网页线。
+    /// 只标本地流——红果等原生源的 403 是按签名
+    /// 掷骰子的 CDN 行为，死路等待的节奏不能动。
+    /// withVariant/switchedToBackup 按值复制保留
+    var isLocalStreamAttempt = false
 
     var isPlayable: Bool { url != nil || playlistText != nil }
 
@@ -5140,6 +5148,14 @@ final class PlaybackEngine: ObservableObject {
     /// handleFailure 据它封顶整链步数；链重置与播
     /// 成功时清零
     private var chainRecoverySteps = 0
+    /// 本地流终局询问已用（本轮）：备用线路逐条
+    /// 切也吃恢复预算，4 条线加一次重取很容易先
+    /// 撞 6 次/8 步/75 秒的上限落失败页，会话层
+    /// 根本没机会按契约回网页。撞上限时本地流先
+    /// 跳过剩余备用、直接问会话层一次（重取新线
+    /// 或呈现网页），问过不再问；链重置与播成功
+    /// 时清零
+    private var chainLocalFinalAskDone = false
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -6105,6 +6121,7 @@ final class PlaybackEngine: ObservableObject {
             chainSawHTTP403 = false
             chainForceSoftwareDecode = false
             chainRecoverySteps = 0
+            chainLocalFinalAskDone = false
             // 切后台硬解快照随新链清除（日记 310/311）：
             // 新播放的新会话没跨过后台，旧快照不许毒
             // 到它（链内重开不经此块，快照保留）
@@ -7742,7 +7759,13 @@ final class PlaybackEngine: ObservableObject {
                         self.startSoftwareKernel(routed, generation: generation)
                         return
                     }
+                    // 本地流确定性传输失败不试同址直
+                    // 连：ATS/404 换个打开方式同墙，
+                    // TLS 直连只会更严（代理侧还有
+                    // IPLiteralTLS 放行）。直接进恢复
+                    // 链切备用线路，超时类照旧直连对照
                     if self.currentLoadUsedProxy, !self.triedDirectFallback,
+                       self.localStreamDeterministicLabel(raw) == nil,
                        let request = self.currentRequest,
                        request.url != nil, !request.isLocal,
                        !request.isCENCDecryptableRoute {
@@ -9166,6 +9189,7 @@ final class PlaybackEngine: ObservableObject {
         chainDecodeStallEvidence = nil
         chainForceSoftwareDecode = false
         chainRecoverySteps = 0
+        chainLocalFinalAskDone = false
         // 链起点随成功续命（2.2.6 线 5 修 2）：旧版
         // chainStartedAt 只在新播放重置，长播放中
         // 途出故障时链龄早已超过 75 秒、首个失败即
@@ -10735,6 +10759,9 @@ final class PlaybackEngine: ObservableObject {
             return
         }
         if chainActiveElapsed > 75 {
+            if beginLocalFinalAsk(
+                reason: reason, raw: raw,
+                cap: "75 秒总时限") { return }
             DiaryStore.shared.add(
                 "恢复链已达总时限 75 秒，停止重试"
             )
@@ -10764,6 +10791,9 @@ final class PlaybackEngine: ObservableObject {
                 )
                 return
             }
+            if beginLocalFinalAsk(
+                reason: reason, raw: raw,
+                cap: "8 步上限") { return }
             DiaryStore.shared.add(
                 "恢复链已达总步数上限 8 步，停止重试，落失败页"
             )
@@ -10779,8 +10809,13 @@ final class PlaybackEngine: ObservableObject {
             // 才换内核，普通打开失败把 6 次刷新全花在
             // 同一个注定打不开的内核上。双内核都败才
             // 落失败页，与软件内核侧的闭环口径一致。
-            // 本地文件不走此路（失败与内核无关）
+            // 本地文件不走此路（失败与内核无关）。
+            // 本地流确定性传输失败也不走：软件内
+            // 核经回环代理还是 URLSession 拉同一批
+            // 死地址，ATS/404 原样重演，全线死了
+            // 就交会话层回网页，不再多转一轮
             if activeKernel == .avplayer, !triedSoftwareThisChain,
+               localStreamDeterministicLabel(raw) == nil,
                let current = currentRequest, current.url != nil,
                !current.isLocal {
                 DiaryStore.shared.add("路由：系统内核多次打开失败，换软件内核再试")
@@ -10791,6 +10826,9 @@ final class PlaybackEngine: ObservableObject {
                 startSoftwareKernel(routed, generation: loadGeneration)
                 return
             }
+            if beginLocalFinalAsk(
+                reason: reason, raw: raw,
+                cap: "6 次尝试上限") { return }
             failNow(reason: reason, raw: raw)
             return
         }
@@ -11061,6 +11099,85 @@ final class PlaybackEngine: ObservableObject {
             && failureLooksLikeHTTP403(raw)
     }
 
+    /// 本地流的确定性传输失败分类：这类错误同址
+    /// 再试、换内核、等退避结果都一样——ATS 拦
+    /// 明文（-1022）、TLS 握手/证书（-1200…
+    /// -1206）、主机不存在/连接被拒（-1003/
+    /// -1004）、服务器明确回绝（401/403/404/
+    /// 410/451，须带 HTTP/errorLog/代理原文语
+    /// 境，防字节数误命中）。超时类（-1001、首
+    /// 帧看门狗、加载超时）不在此列：节点慢和
+    /// 节点死是两回事，照旧退避等待。只供本地
+    /// 流（isLocalStreamAttempt）快切线用，命中
+    /// 回日记用的短定性，没命中回 nil
+    private static func deterministicLocalStreamFailure(
+        _ raw: String
+    ) -> String? {
+        for (code, label) in [
+            ("-1022", "ATS拦明文-1022"),
+            ("-1200", "TLS失败-1200"),
+            ("-1201", "证书日期-1201"),
+            ("-1202", "证书不受信-1202"),
+            ("-1203", "证书根未知-1203"),
+            ("-1204", "证书未生效-1204"),
+            ("-1205", "客户端证书被拒-1205"),
+            ("-1206", "需客户端证书-1206"),
+            ("-1003", "找不到主机-1003"),
+            ("-1004", "连接被拒-1004"),
+        ] where raw.contains(code) {
+            return label
+        }
+        for status in [401, 403, 404, 410, 451] {
+            let text = "\(status)"
+            if raw.contains("HTTP \(text)")
+                || raw.contains("HTTP error \(text)")
+                || raw.contains("errorLog \(text)")
+                || raw.contains("→ \(text)")
+                || raw.contains("LvguoPlayback \(text)")
+                || raw.contains("code \(text)")
+                || raw.contains("returned \(text)")
+                || raw.contains("\(text) Forbidden")
+                || raw.contains("\(text) Not Found") {
+                return "HTTP \(status)明确回绝"
+            }
+        }
+        return nil
+    }
+
+    /// 当前请求是本地流且失败属确定性传输错误
+    /// 时回定性串，其余回 nil（调用方照旧节奏）
+    private func localStreamDeterministicLabel(
+        _ raw: String
+    ) -> String? {
+        guard currentRequest?.isLocalStreamAttempt
+            == true else { return nil }
+        return Self.deterministicLocalStreamFailure(raw)
+    }
+
+    /// 本地流撞恢复上限时的终局询问：还没问过会
+    /// 话层就跳过剩余备用直接问一次（会话层重取
+    /// 一次新线，或按契约呈现网页线），回真表示
+    /// 本轮已接管、别落失败页。非本地流/已问过/
+    /// 无会话 handler 回假，上限口径原样不动
+    private func beginLocalFinalAsk(
+        reason: String, raw: String, cap: String
+    ) -> Bool {
+        guard currentRequest?.isLocalStreamAttempt
+                == true,
+              !chainLocalFinalAskDone,
+              onRecover != nil else { return false }
+        chainLocalFinalAskDone = true
+        DiaryStore.shared.add(
+            "恢复链：本地流撞\(cap)，落页前先问会话层一次（重取新线或回网页）")
+        loadingMessage = "正在切换播放线路"
+        phase = .loading
+        scheduleRecovery(
+            reason: reason, raw: raw,
+            attempt: max(recoveryAttempts, 1),
+            finalLocalAsk: true)
+        return true
+    }
+
     /// 恢复链变体轮换（2.2.5 线 A）：链内重取址拿
     /// 回的计划若仍选了已失败变体（选流是确定性
     /// 的，坏节点必然原样重选），在此改选——跳过
@@ -11251,7 +11368,10 @@ final class PlaybackEngine: ObservableObject {
     /// 共用）：退避后问 onRecover 要新计划，拿到就重开
     /// （标记恢复链，load 不重置格式失败计数）；拿不到
     /// 时普通失败继续阶梯、格式类直接报错。
-    private func scheduleRecovery(reason: String, raw: String, attempt: Int) {
+    private func scheduleRecovery(
+        reason: String, raw: String, attempt: Int,
+        finalLocalAsk: Bool = false
+    ) {
         recovering = true
         chainRecoverySteps += 1
         // 代次校验（修复轮 14，H6）：任务捕获当前
@@ -11265,9 +11385,19 @@ final class PlaybackEngine: ObservableObject {
         // 已明确回绝，退避纯属烧 75 秒预算——跳过
         // 退避、立即重取址换变体/换主机
         let forbidden = Self.failureLooksLikeHTTP403(raw)
-        let delay = forbidden
+        // 本地流确定性传输失败同口径跳退避：线
+        // 已判死，退避只是让用户多转几秒圈，立
+        // 刻切备用线路/回网页。超时类不在此列，
+        // 照旧按阶梯等节点
+        let localDeterministic =
+            localStreamDeterministicLabel(raw)
+        let delay = forbidden || localDeterministic != nil
+            || finalLocalAsk
             ? 0 : backoff[min(attempt - 1, backoff.count - 1)]
-        if forbidden {
+        if let localDeterministic {
+            DiaryStore.shared.add(
+                "恢复链：本地流确定性失败（\(localDeterministic)），本线判死，跳过退避立即切备用线路或回网页")
+        } else if forbidden {
             DiaryStore.shared.add("恢复链：上轮为 403 明确拒绝，跳过退避立即重取址")
         }
         let keepPosition = currentTime
@@ -11293,7 +11423,8 @@ final class PlaybackEngine: ObservableObject {
             // 页切 v13 备用 345ms 首帧。格式类确认
             // 重试不切（同计划确认语义，见
             // chainSkipRotationOnce）；装载已作废不切
-            if !self.chainSkipRotationOnce,
+            if !finalLocalAsk,
+               !self.chainSkipRotationOnce,
                !self.chainFormatFatal,
                !self.loadRetired,
                let current = self.currentRequest,
@@ -11487,6 +11618,18 @@ final class PlaybackEngine: ObservableObject {
                         return
                     }
                 }
+                // 本地流终局询问真拿回了新线：给新线
+                // 一轮完整预算（旧账是死线烧的），不
+                // 然刚装上就又撞上限、网页线永远轮不
+                // 到。终局询问本身仍只许一次，新线再
+                // 全灭时 onRefresh 由会话层呈现网页
+                if finalLocalAsk {
+                    self.recoveryAttempts = 0
+                    self.chainRecoverySteps = 0
+                    self.chainStartedAt = Date()
+                    self.chainSuspendedTotal = 0
+                    self.chainSuspendedSince = nil
+                }
                 // 软解标记跨重取址保留（#108）：模块回
                 // 的 fresh 计划标记恒假，链已切软解时
                 // 装载前盖上（轮换/重取址/原样重装三
@@ -11497,6 +11640,17 @@ final class PlaybackEngine: ObservableObject {
                 self.inRecoveryChain = true
                 self.load(fresh, autoplay: self.intentToPlay, isSwitch: false)
             } else if self.chainFormatFatal {
+                self.failNow(reason: reason, raw: raw)
+            } else if localDeterministic != nil
+                || finalLocalAsk {
+                // 本地流备用线路切完、会话层也没给
+                // 新计划（多半已按契约回网页线，或
+                // 取址真失败）：就此收口。零退避下
+                // 再回 handleFailure 只会在网页页
+                // 呈现前的空档里把尝试次数烧满、甚
+                // 至在已撤的播放页上复活软件内核
+                DiaryStore.shared.add(
+                    "恢复链：本地流全线失败且无新计划，收口交会话层回网页")
                 self.failNow(reason: reason, raw: raw)
             } else if self.recoveryAttempts < 6 {
                 self.handleFailure(

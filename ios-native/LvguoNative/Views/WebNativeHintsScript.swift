@@ -74,10 +74,12 @@ enum WebNativeHintsScript {
         payload["closeSelectors"] = hints.closeSelectors
         payload["fillCss"] = hints.fillCss
         payload["autoPlay"] = hints.autoPlay
-        // 210 优酷彻底关系统全屏：只网页播+宿主
-        // 底栏，hints自动全屏对优酷恒关
+        // 210 优酷彻底关系统全屏，222 腾讯同层：
+        // 只网页播+宿主底栏，hints 自动全屏对
+        // inline 平台集合恒关（effectiveHints 已
+        // 关过，这里再卡一道）
         let fullscreen: Bool = hints.fullscreen
-            && target.accountId != "youku"
+            && !target.usesInlineHostControls
         payload["fullscreen"] = fullscreen
         payload["hideChrome"] = hints.hideChrome
         payload["lockScroll"] = hints.lockScroll
@@ -201,12 +203,16 @@ enum WebNativeHintsScript {
         return result
     }
 
-    /// 优酷页中和全屏抢占（204）：源脚本执行前
-    /// 先封 requestFullscreen/webkitEnterFullscreen
+    /// inline 平台页中和全屏抢占（204 优酷，
+    /// 222 腾讯）：源 injectScript 执行前再封
+    /// 一次 requestFullscreen/webkitEnterFullscreen，
+    /// 封堵脚本虽已最先装，源脚本不许把它顶回去
     private static func neutralizer(
         accountId: String
     ) -> String {
-        guard accountId == "youku" else { return "" }
+        guard WebPlaybackTarget
+            .inlineHostControlPlatforms
+            .contains(accountId) else { return "" }
         let guardJS: String = "try{Element.prototype.requestFullscreen=function(){return Promise.resolve();};if(window.HTMLVideoElement)HTMLVideoElement.prototype.webkitEnterFullscreen=function(){try{window.webkit.messageHandlers.lvguoNativeHints.postMessage({event:'fullscreen-blocked',detail:''});}catch(e){}};}catch(e){}"
         return guardJS
     }

@@ -168,6 +168,205 @@ struct LocalStreamContract: Equatable {
     }
 }
 
+/// 一条流的传输形态（腾讯源 1.1.10 起逐条标
+/// scheme/cleartext/requiresCleartextProxy/
+/// hostKind）：全是可选字段，旧源没标就按地址
+/// 本身推，推法与源同口径。宿主据它排线
+/// （https 排同档首条）并把形态记进日记，
+/// 不据它改协议——http 就是 http，明文拉取
+/// 靠 Info.plist 的 ATS 例外，不伪造 https
+struct LocalStreamTransport: Equatable {
+    var scheme: String = ""
+    var cleartext: Bool = false
+    var requiresCleartextProxy: Bool = false
+    var hostKind: String = "domain"
+
+    static func parse(
+        _ stream: [String: Any], url: URL
+    ) -> LocalStreamTransport {
+        var transport = LocalStreamTransport()
+        let declared = JSON.dictString(stream["scheme"])
+            .lowercased()
+        transport.scheme = ["http", "https"]
+            .contains(declared)
+            ? declared
+            : (url.scheme?.lowercased() ?? "")
+        // 布尔字段要分清「没标」和「标了假」：
+        // boolValue 对两者都回假，旧源的 http 流
+        // 会被误记成非明文
+        transport.cleartext = stream["cleartext"] != nil
+            ? LocalStreamContract.boolValue(
+                stream["cleartext"])
+            : transport.scheme == "http"
+        transport.requiresCleartextProxy =
+            stream["requiresCleartextProxy"] != nil
+            ? LocalStreamContract.boolValue(
+                stream["requiresCleartextProxy"])
+            : transport.cleartext
+        let kind = JSON.dictString(stream["hostKind"])
+            .lowercased()
+        transport.hostKind = ["ip", "domain"]
+            .contains(kind)
+            ? kind
+            : (isIPLiteral(url.host ?? "")
+               ? "ip" : "domain")
+        return transport
+    }
+
+    private static func isIPLiteral(
+        _ host: String
+    ) -> Bool {
+        if host.contains(":") { return true }
+        let parts = host.split(separator: ".")
+        return parts.count == 4 && parts.allSatisfy {
+            !$0.isEmpty && $0.allSatisfy(\.isNumber)
+        }
+    }
+
+    /// 日记形态串，如 http/ip、https/domain；
+    /// 只记协议与主机种类，地址本身不进日记
+    var diaryText: String {
+        (scheme.isEmpty ? "?" : scheme) + "/" + hostKind
+    }
+}
+
+/// 同档 CDN 备份的归组：源一次给的流里同画质
+/// 多条是同档备份（腾讯 4 条全 1080P 共用同一
+/// 个 fn/fvkey），不是清晰度阶梯。旧版把它们
+/// 全塞成并列变体、backupUrls 恒空，首条死了
+/// 引擎没线可切；现在同画质归成一个变体，首
+/// 条当主线、其余按序当备用线路，引擎恢复链
+/// 自己逐条切（见 backupSwitchRequest）
+struct LocalStreamLineGroup {
+    var quality: Int = 0
+    var lines: [(url: URL, transport: LocalStreamTransport)] = []
+
+    var primary: (url: URL, transport: LocalStreamTransport)? {
+        lines.first
+    }
+    var backups: [URL] {
+        lines.dropFirst().map(\.url)
+    }
+
+    /// 按画质归组（保画质首次出现的次序），组内
+    /// https 排前面、其余保源给的次序（稳定排，
+    /// 源已排过一次，这里兜旧源），同址去重
+    static func group(
+        _ parsed: [(quality: Int, url: URL,
+                    transport: LocalStreamTransport)]
+    ) -> [LocalStreamLineGroup] {
+        var groups: [LocalStreamLineGroup] = []
+        var seen = Set<String>()
+        for item in parsed {
+            guard seen.insert(item.url.absoluteString)
+                .inserted else { continue }
+            if let index = groups.firstIndex(where: {
+                $0.quality == item.quality
+            }) {
+                groups[index].lines.append(
+                    (item.url, item.transport))
+            } else {
+                groups.append(LocalStreamLineGroup(
+                    quality: item.quality,
+                    lines: [(item.url, item.transport)]))
+            }
+        }
+        for index in groups.indices {
+            groups[index].lines = groups[index].lines
+                .enumerated()
+                .sorted { a, b in
+                    let aClear = a.element.transport
+                        .cleartext ? 1 : 0
+                    let bClear = b.element.transport
+                        .cleartext ? 1 : 0
+                    return aClear != bClear
+                        ? aClear < bClear
+                        : a.offset < b.offset
+                }
+                .map(\.element)
+        }
+        return groups
+    }
+}
+
+/// 本地流失败回网页的记账（源契约 fallback:"web"、
+/// onFailure「只重取一次，再失败回网页线」一直写
+/// 着，宿主旧版没接：刷新时无条件再调 localStream，
+/// 源缓存期内拿回同一批死地址原样重播，永远到不
+/// 了网页线）。按集记取流次数与见过的全部线路
+/// 地址：同集最多取两次（首次 + 失败后重取一
+/// 次），重取拿回的全是见过的地址就直接判回网
+/// 页，不重播死线。切集自动清账
+struct LocalStreamFallbackTracker {
+    private(set) var episodeIndex = -1
+    private(set) var fetches = 0
+    private var seenURLs: Set<String> = []
+
+    /// 本集是否还许再取一次本地流
+    func canFetch(index: Int) -> Bool {
+        index != episodeIndex || fetches < 2
+    }
+
+    /// 本集是否已有本地流在播/播过（刷新阈值用）
+    func isActive(index: Int) -> Bool {
+        index == episodeIndex && fetches > 0
+    }
+
+    /// 全部线路地址：主线 + 各变体的主线与备用
+    static func lineURLs(
+        of request: PlaybackRequest
+    ) -> Set<String> {
+        var urls = Set<String>()
+        if let url = request.url {
+            urls.insert(url.absoluteString)
+        }
+        for url in request.backupUrls {
+            urls.insert(url.absoluteString)
+        }
+        for variant in request.variants {
+            if let url = variant.url {
+                urls.insert(url.absoluteString)
+            }
+            for url in variant.backupUrls {
+                urls.insert(url.absoluteString)
+            }
+        }
+        return urls
+    }
+
+    /// 详情页点集先取的流不在会话的取址路径上，
+    /// 建会话时把那次取流补进账，失败后只剩一次
+    /// 重取额度
+    mutating func seed(
+        _ request: PlaybackRequest, index: Int
+    ) {
+        episodeIndex = index
+        fetches = 1
+        seenURLs = Self.lineURLs(of: request)
+    }
+
+    /// 收下一次取流结果：能播回 nil 并记账；重取
+    /// 拿回的全是已失败的地址（源缓存原样回）时
+    /// 回回网页的原因，调用方别把请求交给引擎
+    mutating func accept(
+        _ request: PlaybackRequest, index: Int
+    ) -> String? {
+        if index != episodeIndex {
+            episodeIndex = index
+            fetches = 0
+            seenURLs = []
+        }
+        let urls = Self.lineURLs(of: request)
+        if fetches > 0, !urls.isEmpty,
+           urls.isSubset(of: seenURLs) {
+            return "重取仍是同一批已失败地址"
+        }
+        fetches += 1
+        seenURLs.formUnion(urls)
+        return nil
+    }
+}
+
 enum LocalStreamPlayback {
     /// 点集后尝试本地取流：契约未启用/webOnly
     /// 直接回 nil 走网页（零请求）；启用才调
@@ -368,7 +567,8 @@ enum LocalStreamPlayback {
         }
         let headers = sanitizedHeaders(
             data["headers"] as? [String: Any])
-        var variants: [PlaybackVariant] = []
+        var parsedLines: [(quality: Int, url: URL,
+                           transport: LocalStreamTransport)] = []
         var bestDuration = LocalStreamContract
             .durationSeconds(data)
         for stream in streams.prefix(8) {
@@ -392,9 +592,30 @@ enum LocalStreamPlayback {
                 : qualityHeight(
                     JSON.dictString(
                         stream["quality"]))
-            variants.append(PlaybackVariant(
+            parsedLines.append((
                 quality: quality, url: url,
-                backupUrls: [], playlistText: nil,
+                transport: LocalStreamTransport.parse(
+                    stream, url: url)))
+        }
+        // 同档备份归成一个变体的备用线路（旧版
+        // backupUrls 恒空、首条死了没线可切）；
+        // 组内 https 排前，协议一个字不改
+        let groups = LocalStreamLineGroup
+            .group(parsedLines)
+        var variants: [PlaybackVariant] = []
+        var transportByURL: [String: LocalStreamTransport] = [:]
+        for group in groups {
+            guard let primary = group.primary
+            else { continue }
+            for line in group.lines {
+                transportByURL[line.url.absoluteString]
+                    = line.transport
+            }
+            variants.append(PlaybackVariant(
+                quality: group.quality,
+                url: primary.url,
+                backupUrls: group.backups,
+                playlistText: nil,
                 headers: headers,
                 decryptionKeyHex: ""))
         }
@@ -455,16 +676,30 @@ enum LocalStreamPlayback {
             }
             finalVariants.append(copy)
         }
+        // 选线协议形态进日记（源 1.1.10 契约，
+        // 旧源按地址推）：一眼看出官方发的是
+        // 明文 IP 还是 https 域名，不用再靠
+        // -1022 反推。只记形态与条数，不记地址
+        let chosen = transportByURL[
+            bestURL.absoluteString]
+        let lineCount = finalVariants.reduce(0) {
+            $0 + 1 + $1.backupUrls.count
+        }
         DiaryStore.shared.add(
             "localStream成功本地播 平台=" + accountId
                 + " 时长=\(Int(duration))秒"
                 + " 画质=\(best.quality)"
-                + " 流数=\(finalVariants.count)"
+                + " 线路=\(lineCount)条"
+                + "（主线" + (chosen?.diaryText ?? "?")
+                + " 同档备用\(best.backupUrls.count)条"
+                + (chosen?.requiresCleartextProxy == true
+                   ? " 明文走资源代理" : "")
+                + "）"
                 + (LocalStreamContract.boolValue(
                    data["fromCache"])
                    ? " 缓存" : ""))
-        let request = PlaybackRequest(
-            url: bestURL, backupUrls: [],
+        var request = PlaybackRequest(
+            url: bestURL, backupUrls: best.backupUrls,
             playlistText: nil, headers: finalHeaders,
             title: title, startPosition: start,
             variants: finalVariants,
@@ -474,6 +709,10 @@ enum LocalStreamPlayback {
             expectedDuration: duration > 0
                 ? duration : expected,
             decryptionKeyHex: "")
+        // 本地流标记：引擎的确定性错误快切线只
+        // 对本地流生效，红果等原生源的 403 掷骰
+        // 子等待节奏不受影响
+        request.isLocalStreamAttempt = true
         return request.applyingHost403Preference(
             logContext: "localStream起播")
     }

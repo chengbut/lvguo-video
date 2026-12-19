@@ -190,3 +190,35 @@ struct WebToastView: View {
             .allowsHitTesting(false)
     }
 }
+
+/// 官方报错在场时的底部小出口（222）：25 秒
+/// 没起播但页上有官方错误码/付费墙时，居中重试
+/// 卡会把证据和登录入口一起盖住。降级成贴底一
+/// 小条，页面原文整幅可见，重试/继续等待还在
+struct WebErrorExitBar: View {
+    let errorText: String
+    let onRetry: () -> Void
+    let onWait: () -> Void
+    var body: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 12) {
+                Text(errorText)
+                    .font(.footnote)
+                    .foregroundStyle(
+                        Color.white.opacity(0.85))
+                    .lineLimit(2)
+                Spacer(minLength: 8)
+                WebPillButton(
+                    title: "重试", filled: true,
+                    action: onRetry)
+                WebPillButton(
+                    title: "继续等待", filled: false,
+                    action: onWait)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.82))
+        }
+    }
+}

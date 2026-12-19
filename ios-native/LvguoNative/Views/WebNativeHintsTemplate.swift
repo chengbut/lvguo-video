@@ -378,9 +378,13 @@ extension WebNativeHintsScript {
       // （181）：登录入口与付费墙要能点能滚；
       // 无边框 embed 照常铺满防缩角落
       if(H.needsRelogin)return;
+      // 222 腾讯 fullscreen 已关（inline定版），
+      // 这道门若还认它，hideChrome/lockScroll
+      // 都没声明的 hints 会连藏边框铺满一起丢
       if(!H.hideChrome&&!H.lockScroll
          &&!H.fullscreen&&!B
          &&H.platform!=='youku'
+         &&H.platform!=='tencent'
          &&H.platform!=='iqiyi')return;
       // 爱奇艺 fill 纠偏（196）：源 fillCss 多
       // 按桌面 embed 容器写死偏移，回退官方
@@ -876,9 +880,13 @@ extension WebNativeHintsScript {
       // UI 进程全屏控制器是闪退高危路径；
       // 真播放器靠截流切原生，用户也可点
       // 官方全屏钮。原页/lite 照常
-      // 210 优酷彻底不进系统播放器：embed/page
-      // 都只网页播，操控走宿主底栏
-      if(H.platform==='youku'){
+      // 210 优酷彻底不进系统播放器，222 腾讯
+      // 照走：embed/page/lite 都只网页播，操控
+      // 走宿主底栏。爱奇艺不进这支，形态不动。
+      // 模板里优酷的铺满/observer 专属分支不
+      // 跟着扩，这里只扩自动全屏这一层
+      if(H.platform==='youku'
+         ||H.platform==='tencent'){
         fsDone=true;return;}
       if(B){
         fsDone=true;return;}

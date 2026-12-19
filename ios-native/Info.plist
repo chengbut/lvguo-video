@@ -2,6 +2,28 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- ATS：本地流的实际路径是资源代理 PlaybackResourceLoader
+	     用 URLSession 带头重发（带 UA/Referer 就走代理，见
+	     PlaybackEngine.buildAsset），软件内核回环代理与格式探针
+	     也都是 URLSession。NSAllowsArbitraryLoadsForMedia 按
+	     Apple 文档只放 AVFoundation 媒体、明确不影响 URLSession，
+	     放了也解不了 -1022；且它一出现系统就忽略
+	     NSAllowsArbitraryLoads，两者不能叠。NSExceptionDomains
+	     同样走不通：腾讯官方 CDN 是运行时才知道的 IP 字面量、
+	     每次取流还可能换，构建时写不出来。所以这里只留
+	     NSAllowsArbitraryLoads 一把钥匙，不再加媒体/网页/本地
+	     网络的细钥匙（加任何一把都会让这把失效）。
+	     风险：全应用明文 HTTP 都放行，HTTPS 也不再有 TLS 1.2
+	     与前向保密的 ATS 地板（默认证书校验仍在）。侧载不上
+	     App Store，没有审核要 justification 的问题，但真风险
+	     在传输面：明文 CDN 上的流地址和请求头沿途可见。收窄
+	     靠代码侧：cookie 只按平台域作用域注入、IP CDN 不带
+	     会话，源接口本身仍是 https。 -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 	<key>LvguoDiaryUploadToken</key>
 	<string>$(LVGUO_DIARY_UPLOAD_TOKEN)</string>
 	<key>UIBackgroundModes</key>

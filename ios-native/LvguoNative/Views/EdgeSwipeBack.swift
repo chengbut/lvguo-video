@@ -13,12 +13,18 @@ struct EdgeSwipeBackModifier: ViewModifier {
     /// true = 本页是 fullScreenCover 呈现，需要边缘手势；
     /// false = 只保导航栈系统手势
     var coverDismiss: Bool = false
+    /// 手势真关页前回调（222 网页播放记关页
+    /// 原因用），其余页面不传、行为不变
+    var onDismiss: (() -> Void)? = nil
 
     func body(content: Content) -> some View {
         content.background(
             EdgeSwipeBackInstaller(
                 coverDismiss: coverDismiss,
-                onDismiss: { dismiss() }
+                onDismiss: {
+                    onDismiss?()
+                    dismiss()
+                }
             )
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
@@ -33,8 +39,11 @@ extension View {
     }
 
     /// fullScreenCover 页面：左边缘右滑关闭
-    func coverSwipeBack() -> some View {
-        modifier(EdgeSwipeBackModifier(coverDismiss: true))
+    func coverSwipeBack(
+        onDismiss: (() -> Void)? = nil
+    ) -> some View {
+        modifier(EdgeSwipeBackModifier(
+            coverDismiss: true, onDismiss: onDismiss))
     }
 }
 
