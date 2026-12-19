@@ -1,0 +1,23 @@
+name: tmp-replace-ios214
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifact and replace release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p work && cd work
+          gh api repos/chengbut/lvguo-video/actions/artifacts/17308244520/zip > artifact.zip
+          unzip -o artifact.zip
+          ls -lah
+          cp lvguo-native-unsigned.ipa lvguo-2.7.0-ios-unsigned.ipa
+          sha256sum lvguo-2.7.0-ios-unsigned.ipa
+          gh release upload v2.7.0 lvguo-2.7.0-ios-unsigned.ipa --clobber --repo chengbut/lvguo-video
+          gh release view v2.7.0 --repo chengbut/lvguo-video --json assets --jq '.assets[] | [.name, .size, .updatedAt, .digest] | @tsv'
