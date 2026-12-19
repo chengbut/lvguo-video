@@ -1529,10 +1529,11 @@ struct DiagnosticsView: View {
                                 }
                                 .disabled(updateBusy)
                             }
-                            if let full = AppUpdate
-                                .fullDownloadURL(info) {
-                                Link("全量下载", destination: full)
+                            Button("全量下载") {
+                                Haptics.tap()
+                                downloadFull(info)
                             }
+                            .disabled(updateBusy)
                         }
                         .font(.subheadline)
                     }
@@ -1731,6 +1732,38 @@ struct DiagnosticsView: View {
                     Haptics.error()
                     updateStatus = "检查失败："
                         + error.localizedDescription
+                }
+            }
+            updateBusy = false
+            updateTask = nil
+        }
+    }
+
+    /// 全量包应用内下载（镜像主线+原线路兜底，
+    /// 校验过了弹分享）；全线失败才提示重试，
+    /// 不再把直链甩给浏览器下错都不知道
+    private func downloadFull(_ info: AppUpdateInfo) {
+        updateBusy = true
+        mergedIPAURL = nil
+        updateTask = Task {
+            do {
+                let url = try await AppUpdate.downloadFullIPA(
+                    info) { status in
+                    Task { @MainActor in updateStatus = status }
+                }
+                mergedIPAURL = url
+                Haptics.success()
+                updateStatus = "全量包已下载校验，发送到 SideStore "
+                    + "覆盖安装（数据保留）"
+            } catch is CancellationError {
+                updateStatus = "全量下载已取消"
+            } catch {
+                if Task.isCancelled {
+                    updateStatus = "全量下载已取消"
+                } else {
+                    Haptics.error()
+                    updateStatus = "全量下载失败（"
+                        + error.localizedDescription + "），稍后重试"
                 }
             }
             updateBusy = false

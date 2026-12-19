@@ -73,6 +73,26 @@ object UpdateChecker {
             "/releases/download/"
 
     /**
+     * Enzonic 自建镜像（2026-12-20 主人拍板切主线）：
+     * 服务端每 30 分钟从 GitHub Releases 同步三端
+     * 最新包到稳定文件名，/manifest 给版本/tag/
+     * 资产名/size/sha256，/health 唤醒（免费机空闲
+     * 会睡）。检查先读它：有新版就以它为准（GitHub
+     * 只尽力补发布说明、失败不挡更新），镜像没新版
+     * 或读不到再走原 GitHub 竞速——镜像同步最多晚
+     * 30 分钟，不能让刚发的版被镜像旧清单挡住。
+     * 总带宽约 17Mbps 且多线程无增益，下载只走单线。
+     */
+    private const val ENZONIC_BASE =
+        "https://frosty-canyon-node.enzonic.dev"
+    private const val ENZONIC_HOST =
+        "frosty-canyon-node.enzonic.dev"
+    private val ENZONIC_FILES = mapOf(
+        false to "lvguo-android-latest.apk",
+        true to "lvguo-tv-latest.apk",
+    )
+
+    /**
      * 公共 GitHub 镜像前缀（检查与下载共用这一份，防
      * 两处清单漂移）。GitHub 直连在部分网络下会超时
      * （用户实测 github.com:443 连接 15s 超时），镜像
@@ -109,6 +129,10 @@ object UpdateChecker {
         val sha256: String?,
         /** 资产 updated_at（ISO8601）；判镜像新旧用。 */
         val updatedAt: String = "",
+        /** Enzonic 镜像稳定直链（与本资产 size+sha256
+         *  对得上才挂）；下载主线，坏了回落 [downloadUrl]
+         *  的 gh-proxy/GitHub 线路。 */
+        val mirrorUrl: String? = null,
     )
 
     data class Update(
@@ -249,6 +273,185 @@ object UpdateChecker {
         if (parseVersion(current) == null) {
             return Result.Failed("应用版本号无效")
         }
+        // 主线：Enzonic 清单（唤醒+短超时，读不到当没有）
+        val mirror = runCatching { fetchEnzonicUpdate(context) }
+            .getOrNull()
+        val mirrorResult = mirror?.let {
+            evaluateCandidate(context, manual, current, it)
+        }
+        if (mirrorResult != null) {
+            // 镜像已确认有新版。GitHub 只尽力补一手：
+            // 补发布说明、或逮住镜像还没同步到的更
+            // 新版；它失败/更旧/说已最新都不挡镜像
+            // 这份更新（GitHub 全线不通正是镜像存在的
+            // 意义）。
+            val github = runCatching {
+                checkViaGithub(context, manual, current, mirror?.asset)
+            }.getOrNull()
+            if (github is Result.Available &&
+                compareVersions(
+                    github.update.version, mirrorResult.update.version,
+                ) >= 0
+            ) {
+                return github
+            }
+            return mirrorResult
+        }
+        // 镜像没新版/读不到：原 GitHub 竞速照常（镜像
+        // 同步晚最多 30 分钟，刚发的版靠这条兜住）；
+        // GitHub 查到的包若与镜像清单 size+sha256
+        // 对得上，下载仍主走镜像。
+        return checkViaGithub(context, manual, current, mirror?.asset)
+    }
+
+    /**
+     * 候选更新过提醒口径（与 GitHub 路同一套）：低版本、
+     * 坏包抑制、同版本换包指纹、忽略此版本都判掉，
+     * 通过才回 Available。GitHub 路内联了同一逻辑
+     * （要写 lastCheckDetail 细节），改口径两处一起改。
+     */
+    private fun evaluateCandidate(
+        context: Context,
+        manual: Boolean,
+        current: String,
+        update: Update,
+    ): Result.Available? {
+        val cmp = compareVersions(update.version, current)
+        if (cmp < 0) return null
+        val asset = update.asset ?: return null
+        if (!manual && asset.sha256 != null &&
+            prefs(context).getString(KEY_REJECTED_DIGEST, null) ==
+            asset.sha256
+        ) {
+            return null
+        }
+        if (cmp == 0) {
+            if (!sameVersionUpdateAvailable(
+                    context, update.version, asset, manual,
+                )
+            ) {
+                return null
+            }
+        } else if (!manual &&
+            update.version == ignoredVersion(context)
+        ) {
+            return null
+        }
+        return Result.Available(update)
+    }
+
+    /** 唤醒镜像（免费机空闲会睡，唤醒约数秒）；成败不抛。 */
+    internal fun wakeEnzonic() {
+        runCatching {
+            val conn = ProxySettings.openHttp("$ENZONIC_BASE/health")
+            conn.connectTimeout = 5_000
+            conn.readTimeout = 8_000
+            conn.setRequestProperty("User-Agent", "LvguoVideo Android")
+            try {
+                conn.responseCode
+                runCatching { conn.inputStream.use { it.readBytes() } }
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    /**
+     * 读镜像清单拼本形态候选更新；任一字段对不上回
+     * null 走 GitHub，不凑数。清单不带发布说明，notes
+     * 留空（GitHub 补得上就用它那份）。GitHub 兜底
+     * 地址按 tag+资产名拼回本仓库 releases/download，
+     * 拼完再过 [isTrustedDownloadUrl]；资产名须含版本
+     * 且无路径字符，防清单被篡改时拼出外站/异版包。
+     * 安装包本身另有 size+sha256+包信息校验兜底。
+     */
+    private fun fetchEnzonicUpdate(context: Context): Update? {
+        wakeEnzonic()
+        val conn = ProxySettings.openHttp(
+            "$ENZONIC_BASE/manifest?t=" + System.currentTimeMillis(),
+        )
+        conn.connectTimeout = 5_000
+        conn.readTimeout = 6_000
+        conn.setRequestProperty("User-Agent", "LvguoVideo Android")
+        conn.setRequestProperty("Cache-Control", "no-cache")
+        val body = try {
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+                return null
+            }
+            conn.inputStream.use { input ->
+                val buf = ByteArray(64 * 1024)
+                var total = 0
+                while (total < buf.size) {
+                    val n = input.read(buf, total, buf.size - total)
+                    if (n < 0) break
+                    total += n
+                }
+                String(buf, 0, total, Charsets.UTF_8)
+            }
+        } finally {
+            conn.disconnect()
+        }
+        val tv = isTvFormFactor(context)
+        val pkg = runCatching {
+            JSONObject(body).optJSONObject("packages")
+                ?.optJSONObject(if (tv) "tv" else "android")
+        }.getOrNull() ?: return null
+        val tag = pkg.optString("version").trim()
+        if (isTvTag(tag) != tv) return null
+        if (!tv && !tag.startsWith("v")) return null
+        val version = tagVersion(tag)
+        if (parseVersion(version) == null) return null
+        val stableFile = ENZONIC_FILES.getValue(tv)
+        if (pkg.optString("file").trim() != stableFile) return null
+        val assetName = pkg.optString("asset").trim()
+        if (!assetName.matches(Regex("[A-Za-z0-9._-]+\\.apk")) ||
+            !nameContainsVersion(assetName, version)
+        ) {
+            return null
+        }
+        val size = pkg.optLong("size", 0L)
+        val sha256 = pkg.optString("sha256").trim().lowercase()
+            .takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+        if (size <= 0 || sha256 == null) return null
+        val downloadUrl = "$DOWNLOAD_PREFIX$tag/$assetName"
+        if (!isTrustedDownloadUrl(downloadUrl)) return null
+        return Update(
+            version = version,
+            url = RELEASE_PREFIX + "tag/" + tag,
+            notes = "",
+            asset = Asset(
+                name = assetName,
+                downloadUrl = downloadUrl,
+                size = size,
+                sha256 = sha256,
+                updatedAt = pkg.optString("updated_at").trim(),
+                mirrorUrl = "$ENZONIC_BASE/files/$stableFile",
+            ),
+        )
+    }
+
+    /**
+     * 镜像直链白名单：只认 Enzonic 精确主机 + /files/
+     * 下两个稳定名（https、无端口无查询串花样）。
+     */
+    fun isTrustedMirrorUrl(url: String): Boolean {
+        val parsed = runCatching { URL(url) }.getOrNull()
+            ?: return false
+        return parsed.protocol == "https" &&
+            parsed.host == ENZONIC_HOST &&
+            parsed.port == -1 &&
+            parsed.query == null &&
+            ENZONIC_FILES.values.any {
+                parsed.path == "/files/$it"
+            }
+    }
+
+    private fun checkViaGithub(
+        context: Context,
+        manual: Boolean,
+        current: String,
+        mirrorAsset: Asset?,
+    ): Result {
         val body = try {
             fetchRelease(context)
         } catch (e: HttpStatusException) {
@@ -283,7 +486,19 @@ object UpdateChecker {
                 "更新服务器返回的发布页不属于本项目，已忽略",
             )
         }
-        val asset = pickAsset(context, parseAssets(json), version)
+        val picked = pickAsset(context, parseAssets(json), version)
+        // 镜像清单与 GitHub 资产 size+sha256 全对上才挂
+        // 镜像直链（稳定名可能还没同步到这一版，对不上
+        // 就纯走原线路，绝不下错位包）
+        val asset = if (picked != null && mirrorAsset != null &&
+            picked.sha256 != null &&
+            picked.sha256 == mirrorAsset.sha256 &&
+            picked.size == mirrorAsset.size
+        ) {
+            picked.copy(mirrorUrl = mirrorAsset.mirrorUrl)
+        } else {
+            picked
+        }
         if (!manual && asset?.sha256 != null &&
             prefs(context).getString(KEY_REJECTED_DIGEST, null) ==
             asset.sha256

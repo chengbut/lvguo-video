@@ -99,8 +99,16 @@ object UpdateDownloader {
     private const val PREFS = "app_update"
     private const val KEY_LAST_ROUTE = "lastUpdateRoute"
 
-    /** 一条下载线路：prefix 为空是直连，否则是镜像前缀。 */
-    private data class Route(val prefix: String, val label: String)
+    /**
+     * 一条下载线路：prefix 为空是直连，否则是 gh-proxy
+     * 前缀（拼在 GitHub 资产地址前）；directUrl 非空时
+     * 直接下这个地址（Enzonic 镜像稳定直链，不拼前缀）。
+     */
+    private data class Route(
+        val prefix: String,
+        val label: String,
+        val directUrl: String? = null,
+    )
 
     /** 探活排序结果：routes 已按估时升序，scores 为估时毫秒。 */
     private data class RankedRoutes(
@@ -550,6 +558,64 @@ object UpdateDownloader {
             if (part.isFile) part.length() else 0L, asset.size,
         )
 
+        // 主线：Enzonic 镜像单线（2026-12-20）。总带宽
+        // 约 17Mbps、多线程无增益，所以不进下面的分片
+        // 竞速；downloadTo 自带断点续传、卡顿检测与
+        // size+sha256+包信息校验，失败/超时/校验不过
+        // 就带着 .part 落回原 gh-proxy/GitHub 全套线路
+        // （校验不过时 downloadTo 已删坏 .part）。
+        val mirrorUrl = asset.mirrorUrl
+            ?.takeIf { UpdateChecker.isTrustedMirrorUrl(it) }
+        if (mirrorUrl != null) {
+            UpdateChecker.wakeEnzonic()
+            val mirrorRoute = Route(
+                "", "Enzonic 镜像", directUrl = mirrorUrl,
+            )
+            var mirrorAttempt = 0
+            while (true) {
+                if (isCancelled()) return DownloadResult.Cancelled
+                try {
+                    val done = downloadTo(
+                        context, update, asset, mirrorRoute, part,
+                        isCancelled, onProgress,
+                    )
+                    if (!done) return DownloadResult.Cancelled
+                    DiaryStore.add("更新下载：Enzonic 镜像单线完成")
+                    onProgress(asset.size, asset.size)
+                    return finishPart(target, part)
+                } catch (e: DownloadException) {
+                    // 瞬时中断同线续传一次；卡顿/限流/校验
+                    // 不过这类 preferSwitch 直接换原线路
+                    if (e.retryable && !e.preferSwitch &&
+                        mirrorAttempt == 0
+                    ) {
+                        mirrorAttempt++
+                        if (!sleepCancellable(
+                                backoffMs(1, e.retryAfterMs),
+                                isCancelled,
+                            )
+                        ) {
+                            return DownloadResult.Cancelled
+                        }
+                        continue
+                    }
+                    DiaryStore.add(
+                        "更新下载：Enzonic 镜像失败（" +
+                            (e.message ?: e.kind.human) +
+                            "），切原线路续传",
+                    )
+                    break
+                } catch (e: Exception) {
+                    DiaryStore.add(
+                        "更新下载：Enzonic 镜像失败（" +
+                            (e.message ?: "网络错误") +
+                            "），切原线路续传",
+                    )
+                    break
+                }
+            }
+            if (isCancelled()) return DownloadResult.Cancelled
+        }
         val ranked = orderRoutes(context, asset, isCancelled)
         val routes = ranked.routes
         if (isCancelled()) return DownloadResult.Cancelled
@@ -791,7 +857,7 @@ object UpdateDownloader {
         var consumed = false
         return try {
             val (opened, code) = openFollowingRedirects(
-                route.prefix + asset.downloadUrl,
+                route.directUrl ?: (route.prefix + asset.downloadUrl),
                 route,
                 rangeFrom = 0L,
                 rangeEnd = PROBE_BYTES - 1,
@@ -1127,7 +1193,7 @@ object UpdateDownloader {
             var consumed = false
             try {
                 val (opened, code) = openFollowingRedirects(
-                    route.prefix + asset.downloadUrl, route,
+                    route.directUrl ?: (route.prefix + asset.downloadUrl), route,
                     rangeFrom = from + have, rangeEnd = to,
                     ifRange = null,
                     connectTimeoutMs = 4_000, readTimeoutMs = 6_000,
@@ -1245,7 +1311,7 @@ object UpdateDownloader {
         var conn: HttpURLConnection? = null
         try {
             val (opened, code) = openFollowingRedirects(
-                route.prefix + asset.downloadUrl,
+                route.directUrl ?: (route.prefix + asset.downloadUrl),
                 route,
                 rangeFrom = resumeFrom.takeIf { it > 0 },
                 rangeEnd = null,
@@ -1609,7 +1675,8 @@ object UpdateDownloader {
             preferSwitch = true,
         )
         val host = resolved.host?.lowercase() ?: ""
-        val mirrorHost = route.prefix.takeIf { it.isNotEmpty() }
+        val mirrorHost = (route.directUrl
+            ?: route.prefix.takeIf { it.isNotEmpty() })
             ?.let { runCatching { URL(it).host }.getOrNull() }
         val trusted = resolved.protocol == "https" &&
             (host == "github.com" ||
@@ -1726,7 +1793,11 @@ object UpdateDownloader {
         val lastPrefix = lastRoutePrefix(context)
         val mirrors = UpdateChecker.MIRROR_PREFIXES
             .sortedByDescending { it == lastPrefix }
-        return mirrors.map { it + asset.downloadUrl } +
+        val enzonic = asset.mirrorUrl
+            ?.takeIf { UpdateChecker.isTrustedMirrorUrl(it) }
+            ?.let { listOf(it) } ?: emptyList()
+        return enzonic +
+            mirrors.map { it + asset.downloadUrl } +
             asset.downloadUrl +
             update.url
     }

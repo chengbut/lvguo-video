@@ -23,6 +23,11 @@ struct AppUpdateInfo {
     var deltaURL: String?
     var deltaSHA256: String?
     var deltaSize: Int
+    /// Enzonic 镜像全量直链与校验值：清单 size 与源
+    /// 条目 size 对得上才挂（稳定名可能还没同步到
+    /// 这一版，对不上宁可不挂，绝不下错位包）
+    var mirrorURL: String?
+    var mirrorSHA256: String?
 
     var hasDelta: Bool {
         deltaURL != nil && !(deltaSHA256 ?? "").isEmpty
@@ -32,6 +37,17 @@ struct AppUpdateInfo {
 enum AppUpdate {
     static let sourceURL = "https://raw.githubusercontent.com/"
         + "chengbut/lvguo-video/native-rewrite/altstore-source.json"
+
+    /// Enzonic 自建镜像（2026-12-20 主人拍板切
+    /// 主线）：服务端每 30 分钟从 GitHub Releases
+    /// 同步最新包到稳定文件名。清单里 iOS 只有
+    /// 2.7.0 这种版本号、没有构建号（218/219 都叫
+    /// 2.7.0），判新版仍得认 SideStore 源的
+    /// buildVersion；镜像管全量包下载，size 对得
+    /// 上才挂直链，下载完再验 sha256。
+    private static let enzonicBase =
+        "https://frosty-canyon-node.enzonic.dev"
+    private static let enzonicIOSFile = "lvguo-ios-latest.ipa"
 
     private static let mirrorPrefixes = [
         "https://gh-proxy.com/", "https://ghfast.top/",
@@ -65,6 +81,61 @@ enum AppUpdate {
     /// 最大者（与模块商店同口径）。每轮带时间戳
     /// 防缓存 + no-cache 头
     static func check() async throws -> AppUpdateInfo {
+        let info = try await checkSource()
+        return await attachMirror(info)
+    }
+
+    /// 唤醒镜像（免费机空闲会睡）+ 读清单：iOS 包
+    /// size 与源条目一致才把镜像直链和 sha256 挂上。
+    /// 镜像睡不醒/读不到/还没同步到这一版都原样
+    /// 返回，下载自然走原线路，不挡检查结果
+    private static func attachMirror(
+        _ info: AppUpdateInfo
+    ) async -> AppUpdateInfo {
+        guard info.size > 0 else { return info }
+        await wakeMirror()
+        let bust = Int(Date().timeIntervalSince1970)
+        guard let target = URL(
+            string: "\(enzonicBase)/manifest?t=\(bust)")
+        else { return info }
+        var request = URLRequest(url: target)
+        request.timeoutInterval = 6
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue(
+            "no-cache", forHTTPHeaderField: "Cache-Control")
+        let session = ProxySettings.makeSession(ephemeral: true)
+        defer { session.invalidateAndCancel() }
+        guard let (data, response) = try? await session.data(
+                for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              data.count < 64 * 1024,
+              let root = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any],
+              let pkg = (root["packages"] as? [String: Any])?["ios"]
+                as? [String: Any],
+              pkg["file"] as? String == enzonicIOSFile,
+              pkg["size"] as? Int == info.size,
+              let sha = (pkg["sha256"] as? String)?.lowercased(),
+              sha.count == 64,
+              sha.allSatisfy({ $0.isHexDigit })
+        else { return info }
+        var updated = info
+        updated.mirrorURL = "\(enzonicBase)/files/\(enzonicIOSFile)"
+        updated.mirrorSHA256 = sha
+        return updated
+    }
+
+    private static func wakeMirror() async {
+        guard let target = URL(string: "\(enzonicBase)/health")
+        else { return }
+        var request = URLRequest(url: target)
+        request.timeoutInterval = 8
+        let session = ProxySettings.makeSession(ephemeral: true)
+        defer { session.invalidateAndCancel() }
+        _ = try? await session.data(for: request)
+    }
+
+    private static func checkSource() async throws -> AppUpdateInfo {
         let bust = "?t=\(Int(Date().timeIntervalSince1970))"
         let urls = [sourceURL + bust]
             + mirrorPrefixes.map { $0 + sourceURL + bust }
@@ -163,7 +234,8 @@ enum AppUpdate {
             deltaURL: delta?["url"] as? String,
             deltaSHA256: (delta?["sha256"] as? String)?
                 .lowercased(),
-            deltaSize: delta?["size"] as? Int ?? 0)
+            deltaSize: delta?["size"] as? Int ?? 0,
+            mirrorURL: nil, mirrorSHA256: nil)
     }
 
     static func isNewer(_ info: AppUpdateInfo) -> Bool {
@@ -174,9 +246,82 @@ enum AppUpdate {
             currentVersion, options: .numeric) == .orderedDescending
     }
 
-    /// 全量直链（镜像优先），增量失败回落用
+    /// 全量直链（Enzonic 镜像优先），应用内下载
+    /// 全线失败后开浏览器兜底用
     static func fullDownloadURL(_ info: AppUpdateInfo) -> URL? {
-        candidates(info.downloadURL).first.flatMap(URL.init)
+        if let mirror = info.mirrorURL,
+           let url = URL(string: mirror) {
+            return url
+        }
+        return candidates(info.downloadURL).first.flatMap(URL.init)
+    }
+
+    /// 全量包应用内下载：Enzonic 镜像单线主线（总
+    /// 带宽约 17Mbps、多线程无增益），失败/超时/
+    /// 校验不过逐条切原 gh-proxy 与 GitHub 直连。
+    /// 每条线下完都验 size，有清单 sha256 时连哈希
+    /// 一起验（同一份文件，哪条线下都该对上）；旧版
+    /// 直接把直链甩给浏览器，下错下坏都不知道。
+    /// 成功返回 .ipa 临时文件，调用方弹分享交
+    /// SideStore 覆盖安装
+    static func downloadFullIPA(
+        _ info: AppUpdateInfo,
+        progress: @escaping @Sendable (String) -> Void
+    ) async throws -> URL {
+        var routes: [(label: String, url: String)] = []
+        if let mirror = info.mirrorURL {
+            await wakeMirror()
+            routes.append(("镜像", mirror))
+        }
+        routes += candidates(info.downloadURL).map {
+            ("备用线路", $0)
+        }
+        let cap = info.size > 0 ? info.size : 256 << 20
+        var lastError: Error?
+        for route in routes {
+            try Task.checkCancellation()
+            guard let url = URL(string: route.url) else { continue }
+            do {
+                progress("下载全量包（\(route.label)）… 0%")
+                let file = try await DeltaDownloader.download(
+                    url: url, cap: cap, label: "全量包",
+                    progress: { fraction in
+                        progress(
+                            "下载全量包（\(route.label)）… "
+                                + "\(Int(fraction * 100))%")
+                    })
+                do {
+                    progress("校验全量包…")
+                    let size = (try? file.resourceValues(
+                        forKeys: [.fileSizeKey]))?.fileSize ?? -1
+                    if info.size > 0, size != info.size {
+                        throw UpdateError.message(
+                            "全量包大小不对（\(size)/\(info.size)）")
+                    }
+                    if let expected = info.mirrorSHA256,
+                       try sha256Hex(fileAt: file) != expected {
+                        throw UpdateError.message(
+                            "全量包校验失败")
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: file)
+                    throw error
+                }
+                // 分享给 SideStore 要认 .ipa 扩展名
+                let target = FileManager.default
+                    .temporaryDirectory
+                    .appendingPathComponent(
+                        "lvguo-\(info.version)-\(info.build)"
+                            + "-ios-unsigned.ipa")
+                try? FileManager.default.removeItem(at: target)
+                try FileManager.default.moveItem(
+                    at: file, to: target)
+                return target
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch { lastError = error }
+        }
+        throw lastError ?? UpdateError.message("全量包下载失败")
     }
 
     /// 增量：流式下载差分包到文件（带进度/上限/
@@ -532,16 +677,18 @@ private final class DeltaDownloader: NSObject,
     private var continuation: CheckedContinuation<URL, Error>?
     private var session: URLSession?
     private var cap = 0
+    var label = "增量包"
     private var finished = false
     private var progress: (@Sendable (Double) -> Void)?
     private var lastReported = -1
     private let lock = NSLock()
 
     static func download(
-        url: URL, cap: Int,
+        url: URL, cap: Int, label: String = "增量包",
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
         let downloader = DeltaDownloader()
+        downloader.label = label
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 downloader.start(
@@ -603,7 +750,7 @@ private final class DeltaDownloader: NSObject,
     ) {
         if totalBytesWritten > Int64(cap) {
             finish(with: .failure(AppUpdate.UpdateError.message(
-                "增量包超过大小上限")))
+                "\(label)超过大小上限")))
             return
         }
         guard totalBytesExpectedToWrite > 0 else { return }
@@ -625,7 +772,7 @@ private final class DeltaDownloader: NSObject,
         if let http = downloadTask.response as? HTTPURLResponse,
            http.statusCode != 200 {
             finish(with: .failure(AppUpdate.UpdateError.message(
-                "增量包下载失败（HTTP \(http.statusCode)）")))
+                "\(label)下载失败（HTTP \(http.statusCode)）")))
             return
         }
         // 回调内同步搬走临时文件，回调结束系统即删
@@ -762,39 +909,55 @@ final class AppUpdateChecker: ObservableObject {
         guard !updating else { return }
         let deltaReady = info.hasDelta
             && info.deltaFromBuild == AppUpdate.currentBuild
-        guard deltaReady else {
-            openFullDownload(info)
-            return
-        }
         updating = true
-        statusText = "下载增量包… 0%"
+        statusText = deltaReady ? "下载增量包… 0%" : "下载全量包… 0%"
         Task { @MainActor in
             defer {
                 self.updating = false
             }
-            do {
-                let url = try await AppUpdate.downloadDeltaIPA(
-                    info
-                ) { status in
-                    Task { @MainActor in
-                        // 用户点了「后台进行」后不再顶回弹窗
-                        if AppUpdateChecker.shared.statusText != nil {
-                            AppUpdateChecker.shared.statusText = status
-                        }
+            let report: @Sendable (String) -> Void = { status in
+                Task { @MainActor in
+                    // 用户点了「后台进行」后不再顶回弹窗
+                    if AppUpdateChecker.shared.statusText != nil {
+                        AppUpdateChecker.shared.statusText = status
                     }
                 }
+            }
+            if deltaReady {
+                do {
+                    let url = try await AppUpdate.downloadDeltaIPA(
+                        info, progress: report)
+                    self.statusText = nil
+                    DiaryStore.shared.add(
+                        "自动更新：增量包已合并 "
+                            + "\(info.version)(\(info.build))，"
+                            + "交 SideStore 覆盖安装")
+                    Self.presentShare(url)
+                    return
+                } catch {
+                    DiaryStore.shared.add(
+                        "自动更新：增量失败（"
+                            + error.localizedDescription
+                            + "），改下全量包")
+                }
+            }
+            // 全量：镜像主线+原线路兜底，校验过了才
+            // 交 SideStore；全线都失败才开浏览器直链
+            do {
+                let url = try await AppUpdate.downloadFullIPA(
+                    info, progress: report)
                 self.statusText = nil
                 DiaryStore.shared.add(
-                    "自动更新：增量包已合并 "
+                    "自动更新：全量包已下载校验 "
                         + "\(info.version)(\(info.build))，"
                         + "交 SideStore 覆盖安装")
                 Self.presentShare(url)
             } catch {
                 self.statusText = nil
                 DiaryStore.shared.add(
-                    "自动更新：增量失败（"
+                    "自动更新：全量下载全线失败（"
                         + error.localizedDescription
-                        + "），回落全量直链")
+                        + "），开浏览器直链兜底")
                 self.openFullDownload(info)
             }
         }
