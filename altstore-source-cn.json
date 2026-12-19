@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "223",
+          "buildVersion": "224",
           "date": "2026-12-20",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned-noext.ipa",
-          "localizedDescription": "2.7.0(223)控件版：网页播放看齐原生——玻璃胶囊控件、进度独占一行带拖动气泡、倍速面板、选集/上下集/自动连播、续播跳转、画质探针实测只读；正片手势双击快进退、横滑进度、竖滑亮度音量、长按倍速、防误触锁钉方向，广告/试看/登录/裸开自动撤手势不挡官方页，还有「网页操作」逃生门。含222腾讯本地流与网页诊断。SideStore 源给去扩展版（避 LiveContainer 签名卡扩展弹窗，只丢灵动岛），带扩展原版在 Release 资产里；真机未验",
-          "size": 16277674,
+          "localizedDescription": "2.7.0(224)首帧版：腾讯本地流静默挂死同地址换FFmpeg软件内核并钉核、终局回网页，不再四条同档线空转；在途字节进日记、字节在进看门狗先等、门控后停结构探针，红果零接触。网页播放横屏改到呈现落定再请求，带原因标签日记。含223控件手势与222诊断。SideStore源给去扩展版，带扩展原版在Release资产里；真机未验",
+          "size": 16291584,
           "version": "2.7.0"
         },
         {
