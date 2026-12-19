@@ -177,6 +177,15 @@ enum LoginResultInterpreter {
                     30000, max(0, JSON.dictInt(
                         settle["maxWaitMs"])))
                 if harvestOnly {
+                    // 216 弹窗一出现就锁关闭并显示
+                    // 进度：215 真机主人看界面没动静，
+                    // 两次在第一页手动关了回收
+                    let visitCount =
+                        target.session.harvestVisitUrls.count
+                    target.control.harvestTotal =
+                        max(1, visitCount)
+                    target.control.harvestPage = 1
+                    target.control.harvestLocked = true
                     DiaryStore.shared.add(
                         "登录补回收harvestOnly：模块 \(module.id) 只回收VIP cookie不重登，域\(harvestDomains.count)，串行访问页\(target.session.harvestVisitUrls.count)")
                 }
@@ -1748,6 +1757,23 @@ final class ModuleLoginControl: ObservableObject {
     }
     var onChoose: ((String) -> Void)?
     var onChooseFirstChange: ((Bool) -> Void)?
+    // 216 harvestOnly 回收进度与关页原因：
+    // 弹窗观察本对象，Coordinator 在主线程更新
+    @Published var harvestPage = 1
+    @Published var harvestTotal = 0
+    @Published var harvestLocked = false
+    @Published var harvestTimedOutUnlock = false
+    var closeReasonLogged = false
+
+    /// 关页原因只记第一条（216）：自动路径在
+    /// 关页前先记，手动路径在点按/消失时记，
+    /// 以后看一行定性，不靠缺日志反推
+    func logCloseReason(_ reason: String) {
+        guard !closeReasonLogged else { return }
+        closeReasonLogged = true
+        DiaryStore.shared.add(
+            "登录页关页原因：\(reason)")
+    }
     init() {
         chooseFirst = UserDefaults.standard
             .bool(forKey: "loginChooseFirst")
@@ -1819,6 +1845,86 @@ struct ModuleLoginPopupView: View {
         self.onClose = onClose
         _control = ObservedObject(
             wrappedValue: target.control)
+    }
+
+    private var popupSubtitle: String {
+        if target.session.harvestOnly {
+            return "自动回收登录状态"
+        }
+        if let hints = target.qrHints {
+            return hints.scanApp.isEmpty
+                ? "扫码登录"
+                : "用 \(hints.scanApp) 扫一扫"
+        }
+        return "登录"
+    }
+
+    /// 手动关页（216）：回收锁定期直接拦下，
+    /// 超时解锁后和普通手动关在日记里分得清。
+    /// 自动关页走 onAutoSuccess 直达 onClose，
+    /// 不经过这里，锁不住回收完成路径
+    private func manualClose() {
+        guard !control.harvestLocked else { return }
+        if control.harvestTimedOutUnlock {
+            control.logCloseReason(
+                "回收超时解锁后手动关闭（点按钮）")
+        } else {
+            control.logCloseReason("手动关闭（点按钮）")
+        }
+        onClose()
+    }
+
+    private var harvestHeadline: String {
+        let total = max(1, control.harvestTotal)
+        let page = min(control.harvestPage, total)
+        if control.harvestTimedOutUnlock {
+            return "回收比预期久，已解锁（第 \(page)/\(total) 页）"
+        }
+        return "正在自动回收登录状态（第 \(page)/\(total) 页）"
+    }
+
+    private var harvestDetail: String {
+        if control.harvestTimedOutUnlock {
+            return "可以继续等它跑完，也可以点右上角「完成」关闭。"
+        }
+        return "请勿关闭，跑完会自动关。页面停着不动也是在等登录信息稳定，不是卡死了。"
+    }
+
+    /// 回收进度横幅（216）：替代登录方式栏，
+    /// 回收时选登录方式没有意义，只会误导
+    private var harvestBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                if control.harvestLocked {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                }
+                Text(harvestHeadline)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+            }
+            ProgressView(
+                value: Double(min(
+                    control.harvestPage,
+                    max(1, control.harvestTotal))),
+                total: Double(max(1, control.harvestTotal)))
+                .tint(Color.accentColor)
+            Text(harvestDetail)
+                .font(.caption)
+                .foregroundStyle(
+                    Color.white.opacity(0.7))
+                .fixedSize(
+                    horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+            Color.white.opacity(0.08),
+            in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
     }
 
     /// 官方登录方式（通用选项，181）：源页面
@@ -1894,7 +2000,7 @@ struct ModuleLoginPopupView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Button(action: onClose) {
+                Button(action: manualClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
@@ -1905,6 +2011,8 @@ struct ModuleLoginPopupView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .disabled(control.harvestLocked)
+                .opacity(control.harvestLocked ? 0.35 : 1)
                 .accessibilityLabel("关闭")
                 VStack(alignment: .leading, spacing: 1) {
                     Text(
@@ -1914,18 +2022,12 @@ struct ModuleLoginPopupView: View {
                     .font(.headline)
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    Text(
-                        target.qrHints.map {
-                            $0.scanApp.isEmpty
-                                ? "扫码登录"
-                                : "用 \($0.scanApp) 扫一扫"
-                        } ?? "登录"
-                    )
+                    Text(popupSubtitle)
                     .font(.caption)
                         .foregroundStyle(.white.opacity(0.55))
                 }
                 Spacer()
-                Button("完成", action: onClose)
+                Button("完成", action: manualClose)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
@@ -1934,11 +2036,17 @@ struct ModuleLoginPopupView: View {
                         Color.accentColor, in: Capsule()
                     )
                     .buttonStyle(.plain)
+                    .disabled(control.harvestLocked)
+                    .opacity(control.harvestLocked ? 0.35 : 1)
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
             .padding(.bottom, 8)
-            methodBar
+            if target.session.harvestOnly {
+                harvestBanner
+            } else {
+                methodBar
+            }
             ModuleLoginWebView(
                 url: target.url, session: target.session,
                 qrHints: target.qrHints,
@@ -1962,6 +2070,19 @@ struct ModuleLoginPopupView: View {
             .padding(.bottom, 12)
         }
         .background(SolidPopup.background)
+        // 216 回收期间禁下滑误关；本视图在两处
+        // sheet（我的页/资源页）里共用，一处生效
+        .interactiveDismissDisabled(control.harvestLocked)
+        .onDisappear {
+            // 没记过原因就消失 = 下滑或系统收起
+            if control.harvestTimedOutUnlock {
+                control.logCloseReason(
+                    "回收超时解锁后手动关闭（下滑或系统收起）")
+            } else {
+                control.logCloseReason(
+                    "手动关闭（下滑或系统收起）")
+            }
+        }
     }
 }
 
@@ -3194,6 +3315,7 @@ struct ModuleLoginWebView: UIViewRepresentable {
         private var harvestStableRounds = 0
         private var harvestLastStableCheckAt: Date?
         private var harvestSequenceStarted = false
+        private var harvestLoadStartedAt: Date?
         private var loggedExpired = false
 
         init(
@@ -3231,10 +3353,108 @@ struct ModuleLoginWebView: UIViewRepresentable {
 
         func harvest() {
             cookieStore?.getAllCookies { [weak self] all in
+                // 216 明确回主线程：回收进度是
+                // @Published，定时器也要挂在有
+                // runloop 的线程上才保证会跑
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.session.update(all)
+                    self.evaluateSuccessCookies(all)
+                    self.evaluateHarvestSettle()
+                }
+            }
+        }
+
+        /// 回收总超时解锁看门狗（216）：独立于
+        /// 轮询定时器，哪怕轮询或加载回调全断了，
+        /// 到点也解锁让主人能关，不做死锁弹窗。
+        /// 阈值 = 页数*(每页稳定上限+10秒加载余量)，
+        /// 下限 45 秒；三页/每页10秒时是 60 秒，
+        /// 215 真机正常跑完只用了 15 秒
+        private func scheduleHarvestUnlockWatchdog() {
+            guard session.harvestOnly else { return }
+            let pages = max(1, harvestVisits.count)
+            let perPage = Double(
+                max(5000, session.settleMaxWaitMs)) / 1000
+                + 10
+            let limit = max(45, Double(pages) * perPage)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + limit
+            ) { [weak self] in
+                guard let self, !self.autoClosed,
+                      self.control?.harvestLocked == true
+                else { return }
+                self.control?.harvestLocked = false
+                self.control?.harvestTimedOutUnlock = true
+                self.control?.notice = nil
+                DiaryStore.shared.add(
+                    "登录回收超时解锁：\(Int(limit))秒没跑完（停在第\(self.harvestVisitIndex + 1)/\(max(1, self.harvestVisits.count))页，等加载 \(self.harvestAwaitingLoad)），已允许手动关闭，回收本身继续跑")
+            }
+        }
+
+        /// 页面文本清洗（216）：先藏账号类字段，
+        /// 再去掉网址/邮箱/长令牌串/长数字，压空白
+        /// 后截断。日记只留判断页面性质需要的一点
+        private func sanitizedPageText(
+            _ raw: String, limit: Int
+        ) -> String {
+            var text = raw
+            let patterns: [(String, String)] = [
+                ("(账号|用户名|用户|手机号|电话|UID|uid|ID|id)[:： ]+\\S+",
+                 "$1:[已隐藏]"),
+                ("https?://\\S+", "[网址]"),
+                ("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+", "[邮箱]"),
+                ("[A-Za-z0-9_\\-]{12,}", "[长串]"),
+                ("\\d{5,}", "[数字]"),
+            ]
+            for (pattern, replacement) in patterns {
+                text = text.replacingOccurrences(
+                    of: pattern, with: replacement,
+                    options: .regularExpression)
+            }
+            text = text.components(
+                separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if text.count > limit {
+                text = String(text.prefix(limit)) + "…"
+            }
+            return text.isEmpty ? "(空)" : text
+        }
+
+        /// 回收每页标题与可见文本开头记日记
+        /// （216）：215 只记「加载完成」，个人中心、
+        /// 错误页、让重登的页面分不出来。标题截
+        /// 60 字、正文截 100 字，都过清洗
+        private func captureHarvestPageText(
+            _ webView: WKWebView
+        ) {
+            guard harvestSequenceStarted,
+                  harvestVisitIndex >= 0 else { return }
+            let page = harvestVisitIndex + 1
+            let total = max(1, harvestVisits.count)
+            let location = "\(webView.url?.host ?? "?")"
+                + "\(webView.url?.path ?? "")"
+            let js = "(function(){var t=document.title||'';"
+                + "var b=(document.body&&document.body.innerText)||'';"
+                + "return t+'\\u0001'+b.slice(0,400);})()"
+            webView.evaluateJavaScript(js) { [weak self] result, error in
                 guard let self else { return }
-                self.session.update(all)
-                self.evaluateSuccessCookies(all)
-                self.evaluateHarvestSettle()
+                if let error {
+                    DiaryStore.shared.add(
+                        "登录回收页\(page)/\(total) 标题读取失败：\(location)（\(error.localizedDescription)）")
+                    return
+                }
+                let raw = result as? String ?? ""
+                let parts = raw.components(
+                    separatedBy: "\u{1}")
+                let title = self.sanitizedPageText(
+                    parts.first ?? "", limit: 60)
+                let body = self.sanitizedPageText(
+                    parts.count > 1 ? parts[1] : "",
+                    limit: 100)
+                DiaryStore.shared.add(
+                    "登录回收页\(page)/\(total) 页面：\(location) 标题「\(title)」正文开头「\(body)」")
             }
         }
 
@@ -3255,6 +3475,7 @@ struct ModuleLoginWebView: UIViewRepresentable {
                 }
                 DiaryStore.shared.add(
                     "登录回收三页串行开始：访问页\(harvestVisits.count)，每页名字稳定2轮或\(session.settleMaxWaitMs)ms")
+                scheduleHarvestUnlockWatchdog()
                 if harvestVisits.isEmpty {
                     if session.vipCookiesPresent { closeAfterHarvest(timedOut: false) }
                     return
@@ -3271,6 +3492,20 @@ struct ModuleLoginWebView: UIViewRepresentable {
                     closeAfterHarvest(timedOut: true)
                 }
                 return
+            }
+            // 216 加载回调迟迟不回也要往下走：
+            // 215 的每页超时只从加载完成起算，
+            // didFinish/didFail 都不来就永远等下去
+            if harvestAwaitingLoad,
+               let started = harvestLoadStartedAt,
+               Date().timeIntervalSince(started) >= 15 {
+                harvestAwaitingLoad = false
+                harvestLoadFinishedAt = Date()
+                DiaryStore.shared.add(
+                    "登录回收页\(harvestVisitIndex + 1)/\(max(1, harvestVisits.count)) 加载15秒无回调，按已加载处理继续")
+                if let webView {
+                    captureHarvestPageText(webView)
+                }
             }
             guard !harvestAwaitingLoad,
                   let finished = harvestLoadFinishedAt else { return }
@@ -3302,6 +3537,12 @@ struct ModuleLoginWebView: UIViewRepresentable {
             harvestStableRounds = 0
             harvestLastStableCheckAt = nil
             harvestLoadFinishedAt = nil
+            harvestLoadStartedAt = Date()
+            if session.harvestOnly {
+                control?.harvestPage = index + 1
+                control?.harvestTotal =
+                    max(1, harvestVisits.count)
+            }
             let raw = harvestVisits[index]
             if session.visitedUrls.last != raw {
                 session.visitedUrls.append(raw)
@@ -3345,6 +3586,9 @@ struct ModuleLoginWebView: UIViewRepresentable {
             session.harvestSettleTimedOut = timedOut
             DiaryStore.shared.add(
                 "登录回收完成：VIP cookie \(session.vipCookiesPresent ? "齐" : "未齐")，超时 \(timedOut)，关页交pullSession")
+            control?.harvestLocked = false
+            control?.logCloseReason(
+                "回收完成自动关闭（VIP cookie \(session.vipCookiesPresent ? "齐" : "未齐")，页超时 \(timedOut)\(control?.harvestTimedOutUnlock == true ? "，此前已超时解锁" : "")）")
             if let cookieStore {
                 cookieStore.getAllCookies { [weak self] all in
                     self?.session.update(all)
@@ -3536,6 +3780,7 @@ struct ModuleLoginWebView: UIViewRepresentable {
             autoClosed = true
             DiaryStore.shared.add(
                 "登录成功判定成立（成功文案 \(successTextSeen)，成功 cookie 变化 \(successCookieChanged)，整组证据 \(evidenceSatisfied)，整组 cookie 变化 \(evidenceCookieChanged)，二维码已消失 \(qrGoneAfterSeen)，见过二维码 \(qrSeen)），自动关页交 pullSession")
+            control?.logCloseReason("登录判定成立自动关闭")
             // 先等最后一批 cookie 进快照再关页，
             // 防 pullSession 交回半截会话
             if let cookieStore {
@@ -3559,7 +3804,10 @@ struct ModuleLoginWebView: UIViewRepresentable {
         /// 点「完成」确认，不静默等
         private var suspectedNoted = false
         private func noteSuccessSuspected() {
-            guard !suspectedNoted,
+            // 216 回收期间不许催主人点完成，
+            // 那会把没跑完的回收关了
+            guard !session.harvestOnly,
+                  !suspectedNoted,
                   successTextSeen || evidenceSatisfied
             else { return }
             suspectedNoted = true
@@ -3784,6 +4032,9 @@ struct ModuleLoginWebView: UIViewRepresentable {
                 harvestAwaitingLoad = false
                 harvestLoadFinishedAt = Date()
             }
+            if harvestSequenceStarted {
+                captureHarvestPageText(webView)
+            }
             harvest()
         }
 
@@ -3793,7 +4044,9 @@ struct ModuleLoginWebView: UIViewRepresentable {
             withError error: Error
         ) {
             DiaryStore.shared.add(
-                "模块登录页加载失败：\(error.localizedDescription)"
+                harvestSequenceStarted
+                    ? "登录回收页\(harvestVisitIndex + 1)/\(max(1, harvestVisits.count)) 加载失败：\(webView.url?.host ?? "?")\(webView.url?.path ?? "")（\(error.localizedDescription)）"
+                    : "模块登录页加载失败：\(error.localizedDescription)"
             )
             if harvestSequenceStarted, harvestAwaitingLoad {
                 harvestAwaitingLoad = false
@@ -3808,7 +4061,9 @@ struct ModuleLoginWebView: UIViewRepresentable {
             withError error: Error
         ) {
             DiaryStore.shared.add(
-                "模块登录页加载失败（初始）：\(error.localizedDescription)"
+                harvestSequenceStarted
+                    ? "登录回收页\(harvestVisitIndex + 1)/\(max(1, harvestVisits.count)) 加载失败（初始）：\(webView.url?.host ?? "?")\(webView.url?.path ?? "")（\(error.localizedDescription)）"
+                    : "模块登录页加载失败（初始）：\(error.localizedDescription)"
             )
             if harvestSequenceStarted, harvestAwaitingLoad {
                 harvestAwaitingLoad = false
