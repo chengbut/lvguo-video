@@ -263,11 +263,11 @@ enum LocalStreamPlayback {
             DiaryStore.shared.add(
                 "localStream前refreshVip结果 平台="
                     + accountId
-                    + (vipDict == nil
-                       ? " 无返回"
-                       : harvestOnly
+                    + ModuleProvider
+                        .vipQueryDiarySuffix(vipDict)
+                    + (harvestOnly
                        ? " 需账号页补回收harvestOnly"
-                       : " 已返回"))
+                       : ""))
         }
         DiaryStore.shared.add(
             "localStream取流 平台=" + accountId

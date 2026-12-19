@@ -828,6 +828,123 @@ final class SessionSyncCoordinator: ObservableObject {
         }
         lastPrepareAt[key] = Date()
         await restoreLocalSessions(force: true)
+        // 216 恢复注入之后才去重：刚采纳的较新同步
+        // 会话先落地，去重只动它和旧残留之间的同值
+        // 副本，不会拿旧备份盖掉新会话
+        if platform == "tencent" {
+            await slimTencentWebCookies(moduleId: moduleId)
+        }
+    }
+
+    /// 腾讯网页 cookie 保守去重（216，原页恒 400
+    /// 疑超长头）：只在腾讯声明域树内删过期和同名
+    /// 同值的重复副本，唯一名与同名不同值一律留。
+    /// 不按名单删的原因写在 WebCookieSlim 头注释：
+    /// 源契约说 required 不是白名单、要注入全部已
+    /// 存 cookie。删前钥匙串备份并回读，删后逐条
+    /// 核对受保护 cookie 的名+域+路径+值，少了或
+    /// 变了从备份恢复；域名拿不到就整体不做，绝不
+    /// 猜范围（共用库里另两家的会话也在）。同一
+    /// 模块 6 小时最多跑一次，日记记前后条数
+    private var lastCookieSlimAt: [String: Date] = [:]
+    private func slimTencentWebCookies(
+        moduleId: String
+    ) async {
+        if let last = lastCookieSlimAt[moduleId],
+           Date().timeIntervalSince(last) < 6 * 3600 {
+            return
+        }
+        guard let provider = moduleStore?.provider(
+            for: moduleId) else { return }
+        let domains = await cookieDomains(
+            provider: provider, platform: "tencent")
+        guard !domains.isEmpty else {
+            DiaryStore.shared.add(
+                "网页cookie去重跳过：模块 \(moduleId)"
+                    + " 腾讯声明域名拿不到，不猜范围")
+            return
+        }
+        lastCookieSlimAt[moduleId] = Date()
+        let store = ModuleWebDataStore.store(
+            for: moduleId).httpCookieStore
+        let before = await store.allCookies()
+        let scoped = before.filter {
+            Self.domainInTree($0.domain, declared: domains)
+        }
+        let plan = WebCookieSlim.plan(scoped)
+        guard !plan.deletions.isEmpty else {
+            DiaryStore.shared.add(
+                "网页cookie去重：模块 \(moduleId) 腾讯域内"
+                    + "\(scoped.count)条，过期0重复0"
+                    + "（同名不同值\(plan.conflictedNames)名未动），"
+                    + "库不胖在重复上")
+            return
+        }
+        // 备份的是将删的条目加全部受保护条目：恢复
+        // 时两者都要在手边。备份写不进钥匙串或回读
+        // 对不上，本轮整体放弃，宁可不瘦身
+        let protectedBefore = scoped.filter {
+            WebCookieSlim.isProtected($0.name)
+        }
+        var backupItems = plan.deletions.map(
+            WebCookieSlim.Snapshot.init)
+        let backupIds = Set(backupItems.map(\.identity))
+        for cookie in protectedBefore {
+            let snapshot = WebCookieSlim.Snapshot(cookie)
+            if !backupIds.contains(snapshot.identity) {
+                backupItems.append(snapshot)
+            }
+        }
+        let account = moduleId + "|tencent"
+        guard WebCookieSlim.saveBackup(
+            backupItems, account: account) else {
+            DiaryStore.shared.add(
+                "网页cookie去重放弃：模块 \(moduleId)"
+                    + " 钥匙串备份失败，一条没删")
+            return
+        }
+        for cookie in plan.deletions {
+            await store.deleteCookie(cookie)
+        }
+        // 删后逐条核对：受保护 cookie 里没被规划删
+        // 掉的，名+域+路径必须还在且值没变。少一条
+        // 就从备份恢复那一条，并把这件事记进日记
+        let plannedIds = Set(plan.deletions.map {
+            WebCookieSlim.Snapshot($0).identity
+        })
+        let after = await store.allCookies()
+        var afterById: [String: String] = [:]
+        for cookie in after {
+            let snapshot = WebCookieSlim.Snapshot(cookie)
+            afterById[snapshot.identity] = snapshot.value
+        }
+        var restored = 0
+        for cookie in protectedBefore {
+            let snapshot = WebCookieSlim.Snapshot(cookie)
+            if plannedIds.contains(snapshot.identity) {
+                continue
+            }
+            guard afterById[snapshot.identity]
+                != snapshot.value else { continue }
+            if let recovered = snapshot.makeCookie() {
+                await store.setCookie(recovered)
+                restored += 1
+            }
+        }
+        let finalCount = (await store.allCookies()).filter {
+            Self.domainInTree($0.domain, declared: domains)
+        }.count
+        var line = "网页cookie去重：模块 \(moduleId) 腾讯域内"
+            + "\(scoped.count)→\(finalCount)条"
+            + "（过期\(plan.expiredCount)"
+            + " 同值重复\(plan.duplicateCount)"
+            + " 同名不同值\(plan.conflictedNames)名未动）"
+            + "，备份在钥匙串，受保护\(protectedBefore.count)条"
+            + "已逐条核对"
+        if restored > 0 {
+            line += "，核对发现\(restored)条异常已从备份恢复"
+        }
+        DiaryStore.shared.add(line)
     }
 
     /// 结构化 cookie 名集合（核对注入是否真进

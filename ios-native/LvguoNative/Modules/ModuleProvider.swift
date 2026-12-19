@@ -628,6 +628,42 @@ struct ModuleProvider {
         return dict["data"] ?? dict
     }
 
+    /// refreshVip 结果一行日记（216）：旧版账号页
+    /// 把返回值整段丢掉、点集前只记「已返回」，会
+    /// 员查询到底是负缓存、官方拒了还是真查到，日
+    /// 记里分不出来。腾讯 1.1.8 的 refreshVip 走
+    /// vipStatusFor，顶层 vipQuery 带 attempted/
+    /// result/cat/httpStatus，宿主这侧拿得到，不用
+    /// 源再补回传。cat/result 只留短标识字符，源给
+    /// 什么怪字符串也进不了日记正文
+    static func vipQueryDiarySuffix(
+        _ dict: [String: Any]?
+    ) -> String {
+        guard let dict else { return " 无返回" }
+        guard let query = dict["vipQuery"]
+            as? [String: Any] else {
+            return " 已返回（源未带vipQuery）"
+        }
+        func slug(_ raw: Any?) -> String {
+            let text = JSON.dictString(raw).filter {
+                $0.isLetter || $0.isNumber
+                    || "-_".contains($0)
+            }
+            return text.isEmpty
+                ? "-" : String(text.prefix(48))
+        }
+        var line = " cat=" + slug(query["cat"])
+        line += " result=" + slug(query["result"])
+        line += " http=\(JSON.dictInt(query["httpStatus"]))"
+        line += JSON.dictBool(query["attempted"])
+            ? " 真发了查询" : " 未发查询"
+        let retryMs = JSON.dictInt(query["retryAfterMs"])
+        if retryMs > 0 {
+            line += " 冷却还剩\(retryMs / 60000)分钟"
+        }
+        return line
+    }
+
     /// 登录页关闭后取回会话（修复轮 39）：模块的会
     /// 话桥约定——登录页把会话存到模块自有后端，宿
     /// 主关页后调 pullSession，模块用自己的 deviceId
@@ -2486,7 +2522,7 @@ struct ModuleProvider {
                                 refreshKey] = now
                             DiaryStore.shared.add(
                                 "账号页refreshVip：模块 \(manifest.id) 槽位 \(slotId)（源串行自愈查VIP，先于vipStatus）")
-                            _ = await accountEntry(
+                            let refreshRaw = await accountEntry(
                                 action: "refreshVip",
                                 payload: [
                                     "accountId": slotId,
@@ -2494,6 +2530,14 @@ struct ModuleProvider {
                                     "intent":
                                         "accountPage"],
                                 timeout: 15)
+                            DiaryStore.shared.add(
+                                "账号页refreshVip结果：模块 "
+                                    + manifest.id
+                                    + " 槽位 " + slotId
+                                    + Self.vipQueryDiarySuffix(
+                                        Self.unwrapAccountEnvelope(
+                                            refreshRaw)
+                                            as? [String: Any]))
                         }
                     }
                     var vipPayload: [String: Any] = [

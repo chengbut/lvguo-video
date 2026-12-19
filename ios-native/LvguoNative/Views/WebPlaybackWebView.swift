@@ -2517,6 +2517,45 @@ struct WebPlaybackWebView: UIViewRepresentable {
             return true
         }
 
+        /// 4xx/5xx 证据进日记（216）：实际地址只记
+        /// host+path（查询串可能带令牌，整段不记），
+        /// cookie 只记这条请求按浏览器口径真会带上
+        /// 的条数和头字节估算，另记库总量作对照；名
+        /// 和值一概不进日记。server 头只留短标识字符
+        private func logHTTPFailureEvidence(
+            _ http: HTTPURLResponse
+        ) {
+            guard let url = http.url, let target else { return }
+            let location = (url.host ?? "?") + url.path
+            let status = http.statusCode
+            let rawServer = http.value(
+                forHTTPHeaderField: "Server") ?? ""
+            let server = String(rawServer.filter {
+                $0.isLetter || $0.isNumber
+                    || "./-_ ".contains($0)
+            }.prefix(40))
+            let moduleId = target.moduleId
+            let platform = target.accountId
+            let routeText = route.isEmpty ? "主" : route
+            Task { @MainActor in
+                let store = ModuleWebDataStore.store(
+                    for: moduleId).httpCookieStore
+                let all = await store.allCookies()
+                let sent = WebCookieSlim.cookiesSent(
+                    all, to: url)
+                var line = "网页HTTP\(status)证据：平台="
+                    + platform + " 路线=" + routeText
+                    + " 地址=" + location
+                line += " 本请求cookie\(sent.count)条"
+                    + "/头约\(WebCookieSlim.headerBytes(sent))字节"
+                line += " 库内共\(all.count)条"
+                if !server.isEmpty {
+                    line += " server=" + server
+                }
+                DiaryStore.shared.add(line)
+            }
+        }
+
         /// 主框架 HTTP 错误（embed 404/403 被拦）：
         /// WKNavigation 不算失败、会摆官方错误页，
         /// 这里拦下改走原页回退；子资源不看
@@ -2534,6 +2573,18 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 handlePunish(host: respURL.host)
                 decisionHandler(.cancel)
                 return
+            }
+            // 216 主框架 4xx/5xx 先记证据再决定切不切
+            // 线：腾讯原页恒 400，旧日记只有「HTTP
+            // 400」四个字，实际地址、这条请求带了多
+            // 大的 Cookie 头、哪台网关拒的全没有，超
+            // 长头嫌疑一直坐实不了。没备线可切时同样
+            // 记，证据不依赖切线条件
+            if navigationResponse.isForMainFrame,
+               let http = navigationResponse.response
+                   as? HTTPURLResponse,
+               http.statusCode >= 400 {
+                logHTTPFailureEvidence(http)
             }
             if navigationResponse.isForMainFrame,
                let http = navigationResponse.response
