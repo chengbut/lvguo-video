@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.1.9",
-      "description": "腾讯视频官方会员源：一端登录三端共用、VIP、一个设备位、官方历史",
+      "version": "1.1.10",
+      "description": "腾讯视频源 1.1.10 候选:会话活后普通集getinfo本地取流通,但官方CDN全http/IP被iOS ATS拦,源标cleartext/requiresCleartextProxy+https优先+诊断proto计数,不硬改协议;cookie导出根治678条膨胀(domains只留primary,导出只带会话设备名);SVIP仍no-stream;device-unverified",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "8ecb714c6228f441576e3819e7bfaf567bfd764c8f7938d3f512094a4c0bbe8d",
-      "size": 136092
+      "sha256": "ffed951f5f89110d24668bca7c71beb0a1679be94189f962a09834babb684bb8",
+      "size": 136588
     },
     {
       "id": "iqiyi",
