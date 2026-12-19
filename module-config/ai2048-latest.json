@@ -1,12 +1,12 @@
 {
   "id": "ai2048",
   "name": "2048AI短剧",
-  "version": "1.0.16",
+  "version": "1.0.17",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048-1.0.16.zip",
-  "sha256": "baf0475939279dd36a46d22db082c8b8dc29d5f92a61714e6cd05da7df7e3793",
-  "size": 15008,
-  "released_at": "2026-12-16T12:29:42.006520+00:00",
-  "note": "1.0.16 TV分页防超时：列表预算7s上限10s、每页24条、缓存15分钟、发现只在首页触发"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048-1.0.17.zip",
+  "sha256": "aef6d25ea69ad9a0ee4bbfeb222be908ecad84eaf2ed148587df9de400126280",
+  "size": 18116,
+  "released_at": "2026-12-19T14:24:55.898389+00:00",
+  "note": "1.0.17 取流与稳定性：双代理线优先、签名直连垫底，单线抖动同线重试，空响应不进缓存，429熔断落盘"
 }
