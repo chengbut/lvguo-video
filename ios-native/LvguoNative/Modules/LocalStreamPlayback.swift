@@ -237,15 +237,62 @@ enum LocalStreamPlayback {
             "requiresVip": contract.requiresVip,
             "pageUrl": pageURL,
         ]
+        // 214 触发顺序：点集取流前先串行
+        // refreshVip 自愈认 VIP，再 localStream；
+        // 旧版只进账号页才 refreshVip，用户先
+        // 点集必然 ckVip=absent 无流（日记535）。
+        // 源内负缓存/限速防风控，宿主只调一次
+        // 不重试；回 harvestOnly 说明还需进
+        // 账号页开个人中心补回收，日记留痕
+        if provider.manifest.hasVipSelfHealQuery {
+            DiaryStore.shared.add(
+                "localStream前refreshVip 平台="
+                    + accountId + "（点集串行自愈先于取流）")
+            let vipRaw = await provider.accountEntry(
+                action: "refreshVip",
+                payload: ["accountId": accountId,
+                          "platform": accountId,
+                          "intent": "accountPage"],
+                timeout: 15)
+            let vipDict = ModuleProvider
+                .unwrapAccountEnvelope(vipRaw)
+                as? [String: Any]
+            let harvestOnly = vipDict.map {
+                JSON.dictBool($0["harvestOnly"])
+            } ?? false
+            DiaryStore.shared.add(
+                "localStream前refreshVip结果 平台="
+                    + accountId
+                    + (vipDict == nil
+                       ? " 无返回"
+                       : harvestOnly
+                       ? " 需账号页补回收harvestOnly"
+                       : " 已返回"))
+        }
         DiaryStore.shared.add(
             "localStream取流 平台=" + accountId
                 + " 第\(episode)集"
                 + " 预期=\(Int(expected))秒"
                 + (contract.requiresVip
                    ? " 会员集" : ""))
-        let raw = await provider.accountEntry(
-            action: "localStream", payload: payload,
-            timeout: 25)
+        // 214 超时：25 秒含排队曾误杀取流并
+        // 报废实例（日记535 19:42），池内已给
+        // localStream 优先排队，这里放宽到 40
+        // 秒且超时单独分类进日记，不再笼统
+        // 「无返回」分不清卡死/排队/官方慢
+        let raw: Any?
+        do {
+            raw = try await provider
+                .accountEntryChecked(
+                    action: "localStream",
+                    payload: payload, timeout: 40)
+        } catch {
+            DiaryStore.shared.add(
+                "localStream失败回网页 平台="
+                    + accountId
+                    + " 原因=accountEntry超时或失败40秒")
+            return nil
+        }
         // 212 诊断留痕：源 diag.diaryLine（官方
         // 响应状态/错误码/关键字段有无）必须进
         // 日记，旧版只记 reason 短码、分类被

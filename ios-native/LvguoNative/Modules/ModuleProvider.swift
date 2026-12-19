@@ -119,6 +119,9 @@ struct ModuleProvider {
     let pool: ModuleRuntimePool
 
     var manifest: ModuleManifest { pool.manifest }
+    /// 214 refreshVip 同槽 5 秒去重时间表
+    private static var lastRefreshVipAt:
+        [String: Date] = [:]
 
     /// categories(force) → 分类数组或 {items, incomplete}（Go parseModuleCategories）
     /// timeout（修复轮 17）：首页冷启动路径传短超时，
@@ -2467,14 +2470,31 @@ struct ModuleProvider {
                     if accountPageIntent,
                        manifest.hasVipSelfHealQuery,
                        !merged[index].vipKnown {
-                        _ = await accountEntry(
-                            action: "refreshVip",
-                            payload: ["accountId": slotId,
-                                      "platform": slotId,
-                                      "intent": "accountPage"],
-                            timeout: 15)
-                        DiaryStore.shared.add(
-                            "账号页refreshVip：模块 \(manifest.id) 槽位 \(slotId)（源串行自愈查VIP）")
+                        // 214 日记先记触发再调用（旧版
+                        // 调用后才记，顺序误读）；5 秒
+                        // 内同槽重复触发只跑一次，防
+                        // 进页双刷新同秒打两次（535）
+                        let refreshKey = manifest.id
+                            + "|" + slotId
+                        let now = Date()
+                        let last = Self
+                            .lastRefreshVipAt[refreshKey]
+                        if last == nil
+                            || now.timeIntervalSince(
+                                last!) >= 5 {
+                            Self.lastRefreshVipAt[
+                                refreshKey] = now
+                            DiaryStore.shared.add(
+                                "账号页refreshVip：模块 \(manifest.id) 槽位 \(slotId)（源串行自愈查VIP，先于vipStatus）")
+                            _ = await accountEntry(
+                                action: "refreshVip",
+                                payload: [
+                                    "accountId": slotId,
+                                    "platform": slotId,
+                                    "intent":
+                                        "accountPage"],
+                                timeout: 15)
+                        }
                     }
                     var vipPayload: [String: Any] = [
                         "accountId": slotId,

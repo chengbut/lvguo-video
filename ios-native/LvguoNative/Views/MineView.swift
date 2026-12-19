@@ -103,6 +103,10 @@ struct MineView: View {
          slotId: String, slotName: String)?
     /// 头像昵称缺失已强制重试过的源（181 防循环）
     @State private var profileRetrySourceId: String?
+    /// 214 腾讯补回收自动触发防循环：每模块版本
+    /// 本次进页只自动开一次个人中心补回收，
+    /// VIP 仍未知也不反复弹页打官方
+    @State private var autoHarvestAttempted: Set<String> = []
     @State private var showRestoreRestart = false
 
     var body: some View {
@@ -1253,7 +1257,14 @@ struct MineView: View {
             "模块登录入口（我的页）：唤起模块 \(module.id) 的登录流程（命令 \(provider.manifest.loginEntry)）"
         )
         do {
-            let result = try await provider.login()
+            // 214 已登录再唤起登录入口：不走会话
+            // 导入短路（旧版导入成功直接合成
+            // alreadyLoggedIn，源 harvestOnly 补回收
+            // 永远开不了个人中心页）；交源决定
+            // harvestOnly/alreadyLoggedIn
+            let result = try await provider.login(
+                importFirst: !loggedInModuleIds
+                    .contains(module.id))
             handleLoginResult(result, module: module)
         } catch {
             Haptics.error()
@@ -1444,6 +1455,35 @@ struct MineView: View {
                for: module.id) {
             SessionSyncCoordinator.shared
                 .exportAndPush(provider: provider)
+        }
+        // 214 补回收触发顺序：进账号页资料刷新
+        // 完、已登录但 VIP 档位未知且源声明自愈+
+        // 补回收契约时，自动唤起一次登录入口开
+        // 个人中心 harvestOnly 回收 VIP cookie，
+        // 不等用户点集后才 refreshVip（日记535：
+        // 点集两次无流、进账号页 refreshVip 才
+        // 触发且无 harvest 记录）。每模块版本只
+        // 自动一次，关页 pullSession 后再刷新
+        if let module = modules.first,
+           let manifest = module.manifest,
+           manifest.hasVipSelfHealQuery,
+           manifest.capabilities
+               .contains("cookieHarvestContract"),
+           obtainedProfile.accounts.contains(where: {
+               $0.loggedIn && !$0.vipKnown
+           }),
+           loginWebTarget == nil,
+           invokingModuleId == nil,
+           !postLoginBusy {
+            let harvestKey = module.id + "|"
+                + manifest.version
+            if !autoHarvestAttempted
+                .contains(harvestKey) {
+                autoHarvestAttempted.insert(harvestKey)
+                DiaryStore.shared.add(
+                    "账号页自动补回收：模块 \(module.id) 已登录VIP未知，进页先开个人中心回收VIP cookie再点集")
+                Task { await invokeLogin(module) }
+            }
         }
         // 头像昵称缺失兜底（181）：已登录槽位缺
         // 昵称/头像且本轮非强制时，强制重查一次

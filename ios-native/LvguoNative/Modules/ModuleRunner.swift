@@ -3114,8 +3114,15 @@ final class ModuleRuntimePool {
         // 首播优先：detail/resolveMedia 排队时优先
         // 于 warmup/账号/首页刷新等后台调用唤醒，
         // 切源扇出占满 4 槽时取址不排最后
+        // 214 localStream/refreshVip 是点集
+        // 前台动作，排队优先于后台账号/同步
+        // 调用，防 25 秒超时含排队误杀取流
+        let accountAction = function == "accountEntry"
+            ? (arguments.first as? String ?? "") : ""
         let priority = function == "detail"
             || function == "resolveMedia"
+            || accountAction == "localStream"
+            || accountAction == "refreshVip"
         let acquireStart = Date()
         let runtime = try await acquire(
             priority: priority, deadline: deadline)
