@@ -155,6 +155,22 @@ enum LoginResultInterpreter {
                         dict["harvestCookieNames"]
                         ?? harvest["harvestCookieNames"])
                 target.session.settleUrl = settleUrl
+                // 215 腾讯1.1.7三页harvest：visitUrls须真加载，queryUrls只是查询键
+                let rawVisitUrls = JSON.dictStringArray(
+                    dict["harvestVisitUrls"]
+                    ?? harvest["harvestVisitUrls"]
+                    ?? settle["visitUrls"])
+                target.session.harvestVisitUrls = rawVisitUrls.filter { raw in
+                    guard let u = URL(string: raw),
+                          u.scheme?.lowercased() == "https",
+                          let h = u.host else { return false }
+                    return module.manifest?.hosts.isEmpty != false
+                        || module.manifest?.allowsHost(h) == true
+                        || harvestDomains.contains {
+                            let d = $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                            return h == d || h.hasSuffix("." + d)
+                        }
+                }
                 target.session.settlePollMs = max(
                     500, JSON.dictInt(settle["pollMs"]))
                 target.session.settleMaxWaitMs = min(
@@ -162,7 +178,7 @@ enum LoginResultInterpreter {
                         settle["maxWaitMs"])))
                 if harvestOnly {
                     DiaryStore.shared.add(
-                        "登录补回收harvestOnly：模块 \(module.id) 只回收VIP cookie不重登，域\(harvestDomains.count)")
+                        "登录补回收harvestOnly：模块 \(module.id) 只回收VIP cookie不重登，域\(harvestDomains.count)，串行访问页\(target.session.harvestVisitUrls.count)")
                 }
                 return .open(target, slotId: slotId)
             }
@@ -1491,6 +1507,9 @@ final class ModuleLoginSessionBox {
     var settlePollMs = 1500
     var settleMaxWaitMs = 10000
     var harvestSettleTimedOut = false
+    var harvestVisitUrls: [String] = []
+    var visitedUrls: [String] = []
+    var harvestSequenceComplete = false
     var vipCookiesPresent: Bool {
         !vipCookieNames.isEmpty && vipCookieNames.allSatisfy { name in
             cookies.contains {
@@ -1577,6 +1596,9 @@ final class ModuleLoginSessionBox {
             ]
             if let expires = cookie.expiresDate {
                 item["expiresMs"] = Int64(
+                    expires.timeIntervalSince1970 * 1000
+                )
+                item["expiresAt"] = Int64(
                     expires.timeIntervalSince1970 * 1000
                 )
             }
@@ -1674,13 +1696,23 @@ final class ModuleLoginSessionBox {
                 byDomain[item["domain"] as? String ?? "",
                          default: []].append(item)
             }
-            let complete = vipCookiesPresent
+            let complete = harvestSequenceComplete
+                || vipCookiesPresent
                 || harvestSettleTimedOut
+            let namesSeen = Array(Set(deduped.compactMap {
+                $0["name"] as? String
+            })).sorted()
+            payload["visitedUrls"] = visitedUrls
+            payload["urlsQueried"] = harvestQueryUrls
+            payload["namesSeen"] = namesSeen
             payload["domainsQueried"] = queried
             payload["harvestShape"] = "structured"
             payload["harvestComplete"] = complete
             payload["cookiesByDomain"] = byDomain
             payload["harvest"] = [
+                "visitedUrls": visitedUrls,
+                "urlsQueried": harvestQueryUrls,
+                "namesSeen": namesSeen,
                 "domainsQueried": queried,
                 "shape": "structured",
                 "complete": complete,
@@ -3153,6 +3185,15 @@ struct ModuleLoginWebView: UIViewRepresentable {
         private var loggedQrVisible = false
         private var settleStartedAt: Date?
         private var settleTimer: Timer?
+        // 215 三页harvest串行状态
+        private var harvestVisits: [String] = []
+        private var harvestVisitIndex = -1
+        private var harvestAwaitingLoad = false
+        private var harvestLoadFinishedAt: Date?
+        private var harvestLastNames: Set<String>?
+        private var harvestStableRounds = 0
+        private var harvestLastStableCheckAt: Date?
+        private var harvestSequenceStarted = false
         private var loggedExpired = false
 
         init(
@@ -3198,40 +3239,102 @@ struct ModuleLoginWebView: UIViewRepresentable {
         }
 
         private func evaluateHarvestSettle() {
-            guard !autoClosed, onAutoSuccess != nil,
-                  !session.vipCookieNames.isEmpty
-            else { return }
-            if session.vipCookiesPresent {
-                if session.harvestOnly || settleStartedAt != nil {
-                    closeAfterHarvest(timedOut: false)
-                }
-                return
-            }
-            guard session.harvestOnly || settleStartedAt != nil
-            else { return }
-            if settleStartedAt == nil {
-                settleStartedAt = Date()
-                if !session.settleUrl.isEmpty,
-                   webView?.url?.absoluteString
-                    != session.settleUrl,
-                   let url = URL(string: session.settleUrl) {
-                    webView?.load(URLRequest(url: url))
-                }
-                let interval = Double(
-                    max(500, session.settlePollMs)) / 1000
+            guard !autoClosed, onAutoSuccess != nil else { return }
+            guard session.harvestOnly || settleStartedAt != nil else { return }
+            if !harvestSequenceStarted {
+                harvestSequenceStarted = true
+                if settleStartedAt == nil { settleStartedAt = Date() }
+                harvestVisits = session.harvestVisitUrls.isEmpty
+                    ? (session.settleUrl.isEmpty ? [] : [session.settleUrl])
+                    : session.harvestVisitUrls
+                let interval = Double(max(500, session.settlePollMs)) / 1000
                 settleTimer?.invalidate()
                 settleTimer = Timer.scheduledTimer(
-                    withTimeInterval: interval,
-                    repeats: true) { [weak self] _ in
+                    withTimeInterval: interval, repeats: true) { [weak self] _ in
                     self?.harvest()
                 }
                 DiaryStore.shared.add(
-                    "登录回收settle：等VIP cookie出现，最长\(session.settleMaxWaitMs)ms")
+                    "登录回收三页串行开始：访问页\(harvestVisits.count)，每页名字稳定2轮或\(session.settleMaxWaitMs)ms")
+                if harvestVisits.isEmpty {
+                    if session.vipCookiesPresent { closeAfterHarvest(timedOut: false) }
+                    return
+                }
+                loadHarvestVisit(0)
+                return
             }
-            if let start = settleStartedAt,
-               Date().timeIntervalSince(start) * 1000
-                >= Double(session.settleMaxWaitMs) {
-                closeAfterHarvest(timedOut: true)
+            if harvestVisits.isEmpty {
+                if session.vipCookiesPresent {
+                    closeAfterHarvest(timedOut: false)
+                } else if let start = settleStartedAt,
+                          Date().timeIntervalSince(start) * 1000
+                            >= Double(session.settleMaxWaitMs) {
+                    closeAfterHarvest(timedOut: true)
+                }
+                return
+            }
+            guard !harvestAwaitingLoad,
+                  let finished = harvestLoadFinishedAt else { return }
+            let now = Date()
+            if let last = harvestLastStableCheckAt,
+               now.timeIntervalSince(last) * 1000
+                < Double(max(500, session.settlePollMs)) {
+                return
+            }
+            harvestLastStableCheckAt = now
+            let names = Set(session.cookies.compactMap { $0["name"] as? String })
+            if names == harvestLastNames {
+                harvestStableRounds += 1
+            } else {
+                harvestLastNames = names
+                harvestStableRounds = 0
+            }
+            let elapsedMs = now.timeIntervalSince(finished) * 1000
+            if harvestStableRounds >= 2
+                || elapsedMs >= Double(session.settleMaxWaitMs) {
+                advanceHarvestVisit(
+                    timedOut: harvestStableRounds < 2)
+            }
+        }
+
+        private func loadHarvestVisit(_ index: Int) {
+            harvestVisitIndex = index
+            harvestLastNames = nil
+            harvestStableRounds = 0
+            harvestLastStableCheckAt = nil
+            harvestLoadFinishedAt = nil
+            let raw = harvestVisits[index]
+            if session.visitedUrls.last != raw {
+                session.visitedUrls.append(raw)
+            }
+            DiaryStore.shared.add(
+                "登录回收访问页\(index + 1)/\(harvestVisits.count)：\(URL(string: raw)?.host ?? "?")\(URL(string: raw)?.path ?? "")")
+            if webView?.url?.absoluteString == raw,
+               webView?.isLoading == false {
+                harvestAwaitingLoad = false
+                harvestLoadFinishedAt = Date()
+                return
+            }
+            harvestAwaitingLoad = true
+            // harvestOnly首载已由makeUIView加载settleUrl(=首访页)，不重复load
+            if session.harvestOnly, index == 0,
+               raw == session.settleUrl,
+               webView?.url == nil || webView?.isLoading == true {
+                return
+            }
+            if let url = URL(string: raw) {
+                webView?.load(URLRequest(url: url))
+            } else {
+                harvestAwaitingLoad = false
+                harvestLoadFinishedAt = Date()
+            }
+        }
+
+        private func advanceHarvestVisit(timedOut: Bool) {
+            if harvestVisitIndex + 1 >= harvestVisits.count {
+                session.harvestSequenceComplete = true
+                closeAfterHarvest(timedOut: timedOut && !session.vipCookiesPresent)
+            } else {
+                loadHarvestVisit(harvestVisitIndex + 1)
             }
         }
 
@@ -3419,9 +3522,11 @@ struct ModuleLoginWebView: UIViewRepresentable {
                     return
                 }
             }
-            if !session.vipCookieNames.isEmpty,
-               !session.vipCookiesPresent,
-               session.settleMaxWaitMs > 0 {
+            if (!session.harvestVisitUrls.isEmpty
+                    && !session.harvestSequenceComplete)
+                || (!session.vipCookieNames.isEmpty
+                    && !session.vipCookiesPresent
+                    && session.settleMaxWaitMs > 0) {
                 if settleStartedAt == nil {
                     settleStartedAt = Date()
                     evaluateHarvestSettle()
@@ -3675,6 +3780,10 @@ struct ModuleLoginWebView: UIViewRepresentable {
             DiaryStore.shared.add(
                 "模块登录页加载完成：\(webView.url?.host ?? "?")\(webView.url?.path ?? "")"
             )
+            if harvestSequenceStarted, harvestAwaitingLoad {
+                harvestAwaitingLoad = false
+                harvestLoadFinishedAt = Date()
+            }
             harvest()
         }
 
@@ -3686,6 +3795,11 @@ struct ModuleLoginWebView: UIViewRepresentable {
             DiaryStore.shared.add(
                 "模块登录页加载失败：\(error.localizedDescription)"
             )
+            if harvestSequenceStarted, harvestAwaitingLoad {
+                harvestAwaitingLoad = false
+                harvestLoadFinishedAt = Date()
+                harvest()
+            }
         }
 
         func webView(
@@ -3696,6 +3810,11 @@ struct ModuleLoginWebView: UIViewRepresentable {
             DiaryStore.shared.add(
                 "模块登录页加载失败（初始）：\(error.localizedDescription)"
             )
+            if harvestSequenceStarted, harvestAwaitingLoad {
+                harvestAwaitingLoad = false
+                harvestLoadFinishedAt = Date()
+                harvest()
+            }
         }
     }
 }
