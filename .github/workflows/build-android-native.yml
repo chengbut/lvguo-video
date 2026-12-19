@@ -40,11 +40,13 @@ jobs:
           name: lvguo-android-2.6.0
           path: android-native/app/build/outputs/apk/phone/debug/*.apk
           if-no-files-found: error
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
           name: lvguo-android-2.6.0-tv
           path: android-native/app/build/outputs/apk/tv/debug/*.apk
           if-no-files-found: error
+          retention-days: 3
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
