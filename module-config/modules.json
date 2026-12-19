@@ -103,12 +103,12 @@
     {
       "id": "iqiyi",
       "name": "iqiyi",
-      "version": "1.1.3",
-      "description": "爱奇艺源 1.1.3（日记 #556 定性）：authcookie 不是 cookie 名，是官方接口对 P00001 里那份身份值的叫法，清出必需名/登录组/成功名单，诊断不再恒报 miss=authcookie；诊断行补 ageH 会话年龄；取流 A00001 定性写进注释，不补签名不试参数，网页官方播放器是正路。试看门控/控件桥/取流请求形态未动。device-unverified。",
+      "version": "1.1.4",
+      "description": "爱奇艺源 1.1.4（日记 #557/#558）：qrHints version 改回 1，iOS 登录页才有二维码可扫；退出墓碑先比时刻，续期只在关键 cookie 变化时打版本，治旧会话被同步复活。device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/iqiyi.zip",
-      "sha256": "cfd9ed4df3ae03b33c0fb9291cb349ab61dbba7a9aad0ce6ea66ad1dd845628c",
-      "size": 117626
+      "sha256": "a43cbcaf8b250ced141623e9b7245c46fa5635caae9eb94665bca2665625440b",
+      "size": 118403
     },
     {
       "id": "youku",
