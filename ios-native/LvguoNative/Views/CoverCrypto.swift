@@ -130,14 +130,14 @@ enum CoverCryptoRegistry {
               cover != fallback else { return }
         // 键用规整后地址：CoverLoader 拿到的是
         // CoverURL.make 的结果（http 升 https 等）
-        let cover = CoverURL.make(cover)?.absoluteString
+        let key = CoverURL.make(cover)?.absoluteString
             ?? cover
         lock.lock()
         if fallbacks.count >= fallbackLimit,
-           fallbacks[cover] == nil {
+           fallbacks[key] == nil {
             fallbacks.removeAll()
         }
-        fallbacks[cover] = fallback
+        fallbacks[key] = fallback
         lock.unlock()
     }
 
