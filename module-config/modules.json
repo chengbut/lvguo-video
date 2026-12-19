@@ -103,12 +103,12 @@
     {
       "id": "iqiyi",
       "name": "iqiyi",
-      "version": "1.1.1",
-      "description": "爱奇艺官方会员源：一端登录三端共用、VIP、一个设备位、官方历史收藏追剧",
+      "version": "1.1.2",
+      "description": "爱奇艺源 1.1.2：取流诊断行 diag.diaryLine（官方错误码/字段名/id形态/cookie名数/VIP档位/流协议，凭证不进）；cookie domains 只留 primary；集数 VIP 逐集为准、免费集不反推 VIP；observedLoggedOut 同步回报；cleartext 契约+https 排前；数字 qipuId 透传只进诊断、取流请求未改等真机证据。试看门控未动，device-unverified",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/iqiyi.zip",
-      "sha256": "58cd8fcc1dbf087bdaae96cd3b703b9038cb78b21f7e915725669ef352583dbd",
-      "size": 109725
+      "sha256": "658bb73cbc1a7ce821395d83b5dcb6f3e2fcf5a2b54aa13c8487993150f8d910",
+      "size": 116762
     },
     {
       "id": "youku",
