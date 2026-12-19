@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "220",
+          "buildVersion": "222",
           "date": "2026-12-20",
-          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned.ipa",
-          "localizedDescription": "2.7.0(220)：更新主线切自建镜像 Enzonic（全量包应用内下载+大小/哈希校验，镜像直链带内容指纹破 CDN 旧包缓存，坏了自动切 gh-proxy/GitHub），含218静默查更新与切集竞态修复；真机未验",
-          "size": 16118752,
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned-noext.ipa",
+          "localizedDescription": "2.7.0(222)堵点版：腾讯本地流放行明文 CDN、同档备用线路与失败回网页，网页播放改页内播+官方报错/登录态/画质探针，死会话不再无声、重新登录一条龙，模块清单多线竞速取新；含221崩溃取证。SideStore 源给去扩展版（避 LiveContainer 签名卡扩展弹窗，只丢灵动岛），带扩展原版在 Release 资产里；真机未验",
+          "size": 16210474,
           "version": "2.7.0"
         },
         {
