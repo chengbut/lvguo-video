@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "4.0.22 画质全+码率全:同档按有效码率选最高/没1080必补打凑齐档位;取流加载提速:内存缓存层+解析快路径。",
+      "description": "4.0.23 账号登录保障/防风控:业务拒绝持久化冷却冷却内零请求/429硬停不换身份/设备身份落盘/登录同步防并发去重/写回撞风控整轮停;画质全码率与取流提速不动",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "7ece0049bd4c204522f9a411a12ac2519975ad0862617581457df9822d90de78",
-      "size": 293049,
+      "sha256": "71d32b10059e19b2a3278f1a40cb663f1b0a6c14c8323822e3fdb48bc5648f79",
+      "size": 298084,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.22"
+      "version": "4.0.23"
     },
     {
       "adult": true,
