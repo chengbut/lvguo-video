@@ -1,12 +1,12 @@
 {
   "id": "adult3",
   "name": "三站合一",
-  "version": "1.0.11",
-  "sha256": "91c4c4fc44b1918ad1014629972fd46512fed800e931e4e2806ea8cd6a0ab18c",
-  "size": 17313,
+  "version": "1.0.12",
+  "sha256": "1a08900640e1685d8a9d72596d961db76f4182016e56d2bc475dff943c1e1464",
+  "size": 19754,
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3-1.0.11.zip",
-  "released_at": "2026-12-17T10:11:02Z",
-  "note": "三站合一：Pornhub + XVideos + MissAV 合并为一个 18+ 源，默认亚洲/日本向减少非亚洲面孔，三站镜像域名轮换（国内直连自动找能通的镜像）。首页推荐/最新/热门/高清三站合并，搜索三站一起搜，详情在绿果内播放选最高可选画质（1080P/4K 有就选）。18+ 隔离，源保护限速退避不探活。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3-1.0.12.zip",
+  "released_at": "2026-12-19T14:28:45Z",
+  "note": "1.0.12：一站挂住不再拖垮整页（三站预算均分），验证页不冒充详情、自动换镜像取流，429 停扇出长冷却，真实档位不虚标、同档选高码率 HLS，空搜索不误判故障，诊断页不缓存。未真机验证。"
 }
