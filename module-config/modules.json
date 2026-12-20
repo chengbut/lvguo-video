@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.1.13",
-      "description": "腾讯源1.1.13:补chapterOf透传vipTier/svip/paidBadge,宿主才收得到SVIP徽标。含1.1.12全部:角标分开,page线超时35s,受限集不切lite。画质480P待宿主身份线。device-unverified。",
+      "version": "1.1.14",
+      "description": "腾讯源1.1.14:warmup声明+DRM试看标记透传,配合宿主231加密集点集提示与身份预热。含1.1.13全部。device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "6dadfd2764c44731d774f2495876bfe8923f1b1c1900c0ad968dc2687761cf2d",
-      "size": 137249
+      "sha256": "345c20e2837d9956dda1e97e61f1aa0948231ff57367bb28a93b089f06c321a9",
+      "size": 138583
     },
     {
       "id": "iqiyi",
