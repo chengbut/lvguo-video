@@ -1810,6 +1810,14 @@ struct WebPlaybackLine: Equatable {
     /// 播放层按平台门控（见 WebPlaybackTarget
     /// 的爱奇艺桌面线口径），其余平台不消费
     var viewportWidth: Int = 0
+    /// 本线无画面超时（源每线 noVideoTimeoutMs，
+    /// 228）：腾讯/爱奇艺/优酷非 embed 线恒声明
+    /// 20000，宿主全仓以前没读、硬编码 8 秒且从
+    /// 发起加载起算，桌面重页面从没被给够时间就
+    /// 被切走。0=没声明，播放层回落 8000；声明
+    /// 值钳 3000–30000，源写错一位也不至于刚载
+    /// 就切或黑屏等到天亮
+    var noVideoTimeoutMs: Int = 0
     var expectedDuration: Double = 0
     var switchOn: [String] = []
 }
@@ -2354,6 +2362,16 @@ struct ExternalPlayback: Equatable {
                     if lineViewport > 0 {
                         line.viewportWidth = min(
                             max(lineViewport, 320), 2560)
+                    }
+                    // 每线无画面超时（228）：只认
+                    // noVideoTimeoutMs 本名，不拿
+                    // noPictureTimeoutMs（8000，画
+                    // 面质量口径）冒充；没给留 0
+                    let lineTimeout = JSON.dictInt(
+                        raw["noVideoTimeoutMs"])
+                    if lineTimeout > 0 {
+                        line.noVideoTimeoutMs = min(
+                            max(lineTimeout, 3000), 30000)
                     }
                     line.expectedDuration = durationValue(
                         raw, expectedKeys)

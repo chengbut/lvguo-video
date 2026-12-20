@@ -1519,17 +1519,38 @@ final class SessionSyncCoordinator: ObservableObject {
                     provider: provider, platform: platform,
                     extra: JSON.dictStringArray(
                         record["cookieDomains"]))
-                guard !domains.isEmpty,
-                      !(await hasCookies(
-                          domains: domains,
-                          moduleId: module.id,
-                          header: JSON.dictString(
-                              record["cookie"]),
-                          structuredNames: Self
-                              .structuredCookieNames(
-                                  record["cookies"]
-                                      as? [[String: Any]])))
-                else { continue }
+                // 228 本轮结果记账：prepare 收尾的
+                // 注入核对日记要分得清真注入、已在
+                // 位跳过（几成）还是域名拿不到，旧版
+                // 三条路在日记里长一个样
+                let outcomeKey = module.id + "|" + platform
+                if !domains.isEmpty {
+                    lastRestoreDomains[outcomeKey] = domains
+                }
+                guard !domains.isEmpty else {
+                    lastRestoreOutcomes[outcomeKey] =
+                        "域名拿不到没注入"
+                    continue
+                }
+                let presence = await cookiePresence(
+                    domains: domains,
+                    moduleId: module.id,
+                    header: JSON.dictString(
+                        record["cookie"]),
+                    structuredNames: Self
+                        .structuredCookieNames(
+                            record["cookies"]
+                                as? [[String: Any]]))
+                if presence.inPlace {
+                    lastRestoreOutcomes[outcomeKey] =
+                        presence.total > 0
+                        ? "已在位跳过注入（记录名在位"
+                            + "\(presence.present)/"
+                            + "\(presence.total)，"
+                            + "\(presence.present * 100 / max(1, presence.total))%）"
+                        : "已在位跳过注入（无名核对，域内有cookie）"
+                    continue
+                }
                 let injected = await injectCookies(
                     header: JSON.dictString(
                         record["cookie"]),
@@ -1540,6 +1561,12 @@ final class SessionSyncCoordinator: ObservableObject {
                     platform: platform,
                     structured: record["cookies"]
                         as? [[String: Any]])
+                lastRestoreOutcomes[outcomeKey] =
+                    injected > 0
+                    ? "真注入\(injected)条（注入前记录名在位"
+                        + "\(presence.present)/\(presence.total)）"
+                    : "注入0条（记录空或条目全在域外，注入前在位"
+                        + "\(presence.present)/\(presence.total)）"
                 if injected > 0 {
                     DiaryStore.shared.add(
                         "会话恢复：模块 \(module.id) 平台 \(platform) 网页库无 cookie，已用源存档会话恢复注入")
@@ -1557,22 +1584,200 @@ final class SessionSyncCoordinator: ObservableObject {
     /// 同模块 20 秒内不重复跑（连切集不反复
     /// export），调用方另有超时封顶不卡黑屏
     private var lastPrepareAt: [String: Date] = [:]
+    /// 本轮恢复结果/域名记账（228，键 模块|平台）：
+    /// restore 逐记录写，prepare 收尾核对日记读。
+    /// 只存结果文案与域名，不存 cookie 名单和值
+    private var lastRestoreOutcomes: [String: String] = [:]
+    private var lastRestoreDomains: [String: [String]] = [:]
     func preparePlaybackSession(
         moduleId: String, platform: String
     ) async {
         let key = moduleId + "|" + platform
+        let startedAt = Date()
+        var outcome: String
         if let last = lastPrepareAt[key],
            Date().timeIntervalSince(last) < 20 {
+            // 228 节流跳过也枚举：连切集时日记里
+            // 要分得清是跳过还是注入没跑，枚举本
+            // 地库便宜，贵的是 export 不是数 cookie
+            outcome = "20秒内跑过本轮跳过恢复"
+                + (lastRestoreOutcomes[key].map {
+                    "（上轮：\($0)）"
+                } ?? "")
+        } else {
+            lastPrepareAt[key] = Date()
+            lastRestoreOutcomes.removeValue(forKey: key)
+            await restoreLocalSessions(force: true)
+            // 216 恢复注入之后才去重：刚采纳的较新
+            // 同步会话先落地，去重只动它和旧残留之
+            // 间的同值副本，不拿旧备份盖掉新会话
+            if platform == "tencent" {
+                await slimTencentWebCookies(
+                    moduleId: moduleId)
+            }
+            outcome = lastRestoreOutcomes[key]
+                ?? "源存档无本平台active记录（没注入也没跳过）"
+        }
+        let elapsed = Date().timeIntervalSince(startedAt)
+        // 调用方 6 秒封顶后照常加载：prepare 自己
+        // 跑过头或被取消都写明，加载那一拍库到底
+        // 备没备好不能靠猜
+        if Task.isCancelled {
+            outcome += "，被调用方超时取消"
+        } else if elapsed >= 6 {
+            outcome += "，历时\(String(format: "%.1f", elapsed))秒"
+                + "超过调用方6秒封顶（超时，页面可能已先加载）"
+        }
+        await logPlaybackCookieCheck(
+            moduleId: moduleId, platform: platform,
+            timing: "播放前注入收尾", outcome: outcome,
+            light: false)
+    }
+
+    /// 注入核对日记（228）：只记名和域，值绝不进
+    /// 日记。旧日记只有条数，腾讯库里上百条残留
+    /// 时分不清关键身份在不在、挂在哪个域、有没
+    /// 有同名不同值的旧身份和新身份一起发给官方
+    /// ——官方收到两份 vqq_vusession 认哪份全看
+    /// 顺序，这嫌疑以前没证据排除。全版带：本轮
+    /// 结果、域内总条数、关键名逐个在/缺+域+path、
+    /// 同名多域的名、同名不同值的名、受保护显式
+    /// 名单外的 vqq_ 残留名（腾讯专属项，isProtected
+    /// 的 vqq_ 前缀兜底不算名单，否则恒空）。关键
+    /// 名走 keyCookieNames 现有宿主名单泛化：腾讯
+    /// 五名、爱奇艺 P00001/2/3，优酷宿主没验过名
+    /// 单就如实写无，不硬编。轻量版一行给切 lite/m
+    /// 线前用：总数+关键名在/缺+同名计数，证明切
+    /// 线那一拍库没变（同 WebView 同库，变了就是
+    /// 官方页自己种/清的）。名过清洗：长数字串抹
+    /// 掉、截 48，个别站把标识拼进 cookie 名也不
+    /// 漏进日记
+    func logPlaybackCookieCheck(
+        moduleId: String, platform: String,
+        timing: String, outcome: String = "",
+        light: Bool
+    ) async {
+        func safeName(_ raw: String) -> String {
+            let cleaned = raw.replacingOccurrences(
+                of: "[0-9]{6,}", with: "#",
+                options: .regularExpression)
+            let filtered = String(cleaned.filter {
+                $0.isLetter || $0.isNumber
+                    || "_-.#".contains($0)
+            })
+            return String(filtered.prefix(48))
+        }
+        let key = moduleId + "|" + platform
+        var domains = lastRestoreDomains[key] ?? []
+        if domains.isEmpty,
+           let provider = moduleStore?.provider(
+               for: moduleId) {
+            domains = await cookieDomains(
+                provider: provider, platform: platform)
+        }
+        if domains.isEmpty {
+            domains = WebStreamCapture.domains(for: platform)
+        }
+        guard !domains.isEmpty else {
+            DiaryStore.shared.add(
+                "注入核对(\(timing))：平台=\(platform)"
+                    + " 域名拿不到，没法划域枚举"
+                    + (outcome.isEmpty
+                       ? "" : " 结果=" + outcome))
             return
         }
-        lastPrepareAt[key] = Date()
-        await restoreLocalSessions(force: true)
-        // 216 恢复注入之后才去重：刚采纳的较新同步
-        // 会话先落地，去重只动它和旧残留之间的同值
-        // 副本，不会拿旧备份盖掉新会话
-        if platform == "tencent" {
-            await slimTencentWebCookies(moduleId: moduleId)
+        let store = ModuleWebDataStore.store(
+            for: moduleId).httpCookieStore
+        let scoped = await store.allCookies().filter {
+            Self.domainInTree($0.domain, declared: domains)
         }
+        let live = scoped.filter { cookie in
+            guard !cookie.value.isEmpty else { return false }
+            if let expires = cookie.expiresDate,
+               expires <= Date() { return false }
+            return true
+        }
+        let byName = Dictionary(grouping: live, by: \.name)
+        let multiDomain: [String] = byName.compactMap {
+            name, group in
+            let doms = Set(group.map {
+                Self.normalizedDomain($0.domain)
+            })
+            return doms.count > 1
+                ? safeName(name) + "×\(doms.count)域" : nil
+        }.sorted()
+        let conflicted: [String] = byName.compactMap {
+            name, group in
+            Set(group.map(\.value)).count > 1
+                ? safeName(name) : nil
+        }.sorted()
+        let keyNames = Self.keyCookieNames(
+            for: platform).sorted()
+        func namesText(_ names: [String]) -> String {
+            if names.isEmpty { return "无" }
+            let shown = names.prefix(24)
+                .joined(separator: ",")
+            return names.count > 24
+                ? shown + "…共\(names.count)名" : shown
+        }
+        var line: String = "注入核对(\(timing))："
+        line += "平台=" + platform
+        if !outcome.isEmpty {
+            line += " 结果=" + outcome
+        }
+        line += " 域=\(domains.joined(separator: ","))"
+        line += " 域内=\(scoped.count)条"
+        line += "（活\(live.count)）"
+        if light {
+            let present = keyNames.filter {
+                byName[$0] != nil
+            }
+            let missing = keyNames.filter {
+                byName[$0] == nil
+            }
+            line += keyNames.isEmpty
+                ? " 关键名=宿主无名单"
+                : " 关键名在=["
+                    + present.joined(separator: ",")
+                    + "] 缺=["
+                    + missing.joined(separator: ",") + "]"
+            line += " 同名多域=\(multiDomain.count)名"
+            line += " 同名不同值=\(conflicted.count)名"
+            line += "（只记名和域）"
+            DiaryStore.shared.add(line)
+            return
+        }
+        if keyNames.isEmpty {
+            line += " 关键名=宿主无名单（该平台名单没验过，不硬编）"
+        } else {
+            let parts: [String] = keyNames.map { name in
+                guard let group = byName[name],
+                      !group.isEmpty
+                else { return name + "=缺" }
+                let places = group.map {
+                    $0.domain + ($0.path.isEmpty
+                        ? "/" : $0.path)
+                }.sorted()
+                return name + "=在["
+                    + places.joined(separator: " ") + "]"
+            }
+            line += " 关键名：" + parts.joined(separator: " ")
+        }
+        line += " 同名多域=" + namesText(multiDomain)
+        line += " 同名不同值=" + namesText(conflicted)
+        if platform == "tencent" {
+            let residual = live.map(\.name).filter {
+                $0.hasPrefix("vqq_")
+                    && !WebCookieSlim
+                        .tencentProtectedNames.contains($0)
+            }
+            let residualNames = Array(Set(
+                residual.map(safeName))).sorted()
+            line += " 名单外vqq_残留="
+                + namesText(residualNames)
+        }
+        line += "（只记名和域，值不进日记）"
+        DiaryStore.shared.add(line)
     }
 
     /// 腾讯网页 cookie 保守去重（216，原页恒 400
@@ -1771,6 +1976,20 @@ final class SessionSyncCoordinator: ObservableObject {
         header: String = "",
         structuredNames: Set<String> = []
     ) async -> Bool {
+        await cookiePresence(
+            domains: domains, moduleId: moduleId,
+            header: header,
+            structuredNames: structuredNames).inPlace
+    }
+
+    /// hasCookies 带账版（228）：判定口径逐字不
+    /// 变，只把在位名数/记录名总数一并回出来，
+    /// 注入核对日记写「在位几成」靠它
+    private func cookiePresence(
+        domains: [String], moduleId: String,
+        header: String = "",
+        structuredNames: Set<String> = []
+    ) async -> (inPlace: Bool, present: Int, total: Int) {
         // 按待注入 cookie 名核对（180）：任意游客
         // cookie 不冒充会话在位；父域 cookie 对
         // 子域声明同样算在位（清后核残留同口径）
@@ -1807,15 +2026,18 @@ final class SessionSyncCoordinator: ObservableObject {
             // 重注；真被清库在位接近 0 照常恢复
             let present = names.intersection(existing).count
             let missing = names.count - present
-            return missing <= 2
-                || Double(present) >= Double(names.count) * 0.8
+            return (missing <= 2
+                || Double(present)
+                    >= Double(names.count) * 0.8,
+                present, names.count)
         }
         // 无名核对（墓碑清后验残留）：域树内任一
         // cookie（含空值/过期）都算没清净
-        return await store.allCookies().contains { cookie in
+        let any = await store.allCookies().contains { cookie in
             Self.domainInTree(
                 cookie.domain, declared: domains)
         }
+        return (any, 0, 0)
     }
 
     private func pullNow(force: Bool) async {

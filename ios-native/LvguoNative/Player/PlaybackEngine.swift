@@ -341,8 +341,14 @@ enum LocalStreamTrickleMemory {
 /// 旧代理任务全取消之后，回网页的同时后台
 /// 跑一次——闭区间 bytes=0-262143、5 秒封
 /// 顶、只带源声明的头（UA/Referer/语言/
-/// Origin，宿主补的 Cookie 不带，更不发给
-/// IP），不并发、不补指纹头。每平台每小时
+/// Origin），不并发、不补指纹头。228 订正
+/// 旧注释：探针不带 Cookie 不是和播放的差
+/// 异——播放也没带，cookieHeader 按平台域作
+/// 用域算，腾讯 CDN 是 IP/异域主机，本就一
+/// 条会话 cookie 都拼不进去；所以定速结论不
+/// 能往「探针少了 Cookie」上推，也不做带
+/// Cookie 的探针（会话明文出门，否了）。
+/// 每平台每小时
 /// 最多一次，结果只进日记：闭区间也 1KB/s
 /// 就是节点对这条连接/账号定速，闭区间涌
 /// 入才轮到怀疑开放尾形态。探针不挡看网页，
@@ -400,8 +406,9 @@ final class LocalStreamCleanProbe: NSObject,
         selfHold = self
         var probeRequest = URLRequest(url: url)
         // 只用源声明的头：localStream 契约清洗
-        // 后只剩这四类，Cookie 是宿主后来补的，
-        // 探针一律不带
+        // 后只剩这四类。request.headers 里就算
+        // 有宿主按域拼的 Cookie（CDN 异域时本就
+        // 没有），探针也一律不带
         let declared: Set<String> = [
             "user-agent", "referer",
             "accept-language", "origin",

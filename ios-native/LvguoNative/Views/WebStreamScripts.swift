@@ -892,7 +892,23 @@ function loginButtonSeen(){
 // 否决用，页头慢渲染时登录钮会先闪一下，
 // 头像随后出来就能把误判掐掉。只认头像类
 // 节点和明确文案，「我的」这种导航词不算
+// 228 出处：判据本身没动（认哪些节点、尺寸门槛
+// 与 227 逐字同），但回报不再只有一个布尔。腾讯
+// 桌面页评论区一排头像也能命中图片路，日记只记
+// 「头像=有」分不清是页头真登录还是评论头像一票
+// 否决了登录钮。现在带路（图片/文案）、命中总数、
+// 最靠上那颗的 class 片段与位置：页头头像文档 y
+// 贴着 0，评论头像在正文下几百上千像素，一眼分开。
+// class 只留标识字符截 60，昵称/头像地址不读
+function classFrag(el){
+  try{
+    var c=String(el.className||'')+' '+String(el.id||'');
+    return c.replace(/[^A-Za-z0-9_\- ]/g,' ')
+      .replace(/\s+/g,' ').trim().slice(0,60)||'无class';
+  }catch(e){return '无class';}
+}
 function loggedInEvidence(){
+  var hits=[];
   try{
     var imgs=document.querySelectorAll(
       'img,[class*="avatar"],[class*="Avatar"],'
@@ -909,7 +925,12 @@ function loggedInEvidence(){
       if(!visible(el))continue;
       var r=el.getBoundingClientRect();
       if(r.width>=16&&r.width<=120
-         &&r.height>=16&&r.height<=120)return true;
+         &&r.height>=16&&r.height<=120){
+        hits.push({via:'图片',cls:classFrag(el),
+          y:Math.round(r.top),
+          docY:Math.round(r.top+(window.scrollY||0)),
+          w:Math.round(r.width),h:Math.round(r.height)});
+      }
     }
     var els=document.querySelectorAll(
       'a,button,div,span,li');
@@ -918,11 +939,27 @@ function loggedInEvidence(){
         .replace(/ /g,'');
       if(t==='个人中心'||t==='退出登录'
          ||t==='切换账号'||t==='我的账号'){
-        if(visible(els[j]))return true;
+        if(visible(els[j])){
+          var rr=els[j].getBoundingClientRect();
+          hits.push({via:'文案:'+t,cls:classFrag(els[j]),
+            y:Math.round(rr.top),
+            docY:Math.round(rr.top+(window.scrollY||0)),
+            w:Math.round(rr.width),
+            h:Math.round(rr.height)});
+        }
       }
     }
   }catch(e){}
-  return false;
+  if(!hits.length)return {seen:false,detail:'无'};
+  // 最靠上那颗作代表：页头头像在场时它必然排第一，
+  // 只有评论头像时代表的 docY 就会大得藏不住
+  hits.sort(function(a,b){return a.docY-b.docY;});
+  var top=hits[0];
+  return {seen:true,
+    detail:'共'+hits.length+'颗 最靠上='+top.via
+      +' class='+top.cls
+      +' y='+top.y+' 文档y='+top.docY
+      +' '+top.w+'x'+top.h};
 }
 function pageProbe(){
   var errs=errorSnippets();
@@ -939,7 +976,9 @@ function pageProbe(){
     return /试看\s*\d|试看已?结束|试看时间|只能试看|免费试看/
       .test(t);});
   o.loginBtn=loginButtonSeen();
-  o.loggedIn=loggedInEvidence();
+  var ev=loggedInEvidence();
+  o.loggedIn=ev.seen;
+  o.loggedInDetail=ev.detail;
   o.password=!!document.querySelector(
     'input[type="password"]');
   return o;
