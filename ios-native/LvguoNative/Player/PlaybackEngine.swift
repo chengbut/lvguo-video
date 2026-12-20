@@ -7221,9 +7221,9 @@ final class PlaybackEngine: ObservableObject {
     private var shadowRoutedRequest: PlaybackRequest?
     private var shadowProxyToken: String?
     /// 系统内核影子：独立的静音 AVPlayer 持有预开
-    /// 条目（暂停冻结、不上屏）；接管时条目整体移交
-    /// 主播放器（条目同一时刻只许属一个播放器，移交
-    /// 前先从影子播放器摘下）
+    /// 条目（暂停冻结、不上屏）；接管时只复用预热过
+    /// 的资产新建条目，条目本身不跨播放器移交
+    /// （232 切集闪退，见 adoptSystemShadowIfMatching）
     private var shadowPlayer: AVPlayer?
     private var shadowItem: AVPlayerItem?
     private var shadowLoaderKey: String?
@@ -8462,20 +8462,45 @@ final class PlaybackEngine: ObservableObject {
         installItem(asset: built.asset, generation: generation)
     }
 
-    /// 系统内核影子接管：影子条目已就绪时整条目移
-    /// 交主播放器（先从影子播放器摘下，再经正式条
-    /// 目安装口装上——观察/看门狗/起始位置都走正
-    /// 式口径）；资源代理登记 key 与代理标记随条目
-    /// 转交本装载记账。未就绪不接管（走原路现开，
-    /// 不许比现状更慢），影子留待装载就绪后由预开
-    /// 入口换目标或按释放条件收尾
+    /// 系统内核影子接管：影子已就绪时复用影子预热
+    /// 过的资产（轨道已载、资源代理的整集缓存与解
+    /// 密器都挂在同一登记 key 上），经正式条目安装
+    /// 口新建条目装上主播放器——观察/看门狗/起始
+    /// 位置都走正式口径；资源代理登记 key 与代理
+    /// 标记转交本装载记账。未就绪不接管（走原路现
+    /// 开，不许比现状更慢），影子留待装载就绪后由
+    /// 预开入口换目标或按释放条件收尾
+    ///
+    /// 232 切集闪退（日记 #545/#546/#590）：旧版把
+    /// 影子播放器上已 readyToPlay 的活 AVPlayerItem
+    /// 摘下后同步装上主播放器。三份日记里这条路从
+    /// 未成功落行过——影子首帧就绪后切集（自动连
+    /// 播与手动都算，HLS 无密钥同样），路由行之后
+    /// 无任何日志即 SIGABRT；影子未就绪时走「同集
+    /// 现开先拆影子」则不崩。AVPlayerItem 同一时刻
+    /// 只许属一个 AVPlayer，摘下的解除关联不保证在
+    /// 同一同步段内落定，主播放器还挂着小窗控制器
+    /// 与播放层。条目不再跨播放器移交：资产可以共
+    /// 享，条目每次新建，新条目从 unknown 起步、就
+    /// 绪经正常 KVO 到达，与现开那条已验路径同形
     private func adoptSystemShadowIfMatching(
         _ request: PlaybackRequest, generation: Int
     ) -> Bool {
         guard shadowState == .ready,
               let item = shadowItem,
-              let player = shadowPlayer else { return false }
+              let player = shadowPlayer,
+              // 资产拿不到就当没接管成：调用方按「同集
+              // 现开先拆影子」释放并现开，不硬凑
+              let asset = item.asset as? AVURLAsset
+        else { return false }
+        // 接管前先落行（232）：旧版这条路在完成之前
+        // 一行日记都不写，闪退时看不出走到哪一步
+        DiaryStore.shared.add(
+            "切集影子接管：影子资产已预热，新建条目装载"
+                + "（不跨播放器移交条目）"
+        )
         shadowItemObservation?.invalidate()
+        player.pause()
         player.replaceCurrentItem(with: nil)
         currentLoadUsedProxy = shadowUsedProxy
         if let oldKey = loaderKey, oldKey != shadowLoaderKey {
@@ -8490,7 +8515,14 @@ final class PlaybackEngine: ObservableObject {
             shadowTakeoverConfirmed = true
             shadowTakeoverStartedAt = loadStartedAt
         }
-        installItem(item, generation: generation)
+        // 影子播放器与旧条目活到新条目装完再放：不
+        // 让它们的拆除和主播放器装载在同一刻抢
+        withExtendedLifetime((player, item)) {
+            installItem(asset: asset, generation: generation)
+        }
+        DiaryStore.shared.add(
+            "切集影子接管：新条目已装上主播放器，等就绪"
+        )
         return true
     }
 
