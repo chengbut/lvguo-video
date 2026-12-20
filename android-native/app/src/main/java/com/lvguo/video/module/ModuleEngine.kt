@@ -267,7 +267,9 @@ class ModuleEngine(
     fun detail(sourceId: String): DramaDetail {
         val result = call(
             "detail", JSONArray().put(sourceId),
-            timeoutMs = 15_000L, priority = PRIORITY_DETAIL,
+            // TV 双实例池排队+冷加载吃预算，15s 易误报模块超时
+            timeoutMs = if (tvDevice) 20_000L else 15_000L,
+            priority = PRIORITY_DETAIL,
         ) as? JSONObject
             ?: throw ModuleException("模块详情格式无效")
         val drama = DramaItem.parse(
@@ -310,7 +312,8 @@ class ModuleEngine(
             .put("releaseStatus", "")
         val result = call(
             "resolveMedia", JSONArray().put(task),
-            timeoutMs = 15_000L, priority = PRIORITY_RESOLVE,
+            timeoutMs = if (tvDevice) 18_000L else 15_000L,
+            priority = PRIORITY_RESOLVE,
         ) as? JSONObject
             ?: throw ModuleException("模块播放结果格式无效")
         return MediaPlan.parse(result)

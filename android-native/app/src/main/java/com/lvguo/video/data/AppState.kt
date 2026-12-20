@@ -4927,7 +4927,7 @@ class AppState(context: Context) {
             // TV GRID 口径首屏 8 列×3 行，预取 24 张滚到
             // 即命中（解码并发已封顶，不抢首屏）；短视频
             // FEED 口径不走这支，维持独占门/4 张
-            tvGridCaliber -> 24
+            tvGridCaliber -> 12 // TV卡:24张预取抢带宽/解码,降12
             else -> 4
         }
         CoverLoader.prefetch(items.take(count).map { it.coverUrl })
@@ -5743,7 +5743,7 @@ class AppState(context: Context) {
         gridDetailPrefetchJobs.removeAll { it.isCompleted }
         // TV 每页 9 路详情预取占模块池，分页请求排队等
         // 池位显慢：TV 降到 4 路、错峰拉长，分页优先
-        items.take(if (tvDevice) 2 else 9)
+        items.take(if (tvDevice) 1 else 9) // TV双池:预取只1路,留池给用户详情/取流
             .forEachIndexed { index, drama ->
             if (chaptersRaw[drama.id]?.isNotEmpty() == true) {
                 return@forEachIndexed
@@ -5751,7 +5751,7 @@ class AppState(context: Context) {
             // 340 错峰 wrapper 与内层预取 job 都存句柄，
             // 切类别整批取消（见 cancelGridDetailPrefetch）
             gridDetailPrefetchJobs += scope.launch {
-                delay(index * if (tvDevice) 600L else 120L)
+                delay(index * if (tvDevice) 1200L else 120L)
                 prefetchDetail(drama)?.let {
                     gridDetailPrefetchJobs += it
                 }
@@ -5770,7 +5770,7 @@ class AppState(context: Context) {
         // invokeOnCompletion 按身份摘表不会误删新路
         if (forceFresh) detailInFlight.remove(drama.id)
         val deferred = detailInFlight.computeIfAbsent(drama.id) {
-            scope.async(Dispatchers.IO) { fetchDetail(drama) }.also { d ->
+            scope.async { runInterruptible(Dispatchers.IO) { fetchDetail(drama) } }.also { d -> // 取消真中断future.get腾池
                 d.invokeOnCompletion {
                     detailInFlight.remove(drama.id, d)
                 }
@@ -6859,7 +6859,7 @@ class AppState(context: Context) {
                             )
                         }
                         try {
-                            withContext(Dispatchers.IO) {
+                            runInterruptible(Dispatchers.IO) {
                                 resolveVariantsBlocking(
                                     drama, chapterIndex, chapters, probe,
                                     totalOverride = if (seed != null &&
@@ -6894,7 +6894,7 @@ class AppState(context: Context) {
                             val detailChapters = fetchDetailShared(
                                 drama, forceFresh = fresh,
                             ).second
-                            withContext(Dispatchers.IO) {
+                            runInterruptible(Dispatchers.IO) {
                                 resolveVariantsBlocking(
                                     drama, chapterIndex,
                                     detailChapters, probe,
