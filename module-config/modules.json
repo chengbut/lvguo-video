@@ -63,12 +63,12 @@
     {
       "id": "ncat",
       "name": "网飞猫",
-      "version": "1.0.6",
-      "description": "网飞猫源 1.0.6：APP接口匿名取流，免登录免VIP，五频道强制网格浏览，不提供推荐流。极速蓝光直达节点主线干净1080P，超清2同流异节点备线，采集线末位兜底；高峰抗卡轻量策略：不测速不竞速不预取，详情页预热集数点播放零请求取流，线路健康学习，token/详情持久缓存，不拖设备。",
+      "version": "1.0.7",
+      "description": "1.0.7 TV详情/取流抗超时:详情8s封顶/取流7.5s封顶/极速蓝光优先/网格-only/不登官方",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
-      "sha256": "3f55e1ccf100747bebfd4d467cd4e357a0517c4dffe7931df1419bd0585a88b3",
-      "size": 12255
+      "sha256": "14714c9f3d1fa1bbf33c5999060c600f74f6f136d54b22d4bc8ac2794bbd5b57",
+      "size": 11763
     },
     {
       "id": "triple",
@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.1.14",
-      "description": "腾讯源1.1.14:warmup声明+DRM试看标记透传,配合宿主231加密集点集提示与身份预热。含1.1.13全部。device-unverified。",
+      "version": "1.1.13",
+      "description": "腾讯源1.1.13:补chapterOf透传vipTier/svip/paidBadge,宿主才收得到SVIP徽标。含1.1.12全部:角标分开,page线超时35s,受限集不切lite。画质480P待宿主身份线。device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "345c20e2837d9956dda1e97e61f1aa0948231ff57367bb28a93b089f06c321a9",
-      "size": 138583
+      "sha256": "6dadfd2764c44731d774f2495876bfe8923f1b1c1900c0ad968dc2687761cf2d",
+      "size": 137249
     },
     {
       "id": "iqiyi",
