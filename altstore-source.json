@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "229",
+          "buildVersion": "230",
           "date": "2026-12-20",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned-noext.ipa",
-          "localizedDescription": "2.7.0(229)：腾讯桌面线有声黑屏两个嫌疑同版拆——video有数据后撤盖住画面中心的不透明遮挡物（源黑底铺满容器嫌疑），正片确认后撤transform缩放回identity真尺寸呈现；seek串行化带缓冲回报，WebContent异常退出按间隔退避自动恢复并跳回保存位置，常驻加压停掉（尺寸真变才发resize、观察器起播20秒退役、遥测与封面图拦截）；腾讯身份对账（关键值对不上/发出冲突/旧式残留才清旧注入，钥匙串备份+updatedAt账本），txp选清直接点DOM档位不看可见性、菜单匿名文案一档不点；起播点按纪律、藏边框静态表先行、preconnect与分段计时。爱奇艺判据和优酷embed没动。真机未验",
-          "size": 16391983,
+          "localizedDescription": "2.7.0(230)：SVIP集有了自己的徽标和提示——腾讯源以前把SVIP/点映付费/VIP全压成vip，VIP账号点SVIP集一点反馈都没有；源1.1.13透传vipTier，宿主选集挂SVIP徽标、详情提示含SVIP集、点下去先说清权益档位再进官方页。间歇起播失败在源侧同轮修：page线无画面超时20秒改35秒（限免起播就要17-18秒，正片20.4秒刚到曾被切走），受限集不再自动切lite试看线。画质480P是网页没认登录，身份churn还没证实，这版没盲改。真机未验",
+          "size": 16392630,
           "version": "2.7.0"
         },
         {
