@@ -21,6 +21,13 @@ final class WebPlaybackContainerView: UIView {
     let webView: WKWebView
     /// 桌面线声明宽（0=移动线/其余平台）
     private(set) var desktopWidth: CGFloat = 0
+    /// 正片确认后已撤缩放（229 画面嫌疑 B）：
+    /// transform 缩放呈现路径从没在真机上证明
+    /// 能出画，228 腾讯整集时长认了却有声黑屏。
+    /// 桌面 bounds 的活儿是让官方按桌面排版、
+    /// 认正片，活儿干完就回 identity 用真尺寸
+    /// 呈现，不让缩放路径陪跑全集
+    private(set) var presentationReleased = false
 
     init(webView: WKWebView) {
         self.webView = webView
@@ -42,6 +49,10 @@ final class WebPlaybackContainerView: UIView {
     /// 不能先按 0/设备宽排版再被拉宽
     func applyDesktopWidth(_ width: CGFloat) {
         desktopWidth = width
+        // 换线/新载重新武装：下一条桌面线还要
+        // 先吃桌面 bounds，上一条线的撤缩放不
+        // 能带过来
+        presentationReleased = false
         if width > 0, bounds.width <= 0 {
             webView.transform = .identity
             webView.bounds = CGRect(
@@ -57,7 +68,7 @@ final class WebPlaybackContainerView: UIView {
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0
         else { return }
-        if desktopWidth > 0 {
+        if desktopWidth > 0, !presentationReleased {
             let scale = bounds.width / desktopWidth
             // 先撤变换再定 bounds/center：带变换设
             // frame 的结果未定义，bounds+center+
@@ -74,6 +85,20 @@ final class WebPlaybackContainerView: UIView {
             webView.transform = .identity
             webView.frame = bounds
         }
+    }
+
+    /// 撤 transform 回 identity（229）：只在
+    /// 桌面形态且还没撤过时真动手，返回是否真
+    /// 撤了，调用方据此记日记和拍撤后探针。
+    /// desktopWidth 不清——探针和形态账本还认
+    /// 这条是桌面线，撤的只是呈现方式
+    func releaseDesktopPresentation() -> Bool {
+        guard desktopWidth > 0,
+              !presentationReleased else { return false }
+        presentationReleased = true
+        setNeedsLayout()
+        if bounds.width > 0 { layoutIfNeeded() }
+        return true
     }
 }
 
@@ -252,6 +277,15 @@ struct WebPlaybackWebView: UIViewRepresentable {
             warmUrls.append(target.url.absoluteString)
             if let fallback = target.fallbackURL {
                 warmUrls.append(fallback.absoluteString)
+            }
+            // 229 腾讯取流/静态域一并暖 DNS+TLS
+            // （只握手不打接口），页内 preconnect
+            // 是另一层，两层不重复干活
+            if target.accountId == "tencent" {
+                warmUrls += [
+                    "https://pbaccess.video.qq.com",
+                    "https://ltsyz.gtimg.com",
+                ]
             }
             WebPreconnect.warm(urls: warmUrls)
             // 207 三元拼接链拆变量，防 type-check 超时
@@ -520,9 +554,38 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 原页，只有空白看守还能触发回退
         private var mainRouteFinished = false
         private var watchdogToken = 0
-        /// WebContent 进程终止恢复只试一次
-        /// （191 #487 兜底）：防终止-重载循环
-        private var contentProcessRecovered = false
+        /// WebContent 进程终止账本（229 重写）：
+        /// 旧版只恢复一次、不保位置、日记几乎没
+        /// 记，228 真机拖进度后异常退出，主人只
+        /// 看见无声黑屏。现按间隔退避——两分钟内
+        /// 第二次不自动重载（防终止-重载循环），
+        /// 隔开的照常恢复并跳回位置
+        private var terminationCount = 0
+        private var lastTerminationAt: Date?
+        /// 本轮起播时刻：终止日记要写本轮已播多
+        /// 久，分得清起播就死还是播一阵被拖死
+        private var playingSince: Date?
+        /// 最近一次 seek（229）：终止时 seek 还没
+        /// 确认且在 30 秒内，恢复目标认 seek 目
+        /// 标不认旧位置——用户要去的是那儿
+        private var lastSeekAt: Date?
+        private var lastSeekTarget = 0.0
+        private var lastSeekConfirmed = true
+        /// 待恢复位置：自动恢复/手动刷新后正片
+        /// 重新确认时消费，见 scheduleRecoverySeek
+        private var pendingRecoveryPos: Double?
+        private var recoverySeekScheduled = false
+        /// hints 回报按事件计数（229）：旧版全事
+        /// 件共用 4 条额度，playclick 先到就把
+        /// 选清/撤遮挡挤出日记
+        private var hintEventCounts: [String: Int] = [:]
+        /// 16 秒探针账本（229）：诊断拍过没、界
+        /// 面定时器装过没、拉流宽限用过没
+        private var stallDiagDone = false
+        private var stallInterfaceScheduled = false
+        private var stallGraceUsed = false
+        private var stallGraceUntil = Date.distantPast
+        private var qualityProbesDone = Set<Int>()
         weak var webView: WKWebView?
         /// 真视口容器（227）：applyLineShape 在
         /// 每次 load() 前经它定桌面/移动形态
@@ -696,7 +759,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         (function(){try{if(window.__lvguoFsBlock)return;window.__lvguoFsBlock=1;function blocked(){try{window.webkit.messageHandlers.lvguoNativeHints.postMessage({event:'fullscreen-blocked',detail:''});}catch(e){}return Promise.resolve();}
         function inline(v){try{v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','');v.playsInline=true;v.disablePictureInPicture=true;}catch(e){}}
         function scan(){try{document.querySelectorAll('video').forEach(inline);}catch(e){}}
-        scan();try{new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
+        scan();try{var obsT=null;new MutationObserver(function(muts){try{var need=false;for(var i=0;i<muts.length&&!need;i++){var ns=muts[i].addedNodes;for(var j=0;j<ns.length;j++){var n=ns[j];if(n.tagName==='VIDEO'||(n.querySelector&&n.querySelector('video'))){need=true;break;}}}if(!need||obsT)return;obsT=setTimeout(function(){obsT=null;scan();},500);}catch(e){}}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
         document.addEventListener('play',function(e){if(e.target&&e.target.tagName==='VIDEO')inline(e.target);},true);
         try{Element.prototype.requestFullscreen=blocked;}catch(e){}
         try{Element.prototype.webkitRequestFullscreen=blocked;}catch(e){}
@@ -728,6 +791,23 @@ struct WebPlaybackWebView: UIViewRepresentable {
         window.addEventListener('unhandledrejection',function(e){try{
           var r=e&&e.reason;push('promise拒绝 '+String((r&&r.message)||r||'').slice(0,120));
         }catch(x){}});
+        // 229 鉴权类资源取证：官方到底打没打取流/
+        // 用户信息接口、状态码多少，以前全靠猜。
+        // 只记主机+脱敏路径（长串换#、查询整段
+        // 不记）+状态码+相对时刻，上限 20 条，
+        // 桌面探针带出来。状态码读不到记?，不编
+        window.__lvguoAuthRes=[];
+        try{var po=new PerformanceObserver(function(list){
+          list.getEntries().forEach(function(e){try{
+            if(window.__lvguoAuthRes.length>=20)return;
+            if(!/pbaccess|getvinfo|vinfo|userinfo|login/i.test(e.name))return;
+            var u=new URL(e.name);
+            var p=u.pathname.replace(/[A-Za-z0-9_\-]{16,}/g,'#').slice(0,90);
+            var st=(e.responseStatus==null||e.responseStatus===0)?'?':e.responseStatus;
+            window.__lvguoAuthRes.push(u.hostname+p+' '+st+'@'+Math.round(e.startTime)+'ms');
+          }catch(x){}});});
+          po.observe({type:'resource',buffered:true});
+        }catch(x){}
         }catch(e){}})();
         """#
 
@@ -889,6 +969,104 @@ struct WebPlaybackWebView: UIViewRepresentable {
           var h=hostOf(e.name);counts[h]=(counts[h]||0)+1;});}catch(e){}
         var hosts=Object.keys(counts).sort(function(a,b){return counts[b]-counts[a];}).slice(0,8);
         o.perf=hosts.length?hosts.map(function(h){return h+'='+counts[h];}).join(','):'无';
+        // 229 呈现现场（有声黑屏定性，去平台门控
+        // 的探针两家都多记这些字段，爱奇艺判据一
+        // 处不动、只是日记更全）：视口/meta/滚动、
+        // video 父链 8 层逐层矩形与样式、画面中
+        // 心叠了什么、video 在不在视口内。黑纸盖
+        // 着、父链被藏/透明、缩放没出画，三种死法
+        // 在这一行里长得完全不一样
+        try{var mv=document.querySelector('meta[name="viewport"]');
+          o.meta=String((mv&&mv.getAttribute('content'))||'无').slice(0,60);}catch(e){o.meta='无';}
+        o.dpr=window.devicePixelRatio||0;
+        o.vv=(window.visualViewport?Math.round(window.visualViewport.scale*100)/100:-1);
+        o.hidden=!!document.hidden;
+        o.scroll=Math.round(window.scrollX||0)+','+Math.round(window.scrollY||0);
+        function sig(el){try{
+          var cls=String(el.className||'').split(/\s+/).filter(Boolean).slice(0,2).join('.');
+          return String(el.tagName||'?').toLowerCase()
+            +(el.id?'#'+String(el.id).slice(0,24):'')
+            +(cls?'.'+cls.slice(0,36):'');
+        }catch(e){return '?';}}
+        o.chain='无video';o.atCenter='无';o.vIn='无';
+        o.vPaused='无';o.vTime=-1;
+        if(v){try{
+          o.vPaused=!!v.paused;
+          o.vTime=Math.round(v.currentTime||0);
+          var vr=v.getBoundingClientRect();
+          o.vIn=(vr.right>0&&vr.bottom>0
+            &&vr.left<(window.innerWidth||0)
+            &&vr.top<(window.innerHeight||0))?'在':'不在';
+          var layers=[],node=v;
+          for(var d=0;d<9&&node;d++){
+            var r2=node.getBoundingClientRect();
+            var s2=getComputedStyle(node);
+            layers.push(sig(node)+' '
+              +Math.round(r2.width)+'x'+Math.round(r2.height)
+              +'@'+Math.round(r2.left)+','+Math.round(r2.top)
+              +' '+s2.position+' z='+s2.zIndex
+              +' d='+s2.display+' vis='+s2.visibility
+              +' op='+s2.opacity+' ov='+s2.overflow
+              +' bg='+s2.backgroundColor);
+            node=node.parentElement;}
+          o.chain=layers.join(' < ');
+          var cx=Math.min(Math.max(vr.left+vr.width/2,1),
+            (window.innerWidth||2)-1);
+          var cy=Math.min(Math.max(vr.top+vr.height/2,1),
+            (window.innerHeight||2)-1);
+          var stack=document.elementsFromPoint(cx,cy).slice(0,6);
+          o.atCenter=stack.length?stack.map(function(el){
+            var s3=getComputedStyle(el);
+            var r3=el.getBoundingClientRect();
+            return sig(el)+'(z='+s3.zIndex+' '
+              +Math.round(r3.width)+'x'+Math.round(r3.height)
+              +' bg='+s3.backgroundColor+')';
+          }).join(' > '):'无';
+        }catch(e){}}
+        o.authRes=(window.__lvguoAuthRes||[]).slice(0,12).join(' | ')||'无';
+        // 229 页头用户区盘点（不看可见性）：官方认
+        // 没认登录，页头其实写着——藏边框把页头藏
+        // 了不等于它没渲染。只记关键词在不在、头
+        // 像节点数、被哪层 display:none 藏的（含
+        // inline 标记），昵称不读、文本不带出来
+        try{
+          var scopes=[];
+          ['.mod_user','[class*="user_center"]',
+           '[class*="header_user"]','[class*="mod_header"]',
+           'header'].forEach(function(sel){
+            try{document.querySelectorAll(sel).forEach(
+              function(el){if(scopes.indexOf(el)<0
+                &&scopes.length<6)scopes.push(el);});
+            }catch(e){}});
+          if(!scopes.length)o.headerUser='无页头用户区';
+          else{
+            var allText=scopes.map(function(el){
+              return String(el.textContent||'');}).join(' ');
+            var avatars=0;
+            scopes.forEach(function(el){try{
+              avatars+=el.querySelectorAll(
+                '[class*="avatar"],[class*="user_img"],'
+                +'[class*="userImg"],img[class*="user"]').length;
+            }catch(e){}});
+            var hiddenBy='无';
+            var walk=scopes[0];
+            for(var u=0;u<8&&walk;u++){
+              var ws=getComputedStyle(walk);
+              if(ws.display==='none'){
+                hiddenBy=sig(walk)
+                  +((walk.style&&walk.style.display==='none')
+                    ?'(inline)':'(样式表)');
+                break;}
+              walk=walk.parentElement;}
+            o.headerUser='区='+scopes.map(sig).slice(0,3).join(',')
+              +' 登录词='+(/登录/.test(allText)?'有':'无')
+              +' 开通='+(/开通/.test(allText)?'有':'无')
+              +' VIP='+(/VIP/i.test(allText)?'有':'无')
+              +' 个人中心='+(/个人中心/.test(allText)?'有':'无')
+              +' 头像节点='+avatars
+              +' 被藏于='+hiddenBy;
+          }
+        }catch(e){o.headerUser='探针出错';}
         return JSON.stringify(o);
         }catch(e){return 'probeErr';}})()
         """#
@@ -1015,6 +1193,32 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     : "前\(errors.count)条="
                         + errors.joined(separator: " | ")
                 line += " 资源主机=" + s("perf")
+                // 229 呈现现场与登录取证，见探针 JS
+                // 注释。签名在 JS 侧已截断、路径已脱
+                // 敏，这里只卡长度——文案脱敏会把
+                // txp_videos_container 这类正经类名
+                // 当长串抹掉，探针就白探了
+                line += " meta=" + s("meta")
+                line += " dpr=\((o["dpr"] as? NSNumber)?.doubleValue ?? 0)"
+                line += " vvScale=\((o["vv"] as? NSNumber)?.doubleValue ?? -1)"
+                line += " hidden="
+                    + ((o["hidden"] as? Bool ?? false)
+                       ? "是" : "否")
+                line += " scroll=" + s("scroll")
+                line += " video在视口=" + s("vIn")
+                line += " paused="
+                    + ((o["vPaused"] as? Bool).map {
+                        $0 ? "是" : "否"
+                    } ?? "无")
+                line += " currentTime=\(n("vTime"))"
+                line += " 父链=["
+                    + String(s("chain").prefix(900)) + "]"
+                line += " atCenter=["
+                    + String(s("atCenter").prefix(500)) + "]"
+                line += " 页头用户区=["
+                    + String(s("headerUser").prefix(300)) + "]"
+                line += " authRes=["
+                    + String(s("authRes").prefix(600)) + "]"
                 DiaryStore.shared.add(line)
                 completion?()
             }
@@ -1183,6 +1387,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         func notePlaying() {
             guard !playingSeen else { return }
             playingSeen = true
+            playingSince = Date()
             stallNotified = false
             pendingManualFallback = false
             // 真播起来清回退冷却（192）：官方已放
@@ -1625,10 +1830,45 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     lastRawDur = rawDur
                 }
                 if event == "ctlAck" {
+                    // 229 回执带 pos：命令发了不等于
+                    // 位置动了，日记要看得见落点
                     DiaryStore.shared.add(
                         "网页播放控件回执 "
                             + ((body["cmd"] as? String)
                                ?? "")
+                            + " pos=\(safeSecondsInt(pos))"
+                            + " 平台="
+                            + (target?.accountId ?? ""))
+                }
+                // 229 seek 现场：开始/落定/8 秒没确
+                // 认各一行，协调器记最近一跳——进程
+                // 终止时恢复目标和日记都吃这个账本
+                if event == "seekStart"
+                    || event == "seekDone"
+                    || event == "seekStall" {
+                    let seekTarget = (body["target"]
+                        as? NSNumber)?.doubleValue ?? 0
+                    let ready = (body["ready"]
+                        as? NSNumber)?.intValue ?? -1
+                    let buffered = String(
+                        (body["buffered"] as? String
+                         ?? "无").filter {
+                            $0.isNumber || "-,无".contains($0)
+                        }.prefix(120))
+                    if event == "seekStart" {
+                        lastSeekAt = Date()
+                        lastSeekTarget = seekTarget
+                        lastSeekConfirmed = false
+                    } else {
+                        lastSeekConfirmed =
+                            event == "seekDone"
+                    }
+                    DiaryStore.shared.add(
+                        "网页seek \(event)"
+                            + " pos=\(safeSecondsInt(pos))"
+                            + " target=\(safeSecondsInt(seekTarget))"
+                            + " ready=\(ready)"
+                            + " buffered=[\(buffered)]"
                             + " 平台="
                             + (target?.accountId ?? ""))
                 }
@@ -1684,6 +1924,42 @@ struct WebPlaybackWebView: UIViewRepresentable {
                         || event == "ended",
                     trial: trialFlag,
                     historyDuration: historyDur)
+                // 229 正片确认后撤缩放（只腾讯桌面
+                // 线）：桌面 bounds 已让官方认了正片，
+                // 呈现回 identity 真尺寸，不让从没证
+                // 明能出画的 transform 路径陪跑。
+                // desktopShapeActive 不清，探针和形
+                // 态账本还认这条线；撤后 2 秒拍一拍，
+                // atCenter/父链和撤前对照
+                if isMain,
+                   target?.accountId == "tencent",
+                   desktopShapeActive,
+                   containerView?
+                       .releaseDesktopPresentation()
+                       == true {
+                    DiaryStore.shared.add(
+                        "腾讯视口：正片已确认（时长"
+                            + "\(safeSecondsInt(dur))秒），"
+                            + "撤 transform 缩放回"
+                            + " identity 真尺寸呈现，"
+                            + "桌面线账本保留")
+                    if let webView {
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 2
+                        ) { [weak self, weak webView] in
+                            guard let self, let webView,
+                                  !self.dismantled
+                            else { return }
+                            self.probeDesktopLine(
+                                webView,
+                                timing: "撤缩放后2秒")
+                        }
+                    }
+                }
+                if isMain, !segmentMode, dur > 100 {
+                    scheduleRecoverySeekIfNeeded(
+                        dur: dur)
+                }
                 // 判完再报视图（223）：ended 多
                 // frame 双报在这里去重，视图只收
                 // 一次集尾；pos/dur 用控件口径
@@ -1715,9 +1991,19 @@ struct WebPlaybackWebView: UIViewRepresentable {
             let event = String(
                 (body["event"] as? String ?? "")
                     .prefix(24))
+            // 229 详情长度按事件：撤遮挡签名+z+尺
+            // 寸要 90，选清结果要 200，起播计时一
+            // 行 900，其余老口径 40
+            let detailLimit: Int
+            switch event {
+            case "reveal": detailLimit = 90
+            case "quality": detailLimit = 200
+            case "boottiming": detailLimit = 900
+            default: detailLimit = 40
+            }
             let detail = String(
                 (body["detail"] as? String ?? "")
-                    .prefix(40))
+                    .prefix(detailLimit))
             if event == "playing" {
                 notePlaying()
                 return
@@ -1729,11 +2015,25 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     || event == "fullscreen"
                     || event == "fullscreen-blocked"
                     || event == "playclick"
+                    || event == "reveal"
+                    || event == "boottiming"
             else { return }
+            // 229 按事件分别计数：撤遮挡单独 6 条
+            // （黑纸可能不止一张），选清 12 条够从
+            // 高试到低，计时 1 条，其余 4 条。旧版
+            // 共用 4 条，playclick 先到就把选清挤掉
+            let quota: Int
+            switch event {
+            case "reveal": quota = 6
+            case "quality": quota = 12
+            case "boottiming": quota = 1
+            default: quota = 4
+            }
             let key = event + "|" + detail
-            guard hintEventsLogged.count < 4,
+            guard (hintEventCounts[event] ?? 0) < quota,
                   hintEventsLogged.insert(key).inserted
             else { return }
+            hintEventCounts[event, default: 0] += 1
             DiaryStore.shared.add(
                 "内嵌网页原生化回报：\(event)"
                     + (detail.isEmpty ? "" : " \(detail)"))
@@ -2271,10 +2571,75 @@ struct WebPlaybackWebView: UIViewRepresentable {
         }
 
         func noteManualReload() {
+            // 229 手动刷新同样保位置，并清终止退避
+            // 账：用户自己点的重试不该被两分钟退避
+            // 记着，刷新后真再死照常自动恢复一次。
+            // 已有待恢复位置（终止时认的 seek 目标）
+            // 不覆盖，那个比旧位置新
+            lastTerminationAt = nil
+            if pendingRecoveryPos == nil,
+               captureWebPosition > 5,
+               captureWebDuration > 100 {
+                pendingRecoveryPos = captureWebPosition
+            }
             resetCapture()
             autoplayInjected = false
             watchdogToken += 1
             noteLoadStarted()
+        }
+
+        /// 恢复续播（229）：正片重新确认后等 2.5
+        /// 秒让官方先续，官方已续到目标 ±10 秒就
+        /// 不跳（别和官方打架），否则 seekFrac 跳
+        /// 回。核对和动作两行日记，恢复到底接上
+        /// 没有不用靠猜
+        private func scheduleRecoverySeekIfNeeded(
+            dur: Double
+        ) {
+            guard let pending = pendingRecoveryPos,
+                  !recoverySeekScheduled
+            else { return }
+            recoverySeekScheduled = true
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 2.5
+            ) { [weak self] in
+                guard let self, !self.dismantled,
+                      self.pendingRecoveryPos == pending
+                else { return }
+                self.pendingRecoveryPos = nil
+                let current = self.captureWebPosition
+                let total = self.captureWebDuration > 100
+                    ? self.captureWebDuration : dur
+                DiaryStore.shared.add(
+                    "网页恢复续播核对：目标"
+                        + "\(safeSecondsInt(pending))秒"
+                        + " 当前\(safeSecondsInt(current))秒"
+                        + " 时长\(safeSecondsInt(total))秒"
+                        + " 平台="
+                        + (self.target?.accountId ?? ""))
+                if abs(current - pending) <= 10 {
+                    DiaryStore.shared.add(
+                        "网页恢复续播：官方已续到"
+                            + "\(safeSecondsInt(current))秒"
+                            + "（目标±10秒内），不跳")
+                    return
+                }
+                guard pending > 5, total > 100,
+                      pending < total - 5,
+                      let webView = self.webView
+                else {
+                    DiaryStore.shared.add(
+                        "网页恢复续播：目标贴边或时长"
+                            + "不可信，不跳")
+                    return
+                }
+                self.sendControl(
+                    "seekFrac:\(pending / total)",
+                    in: webView)
+                DiaryStore.shared.add(
+                    "网页恢复续播：已发 seekFrac 跳回"
+                        + "\(safeSecondsInt(pending))秒")
+            }
         }
 
         /// 打开回退官方页统一入口（196）：其余
@@ -2588,7 +2953,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             webView.scrollView.bounces = true
             webView.evaluateJavaScript(
                 #"""
-                (function(){try{if(window.__lvguoRestoreBare)window.__lvguoRestoreBare();window.__lvguoBare=1;['lvguo-fill-css','lvguo-generic-fill'].forEach(function(id){var el=document.getElementById(id);if(el)el.remove();});if(!window.__lvguoRestoreBare){document.querySelectorAll('*').forEach(function(el){try{if(el.style&&el.style.display==='none')el.style.removeProperty('display');}catch(e){}});if(document.body){document.body.style.removeProperty('overflow');}document.documentElement.style.removeProperty('overflow');document.querySelectorAll('video,iframe,canvas,[class*="player"],[class*="txp"],[class*="iqp"]').forEach(function(el){try{['position','inset','z-index','width','height','max-width','max-height','transform','margin','background'].forEach(function(pr){el.style.removeProperty(pr);});}catch(e){}});}var cands=document.querySelectorAll('.txp_btn_play,[class*="btn_play"],[class*="play_btn"],[class*="playBtn"],[aria-label*="播放"]');for(var i=0;i<cands.length;i++){var r=cands[i].getBoundingClientRect();var tx=(cands[i].innerText||cands[i].getAttribute('aria-label')||'');if(r.width>0&&r.height>0&&r.width<320&&r.height<200&&!/(登录|开通|会员|下载|App|APP)/.test(tx)){try{cands[i].click();}catch(e){}break;}}}catch(e){}})()
+                (function(){try{if(window.__lvguoRestoreBare)window.__lvguoRestoreBare();window.__lvguoBare=1;['lvguo-fill-css','lvguo-generic-fill','lvguo-hide-css'].forEach(function(id){var el=document.getElementById(id);if(el)el.remove();});if(!window.__lvguoRestoreBare){document.querySelectorAll('*').forEach(function(el){try{if(el.style&&el.style.display==='none')el.style.removeProperty('display');}catch(e){}});if(document.body){document.body.style.removeProperty('overflow');}document.documentElement.style.removeProperty('overflow');document.querySelectorAll('video,iframe,canvas,[class*="player"],[class*="txp"],[class*="iqp"]').forEach(function(el){try{['position','inset','z-index','width','height','max-width','max-height','transform','margin','background'].forEach(function(pr){el.style.removeProperty(pr);});}catch(e){}});}var cands=document.querySelectorAll('.txp_btn_play,[class*="btn_play"],[class*="play_btn"],[class*="playBtn"],[aria-label*="播放"]');for(var i=0;i<cands.length;i++){var r=cands[i].getBoundingClientRect();var tx=(cands[i].innerText||cands[i].getAttribute('aria-label')||'');if(r.width>0&&r.height>0&&r.width<320&&r.height<200&&!/(登录|开通|会员|下载|App|APP)/.test(tx)){try{cands[i].click();}catch(e){}break;}}}catch(e){}})()
                 """#,
                 completionHandler: nil)
             // 222 裸开撤掉藏边框后官方报错可能才
@@ -2720,37 +3085,155 @@ struct WebPlaybackWebView: UIViewRepresentable {
                                 "youku"]
                 .contains(target.accountId)
                 && !target.needsRelogin
-            guard needsSession else {
+            guard needsSession
+                    || target.accountId == "tencent" else {
                 noteLoadStarted()
                 webView.load(URLRequest(url: target.url))
                 return
             }
-            DiaryStore.shared.add(
-                "播放前注入会话：平台\(target.accountId)"
-                    + " 路线\(target.route.isEmpty ? "主" : target.route)"
-                    + "，注入完成再加载认VIP")
+            if needsSession {
+                DiaryStore.shared.add(
+                    "播放前注入会话：平台\(target.accountId)"
+                        + " 路线\(target.route.isEmpty ? "主" : target.route)"
+                        + "，注入完成再加载认VIP")
+            }
             let moduleId = target.moduleId
             let platform = target.accountId
             let loadURL = target.url
+            let waitSession = needsSession
             Task { @MainActor [weak self, weak webView] in
-                await withTaskGroup(of: Void.self) { group in
-                    group.addTask { @MainActor in
-                        await SessionSyncCoordinator.shared
-                            .preparePlaybackSession(
-                                moduleId: moduleId,
-                                platform: platform)
+                guard let self, let webView else { return }
+                // 229 资源拦截表编译并进首载等待：
+                // 和会话注入并行跑，300ms 没编完就
+                // 无表照常加载（编译晚到会自己挂上，
+                // 后续重载/切线吃得到），拦截永远不
+                // 许拖起播
+                var rulesTask: Task<Void, Never>?
+                if platform == "tencent" {
+                    rulesTask = Task { @MainActor in
+                        await self
+                            .installTencentContentRules(
+                                webView)
                     }
-                    group.addTask {
-                        try? await Task.sleep(
-                            nanoseconds: 6_000_000_000)
-                    }
-                    await group.next()
-                    group.cancelAll()
                 }
-                guard let self, let webView,
-                      !self.dismantled else { return }
+                if waitSession {
+                    await withTaskGroup(
+                        of: Void.self
+                    ) { group in
+                        group.addTask { @MainActor in
+                            await SessionSyncCoordinator
+                                .shared
+                                .preparePlaybackSession(
+                                    moduleId: moduleId,
+                                    platform: platform)
+                        }
+                        group.addTask {
+                            try? await Task.sleep(
+                                nanoseconds:
+                                    6_000_000_000)
+                        }
+                        await group.next()
+                        group.cancelAll()
+                    }
+                }
+                if let rulesTask {
+                    for _ in 0..<6
+                    where !self.contentRulesSettled {
+                        try? await Task.sleep(
+                            nanoseconds: 50_000_000)
+                    }
+                    if !self.contentRulesSettled {
+                        DiaryStore.shared.add(
+                            "腾讯资源拦截表300ms没编完，"
+                                + "无表照常加载")
+                    }
+                    _ = rulesTask
+                }
+                guard !self.dismantled else { return }
                 self.noteLoadStarted()
                 webView.load(URLRequest(url: loadURL))
+            }
+        }
+
+        private var contentRulesSettled = false
+
+        /// 腾讯资源拦截（229，只腾讯）：桌面原页
+        /// 的遥测和推荐区图片是 WebContent 内存/
+        /// CPU 的大头，播放用不上。遥测域整域拦
+        /// （if-domain v.qq.com，只在这站生效），
+        /// 图片只拦 image 类型的两个封面/社区图
+        /// 域。绝不拦 pbaccess、gtimg.cn/qpic 整
+        /// 域、cdn-go 整域、media 和广告投放域
+        /// ——取流、播放器脚本和贴片都住在那儿，
+        /// 拦错一个就是播不了。snowflake 全名没
+        /// 实测到，不猜域名
+        @MainActor
+        private func installTencentContentRules(
+            _ webView: WKWebView
+        ) async {
+            defer { contentRulesSettled = true }
+            let telemetry = [
+                "galileotelemetry.tencent.com",
+                "otheve.beacon.qq.com",
+                "h.trace.qq.com",
+                "aegis.cdn-go.cn",
+                "rpt.gdt.qq.com",
+            ]
+            let images = [
+                "community.image.video.qpic.cn",
+                "tvpic.gtimg.cn",
+            ]
+            func rule(
+                _ host: String, imageOnly: Bool
+            ) -> [String: Any] {
+                var trigger: [String: Any] = [
+                    "url-filter": "^https?://"
+                        + host.replacingOccurrences(
+                            of: ".", with: "\\.")
+                        + "[:/]",
+                    "url-filter-is-case-sensitive": false,
+                    "if-domain": ["v.qq.com"],
+                ]
+                if imageOnly {
+                    trigger["resource-type"] = ["image"]
+                }
+                return [
+                    "trigger": trigger,
+                    "action": ["type": "block"],
+                ]
+            }
+            let rules = telemetry.map {
+                rule($0, imageOnly: false)
+            } + images.map {
+                rule($0, imageOnly: true)
+            }
+            guard let data = try? JSONSerialization
+                    .data(withJSONObject: rules),
+                  let json = String(
+                      data: data, encoding: .utf8),
+                  let store = WKContentRuleListStore
+                      .default()
+            else {
+                DiaryStore.shared.add(
+                    "腾讯资源拦截表没编出来"
+                        + "（JSON/存储不可用），无表加载")
+                return
+            }
+            if let list = try? await store
+                .compileContentRuleList(
+                    forIdentifier:
+                        "lvguo-tencent-229-v1",
+                    encodedContentRuleList: json) {
+                webView.configuration
+                    .userContentController.add(list)
+                DiaryStore.shared.add(
+                    "腾讯资源拦截表已装：遥测"
+                        + "\(telemetry.count)域全拦"
+                        + "（限v.qq.com）、图片"
+                        + "\(images.count)域只拦image")
+            } else {
+                DiaryStore.shared.add(
+                    "腾讯资源拦截表编译失败，无表加载")
             }
         }
 
@@ -3218,19 +3701,32 @@ struct WebPlaybackWebView: UIViewRepresentable {
         }
 
         private func scheduleQualityProbe() {
+            // 229 8 秒保留再补 45 秒一次：txp 选清
+            // 从高往低试、每档验 3.5 秒，8 秒那拍
+            // 多半还没定档，45 秒才是最终画质
             let token = stallToken
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 8
-            ) { [weak self] in
-                guard let self, token == self.stallToken,
-                      !self.dismantled,
-                      !self.qualityProbeDone
-                else { return }
-                self.qualityProbeDone = true
-                self.collectDiagnostics(
-                    kind: "quality", wait: 0.9
-                ) { [weak self] frames in
-                    self?.logQualityProbe(frames)
+            for seconds in [8, 45] {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now()
+                        + TimeInterval(seconds)
+                ) { [weak self] in
+                    guard let self,
+                          token == self.stallToken,
+                          !self.dismantled,
+                          !self.qualityProbesDone
+                              .contains(seconds)
+                    else { return }
+                    self.qualityProbesDone
+                        .insert(seconds)
+                    if seconds == 8 {
+                        self.qualityProbeDone = true
+                    }
+                    self.collectDiagnostics(
+                        kind: "quality", wait: 0.9
+                    ) { [weak self] frames in
+                        self?.logQualityProbe(
+                            frames, seconds: seconds)
+                    }
                 }
             }
         }
@@ -3240,7 +3736,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 也记一行，下一轮分得清探了没菜单还是
         /// 探针没跑
         private func logQualityProbe(
-            _ frames: [[String: Any]]
+            _ frames: [[String: Any]],
+            seconds: Int = 8
         ) {
             let platform = target?.accountId ?? ""
             let relevant = frames.filter { frame in
@@ -3252,7 +3749,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             }
             guard !relevant.isEmpty else {
                 DiaryStore.shared.add(
-                    "画质探针 平台=" + platform
+                    "画质探针(\(seconds)秒) 平台=" + platform
                         + " 线路=" + lineDisplayName
                         + " frame=无相关回报(\(frames.count)个frame)"
                         + " 菜单钮=无 档位=无 videoHeight=0")
@@ -3283,7 +3780,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 }.count
                 let btn = frame["btnSelector"]
                     as? String ?? ""
-                var line: String = "画质探针 平台="
+                var line: String =
+                    "画质探针(\(seconds)秒) 平台="
                 line += platform
                 line += " 线路=" + lineDisplayName
                 line += " frame="
@@ -3352,6 +3850,18 @@ struct WebPlaybackWebView: UIViewRepresentable {
             loginObservationLogged = false
             loginProbeStates = []
             qualityProbeDone = false
+            qualityProbesDone = []
+            // 229 恢复/重载后进度与控件首达要重新
+            // 进日记：旧版闩锁带过重载，恢复到底
+            // 接上没有在日记里看不见
+            progressLogged = false
+            controlStateLogged = false
+            playingSince = nil
+            stallDiagDone = false
+            stallInterfaceScheduled = false
+            stallGraceUsed = false
+            stallGraceUntil = .distantPast
+            recoverySeekScheduled = false
             loadStartedAt = Date()
             stallToken += 1
             let token: Int = stallToken
@@ -3751,24 +4261,119 @@ struct WebPlaybackWebView: UIViewRepresentable {
             }
         }
 
+        /// 16 秒看守（229 拆诊断和界面）：诊断探
+        /// 针照拍不耽误取证；界面这边，腾讯声明
+        /// 超时超过 16 秒的线等到超时再唤顶栏，
+        /// 到点 video 还在拉流（有 src 且
+        /// networkState=2）再宽限 4 秒一次——228
+        /// 起播 17.5 秒，16 秒先弹「加载较慢」等
+        /// 于在正片马上到的时候先吓主人一跳。没
+        /// 声明/短超时保持 16 秒老节奏；爱奇艺优
+        /// 酷的 page 线其实也声明 20 秒，这次明确
+        /// 不动它们，所以新节奏只认腾讯。日记按
+        /// 实际秒数写，不再写死 16
         private func fireStallProbe(token: Int) {
             guard token == stallToken,
                   !playingSeen, !dismantled,
                   !stallNotified
             else { return }
+            let age = Date()
+                .timeIntervalSince(loadStartedAt)
+            if !stallDiagDone {
+                stallDiagDone = true
+                runStallDiagnostics(token: token, age: age)
+            }
+            let timeout = noVideoTimeoutSeconds
+            let declaredLong =
+                target?.accountId == "tencent"
+                && (currentLine?.noVideoTimeoutMs ?? 0)
+                    > 16000
+            guard declaredLong else {
+                notifyStalledInterface(age: age)
+                return
+            }
+            if age < timeout - 0.3 {
+                if !stallInterfaceScheduled {
+                    stallInterfaceScheduled = true
+                    DiaryStore.shared.add(
+                        "网页播放已等\(Int(age))秒，"
+                            + "腾讯线路声明超时"
+                            + "\(Int(timeout))秒没到，"
+                            + "诊断已拍、界面先不打扰")
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now()
+                            + max(0.5, timeout - age)
+                    ) { [self] in
+                        fireStallProbe(token: token)
+                    }
+                }
+                return
+            }
+            // 宽限期内的看守兜底不许提前落锤
+            if Date() < stallGraceUntil { return }
+            // 到点还拉流就再等 4 秒一次：network
+            // State=2 且有 src 是真在拉，不是空壳
+            if !stallGraceUsed, let webView {
+                stallGraceUsed = true
+                stallGraceUntil = Date()
+                    .addingTimeInterval(4.5)
+                webView.evaluateJavaScript(
+                    #"""
+                    (function(){try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){if(vs[i].currentSrc&&vs[i].networkState===2)return true;}return false;}catch(e){return false;}})()
+                    """#
+                ) { [weak self] result, _ in
+                    guard let self,
+                          token == self.stallToken,
+                          !self.playingSeen,
+                          !self.dismantled,
+                          !self.stallNotified
+                    else { return }
+                    let now = Date().timeIntervalSince(
+                        self.loadStartedAt)
+                    if (result as? Bool) == true {
+                        DiaryStore.shared.add(
+                            "网页播放已等\(Int(now))秒到"
+                                + "线路超时，video 还在拉"
+                                + "流，宽限4秒再看")
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 4
+                        ) { [weak self] in
+                            self?.fireStallProbe(
+                                token: token)
+                        }
+                    } else {
+                        self.notifyStalledInterface(
+                            age: now)
+                    }
+                }
+                return
+            }
+            notifyStalledInterface(age: age)
+        }
+
+        private func notifyStalledInterface(
+            age: TimeInterval
+        ) {
+            guard !stallNotified, !playingSeen,
+                  !dismantled else { return }
             stallNotified = true
             DiaryStore.shared.add(
-                "内嵌网页播放16秒未开始播放，"
+                "内嵌网页播放\(Int(age))秒未开始播放，"
                     + "唤出顶栏给刷新/官方App出口")
             onLoading(false)
             onStalled()
-                // 卡点探针（197）：只记结构计数，
-                // 不读页面文案/不回传内容——video
-                // 几个、readyState、paused、播放
-                // 钮可见几个、iframe 几个。腾讯
-                // 不播时分得清无 video 没点起来、
-                // 有 video 没数据、还是被藏边框
-                // 藏掉，下轮不用猜
+        }
+
+        private func runStallDiagnostics(
+            token: Int, age: TimeInterval
+        ) {
+            // 卡点探针（197）：只记结构计数，
+            // 不读页面文案/不回传内容——video
+            // 几个、readyState、paused、播放
+            // 钮可见几个、iframe 几个。腾讯
+            // 不播时分得清无 video 没点起来、
+            // 有 video 没数据、还是被藏边框
+            // 藏掉，下轮不用猜
             let probeJS: String = Self.stallProbeJS
             webView?.evaluateJavaScript(
                 probeJS
@@ -3787,7 +4392,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 222 结构计数之外再抓官方文案：
             // video=0 到底是加密不支持还是付费墙，
             // 计数分不清，文案分得清
-            probePageThen(timing: "16秒探针") {}
+            probePageThen(timing: "\(Int(age))秒探针") {}
         }
 
         private func scheduleStallError(token: Int) {
@@ -4565,6 +5170,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
             if(!best.paused&&!best.ended){was=true;}\
             if(was&&best.paused){\
             clearInterval(t);return;}\
+            if(location.hostname==='v.qq.com'\
+            &&!best.currentSrc\
+            &&!best.getAttribute('src'))return;\
             try{var p=best.play();\
             if(p&&p.catch){p.catch(function(){});}}\
             catch(e){}},500);})();
@@ -4573,34 +5181,101 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 script, completionHandler: nil)
         }
 
-        /// WebContent 进程终止兜底（191 日记
-        /// #487）：记日记留痕，有原页回退切原
-        /// 页，没有重载一次；只恢复一次防循环。
-        /// 注：#487 是 UI 进程 EXC_BREAKPOINT
-        /// 整应用重启，此回调未必能接住，主修
-        /// 在 embed 安全模式去高危干预
+        /// WebContent 进程终止恢复（229 重写，
+        /// 191 #487 的兜底长大了）：旧版只恢复一
+        /// 次、不保位置、日记几乎没记，228 真机拖
+        /// 到 14:40 后无声黑屏就是这么收场的。现
+        /// 日记带全现场（第几次/平台/线路/终止前
+        /// 位置时长/本轮已播/距最近 seek），先
+        /// flushProgress 把进度落盘；seek 还没确
+        /// 认且 30 秒内死的，恢复目标认 seek 目
+        /// 标。退避按间隔：两分钟内第二次不自动
+        /// 重载防循环，给出口并写明进度保存到几
+        /// 秒；隔开的自动恢复同页（播过正片不切
+        /// 回退线折腾），正片重新确认后跳回
         func webViewWebContentProcessDidTerminate(
             _ webView: WKWebView
         ) {
-            DiaryStore.shared.add(
-                "内嵌网页播放 WebContent 进程终止，"
-                    + "路线\(route.isEmpty ? "主" : route)"
-                    + " 平台=\(target?.accountId ?? "")")
-            guard !contentProcessRecovered,
-                  !dismantled else {
+            terminationCount += 1
+            let now = Date()
+            let seekText: String
+            if let lastSeekAt {
+                seekText = "距seek"
+                    + "\(Int(now.timeIntervalSince(lastSeekAt)))秒"
+                    + "(目标\(safeSecondsInt(lastSeekTarget))秒,"
+                    + (lastSeekConfirmed
+                       ? "已确认)" : "未确认)")
+            } else {
+                seekText = "本轮无seek"
+            }
+            let playedText = playingSince.map {
+                "本轮已播\(Int(now.timeIntervalSince($0)))秒"
+            } ?? "本轮未起播"
+            var line: String =
+                "内嵌网页播放 WebContent 进程终止"
+            line += " 第\(terminationCount)次"
+            line += " 平台=" + (target?.accountId ?? "")
+            line += " 线路=" + lineDisplayName
+            line += " 路线=" + (route.isEmpty ? "主" : route)
+            line += " 终止前位置"
+                + "\(safeSecondsInt(captureWebPosition))秒"
+            line += " 时长"
+                + "\(safeSecondsInt(captureWebDuration))秒"
+            line += " " + playedText
+            line += " " + seekText
+            DiaryStore.shared.add(line)
+            flushProgress()
+            let seekPendingRecent = !lastSeekConfirmed
+                && (lastSeekAt.map {
+                    now.timeIntervalSince($0) < 30
+                } ?? false)
+                && lastSeekTarget > 5
+            let recoveryPos = seekPendingRecent
+                ? lastSeekTarget : captureWebPosition
+            if recoveryPos > 5,
+               captureWebDuration > 100 {
+                pendingRecoveryPos = recoveryPos
+            }
+            let tooSoon = lastTerminationAt.map {
+                now.timeIntervalSince($0) < 120
+            } ?? false
+            lastTerminationAt = now
+            guard !dismantled else { return }
+            if tooSoon {
+                DiaryStore.shared.add(
+                    "WebContent 两分钟内第"
+                        + "\(terminationCount)次终止，"
+                        + "不自动重载防循环；进度已保存到"
+                        + "\(safeSecondsInt(recoveryPos))秒，"
+                        + "手动重试会跳回")
                 onLoading(false)
                 onStalled()
-                onError("官方播放页异常退出，可重试或打开官方 App。")
+                onError(
+                    "官方播放页连续异常退出，进度已保存到"
+                        + "\(safeSecondsInt(recoveryPos))秒，"
+                        + "点重试会跳回，也可以打开官方 App。")
                 return
             }
-            contentProcessRecovered = true
-            if tryFallback(
-                webView, reason: "WebContent进程终止",
-                fromWatchdog: true) {
+            // 没播起来就死的才走回退线（191 老路）；
+            // 播过正片的原地重载，换线只会把会话/
+            // 画质/位置全折腾一遍
+            if captureWebPosition <= 5,
+               tryFallback(
+                   webView, reason: "WebContent进程终止",
+                   fromWatchdog: true) {
                 return
             }
+            autoplayInjected = false
+            progressLogged = false
+            controlStateLogged = false
             resetCapture()
             noteLoadStarted()
+            DiaryStore.shared.add(
+                "WebContent 自动恢复：重载当前页"
+                    + (pendingRecoveryPos.map {
+                        "，正片确认后跳回"
+                            + "\(safeSecondsInt($0))秒"
+                    } ?? "，无待恢复位置"))
             onError(nil)
             onLoading(true)
             if webView.url != nil {

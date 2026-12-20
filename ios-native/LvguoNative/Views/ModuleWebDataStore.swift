@@ -122,7 +122,18 @@ enum WebPreconnect {
     private static var warmedAt: [String: Date] = [:]
 
     static func warm(urls: [String]) {
-        for raw in urls.prefix(3) {
+        // 229 先按主机去重再截断、上限 6：旧版
+        // 先砍到 3 条再在循环里去重，preloadUrls
+        // 和主路线同主机时名额白白浪费，真正慢
+        // 的取流/静态域排不上
+        var seenHosts = Set<String>()
+        let unique = urls.filter { raw in
+            guard let host = URL(string: raw)?
+                .host?.lowercased(),
+                  !host.isEmpty else { return false }
+            return seenHosts.insert(host).inserted
+        }
+        for raw in unique.prefix(6) {
             guard let url = URL(string: raw),
                   url.scheme?.lowercased() == "https",
                   let host = url.host, !host.isEmpty

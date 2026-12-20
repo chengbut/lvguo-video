@@ -52,7 +52,7 @@ function trialHere(){
   }catch(e){}
   return false;
 }
-function posDur(){
+function posDur(deferTrial){
   var pos=0,dur=0;
   try{
     var vs=document.querySelectorAll('video');
@@ -62,7 +62,13 @@ function posDur(){
         dur=d;pos=vs[i].currentTime||0;}
     }
   }catch(e){}
-  return {pos:pos,dur:dur,trial:trialHere()};
+  // 229 2 秒进度轮询先查时长再扫试看文案：
+  // 时长不够正片时回报本来就发不出去，
+  // trialHere 的 innerText 扫描纯白逼布局。
+  // 截流候选回报不传 deferTrial，判据不变
+  return {pos:pos,dur:dur,
+    trial:(deferTrial&&dur<=100)
+      ?false:trialHere()};
 }
 function hashText(t){
   var h=5381;
@@ -449,7 +455,7 @@ setInterval(function(){
   try{
     // 正片进度回报（切原生续播点）：只报长时长，
     // 广告短进度不污染；2 秒一报、位置没变不报
-    var pd=posDur();
+    var pd=posDur(true);
     if(pd.dur>100&&Math.abs(pd.pos-lastTimePos)>1){
       lastTimePos=pd.pos;
       window.webkit.messageHandlers.lvguoStream.postMessage(
@@ -459,8 +465,24 @@ setInterval(function(){
     }
   }catch(e){}
 },2000);
+var adTick=0;
 setInterval(function(){
   try{
+    // 229 无 video/无数据降频（纯减负，判据
+    // 不变）：页面还没挂播放器或 video 还是
+    // 空壳时，每 300ms 扫广告文案扫不出任何
+    // 东西，降到 3 秒一轮；已静音广告期间不
+    // 降频，广告结束要及时放声
+    adTick++;
+    if(!adMuted){
+      var anyData=false;
+      var avs=document.querySelectorAll('video');
+      for(var ai=0;ai<avs.length;ai++){
+        if(avs[ai].readyState>=1
+           ||avs[ai].currentSrc){anyData=true;break;}
+      }
+      if(!anyData&&adTick%10!==0)return;
+    }
     var lv=adHere(),now=Date.now();
     if(lv&&now>=muteCool){
       if(!adMuted){adMuted=true;adStart=now;}
@@ -599,6 +621,75 @@ setInterval(function(){
     if(v&&!v.paused)send('time',false);
   }catch(e){}
 },1000);
+// 229 seek 串行化+缓冲回报：旧版 seekBy/
+// seekFrac 直接写 currentTime，连拖几次就
+// 有几个远跳同时在途，txp 拉流层被叠着打，
+// 228 真机拖到 14:40 后无声、WebContent 异
+// 常退出就在这个窗口。现一次在途、只留最
+// 新目标，seeked/canplay 清在途再发留下的
+// 那个；8 秒没确认发 seekStall 让宿主知道
+// 这跳没落。事件带 pos/target/ready/
+// buffered 段，进程真死了日记里有最后一跳
+// 的完整现场。远跳前不 pause——官方播放器
+// 自己处理缓冲态，我们先暂停再跳会多一个
+// 状态竞争
+var seekInFlight=false,seekPending=null;
+var seekVideo=null,seekTarget=0,seekTimer=null;
+function bufferedText(v){
+  try{
+    var out=[];
+    for(var i=0;i<v.buffered.length&&i<6;i++){
+      out.push(Math.round(v.buffered.start(i))
+        +'-'+Math.round(v.buffered.end(i)));}
+    return out.length?out.join(','):'无';
+  }catch(e){return '无';}
+}
+function seekEvent(event,v,target){
+  try{
+    window.webkit.messageHandlers.lvguoProgress
+      .postMessage({event:event,
+        pos:v.currentTime||0,
+        dur:isFinite(v.duration)?v.duration:0,
+        seekEnd:seekEndOf(v),
+        paused:!!v.paused,
+        rate:v.playbackRate||1,
+        trial:trialHere(),
+        target:target,ready:v.readyState,
+        buffered:bufferedText(v)});
+  }catch(e){}
+}
+function seekSettle(event){
+  if(!seekInFlight)return;
+  seekInFlight=false;
+  if(seekTimer){clearTimeout(seekTimer);
+    seekTimer=null;}
+  if(seekVideo)seekEvent(event,seekVideo,seekTarget);
+  var next=seekPending;
+  seekPending=null;seekVideo=null;
+  if(next)doSeek(next.v,next.t);
+}
+function doSeek(v,t){
+  var dur=isFinite(v.duration)?v.duration:0;
+  if(t<0)t=0;
+  if(dur>0&&t>dur-0.5)t=dur-0.5;
+  if(seekInFlight){
+    seekPending={v:v,t:t};return;}
+  seekInFlight=true;seekVideo=v;seekTarget=t;
+  seekEvent('seekStart',v,t);
+  try{v.currentTime=t;}catch(e){}
+  seekTimer=setTimeout(function(){
+    seekSettle('seekStall');},8000);
+}
+document.addEventListener('seeked',function(e){
+  if(seekInFlight&&e.target===seekVideo)
+    seekSettle('seekDone');
+},true);
+document.addEventListener('canplay',function(e){
+  if(seekInFlight&&e.target===seekVideo
+     &&Math.abs((e.target.currentTime||0)
+       -seekTarget)<=15)
+    seekSettle('seekDone');
+},true);
 try{
   window.addEventListener('message',function(e){
     // 宿主控件通道（203 优酷快进等正常操作
@@ -641,15 +732,17 @@ try{
               'lvguoUserPaused:1','*');}catch(err){}
             v.pause();}
         }else if(cmd==='seekBy'&&isFinite(arg)){
-          var t=(v.currentTime||0)+arg;
-          if(t<0)t=0;
-          if(dur>0&&t>dur-0.5)t=dur-0.5;
-          v.currentTime=t;
+          // 连按快进以最新目标为基准，不以还没
+          // 跳到的 currentTime 为基准，不然串
+          // 行化会把连按吞成一跳
+          var base=seekPending?seekPending.t
+            :(seekInFlight?seekTarget
+              :(v.currentTime||0));
+          doSeek(v,base+arg);
         }else if(cmd==='seekFrac'
                  &&isFinite(arg)&&dur>0){
           var f=Math.min(1,Math.max(0,arg));
-          v.currentTime=Math.min(
-            dur-0.5,Math.max(0,f*dur));
+          doSeek(v,Math.max(0,f*dur));
         }else if(cmd==='rate'&&isFinite(arg)
                  &&arg>=0.25&&arg<=4){
           wantRate=arg;v.playbackRate=arg;

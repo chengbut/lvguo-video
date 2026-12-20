@@ -798,6 +798,27 @@ final class SessionSyncCoordinator: ObservableObject {
             "vqq_openid",
         ]
 
+    /// 腾讯旧式身份名（229 身份对账）：uin/skey
+    /// 系和更老的 luin/lskey 一代。注入只清存档
+    /// 里有的名，存档没带的那一代残留在库里和新
+    /// 身份一起发给官方，官方认哪份全看顺序
+    private nonisolated static let tencentOldIdentityNames:
+        Set<String> = [
+            "uin", "skey", "p_uin", "p_skey",
+            "pt2gguin", "ptui_loginuin", "luin",
+            "lskey", "o_cookie", "vuserid",
+            "vusession", "_qpsvr_localtk",
+        ]
+
+    private nonisolated static func isTencentIdentityName(
+        _ name: String
+    ) -> Bool {
+        tencentKeyCookieNames.contains(name)
+            || tencentOldIdentityNames.contains(name)
+            || name == "main_login"
+            || name.hasPrefix("vqq_")
+    }
+
     /// 死会话账本认的关键 cookie 名（按平台）：
     /// 爱奇艺取源 REQUIRED_COOKIE_NAMES 的
     /// P00001/P00002/P00003（P00001 是身份本体，
@@ -1532,6 +1553,17 @@ final class SessionSyncCoordinator: ObservableObject {
                         "域名拿不到没注入"
                     continue
                 }
+                // 229 腾讯身份对账在 presence 之前：
+                // presence 只核名字，旧值名字齐全就
+                // 永不重注，对账不先跑永远轮不到
+                if platform == "tencent",
+                   let outcome = await reconcileTencentIdentity(
+                       record: record, domains: domains,
+                       moduleId: module.id) {
+                    lastRestoreOutcomes[outcomeKey] =
+                        outcome
+                    continue
+                }
                 let presence = await cookiePresence(
                     domains: domains,
                     moduleId: module.id,
@@ -1711,6 +1743,31 @@ final class SessionSyncCoordinator: ObservableObject {
             Set(group.map(\.value)).count > 1
                 ? safeName(name) : nil
         }.sorted()
+        // 229 腾讯旧式身份名在场 + cookiesSent
+        // 口径冲突：库里同名不同值不等于请求真带
+        // 两份，按 v.qq.com 发出算才知道官方收到
+        // 的是什么
+        var tencentOldPresent: [String] = []
+        var tencentSentConflicts: [String] = []
+        if platform == "tencent" {
+            tencentOldPresent =
+                Self.tencentOldIdentityNames
+                .filter { byName[$0] != nil }.sorted()
+            let sent = WebCookieSlim.cookiesSent(
+                scoped,
+                to: URL(string: "https://v.qq.com/")!)
+            let sentByName = Dictionary(
+                grouping: sent, by: \.name)
+            tencentSentConflicts = sentByName.keys
+                .filter {
+                    Self.isTencentIdentityName($0)
+                }
+                .filter {
+                    Set((sentByName[$0] ?? [])
+                        .map(\.value)).count > 1
+                }
+                .sorted()
+        }
         let keyNames = Self.keyCookieNames(
             for: platform).sorted()
         func namesText(_ names: [String]) -> String {
@@ -1743,6 +1800,12 @@ final class SessionSyncCoordinator: ObservableObject {
                     + missing.joined(separator: ",") + "]"
             line += " 同名多域=\(multiDomain.count)名"
             line += " 同名不同值=\(conflicted.count)名"
+            if platform == "tencent" {
+                line += " 旧式身份名="
+                    + namesText(tencentOldPresent)
+                line += " 发出身份冲突="
+                    + namesText(tencentSentConflicts)
+            }
             line += "（只记名和域）"
             DiaryStore.shared.add(line)
             return
@@ -1775,6 +1838,10 @@ final class SessionSyncCoordinator: ObservableObject {
                 residual.map(safeName))).sorted()
             line += " 名单外vqq_残留="
                 + namesText(residualNames)
+            line += " 旧式身份名="
+                + namesText(tencentOldPresent)
+            line += " 发出身份冲突(v.qq.com)="
+                + namesText(tencentSentConflicts)
         }
         line += "（只记名和域，值不进日记）"
         DiaryStore.shared.add(line)
@@ -1956,6 +2023,201 @@ final class SessionSyncCoordinator: ObservableObject {
             line += "，核对发现\(restored)条异常已从备份恢复"
         }
         DiaryStore.shared.add(line)
+    }
+
+    /// 腾讯身份对账（229，画质/匿名嫌疑的宿主
+    /// 侧根子）：cookiePresence 只核名字，库里
+    /// 旧值名字齐全就永远不重注；旧式身份名注
+    /// 入又清不到（注入只清存档有的名）。结果是
+    /// 官方可能收到两代身份，认哪份全看顺序。
+    ///
+    /// 施工前查过源 1.1.11 的 txSlimCookieHeader：
+    /// keep 名单带 uin/skey/p_uin/p_skey/
+    /// pt2gguin/ptui_loginuin/_qpsvr_localtk，
+    /// 导出记录的 cookie 串和结构化 cookies 都
+    /// 从瘦身结果来，所以存档里有 uin/skey 系
+    /// （只要原始会话带了），首次对账直接跑完整
+    /// 对账，不用收窄。luin/lskey/o_cookie/
+    /// vuserid/vusession 不在瘦身名单，库里有
+    /// 就一定是残留。
+    ///
+    /// 账本记记录 updatedAt，记录没变不动库，
+    /// 防把页内刷新出的新会话回滚成存档。源的
+    /// updatedAt 在 VIP 同档刷新时也会变（施工
+    /// 时查到的），所以非首次只在关键值对不上/
+    /// 发出冲突/存档外旧名在场时才动库，skey
+    /// 单独被页面刷新过不算账不平。账完全对上
+    /// 只记账本，一条不删。删前身份名全集整组进
+    /// 钥匙串独立备份槽，备份失败不动，注入 0
+    /// 条从备份恢复。统计名（guid/pgv 等）不碰，
+    /// 日记只记名
+    private func reconcileTencentIdentity(
+        record: [String: Any], domains: [String],
+        moduleId: String
+    ) async -> String? {
+        // 存档解析：header + 结构化同源同值，两边
+        // 都读，任一边缺项另一边补
+        var archive: [String: Set<String>] = [:]
+        for pair in JSON.dictString(record["cookie"])
+            .split(separator: ";") {
+            let parts = pair.split(
+                separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let name = parts[0].trimmingCharacters(
+                in: .whitespaces)
+            let value = parts[1].trimmingCharacters(
+                in: .whitespaces)
+            if !name.isEmpty, !value.isEmpty {
+                archive[name, default: []].insert(value)
+            }
+        }
+        for item in record["cookies"]
+            as? [[String: Any]] ?? [] {
+            let name = JSON.dictString(item["name"])
+                .trimmingCharacters(in: .whitespaces)
+            let value = JSON.dictString(item["value"])
+            if !name.isEmpty, !value.isEmpty {
+                archive[name, default: []].insert(value)
+            }
+        }
+        let keyInArchive = Self.tencentKeyCookieNames
+            .filter { archive[$0] != nil }
+        // 关键名不到 3 个的存档没资格对账：拿残档
+        // 去清库是自杀，交回正常 presence 路径
+        guard keyInArchive.count >= 3 else { return nil }
+        let updatedAt = JSON.dictInt64(record["updatedAt"])
+        let ledgerKey = moduleId + "|tencent"
+        var ledger = (UserDefaults.standard.dictionary(
+            forKey: "sessionSyncTencentIdentityLedger")
+            ?? [:]).compactMapValues { $0 as? String }
+        let firstTime = ledger[ledgerKey] == nil
+        if updatedAt > 0,
+           ledger[ledgerKey] == String(updatedAt) {
+            return nil
+        }
+        func noteLedger() {
+            guard updatedAt > 0 else { return }
+            ledger[ledgerKey] = String(updatedAt)
+            UserDefaults.standard.set(
+                ledger,
+                forKey: "sessionSyncTencentIdentityLedger")
+        }
+        let store = ModuleWebDataStore.store(
+            for: moduleId).httpCookieStore
+        let scoped = await store.allCookies().filter {
+            Self.domainInTree($0.domain, declared: domains)
+        }
+        let live = scoped.filter { cookie in
+            guard !cookie.value.isEmpty else { return false }
+            if let expires = cookie.expiresDate,
+               expires <= Date() { return false }
+            return true
+        }
+        // 按 v.qq.com 真会发出去的口径算冲突：库里
+        // 有不等于请求带，父域/路径/secure 都算数
+        let sent = WebCookieSlim.cookiesSent(
+            scoped,
+            to: URL(string: "https://v.qq.com/")!)
+        let sentByName = Dictionary(
+            grouping: sent, by: \.name)
+        let mismatched = keyInArchive.sorted().filter {
+            name in
+            let sentValues = Set(
+                (sentByName[name] ?? []).map(\.value))
+            return sentValues != (archive[name] ?? [])
+        }
+        let conflicted = sentByName.keys
+            .filter { Self.isTencentIdentityName($0) }
+            .filter {
+                Set((sentByName[$0] ?? []).map(\.value))
+                    .count > 1
+            }
+            .sorted()
+        let liveByName = Dictionary(
+            grouping: live, by: \.name)
+        let oldPresent = Self.tencentOldIdentityNames
+            .filter { liveByName[$0] != nil }.sorted()
+        let oldOutsideArchive = oldPresent.filter {
+            archive[$0] == nil
+        }
+        let oldValueDiffers = oldPresent.filter { name in
+            guard let archived = archive[name]
+            else { return false }
+            return !Set((liveByName[name] ?? [])
+                .map(\.value)).isSubset(of: archived)
+        }
+        let archiveOld = Self.tencentOldIdentityNames
+            .filter { archive[$0] != nil }.sorted()
+        func names(_ list: [String]) -> String {
+            list.isEmpty ? "无" : list.joined(separator: ",")
+        }
+        let account = "关键名对不上=" + names(mismatched)
+            + " 发出冲突名=" + names(conflicted)
+            + " 旧式身份名=" + names(oldPresent)
+            + " 存档带旧式名=" + names(archiveOld)
+            + " 存档关键名=\(keyInArchive.count)/5"
+        let shouldAct = !mismatched.isEmpty
+            || !conflicted.isEmpty
+            || !oldOutsideArchive.isEmpty
+            || (firstTime && !oldValueDiffers.isEmpty)
+        guard shouldAct else {
+            noteLedger()
+            DiaryStore.shared.add(
+                "腾讯身份对账：账对上不动库"
+                    + (firstTime ? "（首次）" : "（记录已变）")
+                    + " " + account + "（只记名）")
+            return nil
+        }
+        let identityCookies = scoped.filter {
+            Self.isTencentIdentityName($0.name)
+        }
+        let backupAccount =
+            moduleId + "|tencent-identity-reconcile"
+        let snapshots = identityCookies.map(
+            WebCookieSlim.Snapshot.init)
+        if !snapshots.isEmpty,
+           !WebCookieSlim.saveBackup(
+               snapshots, account: backupAccount) {
+            DiaryStore.shared.add(
+                "腾讯身份对账放弃：钥匙串备份失败，"
+                    + "一条没删 " + account)
+            return nil
+        }
+        for cookie in identityCookies {
+            await store.deleteCookie(cookie)
+        }
+        let injected = await injectCookies(
+            header: JSON.dictString(record["cookie"]),
+            domains: domains,
+            expiresMs: JSON.dictInt64(
+                record["cookieExpiresAt"]),
+            moduleId: moduleId,
+            platform: "tencent",
+            structured: record["cookies"]
+                as? [[String: Any]])
+        noteLedger()
+        if injected == 0 {
+            var restored = 0
+            for snapshot in snapshots {
+                if let cookie = snapshot.makeCookie() {
+                    await store.setCookie(cookie)
+                    restored += 1
+                }
+            }
+            DiaryStore.shared.add(
+                "腾讯身份对账：注入0条，已从备份恢复"
+                    + "\(restored)条 " + account)
+            return "身份对账注入0条已恢复备份"
+        }
+        DiaryStore.shared.add(
+            "腾讯身份对账"
+                + (firstTime ? "（首次直接跑）" : "")
+                + "：清旧身份\(identityCookies.count)条、"
+                + "按存档注入\(injected)条，备份在钥匙"
+                + "串独立槽，统计名没碰 " + account
+                + "（只记名，值不进日记）")
+        return "身份对账后注入\(injected)条"
+            + "（清旧身份\(identityCookies.count)条）"
     }
 
     /// 结构化 cookie 名集合（核对注入是否真进

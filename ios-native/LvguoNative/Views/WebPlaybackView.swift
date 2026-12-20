@@ -955,7 +955,11 @@ struct WebPlaybackView: View {
                     onOpenApp: openApp,
                     onShow: showBars,
                     onTapBar: scheduleChromeHide)
-                if webDur > 0 || webPlaying {
+                // 229 失败条在场时底栏让位：错误出
+                // 口和底栏叠在一起两个都点不利索，
+                // 顶栏保留给关闭/刷新
+                if (webDur > 0 || webPlaying),
+                   errorText == nil {
                     WebControlsBar(
                         paused: $webPaused, pos: $webPos,
                         dur: $webDur, rate: $webRate,
@@ -988,7 +992,8 @@ struct WebPlaybackView: View {
                         })
                 }
             }
-            if showSpeedPanel, gestureMode == .gestures {
+            if showSpeedPanel, gestureMode == .gestures,
+               errorText == nil {
                 WebSpeedPanel(
                     rate: webRate,
                     onSelect: { speed in
