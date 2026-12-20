@@ -4968,20 +4968,10 @@ struct PlayerPage: View {
                             && !engine.networkSpeedText.isEmpty ? 4 : 10
                     )
                 }
-                // 小窗按钮常显常亮（修复轮 13 常显、2.3.5
-                // Q5 去半透明）：possible 在软件内核链
-                // 路上不可靠，半透明既不等于不可用、亮
-                // 着也不等于可用，纯属说谎；常亮 + 点击
-                // 由桥给成败 toast（见 SoftwarePiPBridge
-                // onFailed）
-                Button {
-                    startPiP()
-                } label: {
-                    Image(systemName: "pip.enter")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
+                // 定时停止（233 与小窗互换）：月亮挪到
+                // 顶栏右胶囊原小窗位置，逻辑不变，仍
+                // 打开 .sleep 二级面板
+                sleepMenuView(height: 44)
                 Button {
                     showSettings = true
                     showControls()
@@ -5015,6 +5005,7 @@ struct PlayerPage: View {
     private var bottomControls: some View {
         VStack(spacing: 2) {
             sliderRow
+            playbackTimeRow
             toolbar
         }
         .padding(.horizontal, 12)
@@ -5030,15 +5021,16 @@ struct PlayerPage: View {
     /// 竖屏底部合并胶囊（修复轮 19）：旧版是控制块
     /// （圆角 20 玻璃）+ 下方独立集数条（胶囊玻璃）两条
     /// 分离的宽条堆在底部，笨重且一起溢出。现合并成
-    /// 一个玻璃胶囊：控制行（上下集/播放/时间/倍速/
-    /// 选集）+ 进度行 + 集数小字行（只放「第 X 集」小字
-    /// 与定时入口；剧名全名归顶栏标题胶囊，不再进底
-    /// 部——用户 21:13 定）。小窗入口只保留顶栏右胶囊
-    /// 一处（旧集数条里的重复小窗钮删除，功能不变）
+    /// 一个玻璃胶囊：控制行（上下集/播放/倍速/选集）
+    /// + 进度行 + 时间行（进度条下方居中）+ 集数小字行（只放「第 X 集」小字
+    /// 与小窗入口；剧名全名归顶栏标题胶囊，不再进底
+    /// 部——用户 21:13 定）。233 起小窗在底部右下角、
+    /// 定时停止月亮在顶栏右胶囊（两者互换，功能不变）
     private var portraitBottomCapsule: some View {
         VStack(spacing: 0) {
             portraitToolbar
             sliderRow
+            playbackTimeRow
             HStack(spacing: 8) {
                 if let caption = currentEpisodeCaption {
                     if session?.onSelectEpisode != nil
@@ -5062,7 +5054,9 @@ struct PlayerPage: View {
                     }
                 }
                 Spacer()
-                sleepMenuCompact
+                // 小窗（233 与定时停止互换）：挪到竖屏
+                // 底部胶囊右下角原月亮位置
+                pipButton(height: 44)
             }
             .padding(.top, 2)
         }
@@ -5114,10 +5108,6 @@ struct PlayerPage: View {
                 }
                 .disabled(!session.canNext || switching)
             }
-            Text("\(clockText(displayPosition)) / \(clockText(engine.duration))")
-                .font(.system(size: 13).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.86))
-                .padding(.leading, 8)
             Spacer()
             Button {
                 openSecondaryPanel(.speed)
@@ -5156,17 +5146,36 @@ struct PlayerPage: View {
         .buttonStyle(PlayerPressButtonStyle())
     }
 
-    /// 定时停止菜单（横屏工具栏与竖屏底部胶囊共用，
-    /// 标签高度按所在行传入：横屏行 48 / 竖屏小字行 30）
-    private var sleepMenu: some View { sleepMenuView(height: 48) }
+    /// 播放时间（233）：从控制行挪到进度条下方居中
+    /// 一行，竖屏/横屏共用；不再挤在控制行中间
+    private var playbackTimeRow: some View {
+        Text("\(clockText(displayPosition)) / \(clockText(engine.duration))")
+            .font(.system(size: 13).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.86))
+            .frame(maxWidth: .infinity, alignment: .center)
+            .frame(height: 18)
+    }
 
-    private var sleepMenuCompact: some View { sleepMenuView(height: 44) }
+    /// 小窗按钮（233）：竖屏底部右下角 / 横屏工具栏
+    /// 最右端共用；常显常亮，点击由桥给成败 toast
+    private func pipButton(height: CGFloat) -> some View {
+        Button {
+            startPiP()
+        } label: {
+            Image(systemName: "pip.enter")
+                .frame(width: 44, height: height)
+                .contentShape(Rectangle())
+        }
+    }
+
+    /// 定时停止菜单（233 起在顶栏右胶囊，高度 44）
 
     private func sleepMenuView(height: CGFloat) -> some View {
         Button {
             openSecondaryPanel(.sleep)
         } label: {
             Image(systemName: sleepOption == .off ? "moon" : "moon.zzz.fill")
+                .font(.system(size: 16, weight: .semibold))
                 .frame(width: 44, height: max(height, 44))
                 .contentShape(Rectangle())
         }
@@ -5337,14 +5346,11 @@ struct PlayerPage: View {
                 }
                 .disabled(!session.canNext || switching)
             }
-            Text("\(clockText(displayPosition)) / \(clockText(engine.duration))")
-                .font(.system(size: 13).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.86))
-                .padding(.leading, 8)
             Spacer()
             // 主控制 / 功能分组分隔（修复轮 20，条目 6）：
-            // 左 = 上下集 / 播放 / 时间，右 = 清晰度 / 倍速 /
-            // 比例 / 选集 / 定时 / 小窗，竖线一眼分开
+            // 左 = 上下集 / 播放，右 = 清晰度 / 倍速 /
+            // 比例 / 选集 / 全屏 / 小窗，竖线一眼分开
+            //（时间在进度条下方居中，233）
             Rectangle()
                 .fill(.white.opacity(0.25))
                 .frame(width: 1, height: 24)
@@ -5398,17 +5404,11 @@ struct PlayerPage: View {
                 Image(systemName: fullscreenIconName)
                     .frame(width: 44, height: 48)
             }
-            sleepMenu
-            // 小窗按钮常显常亮（修复轮 13，同顶栏；
+            // 小窗按钮常显常亮（修复轮 13；233 起横屏
+            // 亦在底部工具栏最右端，定时停止已挪顶栏；
             // 2.3.5 Q5 去半透明）；命中域宽度放大到
             // 44（修复轮 17）
-            Button {
-                startPiP()
-            } label: {
-                Image(systemName: "pip.enter")
-                    .frame(width: 44, height: 48)
-                    .contentShape(Rectangle())
-            }
+            pipButton(height: 48)
         }
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
