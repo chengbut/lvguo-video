@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "228",
+          "buildVersion": "229",
           "date": "2026-12-20",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned-noext.ipa",
-          "localizedDescription": "2.7.0(228)：腾讯桌面线给够源声明的20秒（旧版宿主没读noVideoTimeoutMs、8秒就切走，空video16秒落锤也一并延到点，8秒只拍实况）+真1280视口（爱奇艺判据不变，embed/lite不动）；取证补齐——页面探针永不沉默、桌面综合探针扩腾讯且切线前等回报、头像证据带出处、注入核对只记名和域。真机未验",
-          "size": 16355123,
+          "localizedDescription": "2.7.0(229)：腾讯桌面线有声黑屏两个嫌疑同版拆——video有数据后撤盖住画面中心的不透明遮挡物（源黑底铺满容器嫌疑），正片确认后撤transform缩放回identity真尺寸呈现；seek串行化带缓冲回报，WebContent异常退出按间隔退避自动恢复并跳回保存位置，常驻加压停掉（尺寸真变才发resize、观察器起播20秒退役、遥测与封面图拦截）；腾讯身份对账（关键值对不上/发出冲突/旧式残留才清旧注入，钥匙串备份+updatedAt账本），txp选清直接点DOM档位不看可见性、菜单匿名文案一档不点；起播点按纪律、藏边框静态表先行、preconnect与分段计时。爱奇艺判据和优酷embed没动。真机未验",
+          "size": 16391983,
           "version": "2.7.0"
         },
         {
