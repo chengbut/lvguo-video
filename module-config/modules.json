@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.1.11",
-      "description": "腾讯视频源 1.1.11（日记 #558 同改）：qrHints version 改回 1，iOS 登录提示只认 1、源写 2 整份被丢回落通用兜底，只是腾讯兜底恰好能出登录页没当场露馅；选择器/注入脚本/视口/整组证据字段一个不丢，播放 hints version=2 宿主认没动。proto 诊断挪到 cat 旁边，之前被 220 字截断吞掉从没露过脸。试看门控/取流/线路全原样，SVIP 仍 no-stream；device-unverified。",
+      "version": "1.1.12",
+      "description": "腾讯源1.1.12(229反馈):SVIP/点映付费/VIP选集角标分开,page线无画面超时20s->35s,受限集不再给lite自动切线(试看墙/error.html)。画质480P=网页未认登录待宿主身份线。device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "671b5dba3cb64ad7492b39616b1bc727e9fa93ff29367397ad9898d364b62602",
-      "size": 137064
+      "sha256": "57cc1348ff1f30ac6b4b9d185258a19bbb193bbe7039f803174fb783d5ab347a",
+      "size": 137175
     },
     {
       "id": "iqiyi",
