@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.23",
+  "version": "4.0.24",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.23.zip",
-  "sha256": "71d32b10059e19b2a3278f1a40cb663f1b0a6c14c8323822e3fdb48bc5648f79",
-  "size": 298084,
-  "released_at": "2026-12-19T14:18:11.496427+00:00",
-  "note": "4.0.23 账号登录保障/防风控：业务拒绝持久化冷却（冷却内零请求）、429硬停不换身份、设备身份落盘不重复注册、登录同步防并发去重、写回撞风控整轮停；回推不设上限口径不动。device-unverified，待真机验证。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.24.zip",
+  "sha256": "d106557eb8e86b4be77e5f24416e8b4beb0620ec7be31ac3c6506687deee8b45",
+  "size": 298932,
+  "released_at": "2026-12-20T05:08:35.065577+00:00",
+  "note": "4.0.24 历史回推防超时（日记571/572）：写回18秒时间盒超时即停下次续推、本批优先、分集ID缓存+指纹前置、deleted墓碑防复活、reason区分timebox/risk/round_cap。仿真14项过，device-unverified待真机验证。"
 }

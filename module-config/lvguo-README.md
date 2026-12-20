@@ -6,8 +6,8 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.23，sha256 `71d32b10059e19b2a3278f1a40cb663f1b0a6c14c8323822e3fdb48bc5648f79`，size 298084。
+当前版本 4.0.24，sha256 `d106557eb8e86b4be77e5f24416e8b4beb0620ec7be31ac3c6506687deee8b45`，size 298932。
 
-4.0.23 账号登录保障/防风控：业务拒绝持久化冷却（冷却内零请求）、429硬停不换身份、设备身份落盘不重复注册、登录同步防并发去重、写回撞风控整轮停；回推不设上限口径不动。device-unverified，待真机验证。
+4.0.24 历史回推防超时（日记571/572）：写回18秒时间盒超时即停下次续推、本批优先、分集ID缓存+指纹前置、deleted墓碑防复活、reason区分timebox/risk/round_cap。仿真14项过，device-unverified待真机验证。
 
 更新方式：替换本目录下 `lvguo.zip`（同时保留 `lvguo-<版本>.zip`）并更新 `lvguo-latest.json`，app 内置链接不用改。
