@@ -645,9 +645,14 @@ final class ModuleStore: ObservableObject {
         guard let provider = currentProvider() else { return }
         let id = provider.manifest.id
         // 只认声明（抖音过渡除外，见 provider.
-        // warmup）；本版本已失败记账则停试
+        // warmup）；231 起 sessionSync 源也放行：
+        // 腾讯 1.1.13 前 manifest 没声明 warmup、
+        // 源 warmup 是空桩，身份预热从未跑（480P
+        // 网页未认登录嫌疑），宿主侧先把预热跑起
+        // 来不等源更新。本版本已失败记账则停试
         guard provider.manifest.capabilities
                 .contains("warmup") || id == "douyin"
+                || provider.manifest.hasSessionSync
         else { return }
         let failKey = id + "|" + provider.manifest.version
         guard !warmupFailedKeys.contains(failKey)
@@ -671,6 +676,22 @@ final class ModuleStore: ObservableObject {
                 }
             }
             let ok = await provider.warmup()
+            // 231 身份预热：sessionSync 源进首页/切源
+            // 后台把存档会话注入网页库并对账，点集时
+            // 官方页首帧就认登录，不再等播放前注入
+            // 也不再匿名开播只给 480P。只读源存档、
+            // 不向平台探活，固定身份不轮换
+            if provider.manifest.hasSessionSync {
+                for slot in provider.manifest
+                    .accountSlots {
+                    DiaryStore.shared.add(
+                        "身份预热：模块 \(id) 平台 \(slot.id)，后台注入对账")
+                    await SessionSyncCoordinator.shared
+                        .preparePlaybackSession(
+                            moduleId: id,
+                            platform: slot.id)
+                }
+            }
             if !ok {
                 // 无导出/失败记账停试（本版本），
                 // 日记留痕；源更新清账后重试

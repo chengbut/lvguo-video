@@ -971,7 +971,7 @@ struct DramaDetailView: View {
                     }
                     MetaChip(
                         text: hasSVIP
-                            ? "含 SVIP 集，VIP 账号可能播不了"
+                            ? "含 SVIP 集，加密集网页可能仅试看或无试看"
                             : (hasVIP
                                 ? "含 VIP 集 \(paidCount) 集"
                                 : "含付费集 \(paidCount) 集"),
@@ -2884,14 +2884,24 @@ struct DramaDetailView: View {
         // 找同剧；播放路径零弹窗、不弹解锁。例外：
         // 网页播放源（爱优腾）会员集同样进官方网页，
         // 权益由官方页决定，宿主不先拦死
-        // 230 点 SVIP 集先给反馈（229 反馈：VIP
-        // 账号点 SVIP 集无反馈像卡死）：提示后仍进
-        // 官方页，权益由官方决定，宿主不先拦死
-        if chapter.paidBadge == "SVIP",
+        // 230 点 SVIP 集先给反馈，231 加密集即提示
+        // （日记 585：新 VIP/SVIP 集腾讯 DRM 加密，
+        // iPhone 网页官方仅试看约 5 分钟、SVIP 无
+        // 试看，70013069.4 类）：源标 webTrialOnly
+        // 或 SVIP 徽标的集，点下先说清再进官方页，
+        // 不让主人等几十秒才发现。提示后仍进官方
+        // 页，权益由官方决定，宿主不先拦死、不绕
+        // DRM。普通 VIP 集不提示——主攻身份预热认
+        // 登录出高画质正片（主人定 SVIP 不看没事）
+        if (chapter.webTrialOnly
+                || chapter.paidBadge == "SVIP"),
            provider.manifest.hasOffHostPlayback {
-            showMessage("该集需 SVIP，VIP 账号可能无法播放")
+            let notice = chapter.playbackNotice.isEmpty
+                ? "该集需 SVIP，腾讯加密集在 iPhone 网页官方可能仅试看或无试看"
+                : chapter.playbackNotice
+            showMessage(notice)
             DiaryStore.shared.add(
-                "点 SVIP 集：已提示权益档位，继续进官方页")
+                "点加密/试看集：已即时提示，继续进官方页")
         }
         if !chapter.paidBadge.isEmpty,
            !provider.manifest.hasOffHostPlayback {

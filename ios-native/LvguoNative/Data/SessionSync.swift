@@ -1503,7 +1503,9 @@ final class SessionSyncCoordinator: ObservableObject {
     /// 页库已有该平台 cookie 时不覆盖（页内刷新过
     /// 的更新），60 秒节流
     private func restoreLocalSessions(
-        force: Bool
+        force: Bool,
+        onlyModuleId: String? = nil,
+        onlyPlatform: String? = nil
     ) async {
         if !force,
            Date().timeIntervalSince(lastRestoreAt) < 60 {
@@ -1513,7 +1515,9 @@ final class SessionSyncCoordinator: ObservableObject {
         lastRestoreAt = Date()
         for module in moduleStore.modules
         where module.enabled
-            && module.manifest?.hasSessionSync == true {
+            && module.manifest?.hasSessionSync == true
+            && (onlyModuleId == nil
+                || module.id == onlyModuleId) {
             guard let provider = moduleStore.provider(
                 for: module.id),
                 let raw = await provider.accountEntry(
@@ -1529,7 +1533,10 @@ final class SessionSyncCoordinator: ObservableObject {
                 == "active" {
                 let platform = JSON.dictString(
                     record["platform"])
-                guard !platform.isEmpty else { continue }
+                guard !platform.isEmpty,
+                      onlyPlatform == nil
+                        || platform == onlyPlatform
+                else { continue }
                 // 头像/昵称/VIP 快照随恢复落盘，
                 // cookie 已在位时也补（status 没给
                 // 时我的页有得显，unknown 不覆盖）
@@ -1639,7 +1646,13 @@ final class SessionSyncCoordinator: ObservableObject {
         } else {
             lastPrepareAt[key] = Date()
             lastRestoreOutcomes.removeValue(forKey: key)
-            await restoreLocalSessions(force: true)
+            // 231 只恢复目标模块/平台：旧版串行遍历
+            // 全部 sessionSync 模块逐个 export，播放
+            // 前 6 秒封顶常在腾讯注入前过期，页面先
+            // 匿名加载只给 480P。目标单跑注入先落地
+            await restoreLocalSessions(
+                force: true, onlyModuleId: moduleId,
+                onlyPlatform: platform)
             // 216 恢复注入之后才去重：刚采纳的较新
             // 同步会话先落地，去重只动它和旧残留之
             // 间的同值副本，不拿旧备份盖掉新会话
@@ -1656,6 +1669,9 @@ final class SessionSyncCoordinator: ObservableObject {
         // 备没备好不能靠猜
         if Task.isCancelled {
             outcome += "，被调用方超时取消"
+            // 231 超时取消不占节流：下次点集立刻重
+            // 跑注入，不被 20 秒节流挡成匿名开播
+            lastPrepareAt.removeValue(forKey: key)
         } else if elapsed >= 6 {
             outcome += "，历时\(String(format: "%.1f", elapsed))秒"
                 + "超过调用方6秒封顶（超时，页面可能已先加载）"
@@ -2091,10 +2107,12 @@ final class SessionSyncCoordinator: ObservableObject {
             forKey: "sessionSyncTencentIdentityLedger")
             ?? [:]).compactMapValues { $0 as? String }
         let firstTime = ledger[ledgerKey] == nil
-        if updatedAt > 0,
-           ledger[ledgerKey] == String(updatedAt) {
-            return nil
-        }
+        // 231 账本同版不再盲跳：旧版 updatedAt 没变
+        // 直接 return 落 presence 只核名字，库里值
+        // 被官方页冲掉/清掉也永不重注，网页不认登
+        // 录只给 480P。先算发出值漂移再决定跳不跳
+        let ledgerSame = updatedAt > 0
+            && ledger[ledgerKey] == String(updatedAt)
         func noteLedger() {
             guard updatedAt > 0 else { return }
             ledger[ledgerKey] = String(updatedAt)
@@ -2156,17 +2174,40 @@ final class SessionSyncCoordinator: ObservableObject {
             + " 旧式身份名=" + names(oldPresent)
             + " 存档带旧式名=" + names(archiveOld)
             + " 存档关键名=\(keyInArchive.count)/5"
-        let shouldAct = !mismatched.isEmpty
+        // 231 账本同版只认真漂移：关键名缺失（值被
+        // 冲掉）、发出冲突、存档外旧名在场才动库；
+        // 关键名齐全单值只是与存档不同，多半是页
+        // 内刚刷新出的新会话，不回滚成存档防 churn
+        let missingKey = keyInArchive.filter {
+            (sentByName[$0] ?? []).isEmpty
+        }
+        let drifted = !missingKey.isEmpty
             || !conflicted.isEmpty
             || !oldOutsideArchive.isEmpty
-            || (firstTime && !oldValueDiffers.isEmpty)
+        let shouldAct = ledgerSame
+            ? drifted
+            : (!mismatched.isEmpty
+                || !conflicted.isEmpty
+                || !oldOutsideArchive.isEmpty
+                || (firstTime
+                    && !oldValueDiffers.isEmpty))
         guard shouldAct else {
+            if ledgerSame {
+                // 账本同版且没漂移：静默跳过不刷日记、
+                // 不动库，presence 随后核名跳过注入
+                return nil
+            }
             noteLedger()
             DiaryStore.shared.add(
                 "腾讯身份对账：账对上不动库"
                     + (firstTime ? "（首次）" : "（记录已变）")
                     + " " + account + "（只记名）")
             return nil
+        }
+        if ledgerSame {
+            DiaryStore.shared.add(
+                "腾讯身份对账：账本同版但库值已漂移，"
+                    + "重注存档 " + account + "（只记名）")
         }
         let identityCookies = scoped.filter {
             Self.isTencentIdentityName($0.name)

@@ -380,6 +380,14 @@ struct ChapterItem: Identifiable {
     /// vip/lock/paid 等标记时为 "VIP" 或 "付费"，
     /// 无标记为空串，选集格子据此挂徽标
     var paidBadge: String = ""
+    /// 231 加密/试看标记（源透传，只标识不绕过）：
+    /// webTrialOnly=网页仅试看/无试看（腾讯 SVIP/
+    /// 付费集，DRM 加密 70013069.4 类），点集先
+    /// 提示再进官方页；playbackNotice 是源给的
+    /// 提示文案，空则宿主按徽标兜底。普通 VIP 集
+    /// 源只标风险不标此项，不拿提示吓退
+    var webTrialOnly: Bool = false
+    var playbackNotice: String = ""
     var raw: [String: Any] = [:]
 
     /// 宽松真值：Bool、非零数字、"1"/"true"/"yes"
@@ -426,6 +434,11 @@ struct ChapterItem: Identifiable {
         }
         // videoUrl / pageUrl / mediaSize 已删（修复轮 32
         // 清理）：只写不读；模块原样回传走 raw 字典，不受影响
+        item.webTrialOnly = flag(dict, [
+            "webTrialOnly", "drmTrial", "web_trial_only",
+        ])
+        item.playbackNotice = JSON.dictString(
+            dict["playbackNotice"])
         item.referer = JSON.dictString(dict["referer"])
         item.episodeLabel = episodeString(dict["currentEpisode"], fallback: index + 1)
         item.season = ["season", "seasonNumber", "seasonIndex", "season_number"]
