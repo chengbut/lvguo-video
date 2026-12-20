@@ -963,13 +963,18 @@ struct DramaDetailView: View {
                     onDark: true
                 )
                 if !shortVideoDetail, paidCount > 0 {
+                    let hasSVIP = chapters.contains {
+                        $0.paidBadge == "SVIP"
+                    }
                     let hasVIP = chapters.contains {
                         $0.paidBadge == "VIP"
                     }
                     MetaChip(
-                        text: hasVIP
-                            ? "含 VIP 集 \(paidCount) 集"
-                            : "含付费集 \(paidCount) 集",
+                        text: hasSVIP
+                            ? "含 SVIP 集，VIP 账号可能播不了"
+                            : (hasVIP
+                                ? "含 VIP 集 \(paidCount) 集"
+                                : "含付费集 \(paidCount) 集"),
                         systemImage: "crown.fill",
                         onDark: true
                     )
@@ -2879,6 +2884,15 @@ struct DramaDetailView: View {
         // 找同剧；播放路径零弹窗、不弹解锁。例外：
         // 网页播放源（爱优腾）会员集同样进官方网页，
         // 权益由官方页决定，宿主不先拦死
+        // 230 点 SVIP 集先给反馈（229 反馈：VIP
+        // 账号点 SVIP 集无反馈像卡死）：提示后仍进
+        // 官方页，权益由官方决定，宿主不先拦死
+        if chapter.paidBadge == "SVIP",
+           provider.manifest.hasOffHostPlayback {
+            showMessage("该集需 SVIP，VIP 账号可能无法播放")
+            DiaryStore.shared.add(
+                "点 SVIP 集：已提示权益档位，继续进官方页")
+        }
         if !chapter.paidBadge.isEmpty,
            !provider.manifest.hasOffHostPlayback {
             showMessage("该集已锁定")

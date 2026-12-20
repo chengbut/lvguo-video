@@ -405,7 +405,18 @@ struct ChapterItem: Identifiable {
         var item = ChapterItem()
         item.id = JSON.dictString(dict["id"])
         item.title = JSON.dictString(dict["title"])
-        if flag(dict, ["vip", "isVip", "is_vip", "vipOnly", "vip_only"]) {
+        // 230 SVIP 与普通 VIP 分开（229 反馈）：
+        // 源给 vipTier/svip/paidBadge 时优先认档位，
+        // SVIP 集不再被压成 VIP 徽标误导 VIP 账号
+        let tier = JSON.dictString(dict["vipTier"])
+            .lowercased()
+        let badge = JSON.dictString(dict["paidBadge"])
+        if tier == "svip" || badge == "SVIP"
+            || flag(dict, ["svip", "isSvip", "is_svip"]) {
+            item.paidBadge = "SVIP"
+        } else if tier == "pay" || badge == "付费" {
+            item.paidBadge = "付费"
+        } else if flag(dict, ["vip", "isVip", "is_vip", "vipOnly", "vip_only"]) {
             item.paidBadge = "VIP"
         } else if flag(dict, [
             "lock", "locked", "isLocked", "is_locked",
