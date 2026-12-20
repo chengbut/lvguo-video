@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "4.0.23 账号登录保障/防风控:业务拒绝持久化冷却冷却内零请求/429硬停不换身份/设备身份落盘/登录同步防并发去重/写回撞风控整轮停;画质全码率与取流提速不动",
+      "description": "4.0.24 历史回推防超时:18秒时间盒/本批优先/分集ID缓存/墓碑防复活",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "71d32b10059e19b2a3278f1a40cb663f1b0a6c14c8323822e3fdb48bc5648f79",
-      "size": 298084,
+      "sha256": "d106557eb8e86b4be77e5f24416e8b4beb0620ec7be31ac3c6506687deee8b45",
+      "size": 298932,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.23"
+      "version": "4.0.24"
     },
     {
       "adult": true,
