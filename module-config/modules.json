@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.1.12",
-      "description": "腾讯源1.1.12(229反馈):SVIP/点映付费/VIP选集角标分开,page线无画面超时20s->35s,受限集不再给lite自动切线(试看墙/error.html)。画质480P=网页未认登录待宿主身份线。device-unverified。",
+      "version": "1.1.13",
+      "description": "腾讯源1.1.13:补chapterOf透传vipTier/svip/paidBadge,宿主才收得到SVIP徽标。含1.1.12全部:角标分开,page线超时35s,受限集不切lite。画质480P待宿主身份线。device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "57cc1348ff1f30ac6b4b9d185258a19bbb193bbe7039f803174fb783d5ab347a",
-      "size": 137175
+      "sha256": "6dadfd2764c44731d774f2495876bfe8923f1b1c1900c0ad968dc2687761cf2d",
+      "size": 137249
     },
     {
       "id": "iqiyi",
