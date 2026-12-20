@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "230",
+          "buildVersion": "231",
           "date": "2026-12-20",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned-noext.ipa",
-          "localizedDescription": "2.7.0(230)：SVIP集有了自己的徽标和提示——腾讯源以前把SVIP/点映付费/VIP全压成vip，VIP账号点SVIP集一点反馈都没有；源1.1.13透传vipTier，宿主选集挂SVIP徽标、详情提示含SVIP集、点下去先说清权益档位再进官方页。间歇起播失败在源侧同轮修：page线无画面超时20秒改35秒（限免起播就要17-18秒，正片20.4秒刚到曾被切走），受限集不再自动切lite试看线。画质480P是网页没认登录，身份churn还没证实，这版没盲改。真机未验",
-          "size": 16392630,
+          "localizedDescription": "2.7.0(231)：腾讯新VIP/SVIP集DRM加密、iPhone网页官方播放器只能试看约5分钟，点加密集即提示说清再进官方页（不碰加密、权益走官方）；身份预热真跑——腾讯源1.1.14声明warmup+透传试看标记，宿主进首页/切源预热、只恢复目标模块、账本漂移才重注入，冲480P网页不认登录。catalog ncat1.0.7+腾讯1.1.14已全表对齐。真机未验",
+          "size": 16396576,
           "version": "2.7.0"
         },
         {
