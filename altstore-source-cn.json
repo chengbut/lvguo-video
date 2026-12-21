@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "233",
+          "buildVersion": "234",
           "date": "2026-12-21",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned-noext.ipa",
-          "localizedDescription": "2.7.0(233)：含232全部内容（腾讯加密集点集即提示、身份预热、切集闪退修复），播放器界面调整——右上角小窗PiP与右下角定时停止月亮互换位置，中间时间挪到进度条下方中间；只动布局、功能不变。CI双包已换并实下载读回build233。真机未验",
-          "size": 16396950,
+          "localizedDescription": "2.7.0(234)：含233全部内容，播放器控制条改为两层紧凑布局、细进度条配小滑块。CI双包已换并实下载读回build234（带扩展版含小组件、去扩展版无appex），Enzonic镜像已同步去扩展版。真机未验",
+          "size": 16397523,
           "version": "2.7.0"
         },
         {
