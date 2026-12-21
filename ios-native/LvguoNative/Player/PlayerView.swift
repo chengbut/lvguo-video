@@ -1351,6 +1351,8 @@ struct PlayerPage: View {
     /// 回调若迟到，凭它吞掉，不误 toggle 控件/播停
     @State private var boostEndedAt: Date?
     @State private var scrubValue: Double?
+    /// 234 进度条拖动态：滑块放大 + 时间气泡只在拖动时出
+    @State private var isScrubbingProgress = false
     /// 进度条轨道实测宽（轨道点按按比例 seek 用）
     @State private var sliderTrackWidth: CGFloat = 0
     /// 进度条松手后的钉住释放计时（优化轮 ㉔）：seek
@@ -3635,6 +3637,7 @@ struct PlayerPage: View {
         // 会在新集画面上残留「松手播放下一集」
         scrubReleaseWork?.cancel()
         scrubValue = nil
+        isScrubbingProgress = false
         dragSeekTarget = nil
         episodeHint = nil
         engine.load(effectiveRequest(next), autoplay: true, isSwitch: true)
@@ -4038,6 +4041,7 @@ struct PlayerPage: View {
         episodeHint = nil
         scrubReleaseWork?.cancel()
         scrubValue = nil
+        isScrubbingProgress = false
         // 跟手切集卡未定格（拖动中途被取消）：弹回
         // 清卡；已定格的卡是切集在途，不动
         if episodeCard != nil, !episodeCardSettled {
@@ -4206,7 +4210,7 @@ struct PlayerPage: View {
         // 显示时单击/双击/长按倍速全被吞。胶囊外点
         // 按按钮本就不存在，手势照常 toggle/播停
         let bottomCapsuleHeight: CGFloat =
-            size.height > size.width ? 150 : 110
+            size.height > size.width ? 88 : 88
         if location.y > size.height - windowSafeInsets.bottom
             - bottomCapsuleHeight {
             return true
@@ -4682,9 +4686,9 @@ struct PlayerPage: View {
             }()
             let toastPad: CGFloat = {
                 if portrait {
-                    return insets.bottom + 132
+                    return insets.bottom + 92
                 }
-                return 120
+                return 92
             }()
             VStack {
                 if boostActive {
@@ -4701,7 +4705,7 @@ struct PlayerPage: View {
                         : "快退 \(Int(streakSeconds)) 秒")
                 } else if let target = dragSeekTarget {
                     badgeCapsule("\(clockText(target)) / \(clockText(engine.duration))")
-                } else if let scrub = scrubValue {
+                } else if let scrub = scrubValue, !isScrubbingProgress {
                     // 进度条拖动目标时间气泡（优化轮
                     // ㉔）：与全屏拖动的气泡同款
                     badgeCapsule("\(clockText(scrub)) / \(clockText(engine.duration))")
@@ -4799,9 +4803,9 @@ struct PlayerPage: View {
             }()
             let bottomGradientHeight: CGFloat = {
                 if portrait {
-                    return 220
+                    return 140
                 }
-                return 150
+                return 110
             }()
             // 横屏边距修正（修复轮 25）：横屏时窗口安
             // 全区顶多为 0，顶栏胶囊直接贴屏边（用户
@@ -5003,19 +5007,17 @@ struct PlayerPage: View {
     /// 重复且压 Home 指示条的根源之一）。
     /// 修复轮 19：整行收进一个玻璃胶囊，与竖屏同口径。
     private var bottomControls: some View {
-        VStack(spacing: 2) {
-            sliderRow
-            playbackTimeRow
+        // 234 两层紧凑：第一层工具栏（选集/PiP 在两端内），
+        // 第二层时间+细进度同行；不再单独时间行
+        VStack(spacing: 0) {
             toolbar
+            sliderRow
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        // 胶囊宽度钉满栏体内容宽（修复轮 20，条目 6）：
-        // 不再由内容（工具栏实际排布）决定宽窄，横屏下
-        // 明确贴底安全区、左右与顶栏对齐，不悬空不缩水
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
         .frame(maxWidth: .infinity)
-        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
-        .padding(.horizontal, 12)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
+        .padding(.horizontal, 10)
     }
 
     /// 竖屏底部合并胶囊（修复轮 19）：旧版是控制块
@@ -5027,43 +5029,16 @@ struct PlayerPage: View {
     /// 部——用户 21:13 定）。233 起小窗在底部右下角、
     /// 定时停止月亮在顶栏右胶囊（两者互换，功能不变）
     private var portraitBottomCapsule: some View {
+        // 234 两层紧凑：第一层选集(左端小字)/上下集/暂停/
+        // 倍速/画质/全屏/PiP(右端)，第二层时间+细进度同行
         VStack(spacing: 0) {
             portraitToolbar
             sliderRow
-            playbackTimeRow
-            HStack(spacing: 8) {
-                if let caption = currentEpisodeCaption {
-                    if session?.onSelectEpisode != nil
-                        || session?.onEpisodeWebFallback != nil {
-                        Button {
-                            showEpisodes = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "list.number")
-                                    .font(.caption)
-                                Text(caption)
-                                    .font(.caption.weight(.medium))
-                            }
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                    } else {
-                        Text(caption)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                }
-                Spacer()
-                // 小窗（233 与定时停止互换）：挪到竖屏
-                // 底部胶囊右下角原月亮位置
-                pipButton(height: 44)
-            }
-            .padding(.top, 2)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
+        .padding(.horizontal, 10)
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
     }
@@ -5080,13 +5055,48 @@ struct PlayerPage: View {
     }
 
     private var portraitToolbar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
+            // 选集并入第一层左端（234）：集数小字可点开选集，
+            // 不再另起一行；无集数标签但可切集时出列表图标
+            if let caption = currentEpisodeCaption {
+                if session?.onSelectEpisode != nil
+                    || session?.onEpisodeWebFallback != nil {
+                    Button {
+                        showEpisodes = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "list.number")
+                                .font(.caption2)
+                            Text(caption)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .frame(height: 40)
+                        .contentShape(Rectangle())
+                    }
+                } else {
+                    Text(caption)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                        .frame(height: 40)
+                }
+            } else if session?.onSelectEpisode != nil
+                || session?.onEpisodeWebFallback != nil {
+                Button {
+                    showEpisodes = true
+                } label: {
+                    Image(systemName: "list.number")
+                        .frame(width: 36, height: 40)
+                        .contentShape(Rectangle())
+                }
+            }
             if let session {
                 Button {
                     Task { await switchEpisode(previous: true) }
                 } label: {
                     Image(systemName: "backward.end.fill")
-                        .frame(width: 44, height: 44)
+                        .frame(width: 36, height: 40)
                 }
                 .disabled(!session.canPrevious || switching)
             }
@@ -5096,64 +5106,48 @@ struct PlayerPage: View {
                 showControls()
             } label: {
                 Image(systemName: engine.isPaused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 28))
-                    .frame(width: 48, height: 44)
+                    .font(.system(size: 26))
+                    .frame(width: 42, height: 40)
             }
             if let session {
                 Button {
                     Task { await switchEpisode(previous: false) }
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 44, height: 44)
+                        .frame(width: 36, height: 40)
                 }
                 .disabled(!session.canNext || switching)
             }
-            Spacer()
+            Spacer(minLength: 2)
             Button {
                 openSecondaryPanel(.speed)
             } label: {
                 Text(speedLabel(settings.speed))
-                    .font(.subheadline.weight(.bold))
-                    .frame(minWidth: 44, minHeight: 44)
+                    .font(.footnote.weight(.bold))
+                    .frame(minWidth: 36, minHeight: 40)
                     .contentShape(Rectangle())
             }
-            // 清晰度入口（181）：竖屏旧版只有倍速+
-            // 全屏，清晰度藏在设置面板里——与横屏
-            // 同口径常显当前画质点开二级面板
             if showsQualityEntry {
                 Button {
                     openSecondaryPanel(.quality)
                 } label: {
                     Text(qualityLabel)
-                        .font(.subheadline.weight(.medium))
-                        .frame(minWidth: 44, minHeight: 44)
+                        .font(.footnote.weight(.medium))
+                        .frame(minWidth: 36, minHeight: 40)
                         .contentShape(Rectangle())
                 }
             }
-            // 全屏按钮（优化轮 ⑲）：原在此处的是选集
-            // 列表按钮，与胶囊左下角的集数入口重复（用
-            // 户点名没用）——换成全屏：竖屏点按转横屏
-            // 铺满、横屏点按回竖屏。选集仍走左下角集
-            // 数入口（竖屏）与上下集/滑动切集
             Button {
                 toggleFullscreen()
             } label: {
                 Image(systemName: fullscreenIconName)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 36, height: 40)
             }
+            // PiP 并入第一层右端（234，233 起在右下）
+            pipButton(height: 40)
         }
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
-    }
-
-    /// 播放时间（233）：从控制行挪到进度条下方居中
-    /// 一行，竖屏/横屏共用；不再挤在控制行中间
-    private var playbackTimeRow: some View {
-        Text("\(clockText(displayPosition)) / \(clockText(engine.duration))")
-            .font(.system(size: 13).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.86))
-            .frame(maxWidth: .infinity, alignment: .center)
-            .frame(height: 18)
     }
 
     /// 小窗按钮（233）：竖屏底部右下角 / 横屏工具栏
@@ -5163,7 +5157,7 @@ struct PlayerPage: View {
             startPiP()
         } label: {
             Image(systemName: "pip.enter")
-                .frame(width: 44, height: height)
+                .frame(width: 38, height: height)
                 .contentShape(Rectangle())
         }
     }
@@ -5181,126 +5175,134 @@ struct PlayerPage: View {
         }
     }
 
+    /// 234 第二层：左当前时间、中间细进度、右总时长同行。
+    /// 轨道 3pt：已播白、缓冲浅灰、未播半透灰；滑块 12pt
+    /// 小圆点，拖动放大到 18pt 并出时间气泡，松手即 seek
+    /// （钉住/预取/点按 seek 口径与 233 前一致）
     private var sliderRow: some View {
-        ZStack(alignment: .leading) {
-            GeometryReader { geometry in
-                // 缓冲宽度先落本地量（CI 补丁 3）：原为
-                // 同一复合表达式在 .frame 与 .position
-                // 实参里各算一遍，拆开只算一次（仅在
-                // duration > 0 的分支里使用，取值不变）
-                // duration 为 0 时不做除法（旧版得 inf/
-                // nan 宽度）；轨道宽同步记下供点按 seek
-                let bufferedWidth: CGFloat = engine.duration > 0
-                    ? geometry.size.width
-                        * min(1, engine.bufferedPosition / engine.duration)
-                    : 0
-                Color.clear
-                    .allowsHitTesting(false)
-                    .onAppear {
-                        sliderTrackWidth = geometry.size.width
-                    }
-                    .onChange(of: geometry.size.width) { _, width in
-                        sliderTrackWidth = width
-                    }
-                Capsule()
-                    .fill(.white.opacity(0.22))
-                    .frame(height: 4)
-                    .position(x: geometry.size.width / 2, y: 22)
-                if engine.duration > 0 {
-                    Capsule()
-                        .fill(.white.opacity(0.45))
-                        .frame(width: bufferedWidth, height: 4)
-                        .position(x: bufferedWidth / 2, y: 22)
-                }
-            }
-            .frame(height: 44)
-            Slider(
-                value: Binding(
-                    get: { displayPosition },
-                    set: { value in
-                        // 量化 0.25 秒：拖动每帧写 @State
-                        // 会重算整个播放页（弹幕/玻璃层），
-                        // 是拖拽掉帧主因；0.25 秒步进滑块
-                        // 观感无差，松手 seek 用量化值
-                        let q = (value * 4).rounded() / 4
-                        if scrubValue == nil || abs((scrubValue ?? 0) - q) >= 0.25 {
-                            scrubValue = q
-                            // 拖动预取落点分片（网飞猫 seek
-                            // 无感）：引擎侧节流，松手命中缓存
-                            engine.prefetchSeekTarget(q)
-                        }
-                    }
-                ),
-                in: 0...max(engine.duration, 1)
-            ) { editing in
-                // 拖动解耦（优化轮 ㉔）：拖动中 set 只写
-                // 本地 scrubValue（滑块与时间标签走
-                // displayPosition 本地跟手），不碰引擎；
-                // 松手才发一次 seek。旧版松手即清
-                // scrubValue——软件内核 seek 慢，滑块立
-                // 刻弹回旧位置、等 seek 落位再跳过去，
-                // 观感就是拖动卡顿。现松手后钉住目标值，
-                // 等引擎位置追上（下方 onChange）或 2 秒
-                // 兜底才释放
-                if editing {
-                    scrubReleaseWork?.cancel()
-                } else if let value = scrubValue {
-                    engine.seek(to: value)
-                    scheduleScrubRelease()
-                }
-                showControls()
-            }
-            // 修复轮 27：进度条改跟随主题色（旧版写死绿）
-            .tint(appearance.themeColor.seed)
-            .frame(height: 44)
-            // duration 未知（加载中/直播）进度条不可
-            // 拖且降透明，不假活
-            .disabled(engine.duration <= 0)
-            .opacity(engine.duration <= 0 ? 0.35 : 1)
+        HStack(spacing: 8) {
+            Text(clockText(displayPosition))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.9))
+                .lineLimit(1)
+                .fixedSize()
+            progressTrack
+            Text(clockText(engine.duration))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.9))
+                .lineLimit(1)
+                .fixedSize()
         }
-        .frame(height: 44)
-        // 轨道点按按比例 seek：系统 Slider 点轨道不
-        // 跳转（只有拖 thumb 才动），旧版点哪都没反
-        // 应。simultaneous 点按与拖动共存——拖动位移
-        // 超出点按容差时点按不成立，拖动松手仍走
-        // 上面 editing 的 seek；原地轻点按落点比例
-        // seek 并钉住 scrubValue 等引擎追上（同拖动
-        // 松手口径）
-        .simultaneousGesture(
-            SpatialTapGesture().onEnded { value in
-                guard engine.duration > 0,
-                      sliderTrackWidth > 0 else { return }
-                // thumb 中心行程内缩约 14pt，按行程算
-                // 比例与滑块位置对齐
-                let travel = max(sliderTrackWidth - 28, 1)
-                let fraction = min(
-                    max(0, (value.location.x - 14) / travel), 1
-                )
-                let target = Double(fraction) * engine.duration
-                // 点 thumb 原地（核验修复）：落点与当前
-                // 显示位置差不足 1.5 秒（与下方钉住释放
-                // 同阈值）不发 seek——旧版原地轻点也重
-                // seek 同一位置，白转一圈缓冲；只唤控件
-                guard abs(target - displayPosition) >= 1.5 else {
-                    showControls()
-                    return
-                }
-                scrubValue = target
-                engine.seek(to: target)
-                scheduleScrubRelease()
-                showControls()
-            }
-        )
-        // 钉住提前释放（优化轮 ㉔）：引擎位置追上目标
-        // （1.5 秒内）即清 scrubValue，滑块无缝交回
-        // 引擎位置；追不上由 scheduleScrubRelease 的
-        // 2 秒兜底释放
+        .frame(height: 32)
+        .opacity(engine.duration <= 0 ? 0.35 : 1)
         .onChange(of: engine.currentTime) { _, now in
             if let target = scrubValue, abs(now - target) < 1.5 {
                 scrubReleaseWork?.cancel()
                 scrubValue = nil
+                isScrubbingProgress = false
             }
         }
+    }
+
+    private var progressFraction: CGFloat {
+        if engine.duration <= 0 { return 0 }
+        let value = displayPosition / engine.duration
+        return CGFloat(min(max(value, 0), 1))
+    }
+
+    private var bufferedFraction: CGFloat {
+        if engine.duration <= 0 { return 0 }
+        let value = engine.bufferedPosition / engine.duration
+        return CGFloat(min(max(value, 0), 1))
+    }
+
+    private var progressTrack: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let playedWidth = width * progressFraction
+            let bufferedWidth = width * bufferedFraction
+            let thumbSize: CGFloat = isScrubbingProgress ? 18 : 12
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(.white.opacity(0.28))
+                    .frame(height: 3)
+                Capsule()
+                    .fill(.white.opacity(0.5))
+                    .frame(width: bufferedWidth, height: 3)
+                Capsule()
+                    .fill(.white)
+                    .frame(width: playedWidth, height: 3)
+                Circle()
+                    .fill(.white)
+                    .frame(width: thumbSize, height: thumbSize)
+                    .shadow(color: .black.opacity(0.35), radius: 2)
+                    .offset(x: playedWidth - thumbSize / 2)
+                if isScrubbingProgress {
+                    Text(clockText(displayPosition))
+                        .font(.system(size: 12, weight: .semibold)
+                            .monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.75), in: Capsule())
+                        .fixedSize()
+                        .offset(
+                            x: min(max(playedWidth - 28, 0),
+                                   max(width - 56, 0)),
+                            y: -30
+                        )
+                }
+            }
+            .frame(width: width, height: 32)
+            .contentShape(Rectangle())
+            .onAppear { sliderTrackWidth = width }
+            .onChange(of: width) { _, newWidth in
+                sliderTrackWidth = newWidth
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard engine.duration > 0, width > 0
+                        else { return }
+                        if !isScrubbingProgress {
+                            isScrubbingProgress = true
+                            scrubReleaseWork?.cancel()
+                            showControls()
+                        }
+                        let fraction = min(
+                            max(value.location.x / width, 0), 1
+                        )
+                        let raw = Double(fraction) * engine.duration
+                        let target = (raw * 4).rounded() / 4
+                        if scrubValue == nil
+                            || abs((scrubValue ?? 0) - target) >= 0.25 {
+                            scrubValue = target
+                            engine.prefetchSeekTarget(target)
+                        }
+                    }
+                    .onEnded { value in
+                        isScrubbingProgress = false
+                        guard engine.duration > 0,
+                              let target = scrubValue else {
+                            showControls()
+                            return
+                        }
+                        // 原地轻点滑块附近不重 seek（同旧口径）
+                        let isTap = abs(value.translation.width) < 4
+                        if isTap
+                            && abs(target - engine.currentTime) < 1.5 {
+                            scrubValue = nil
+                isScrubbingProgress = false
+                            showControls()
+                            return
+                        }
+                        engine.seek(to: target)
+                        scheduleScrubRelease()
+                        showControls()
+                    }
+            )
+        }
+        .frame(height: 32)
     }
 
     /// 进度条钉住兜底释放（优化轮 ㉔）：松手 seek 后
@@ -5310,6 +5312,7 @@ struct PlayerPage: View {
         scrubReleaseWork?.cancel()
         let work = DispatchWorkItem { [self] in
             scrubValue = nil
+        isScrubbingProgress = false
         }
         scrubReleaseWork = work
         DispatchQueue.main.asyncAfter(
@@ -5318,13 +5321,13 @@ struct PlayerPage: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             if let session {
                 Button {
                     Task { await switchEpisode(previous: true) }
                 } label: {
                     Image(systemName: "backward.end.fill")
-                        .frame(width: 44, height: 48)
+                        .frame(width: 40, height: 40)
                 }
                 .disabled(!session.canPrevious || switching)
             }
@@ -5334,15 +5337,15 @@ struct PlayerPage: View {
                 showControls()
             } label: {
                 Image(systemName: engine.isPaused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 30))
-                    .frame(width: 48, height: 48)
+                    .font(.system(size: 26))
+                    .frame(width: 44, height: 40)
             }
             if let session {
                 Button {
                     Task { await switchEpisode(previous: false) }
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 44, height: 48)
+                        .frame(width: 40, height: 40)
                 }
                 .disabled(!session.canNext || switching)
             }
@@ -5353,8 +5356,8 @@ struct PlayerPage: View {
             //（时间在进度条下方居中，233）
             Rectangle()
                 .fill(.white.opacity(0.25))
-                .frame(width: 1, height: 24)
-                .padding(.horizontal, 4)
+                .frame(width: 1, height: 20)
+                .padding(.horizontal, 2)
             // 清晰度常显（2.3.5）：单变体也显示当前画
             // 质；旧版 variants.count > 1 才显示，多数
             // 单变体视频控制栏上根本看不到画质调节
@@ -5363,8 +5366,8 @@ struct PlayerPage: View {
                     openSecondaryPanel(.quality)
                 } label: {
                     Text(qualityLabel)
-                        .font(.subheadline.weight(.medium))
-                        .frame(minWidth: 44, minHeight: 48)
+                        .font(.footnote.weight(.medium))
+                        .frame(minWidth: 40, minHeight: 40)
                         .contentShape(Rectangle())
                 }
             }
@@ -5372,15 +5375,15 @@ struct PlayerPage: View {
                 openSecondaryPanel(.speed)
             } label: {
                 Text(speedLabel(settings.speed))
-                    .font(.subheadline.weight(.bold))
-                    .frame(minWidth: 44, minHeight: 48)
+                    .font(.footnote.weight(.bold))
+                    .frame(minWidth: 40, minHeight: 40)
                     .contentShape(Rectangle())
             }
             Button {
                 openSecondaryPanel(.fit)
             } label: {
                 Image(systemName: "aspectratio")
-                    .frame(width: 44, height: 48)
+                    .frame(width: 40, height: 40)
                     .contentShape(Rectangle())
             }
             // 选集入口（181）：横屏旧版无选集钮，
@@ -5392,7 +5395,7 @@ struct PlayerPage: View {
                     showEpisodes = true
                 } label: {
                     Image(systemName: "list.number")
-                        .frame(width: 44, height: 48)
+                        .frame(width: 40, height: 40)
                 }
             }
             // 全屏按钮（优化轮 ⑲）：原选集列表按钮与
@@ -5402,13 +5405,13 @@ struct PlayerPage: View {
                 toggleFullscreen()
             } label: {
                 Image(systemName: fullscreenIconName)
-                    .frame(width: 44, height: 48)
+                    .frame(width: 40, height: 40)
             }
             // 小窗按钮常显常亮（修复轮 13；233 起横屏
             // 亦在底部工具栏最右端，定时停止已挪顶栏；
             // 2.3.5 Q5 去半透明）；命中域宽度放大到
             // 44（修复轮 17）
-            pipButton(height: 48)
+            pipButton(height: 40)
         }
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
@@ -5503,9 +5506,9 @@ struct PlayerPage: View {
 
     private var secondaryPanelBottomPadding: CGFloat {
         if windowSize.height > windowSize.width {
-            return 226
+            return 122
         }
-        return 134
+        return 90
     }
 
     private var secondaryPanelRowsMaxHeight: CGFloat {
