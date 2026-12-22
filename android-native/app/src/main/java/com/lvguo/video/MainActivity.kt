@@ -615,8 +615,10 @@ fun LvguoApp(
                 navCollapsed = false; acc = 0f
             }
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (!isTv && (source == NestedScrollSource.Drag ||
-                        source == NestedScrollSource.Fling)
+                // TV 不显示底栏，收起态无视觉影响，不必守卫 isTv
+                // （isTv 在下方 rememberDisplayMode 才定义）
+                if (source == NestedScrollSource.Drag ||
+                    source == NestedScrollSource.Fling
                 ) {
                     acc += available.y
                     if (acc < -70f) {
