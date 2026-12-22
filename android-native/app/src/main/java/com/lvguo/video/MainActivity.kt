@@ -144,7 +144,7 @@ enum class Tab(val label: String, val icon: com.lvguo.video.ui.LvIcon) {
     HOME("首页", com.lvguo.video.ui.LvIcon.HOUSE),
     HISTORY("历史", com.lvguo.video.ui.LvIcon.HISTORY),
     FAVORITES("收藏", com.lvguo.video.ui.LvIcon.STAR_FILL),
-    FOLLOWS("追剧", com.lvguo.video.ui.LvIcon.STAR_FILL),
+    FOLLOWS("追剧", com.lvguo.video.ui.LvIcon.HEART_FILL) // 460 对 iOS heart.fill，原与收藏同星形,
     DOWNLOADS("下载", com.lvguo.video.ui.LvIcon.DOWNLOAD),
     MINE("我的", com.lvguo.video.ui.LvIcon.PERSON),
 }
@@ -1573,7 +1573,7 @@ fun LvguoApp(
                                     Arrangement.spacedBy(8.dp),
                             ) {
                                 com.lvguo.video.ui.LvIconView(
-                                    t.icon, size = 26.dp, // 459 底栏图标放大（iOS 口径）
+                                    t.icon, size = 20.dp,
                                     tint = tabContentColor,
                                 )
                                 Text(
@@ -2914,7 +2914,7 @@ fun LvguoApp(
                           verticalArrangement = Arrangement.Center,
                       ) {
                           com.lvguo.video.ui.LvIconView(
-                              t.icon, size = 20.dp,
+                              t.icon, size = 26.dp, // 460 底栏图标放大（iOS 口径；459 误改到 TV 顶栏）
                               tint = tabTint,
                               modifier = Modifier,
                           )

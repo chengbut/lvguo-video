@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 459 // 459 安卓首页改版：横版大海报+两列横版大卡+底栏按 iOS 放大（主人参考图）
-        versionName = "2.9.62"
+        versionCode = 460 // 460 底栏图标真放大 26dp+追剧心形（459 图标误改 TV 顶栏、手机底栏仍 20dp）
+        versionName = "2.9.63"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

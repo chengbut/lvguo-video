@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
  * 字形在各厂商字体下粗细不一、与 iOS 差距最明显。
  */
 enum class LvIcon {
-    HOUSE, HISTORY, STAR, STAR_FILL, DOWNLOAD, PERSON,
+    HOUSE, HISTORY, STAR, STAR_FILL, HEART_FILL, DOWNLOAD, PERSON,
     SEARCH, GRID, PLAY, PAUSE, REFRESH, CLOSE, CHEVRON_LEFT,
     CHEVRON_RIGHT, SHARE, LOCK, UNLOCK, CHECK,
     FOLDER,
@@ -86,6 +86,18 @@ fun LvIconView(
                 p.close()
                 if (icon == LvIcon.STAR_FILL) drawPath(p, tint)
                 else drawPath(p, tint, style = Stroke(width = w * 0.08f))
+            }
+            LvIcon.HEART_FILL -> {
+                // 对 iOS heart.fill（追剧页签，460 补；原安卓与收藏同星形）
+                val p = Path().apply {
+                    moveTo(x(0.50f), y(0.88f))
+                    cubicTo(x(0.10f), y(0.60f), x(0.06f), y(0.38f), x(0.14f), y(0.24f))
+                    cubicTo(x(0.22f), y(0.10f), x(0.42f), y(0.10f), x(0.50f), y(0.24f))
+                    cubicTo(x(0.58f), y(0.10f), x(0.78f), y(0.10f), x(0.86f), y(0.24f))
+                    cubicTo(x(0.94f), y(0.38f), x(0.90f), y(0.60f), x(0.50f), y(0.88f))
+                    close()
+                }
+                drawPath(p, tint)
             }
             LvIcon.DOWNLOAD -> {
                 // 下箭头入托盘（描边式）：旧实心圆镂空箭头
