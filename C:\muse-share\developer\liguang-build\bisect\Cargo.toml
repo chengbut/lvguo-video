@@ -1,0 +1,6 @@
+[package]
+name="bisect"
+version="0.1.0"
+edition="2021"
+[dependencies]
+eframe={version="0.38",default-features=false,features=["default_fonts","glow","links"]}

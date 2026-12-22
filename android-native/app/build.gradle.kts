@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 463 // 463 我的页对齐 iOS：底栏四项大胶囊+圆形搜索钮，卡片逐个进功能
-        versionName = "2.9.66"
+        versionCode = 464 // 464 我的页对齐 iOS：底栏四项大胶囊+圆形搜索钮，卡片逐个进功能
+        versionName = "2.9.67"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
