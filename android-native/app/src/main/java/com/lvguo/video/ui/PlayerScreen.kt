@@ -4283,7 +4283,7 @@ fun PlayerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             PlayTimeControls()
-                            run {
+                            if (true) {
                                 // 461 对齐 iOS 横屏底栏：手机也常显
                                 // 上一集/暂停/下一集/选集（原仅 TV，
                                 // 手机只剩双击/竖滑，控件像摆设缺失）
