@@ -116,7 +116,7 @@ struct MineView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(spacing: 8) {
+                LazyVStack(spacing: 12) { // 239 我的页放大：卡间距 8->12
                     // 绿果账号卡置顶（红果昵称头像），
                     // 源登录块在账号详情页内
                     ownAccountCard
@@ -154,13 +154,13 @@ struct MineView: View {
                         subtitle: "代理、诊断、备份与更新"
                     ) { SystemHubView() }
                     Text(AppVersion.display)
-                        .font(.footnote)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 4)
+                        .padding(.top, 8)
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 12)
+                .padding(.top, 16)
                 // 浮动底栏净空：滚到底版本号不被遮
                 .padding(.bottom, 110)
             }
@@ -339,15 +339,15 @@ struct MineView: View {
     /// 账号名与同步状态，点进账号页同步/绑手机。
     /// 服务地址内置不展示
     private var ownAccountCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) { // 239 账号卡放大
             Text("绿果账号 · 主账号")
-                .font(.caption.weight(.semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
             NavigationLink {
                 OwnAccountView(
                     sourceSection: AnyView(moduleLoginSection))
             } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 // 红果头像优先，没登录红果回落通用图标
                 if let avatarURL = hongguoProfile?.avatarURL {
                     AsyncImage(url: avatarURL) { phase in
@@ -356,35 +356,36 @@ struct MineView: View {
                             image.resizable().scaledToFill()
                         default:
                             Image(systemName: "person.crop.circle.fill")
-                                .font(.system(size: 36))
+                                .font(.system(size: 48))
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(width: 38, height: 38)
+                    .frame(width: 52, height: 52)
                     .clipShape(Circle())
                 } else {
                     Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 36))
+                        .font(.system(size: 48))
                         .foregroundStyle(
                             ownAccount.isLoggedIn
                                 ? Color.green : Color.secondary)
-                        .frame(width: 38, height: 38)
+                        .frame(width: 52, height: 52)
                 }
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
                     // 红果昵称优先，其次绿果账号名
                     Text(hongguoProfile?.name.isEmpty == false
                         ? hongguoProfile!.name
                         : (ownAccount.isLoggedIn
                             ? ownAccount.state.username : "未登录"))
-                        .font(.body.weight(.semibold))
+                        .font(.title3.weight(.semibold))
                         .lineLimit(1)
                     Text(ownAccountSubtitle)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right")
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
@@ -392,25 +393,26 @@ struct MineView: View {
             .buttonStyle(CardPressButtonStyle())
             // 下载入口紧凑小行（底栏下载位已换追剧）
             NavigationLink { DownloadsView() } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Image(systemName: "arrow.down.circle")
+                        .font(.title3)
                         .foregroundStyle(.secondary)
                     Text("我的下载")
-                        .font(.subheadline.weight(.medium))
+                        .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .contentShape(RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+                .contentShape(RoundedRectangle(cornerRadius: 16))
             }
             .buttonStyle(CardPressButtonStyle())
             .background(
                 Color.primary.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 14))
+                in: RoundedRectangle(cornerRadius: 16))
             if !ownAccount.isLoggedIn {
                 HStack(spacing: 8) {
                     Spacer(minLength: 8)
@@ -434,8 +436,8 @@ struct MineView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
         .liquidGlassCard()
         .contentShape(RoundedRectangle(cornerRadius: 20))
     }
@@ -526,35 +528,37 @@ struct MineView: View {
     /// 玻璃行，只差外层是 NavigationLink 还是 Button
     private var entryMinHeight: CGFloat {
         let screen = UIScreen.main.bounds.height
-        let base = min(max(screen * 0.068, 52), 62)
+        // 239 放大：旧 0.068/52-62 太小太丑
+        let base = min(max(screen * 0.088, 68), 80)
         return dynamicTypeSize.isAccessibilitySize
-            ? base + 18 : base
+            ? base + 20 : base
     }
 
     private func entryLabel(
         icon: String, title: String, subtitle: String
     ) -> some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 16) {
             Image(systemName: icon)
-                .font(.title3)
+                .font(.title2)
                 .foregroundStyle(.secondary)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: 2) {
+                .frame(width: 32)
+            VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(.body.weight(.medium))
+                    .font(.headline)
                     .foregroundStyle(.primary)
                 Text(subtitle)
-                    .font(.footnote)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             Image(systemName: "chevron.right")
+                .font(.body.weight(.semibold))
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
         // 卡片动态大小：屏高+字体缩放，不写死，
         // 副标题不截断（lineLimit 2 + 自适应高）
         .frame(minHeight: entryMinHeight)

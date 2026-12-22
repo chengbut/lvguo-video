@@ -2823,18 +2823,20 @@ private fun MineEntryCard(
     val cfg = LocalConfiguration.current
     val fontScale = LocalDensity.current.fontScale
     val mineScale = if (isTv) 1f else {
+        // 470 我的页放大：主人反馈比例太小太丑，
+        // 基准整体上调一档（旧 0.84/0.92/1/1.1）
         val byHeight = when {
-            cfg.screenHeightDp < 700 -> 0.84f
-            cfg.screenHeightDp < 800 -> 0.92f
-            cfg.screenHeightDp < 900 -> 1f
-            else -> 1.1f
+            cfg.screenHeightDp < 700 -> 0.92f
+            cfg.screenHeightDp < 800 -> 1f
+            cfg.screenHeightDp < 900 -> 1.08f
+            else -> 1.18f
         }
         val byFont = when {
             fontScale > 1.25f -> 0.86f
             fontScale > 1.1f -> 0.93f
             else -> 1f
         }
-        (byHeight * byFont).coerceIn(0.78f, 1.12f)
+        (byHeight * byFont).coerceIn(0.86f, 1.20f)
     }
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
@@ -2849,7 +2851,7 @@ private fun MineEntryCard(
                 // TV 横 24/竖 7：焦点行放大+光晕外扩约
                 // 19/11dp，留白够才不被滚动视口和邻卡裁边
                 horizontal = if (isTv) 24.dp else 16.dp,
-                vertical = if (isTv) 7.dp else (4f * mineScale).dp, // 389 动态间距，大屏舒展填空白
+                vertical = if (isTv) 7.dp else (6f * mineScale).dp, // 470 卡间距放大
             )
             // TV 不 clip：clip 会把焦点放大行与光晕切成
             // 平边缺角（真机反馈）；背景/描边自带圆角形，
@@ -2864,8 +2866,9 @@ private fun MineEntryCard(
                     )
                 } else {
                     // 386 我的页入口卡液态玻璃（与二级页一致）
+                    // 470 放大卡圆角 20->24
                     Modifier.glassSurface(
-                        RoundedCornerShape(20.dp),
+                        RoundedCornerShape(24.dp),
                         elevation = 5.dp, dense = true,
                     )
                 },
@@ -2887,36 +2890,36 @@ private fun MineEntryCard(
                 )
                 .clickable { onToggle() }
                 .padding(
-                    horizontal = if (isTv) 16.dp else (15f * mineScale).dp,
-                    vertical = if (isTv) 8.dp else (7.5f * mineScale).dp, // 389 动态卡高
+                    horizontal = if (isTv) 16.dp else (18f * mineScale).dp,
+                    vertical = if (isTv) 8.dp else (12f * mineScale).dp, // 470 卡高放大
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (avatarUrl.isNotBlank()) {
                 CoverImage(
                     avatarUrl, title,
-                    Modifier.size((40f * mineScale).dp).clip(CircleShape), // 389 动态头像
+                    Modifier.size((50f * mineScale).dp).clip(CircleShape), // 470 头像放大
                     maxPixelSize = 160,
                     placeholderIcon = LvIcon.PERSON,
                 )
             } else {
-                MineEntryIcon(kind, sizeDp = 38f * mineScale)
+                MineEntryIcon(kind, sizeDp = 46f * mineScale) // 470 图标圆放大
             }
-            Spacer(Modifier.width(if (isTv) 14.dp else (11f * mineScale).dp))
+            Spacer(Modifier.width(if (isTv) 14.dp else (14f * mineScale).dp))
             Column(
                 Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(
-                    if (isTv) 2.dp else (2.5f * mineScale).dp,
+                    if (isTv) 2.dp else (4f * mineScale).dp,
                 ),
             ) {
                 Text(
                     title,
-                    fontSize = if (isTv) 15.sp else (15f * mineScale.coerceAtLeast(0.92f)).sp, // 389 动态标题
+                    fontSize = if (isTv) 15.sp else (17f * mineScale.coerceAtLeast(0.95f)).sp, // 470 标题放大
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
                     subtitle,
-                    fontSize = if (isTv) 12.sp else (12f * mineScale.coerceAtLeast(0.92f)).sp, // 389 动态副标题
+                    fontSize = if (isTv) 12.sp else (13.5f * mineScale.coerceAtLeast(0.95f)).sp, // 470 副标题放大
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2924,7 +2927,7 @@ private fun MineEntryCard(
             }
             Spacer(Modifier.width(10.dp))
             LvIconView(
-                LvIcon.CHEVRON_RIGHT, size = 15.dp,
+                LvIcon.CHEVRON_RIGHT, size = if (isTv) 15.dp else 18.dp,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 // 动画值在绘制相位读（graphicsLayer），
                 // chevron 转动不逐帧重组整张入口卡
@@ -3636,17 +3639,19 @@ fun MineScreen(
             .verticalScroll(rememberScrollState()),
     ) {
         // 360 顶部紧凑：不再留54dp标题行，账号卡直接顶上
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(if (isTv) 4.dp else 10.dp)) // 470 顶部留白
         // TV 我的页登录分区：绿果自有账号在上管三端
         // 同步（优先级最高），源账号在下只管当前源
         // 内登录/同步，最终汇入绿果账号。手机布局不变。
         run {
             Text(
                 "绿果账号 · 管同步",
-                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                fontSize = if (isTv) 13.sp else 14.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(
-                    horizontal = 28.dp, vertical = 2.dp,
+                    horizontal = 28.dp,
+                    vertical = if (isTv) 2.dp else 5.dp,
                 ),
             )
         }
@@ -4103,17 +4108,17 @@ fun MineScreen(
                         Modifier.fillMaxWidth()
                             .clickable { onOpenDownloads() }
                             .padding(
-                                horizontal = 16.dp, vertical = 7.dp,
+                                horizontal = 18.dp, vertical = 11.dp,
                             ),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         LvIconView(
-                            LvIcon.DOWNLOAD, size = 17.dp,
+                            LvIcon.DOWNLOAD, size = 20.dp,
                             tint = MaterialTheme.colorScheme.onSurface,
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            "下载", fontSize = 14.sp,
+                            "下载", fontSize = 15.5.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Spacer(Modifier.width(8.dp))
@@ -4126,13 +4131,13 @@ fun MineScreen(
                                     "已下载 $downloadsDoneCount"
                                 else -> "暂无下载"
                             },
-                            fontSize = 12.sp,
+                            fontSize = 13.sp,
                             color = MaterialTheme.colorScheme
                                 .onSurfaceVariant,
                             modifier = Modifier.weight(1f),
                         )
                         LvIconView(
-                            LvIcon.CHEVRON_RIGHT, size = 13.dp,
+                            LvIcon.CHEVRON_RIGHT, size = 15.dp,
                             tint = MaterialTheme.colorScheme
                                 .onSurfaceVariant,
                         )
@@ -5391,9 +5396,9 @@ fun MineScreen(
         }
         if (settings.versionText.isNotBlank()) {
             Box(Modifier.fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 16.dp),
                 Alignment.Center) {
-                Text("绿果视频 ${settings.versionText}", fontSize = 13.sp,
+                Text("绿果视频 ${settings.versionText}", fontSize = 13.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }

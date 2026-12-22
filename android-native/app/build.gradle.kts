@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 469 // 469 安卓账号详情补手机号绑定/换绑/解绑（同 iOS 接口）
-        versionName = "2.9.72"
+        versionCode = 470 // 470 我的页放大调比例（账号卡/六卡/图标字号间距）
+        versionName = "2.9.73"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
