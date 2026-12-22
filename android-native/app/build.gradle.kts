@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 472 // 472 竖屏播放顶胶囊留缝+底排间距匀分
-        versionName = "2.9.75"
+        versionCode = 473 // 473 去左上角画质角标，底排画质保留
+        versionName = "2.9.76"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

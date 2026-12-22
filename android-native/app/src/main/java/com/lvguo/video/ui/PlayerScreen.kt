@@ -351,12 +351,11 @@ fun PlayerScreen(
     val tvFocusRequester = remember { FocusRequester() }
     val tvControlFocusRequester = remember { FocusRequester() }
     // TV 面板触发钮焦点归还：各触发钮一个 requester
-    // （画质标签与底栏画质、顶栏设置与底栏设置同时组合，
+    // （顶栏设置与底栏设置同时组合，
     // 必须分开；选集/倍速横竖屏互斥共用一个）。
     // 打开面板时记 target，关闭时仲裁 effect 归还该钮。
     val tvEpisodesFocusRequester = remember { FocusRequester() }
     val tvQualityFocusRequester = remember { FocusRequester() }
-    val tvQualityLabelFocusRequester = remember { FocusRequester() }
     val tvSpeedFocusRequester = remember { FocusRequester() }
     val tvSettingsFocusRequester = remember { FocusRequester() }
     val tvSettingsTopFocusRequester = remember { FocusRequester() }
@@ -2505,9 +2504,6 @@ fun PlayerScreen(
                             request(tvEpisodesFocusRequester)
                         "quality" ->
                             request(tvQualityFocusRequester)
-                        "qualityLabel" ->
-                            request(tvQualityLabelFocusRequester) ||
-                                request(tvQualityFocusRequester)
                         "speed" -> request(tvSpeedFocusRequester)
                         "settingsTop" ->
                             request(tvSettingsTopFocusRequester)
@@ -3619,29 +3615,7 @@ fun PlayerScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
-            // 清晰度常显（单档也显示），位于顶栏下方
-            if (!locked && variant != null) {
-                Text(
-                    "画质 · " + qualityLabelOf(variant), color = Color.White, fontSize = 11.sp,
-                    modifier = Modifier.align(Alignment.TopStart)
-                        .padding(start = 12.dp + sideStart, top = topPad + 52.dp)
-                        .background(
-                            Color.Black.copy(alpha = 0.65f),
-                            RoundedCornerShape(50),
-                        )
-                        // 面板开时画质标签封堵焦点（在 chrome
-                        // 之外，单独封）；关面板归还本标签
-                        .tvBlockFocus(isTv && tvPanelOpen)
-                        .focusRequester(tvQualityLabelFocusRequester)
-                        .tvFocusHighlight(RoundedCornerShape(50))
-                        .clickable {
-                            pokeChrome()
-                            tvPanelReturnTarget = "qualityLabel"
-                            showQualityPanel = true
-                        } // 305 只弹画质
-                        .padding(horizontal = 9.dp, vertical = 3.dp),
-                )
-            }
+            // 473 左上角画质角标已去掉（主人定），底排画质按钮保留可切
             // 466 锁屏解锁钮进出动画（原硬出现/消失，chrome
             // 本身 300ms 淡出）：左滑入+淡入+微缩放 250ms，
             // 解锁时反向 200ms 收走；系统关动画时长归零直达
