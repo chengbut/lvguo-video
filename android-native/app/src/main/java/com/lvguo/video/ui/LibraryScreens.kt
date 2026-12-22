@@ -1099,11 +1099,11 @@ fun HistoryScreen(
             "今天" to shown.filter { it.updatedAt >= todayStart },
             "更早" to shown.filter { it.updatedAt < todayStart },
         ).filter { it.second.isNotEmpty() }
-        // TV 历史卡缩小加密：通用分档 +4，钳 8~10 列
-        // （960dp 屏 10 列、窄屏 8 列），不再大卡占屏；
-        // 列数只定网格密度
+        // 1.0.93 TV 历史列数通用分档 +2，钳 7~9 列：
+        // 旧 +4 在 960dp 屏 10 列卡太小字难读、海报
+        // 解码多滚动卡；+2 后卡与字放大、一屏更轻
         val historyColumns =
-            if (isTv) (gridColumns() + 4).coerceIn(8, 10)
+            if (isTv) (gridColumns() + 2).coerceIn(7, 9)
             else gridColumns()
         LazyVerticalGrid(
             columns = GridCells.Fixed(historyColumns),

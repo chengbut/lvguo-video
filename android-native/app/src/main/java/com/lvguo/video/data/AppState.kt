@@ -2966,6 +2966,11 @@ class AppState(context: Context) {
         ConcurrentHashMap<String, Deferred<Pair<DramaItem, List<ChapterItem>>>>()
     /** feed 异步探针去重（260）：同 key 只探一轮。 */
     private val asyncProbing = ConcurrentHashMap.newKeySet<String>()
+    // 1.0.93 TV 异步探针串行：日记里同一秒 3 路探针
+    // 各 2s 并发抢带宽/CPU，拖首帧与界面；TV 一次
+    // 只探一路，手机不限
+    private val tvProbeSemaphore =
+        kotlinx.coroutines.sync.Semaphore(1)
     // 275 冷启动当前独占门：feed 冷启动武装，当前条首帧（或
     // 取流失败/12s 超时/用户切分类切模式手动刷新）才释放；
     // 释放前后台刷新、分类、账号、下载、异步探针全部
@@ -6968,7 +6973,12 @@ class AppState(context: Context) {
         val key = "${drama.id}#$chapterIndex"
         if (!asyncProbing.add(key)) return
         scope.launch(Dispatchers.IO) {
+            var probePermit = false
             try {
+                if (tvDevice) {
+                    tvProbeSemaphore.acquire()
+                    probePermit = true
+                }
                 // 275 低优先后台：独占门内不探针抢带宽
                 awaitColdGate()
                 val startedAt = System.currentTimeMillis()
@@ -6981,6 +6991,7 @@ class AppState(context: Context) {
                         "${System.currentTimeMillis() - startedAt}ms（只更新缓存）",
                 )
             } finally {
+                if (probePermit) tvProbeSemaphore.release()
                 asyncProbing.remove(key)
             }
         }
@@ -7514,9 +7525,12 @@ class AppState(context: Context) {
                 cancelInFlightIfSoleWaiter(playerResolveKey)
                 pending.cancel()
             } else if (pending != null) {
-                // 等待封顶 15s（调用侧 20s 包裹内留 force
-                // 起步余量）；链失败快返回则不等满
-                withTimeoutOrNull(15_000L) { pending.join() }
+                // 1.0.93 等待封顶 10s（旧 15s：日记 #601-
+                // #603 链常等满 15s 才 force、再跑十几秒
+                // 撞 30s 准备超时落失败页；预取收窄后链
+                // 正常应 10s 内出，超了早切 force 更划算）；
+                // 链失败快返回则不等满
+                withTimeoutOrNull(10_000L) { pending.join() }
                 if (playDramaId == drama.id &&
                     playVariantsChapter == chapterIndex &&
                     playVariants.isNotEmpty()
@@ -7532,7 +7546,7 @@ class AppState(context: Context) {
                 if (pending.isActive) {
                     // 超时未出结果：取消旧链再 force，不双跑
                     DiaryStore.add(
-                        "TV 首播单链：needVariants 链 15s 未出" +
+                        "TV 首播单链：needVariants 链 10s 未出" +
                             "结果，取消旧链改 force 取流",
                     )
                     cancelInFlightIfSoleWaiter(key)
@@ -7570,7 +7584,16 @@ class AppState(context: Context) {
         // 285 快切峰时临时扩到后续 4 集并行，峰后 ready
         // 回调自然回落到只预取下一集；外圈链切走即取消
         val burst = System.currentTimeMillis() < episodeBurstUntil
-        val count = if (burst) 6 else 2 // 289激进
+        // 1.0.93 TV 只预取下一集（快切峰至多 2 集）：日记
+        // #601/#599 TV 双实例池被 +1/+2 两路预取各占
+        // 6~14s，前台切集/恢复链排队等池、首播链 15s
+        // 未出再 force，30s 落失败页。手机口径不变
+        val count = when {
+            tvDevice && burst -> 2
+            tvDevice -> 1
+            burst -> 6
+            else -> 2 // 289激进
+        }
         for (offset in 1..count) {
             val target = chapterIndex + offset
             if (target !in 0 until total) continue

@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10093
-            versionName = "1.0.92"
+            versionCode = 10094 // 1.0.93 TV 界面/卡顿优化
+            versionName = "1.0.93"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

@@ -539,7 +539,7 @@ fun DramaCard(
         Text(drama.title.ifBlank { "短剧" },
             maxLines = if (isTv || isWide) 1 else 2,
             minLines = if (isTv || isWide) 1 else 2,
-            fontSize = if (isWide) 16.sp else if (isTv) 14.sp else 13.sp,
+            fontSize = if (isWide) 16.sp else if (isTv) 15.sp else 13.sp,
             lineHeight = if (isWide) 21.sp else if (isTv) 19.sp else 18.sp,
             color = if (isTv) Color.White
             else MaterialTheme.colorScheme.onSurface,
@@ -558,7 +558,7 @@ fun DramaCard(
             }
         }
         if (sub.isNotBlank()) Text(
-            sub, fontSize = if (isWide) 13.sp else if (isTv) 12.sp else 11.sp,
+            sub, fontSize = if (isWide) 13.sp else if (isTv) 13.sp else 11.sp,
             lineHeight = if (isWide) 17.sp else if (isTv) 16.sp else 14.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = if (isTv) Color.White.copy(alpha = 0.65f)
@@ -1149,9 +1149,11 @@ fun HomeScreen(
         mutableStateOf(false)
     }
     val isTv = LocalIsTv.current
-    // TV 一排 8 张（卡宽约 118-128dp）：gridColumns 给 TV 6 列
-    // 卡太大、首屏只露一行半；手机/平板保持原列数
-    val columns = if (isTv) 8 else gridColumns()
+    // 1.0.93 TV 列数按屏宽分档（gridColumns：960dp 6 列/
+    // 1280dp 7 列/更宽 8 列）：旧写死 8 列在 960dp 电视上
+    // 卡只剩约 90dp、标题字小难读，且一屏海报解码量大
+    // 滚动更卡；分档后卡变大、字可读、一屏解码更少
+    val columns = gridColumns()
     // TV 短视频全屏：网格选片点开进全屏上下切条（用户拍板，
     // 不藏开关）；null = 网格态。切源/关短视频模式自动退出
     var tvShortIndex by remember { mutableStateOf<Int?>(null) }
@@ -4914,7 +4916,7 @@ private fun ShortProfileSheet(
             fontSize = 15.sp, fontWeight = FontWeight.Bold,
         )
         LazyVerticalGrid(
-            GridCells.Fixed(if (LocalIsTv.current) 8 else 3),
+            GridCells.Fixed(if (LocalIsTv.current) gridColumns() else 3),
             Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
