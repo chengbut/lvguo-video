@@ -116,7 +116,7 @@ struct MineView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(spacing: 10) {
+                LazyVStack(spacing: 8) {
                     // 绿果账号卡置顶（红果昵称头像），
                     // 源登录块在账号详情页内
                     ownAccountCard
@@ -159,7 +159,10 @@ struct MineView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 4)
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                // 浮动底栏净空：滚到底版本号不被遮
+                .padding(.bottom, 110)
             }
             .neutralPageBackground()
             .navigationTitle("我的")
@@ -336,7 +339,7 @@ struct MineView: View {
     /// 账号名与同步状态，点进账号页同步/绑手机。
     /// 服务地址内置不展示
     private var ownAccountCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("绿果账号 · 主账号")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -353,19 +356,19 @@ struct MineView: View {
                             image.resizable().scaledToFill()
                         default:
                             Image(systemName: "person.crop.circle.fill")
-                                .font(.system(size: 40))
+                                .font(.system(size: 36))
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(width: 44, height: 44)
+                    .frame(width: 38, height: 38)
                     .clipShape(Circle())
                 } else {
                     Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 40))
+                        .font(.system(size: 36))
                         .foregroundStyle(
                             ownAccount.isLoggedIn
                                 ? Color.green : Color.secondary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 38, height: 38)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     // 红果昵称优先，其次绿果账号名
@@ -431,8 +434,8 @@ struct MineView: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .liquidGlassCard()
         .contentShape(RoundedRectangle(cornerRadius: 20))
     }
@@ -523,7 +526,7 @@ struct MineView: View {
     /// 玻璃行，只差外层是 NavigationLink 还是 Button
     private var entryMinHeight: CGFloat {
         let screen = UIScreen.main.bounds.height
-        let base = min(max(screen * 0.082, 58), 76)
+        let base = min(max(screen * 0.068, 52), 62)
         return dynamicTypeSize.isAccessibilitySize
             ? base + 18 : base
     }
@@ -541,7 +544,7 @@ struct MineView: View {
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
                 Text(subtitle)
-                    .font(.subheadline)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -550,8 +553,8 @@ struct MineView: View {
             Image(systemName: "chevron.right")
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
         // 卡片动态大小：屏高+字体缩放，不写死，
         // 副标题不截断（lineLimit 2 + 自适应高）
         .frame(minHeight: entryMinHeight)
@@ -635,7 +638,7 @@ struct MineView: View {
                                     .scaledToFill()
                             default:
                                 Image(systemName: "person.circle.fill")
-                                    .font(.system(size: 40))
+                                    .font(.system(size: 36))
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -643,7 +646,7 @@ struct MineView: View {
                         .clipShape(Circle())
                     } else {
                         Image(systemName: "person.circle.fill")
-                            .font(.system(size: 40))
+                            .font(.system(size: 36))
                             .foregroundStyle(.secondary)
                             .frame(width: 40, height: 40)
                     }

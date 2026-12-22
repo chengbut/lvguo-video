@@ -14,10 +14,14 @@ struct SettingsGroupPage<Content: View>: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
+            LazyVStack(alignment: .leading, spacing: 10) {
                 content()
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            // 底栏浮动遮正文：末尾留足净空，
+            // 能滚到底且最后一项不被底栏盖住
+            .padding(.bottom, 110)
         }
         .neutralPageBackground()
         .navigationTitle(title)

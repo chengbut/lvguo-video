@@ -156,10 +156,10 @@ struct OwnAccountView: View {
     private var statusContent: some View {
             HStack(spacing: 12) {
                 Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 40))
+                    .font(.system(size: 34))
                     .foregroundStyle(
                         account.isLoggedIn ? Color.green : Color.secondary)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 34, height: 34)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(account.isLoggedIn
                         ? account.state.username : "未登录")
@@ -173,7 +173,7 @@ struct OwnAccountView: View {
                 Spacer(minLength: 8)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 8)
     }
 
     private var statusSubtitle: String {
@@ -203,7 +203,7 @@ struct OwnAccountView: View {
 
     private var authCard: some View {
         GlassSettingsCard {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
                 Picker("方式", selection: $mode) {
                     Text("登录").tag("login")
                     Text("注册").tag("register")
@@ -243,7 +243,7 @@ struct OwnAccountView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .padding(16)
+            .padding(12)
             .disabled(busy)
         }
     }
@@ -280,7 +280,7 @@ struct OwnAccountView: View {
     /// 优腾会话密文解不开、不能免登。输入绿果密
     /// 码重新登录一次即自动对齐并拉会话，之后免登
     private var keyAlignContent: some View {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text("爱优腾跨端免登待对齐")
                     .font(.body.weight(.semibold))
                 Text("其他设备已登录的爱优腾会话还没同步到本机。输入绿果账号密码对齐一次，即可自动免登，之后不用再输。")
@@ -308,7 +308,7 @@ struct OwnAccountView: View {
                     confirmResetKey = true
                 }
             }
-            .padding(16)
+            .padding(12)
             .confirmationDialog(
                 "重置免登密钥？",
                 isPresented: $confirmResetKey,
@@ -382,7 +382,7 @@ struct OwnAccountView: View {
     }
 
     private var syncContent: some View {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text("跨设备同步")
                     .font(.body.weight(.semibold))
                 Text("把本机全部源的历史、收藏、进度与云端合并"
@@ -396,7 +396,7 @@ struct OwnAccountView: View {
                     Task { await sync() }
                 }
             }
-            .padding(16)
+            .padding(12)
     }
 
     private func sync() async {
@@ -420,7 +420,7 @@ struct OwnAccountView: View {
     }
 
     private var phoneContent: some View {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text(account.state.phone.isEmpty
                     ? "绑定手机号" : "手机号")
                     .font(.body.weight(.semibold))
@@ -459,7 +459,7 @@ struct OwnAccountView: View {
                     }
                 }
             }
-            .padding(16)
+            .padding(12)
     }
 
     private func bindPhone(_ value: String) async {
