@@ -1149,7 +1149,7 @@ object UpdateDownloader {
             .joinToString("") { "%02x".format(it) } ==
             asset.sha256
         if (part.length() != asset.size || !hashOk ||
-            !apkMatchesTag(context, update.version, part)
+            !apkMatchesTag(context, update, part)
         ) {
             deletePart(part)
             return false
