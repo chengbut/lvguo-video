@@ -1,0 +1,38 @@
+name: Publish iOS Release Assets
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-rewrite]
+    paths:
+      - '.github/workflows/publish-ios-release.yml'
+      - 'ci/publish-ios-release.sh'
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: publish-ios-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      IOS_RUN_ID: '51023106001'
+      EXPECT_BUILD: '242'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: native-rewrite
+      - name: Fetch 242 artifacts, publish dual IPA, update AltStore
+        run: bash ci/publish-ios-release.sh
+      - name: Commit AltStore sources back
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add altstore-source.json altstore-source-cn.json
+          if git diff --cached --quiet; then echo unchanged; else
+            git commit -m 'ios 242 altstore sources size/build readback [skip ci]'
+            git push origin HEAD:native-rewrite
+          fi

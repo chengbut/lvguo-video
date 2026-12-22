@@ -17,7 +17,7 @@ on:
       - '.github/workflows/build-ios.yml'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: lvguo-native-ios-${{ github.ref }}
@@ -91,32 +91,6 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-
-      # 242: artifact 双包直接挂 Release（改名口径见 RELEASE.md），
-      # 只 macos-15 一条腿发布防双腿竞写同一资产（26 腿排队久）；altstore 源
-      # size 仍由发布后读回资产再更新，不在 CI 里改仓。
-      - name: Publish IPA assets to Release
-        if: matrix.os == 'macos-15'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          VER=$(grep -m1 'MARKETING_VERSION' ios-native/LvguoNative.xcodeproj/project.pbxproj | sed -E 's/.*= *([^;]+);/\1/' | tr -d ' ')
-          BUILD=$(grep -m1 'CURRENT_PROJECT_VERSION' ios-native/LvguoNative.xcodeproj/project.pbxproj | sed -E 's/.*= *([^;]+);/\1/' | tr -d ' ')
-          echo "iOS $VER build $BUILD -> Release v$VER"
-          cp ios-native/lvguo-native-unsigned.ipa "lvguo-$VER-ios-unsigned.ipa"
-          cp ios-native/lvguo-native-unsigned-noext.ipa "lvguo-$VER-ios-unsigned-noext.ipa"
-          # 去扩展版断言无 appex
-          if unzip -l "lvguo-$VER-ios-unsigned-noext.ipa" | grep -q '\.appex/'; then
-            echo "::error::noext ipa still contains appex"; exit 1
-          fi
-          ls -l lvguo-*-ios-unsigned*.ipa
-          sha256sum lvguo-*-ios-unsigned*.ipa
-          gh release view "v$VER" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "v$VER" --repo "$GITHUB_REPOSITORY" --title "v$VER" --notes "iOS $VER build $BUILD"
-          gh release upload "v$VER" --repo "$GITHUB_REPOSITORY" --clobber \
-            "lvguo-$VER-ios-unsigned.ipa" "lvguo-$VER-ios-unsigned-noext.ipa"
-          gh release view "v$VER" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[] | "\(.name) \(.size) \(.digest)"'
 
       # 221：dSYM 留存 30 天，崩溃帧偏移靠它符号化
       # （IPA 本身符号已剥离）。找不到不算构建失败
