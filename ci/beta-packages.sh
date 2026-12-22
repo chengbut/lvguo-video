@@ -74,7 +74,7 @@ data = {
         "android_run": 50980478482,
         "android_artifact_id": int(os.environ['ANDROID_ARTIFACT_ID']),
         "tv_artifact_id": int(os.environ['TV_ARTIFACT_ID']),
-        "release_tag": "beta-235", "release_state": "draft-prerelease",
+        "release_tag": "beta-235", "release_state": "prerelease",
     },
 }
 os.makedirs('beta-channel', exist_ok=True)
@@ -98,5 +98,10 @@ else
     --title '绿果内测 beta-235 (iOS 235 / 安卓 458 / TV 10093)' \
     --notes '内测包：仅 beta 账号经 Altare manifest 下发。镜像 syncOnce 跳过 prerelease/beta 选 stable 并同步 beta 资产后，再把本 draft 发布为 prerelease。资产名 lvguo-*-beta.* 与 stable 隔离。'
 fi
-gh release view "$TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,assets \
-  --jq '{tag:.tagName,draft:.isDraft,prerelease:.isPrerelease,assets:[.assets[]|{name,size,digest}]}'
+# Mirror now skips prerelease/beta for stable and syncs beta assets
+# separately (verified 2026-12-22: manifest stable sizes unchanged,
+# beta bucket present). Publish the draft as prerelease only; never
+# stable, never into the public AltStore sources.
+gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
+gh release view "$TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url,assets \
+  --jq '{tag:.tagName,draft:.isDraft,prerelease:.isPrerelease,url:.url,assets:[.assets[]|{name,size,digest}]}'
