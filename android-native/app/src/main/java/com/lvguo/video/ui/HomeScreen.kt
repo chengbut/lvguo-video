@@ -4,6 +4,7 @@ import androidx.compose.ui.composed
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -17,6 +18,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -466,8 +469,11 @@ fun DramaCard(
     // State 对象传给 tvCoverFocus：卡体内不读 .value，
     // 移焦不重组整卡（见 TvSupport.tvCoverFocus）
     val tvFocusedState = remember { mutableStateOf(false) }
+    // 466 卡片点击按压缩放（原只有水波纹）：同 GlassCard .98
+    // spring 回弹，TV 焦点放大不叠、减动效直达（lvPressScale 内）
+    val cardInteraction = remember { MutableInteractionSource() }
     Column(
-        modifier.then(
+        modifier.lvPressScale(cardInteraction).then(
             if (isTv) {
                 // 焦点框只框海报（见 CoverImage 外层 Box），
                 // 整卡只感知焦点状态，片名/副标题在框外
@@ -475,7 +481,10 @@ fun DramaCard(
             } else {
                 Modifier.tvFocusHighlight(RoundedCornerShape(14.dp))
             },
-        ).clickable { onClick() },
+        ).clickable(
+            interactionSource = cardInteraction,
+            indication = if (isTv) null else LocalIndication.current,
+        ) { onClick() },
     ) {
         Box(
             if (isTv) {
@@ -831,6 +840,24 @@ private fun HeroCarousel(
     val heroes = items.take(5)
     if (heroes.isEmpty()) return
     val pager = rememberPagerState(pageCount = { heroes.size })
+    // 466 海报轮播自动推进（原只有手滑）：4 秒一页、350ms
+    // LvMotion.enter 滑动，末页回首页；手滑中（isScrollInProgress）
+    // 本轮跳过不抢手，TV/系统关动画不自动轮播。effect 随
+    // heroes 规模重起，离屏组合销毁即停，不后台空转。
+    val heroAutoPlay = !LocalIsTv.current &&
+        lvMotionDuration(LvMotion.MEDIUM) != 0 && heroes.size > 1
+    LaunchedEffect(pager, heroes.size, heroAutoPlay) {
+        if (!heroAutoPlay) return@LaunchedEffect
+        while (true) {
+            delay(4_000L)
+            if (!pager.isScrollInProgress && pager.pageCount > 1) {
+                pager.animateScrollToPage(
+                    (pager.currentPage + 1) % pager.pageCount,
+                    animationSpec = tween(350, easing = LvMotion.enter),
+                )
+            }
+        }
+    }
     Column {
         HorizontalPager(
             state = pager,
@@ -839,6 +866,26 @@ private fun HeroCarousel(
             val drama = heroes[page]
             Box(
                 Modifier.fillMaxSize()
+                    // 466 轮播页视差微缩放：离中心越远越小越淡
+                    // （.96/alpha .85 封顶），偏移在 graphicsLayer
+                    // 绘制相位读 pager 状态，滑动不逐帧重组整页；
+                    // TV/减动效不挂层静态呈现
+                    .then(
+                        if (heroAutoPlay) {
+                            Modifier.graphicsLayer {
+                                val offset = kotlin.math.abs(
+                                    (pager.currentPage - page) +
+                                        pager.currentPageOffsetFraction,
+                                ).coerceIn(0f, 1f)
+                                val s = 1f - 0.04f * offset
+                                scaleX = s
+                                scaleY = s
+                                alpha = 1f - 0.15f * offset
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
                     .clip(RoundedCornerShape(12.dp))
                     .clickable { onOpen(drama, page) },
             ) {
@@ -864,16 +911,40 @@ private fun HeroCarousel(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     heroes.indices.forEach { i ->
-                        Box(
-                            Modifier.size(
-                                width = if (i == pager.currentPage) 14.dp else 6.dp,
-                                height = 6.dp,
-                            ).clip(RoundedCornerShape(50))
-                                .background(
-                                    if (i == pager.currentPage) Color.White
-                                    else Color.White.copy(alpha = 0.45f),
+                        // 466 指示点宽度/明暗 250ms 渐变（原硬切
+                        // 14/6dp 与白/半透），与自动推进同拍
+                        key(i) {
+                            val dotWidth by animateDpAsState(
+                                targetValue = if (i == pager.currentPage) {
+                                    14.dp
+                                } else {
+                                    6.dp
+                                },
+                                animationSpec = tween(
+                                    lvMotionDuration(LvMotion.MEDIUM),
+                                    easing = LvMotion.standard,
                                 ),
-                        )
+                                label = "heroDotWidth",
+                            )
+                            val dotColor by animateColorAsState(
+                                targetValue = if (i == pager.currentPage) {
+                                    Color.White
+                                } else {
+                                    Color.White.copy(alpha = 0.45f)
+                                },
+                                animationSpec = tween(
+                                    lvMotionDuration(LvMotion.MEDIUM),
+                                    easing = LvMotion.standard,
+                                ),
+                                label = "heroDotColor",
+                            )
+                            Box(
+                                Modifier.size(
+                                    width = dotWidth, height = 6.dp,
+                                ).clip(RoundedCornerShape(50))
+                                    .background(dotColor),
+                            )
+                        }
                     }
                 }
                 if (sourceName.isNotBlank()) {

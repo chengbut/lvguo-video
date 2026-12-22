@@ -576,6 +576,34 @@ fun GlassCard(
 }
 
 /**
+ * 466 卡片按压缩放（同 GlassCard 口径：按下 .98、springSnappy
+ * 回弹，只动 graphicsLayer 不重排）：给自带 clickable/
+ * combinedClickable 的海报卡共用，interaction 由调用方建并
+ * 传给 clickable，pressed 状态才对得上。TV 有焦点放大不叠
+ * 按压；系统关动画（lvMotionDuration 归零）直达不动画。
+ */
+@Composable
+fun Modifier.lvPressScale(
+    interaction: MutableInteractionSource,
+): Modifier {
+    val pressed by interaction.collectIsPressedAsState()
+    val isTv = LocalIsTv.current
+    val scaleState = animateFloatAsState(
+        targetValue = if (pressed && !isTv) 0.98f else 1f,
+        animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
+            tween(0)
+        } else {
+            LvMotion.springSnappy
+        },
+        label = "lvPressScale",
+    )
+    return this.graphicsLayer {
+        scaleX = scaleState.value
+        scaleY = scaleState.value
+    }
+}
+
+/**
  * 悬浮玻璃底栏：Haze 真 backdrop 模糊胶囊（对照 iOS 26 TabView
  * 液态玻璃底栏；老版 _CapsuleBar 专用参数 blur 30、tint 0.7、
  * specular 开、高 64、左右边距 16、底距 10 + 安全区）。hazeState

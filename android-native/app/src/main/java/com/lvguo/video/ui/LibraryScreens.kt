@@ -11,6 +11,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -439,6 +441,8 @@ private fun PosterGridCell(
     // 子级 onFocusChanged 的 hasFocus 不感知父级获焦，
     // 旧版海报挂 tvFocusHighlight 焦点框永不显示
     val tvFocusedState = remember { mutableStateOf(false) }
+    // 466 历史/收藏卡点击按压缩放（原只有水波纹，同首页卡）
+    val cellInteraction = remember { MutableInteractionSource() }
     var showTvMenu by remember { mutableStateOf(false) }
     if (showTvMenu && !selectionMode) {
         // TV 格子菜单：收藏/继续播放/删除收进弹窗，格子本身
@@ -484,7 +488,7 @@ private fun PosterGridCell(
         )
     }
     Column(
-        Modifier.then(
+        Modifier.lvPressScale(cellInteraction).then(
             if (isTv) {
                 // 焦点框只框海报（tvCoverFocus 只绘制），
                 // 整卡在此感知焦点写 State 并回调获焦，
@@ -526,6 +530,9 @@ private fun PosterGridCell(
             )
             .then(
                 Modifier.combinedClickable(
+                    interactionSource = cellInteraction,
+                    indication = if (isTv) null
+                    else LocalIndication.current,
                     onClick = {
                         if (selectionMode) {
                             onToggleSelect()

@@ -23,6 +23,10 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -3601,10 +3605,41 @@ fun PlayerScreen(
                         .padding(horizontal = 9.dp, vertical = 3.dp),
                 )
             }
-            if (locked) {
+            // 466 锁屏解锁钮进出动画（原硬出现/消失，chrome
+            // 本身 300ms 淡出）：左滑入+淡入+微缩放 250ms，
+            // 解锁时反向 200ms 收走；系统关动画时长归零直达
+            AnimatedVisibility(
+                visible = locked,
+                modifier = Modifier.align(Alignment.CenterStart),
+                enter = slideInHorizontally(
+                    tween<androidx.compose.ui.unit.IntOffset>(
+                        lvMotionDuration(LvMotion.MEDIUM),
+                        easing = LvMotion.enter,
+                    ),
+                ) { -it } + fadeIn(
+                    tween<Float>(lvMotionDuration(LvMotion.MEDIUM)),
+                ) + scaleIn(
+                    tween<Float>(
+                        lvMotionDuration(LvMotion.MEDIUM),
+                        easing = LvMotion.enter,
+                    ),
+                    initialScale = 0.85f,
+                ),
+                exit = slideOutHorizontally(
+                    tween<androidx.compose.ui.unit.IntOffset>(
+                        lvMotionDuration(200), easing = LvMotion.exit,
+                    ),
+                ) { -it } + fadeOut(
+                    tween<Float>(lvMotionDuration(200)),
+                ) + scaleOut(
+                    tween<Float>(
+                        lvMotionDuration(200), easing = LvMotion.exit,
+                    ),
+                    targetScale = 0.85f,
+                ),
+            ) {
                 Box(
-                    Modifier.align(Alignment.CenterStart)
-                        .padding(start = sideStart + 10.dp)
+                    Modifier.padding(start = sideStart + 10.dp)
                         .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                         .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))

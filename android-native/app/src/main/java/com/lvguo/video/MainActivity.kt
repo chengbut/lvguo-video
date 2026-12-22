@@ -701,10 +701,17 @@ fun LvguoApp(
     SideEffect { if (tab != Tab.HOME) lastOverlayTab = tab }
     // 安全网：退出 key 与当前页对不上（中途开了新页/起播
     // 换了分支）立即清掉，防残留 key 把新页误退掉
-    LaunchedEffect(detailDrama?.id, playRequest?.drama?.id) {
+    LaunchedEffect(
+        detailDrama?.id, playRequest?.drama?.id,
+        showResources, showDiagnostics,
+    ) {
         val k = exitingKey ?: return@LaunchedEffect
+        // 466 资源/诊断（我的页子页）退出转场 key 同样合法，
+        // 页已直关（切 tab 等）时才清残留
         if (k != detailDrama?.id?.let { "detail:$it" } &&
-            k != playRequest?.drama?.id?.let { "player:$it" }
+            k != playRequest?.drama?.id?.let { "player:$it" } &&
+            !(k == "resources" && showResources) &&
+            !(k == "diagnostics" && showDiagnostics)
         ) {
             exitingKey = null
             keepPlaybackOnPlayerExit = false
@@ -1234,8 +1241,13 @@ fun LvguoApp(
                         exitingKey = "player:${playRequest?.drama?.id}"
                     }
                 }
-                showDiagnostics -> showDiagnostics = false
-                showResources -> showResources = false
+                // 466 我的页子页返回先弹簧退出再关页（同详情）
+                showDiagnostics -> if (exitingKey == null) {
+                    exitingKey = "diagnostics"
+                }
+                showResources -> if (exitingKey == null) {
+                    exitingKey = "resources"
+                }
                 else -> if (exitingKey == null) {
                     exitingKey = "detail:${detailDrama?.id}"
                 }
@@ -1939,10 +1951,23 @@ fun LvguoApp(
                         // 边界形成蓝边色阶；手机保持原样
                         Modifier.fillMaxSize(),
                     ) {
-                        TvPageEnter(transitionKey = "diagnostics") {
+                        // 466 手机补进出转场（原 TvPageEnter 手机
+                        // 直达硬切）；TV 仍 LvPageTransition 轻量档
+                        LvPageTransition(
+                            transitionKey = "diagnostics",
+                            exiting = exitingKey == "diagnostics",
+                            onExitFinished = {
+                                showDiagnostics = false
+                                exitingKey = null
+                            },
+                        ) {
                         DiagnosticsScreen(
                         text = appState.diagnosticsText,
-                        onBack = { showDiagnostics = false },
+                        onBack = {
+                            if (exitingKey == null) {
+                                exitingKey = "diagnostics"
+                            }
+                        },
                         onRefresh = { appState.refreshDiagnostics() },
                         onClearCache = { appState.clearCache() },
                         onBackup = { appState.exportBackup() },
@@ -1955,11 +1980,22 @@ fun LvguoApp(
                         // 边界形成蓝边色阶；手机保持原样
                         Modifier.fillMaxSize(),
                     ) {
-                        TvPageEnter(transitionKey = "resources") {
+                        LvPageTransition(
+                            transitionKey = "resources",
+                            exiting = exitingKey == "resources",
+                            onExitFinished = {
+                                showResources = false
+                                exitingKey = null
+                            },
+                        ) {
                         ResourcesScreen(
                         modules = appState.modules,
                         moduleHomeModes = appState.moduleHomeModes,
-                        onBack = { showResources = false },
+                        onBack = {
+                            if (exitingKey == null) {
+                                exitingKey = "resources"
+                            }
+                        },
                         onSetCurrent = { appState.setCurrentModule(it) },
                         onToggleEnabled = { m, on -> appState.setModuleEnabled(m, on) },
                         onSetModuleHomeMode = { m, mode ->
@@ -2964,20 +3000,41 @@ fun LvguoApp(
               }
               }
               // 圆形搜索钮：与胶囊同高 68dp，搜索态实心高亮
+              // 466 图标切换补动画：实心高亮底色/图标色 250ms
+              // 渐变（原硬切），玻璃面常驻、实心色以 alpha 叠上
+              val searchFace by animateColorAsState(
+                  targetValue = if (searchActive) {
+                      scheme.onSurface
+                  } else {
+                      scheme.onSurface.copy(alpha = 0f)
+                  },
+                  animationSpec = tween(
+                      lvMotionDuration(LvMotion.MEDIUM),
+                      easing = LvMotion.standard,
+                  ),
+                  label = "searchFace",
+              )
+              val searchTint by animateColorAsState(
+                  targetValue = if (searchActive) {
+                      scheme.background
+                  } else {
+                      scheme.onSurface
+                  },
+                  animationSpec = tween(
+                      lvMotionDuration(LvMotion.MEDIUM),
+                      easing = LvMotion.standard,
+                  ),
+                  label = "searchTint",
+              )
               Box(
                   Modifier.size(68.dp)
                       .shadow(8.dp, CircleShape, clip = false)
                       .clip(CircleShape)
-                      .then(
-                          if (searchActive) {
-                              Modifier.background(scheme.onSurface)
-                          } else {
-                              Modifier.glassSurface(
-                                  CircleShape, elevation = 0.dp,
-                                  specular = true, dense = true,
-                              )
-                          },
+                      .glassSurface(
+                          CircleShape, elevation = 0.dp,
+                          specular = true, dense = true,
                       )
+                      .background(searchFace, CircleShape)
                       .semantics {
                           role = Role.Tab
                           this.selected = searchActive
@@ -2999,8 +3056,7 @@ fun LvguoApp(
               ) {
                   com.lvguo.video.ui.LvIconView(
                       com.lvguo.video.ui.LvIcon.SEARCH, size = 27.dp,
-                      tint = if (searchActive) scheme.background
-                          else scheme.onSurface,
+                      tint = searchTint,
                   )
               }
               }
