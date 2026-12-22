@@ -2653,6 +2653,17 @@ fun LvguoApp(
                             devicesError = appState.devicesError,
                             lvguoAccount = appState.lvguoAccountName,
                             onLoadDevices = { appState.loadDevices() },
+                            // 464 我的页下载行真接线（审计发现此前
+                            // 未传参恒显暂无下载、点了没反应）
+                            downloadsActiveCount = appState.downloads.count {
+                                it.state.name == "QUEUED" ||
+                                    it.state.name == "DOWNLOADING" ||
+                                    it.state.name == "CONVERTING"
+                            },
+                            downloadsDoneCount = appState.downloads.count {
+                                it.state.name == "DONE"
+                            },
+                            onOpenDownloads = { tab = Tab.DOWNLOADS },
                         )
                         }
                         }
