@@ -1033,6 +1033,11 @@ fun HomeScreen(
         { _, _, _, cb -> cb("") },
     // 358 评论/个人页打开上报，主界面藏下方导航栏
     onShortSheetChange: (Boolean) -> Unit = {},
+    // 462 底栏圆形搜索钮外部触发（iOS role:.search 独立圆钮）
+    searchRequest: Int = 0,
+    searchCloseRequest: Int = 0,
+    onSearchActiveChange: (Boolean) -> Unit = {},
+    onSearchClosed: () -> Unit = {},
 ) {
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     LaunchedEffect(shortVideoMode) {
@@ -1053,12 +1058,25 @@ fun HomeScreen(
     var commentTotals by remember {
         mutableStateOf<Map<String, Long>>(emptyMap())
     }
+    var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
+    // 462 底栏圆钮打开搜索：每次递增回到最近搜索态
+    LaunchedEffect(searchRequest) {
+        if (searchRequest > 0) {
+            query = ""
+            onResetSearch()
+            searching = true
+        }
+    }
+    LaunchedEffect(searching) { onSearchActiveChange(searching) }
+    // 462 搜索态点底栏页签离开搜索（同 iOS 切 Tab）
+    LaunchedEffect(searchCloseRequest) {
+        if (searchCloseRequest > 0) searching = false
+    }
     // 325 切源重置榜单页：旧源榜单页不残留到新源
     var showRankings by remember(sourceId, rankingBoards.map { it.id }) {
         mutableStateOf(false)
     }
-    var query by remember { mutableStateOf("") }
     val isTv = LocalIsTv.current
     // TV 一排 8 张（卡宽约 118-128dp）：gridColumns 给 TV 6 列
     // 卡太大、首屏只露一行半；手机/平板保持原列数
@@ -1176,7 +1194,7 @@ fun HomeScreen(
     val tvBrowseGrid = tvHomeGrid
     val tvRowsState = remember { HomeGridStateCache.rows() }
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
-    BackHandler(enabled = searching) { searching = false }
+    BackHandler(enabled = searching) { searching = false; onSearchClosed() }
     // 354 首页手势（网格下拉刷新 + 左右滑切类别）：类别/榜单
     // 胶囊表与胶囊行状态上提，横滑切类要按胶囊行同序定位
     // 上/下一个并把胶囊行滚到选中项。329 合并去重口径不变：
@@ -1653,6 +1671,7 @@ fun HomeScreen(
                     contentDescription = "返回",
                 ) {
                     searching = false
+                    onSearchClosed()
                 }
                 Spacer(Modifier.size(10.dp))
                 Text(

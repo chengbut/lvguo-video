@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 461 // 461 播放器对齐 iOS：手机常显上下集/暂停、顶栏定时、全屏常显、小窗失败提示
-        versionName = "2.9.64"
+        versionCode = 462 // 462 我的页对齐 iOS：底栏四项大胶囊+圆形搜索钮，卡片逐个进功能
+        versionName = "2.9.65"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

@@ -57,6 +57,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
@@ -87,6 +88,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -631,6 +633,13 @@ fun LvguoApp(
     var lastSharedBackup by remember { mutableStateOf("") }
     // 358 短视频评论/个人页打开时下方导航栏消失
     var shortSheetOpen by remember { mutableStateOf(false) }
+    // 462 底栏圆形搜索钮（iOS role:.search）：触发首页搜索页，
+    // 记住来路页签，关搜索回原页（同 iOS 搜索 Tab 返回口径）
+    var searchRequest by remember { mutableIntStateOf(0) }
+    var searchCloseRequest by remember { mutableIntStateOf(0) }
+    var searchActive by remember { mutableStateOf(false) }
+    var tabBeforeSearch by remember { mutableStateOf(Tab.HOME) }
+    var searchViaBottomBar by remember { mutableStateOf(false) }
     // TV 顶栏焦点：常驻 FocusRequester 只挂当前选中 tab
     // （顶栏随子页进出组合，requester 本体记在根组合不
     // 随顶栏销毁）。冷启动请求成功获焦才置 done，不再
@@ -2234,6 +2243,17 @@ fun LvguoApp(
                             onModeChange = { appState.updateHomeMode(it) },
                             onFeedOverlayChange = { homeFeedOverlay = it },
                             onShortSheetChange = { shortSheetOpen = it },
+                            searchRequest = searchRequest,
+                            searchCloseRequest = searchCloseRequest,
+                            onSearchActiveChange = { searchActive = it },
+                            onSearchClosed = {
+                                if (searchViaBottomBar &&
+                                    tabBeforeSearch != Tab.HOME
+                                ) {
+                                    tab = tabBeforeSearch
+                                }
+                                searchViaBottomBar = false
+                            },
                             onFeedPageChanged = { appState.onFeedPageChanged(it) },
                             onFeedRetry = { appState.retryFeed(it) },
                             onFeedFirstFrame = {
@@ -2825,7 +2845,15 @@ fun LvguoApp(
               ),
           ) {
               val anySelected = detailDrama == null && !showResources &&
-                  !showDiagnostics
+                  !showDiagnostics && !searchActive
+              // 462 iOS 底栏：四项大胶囊 + 独立圆形搜索钮同排
+              Row(
+                  Modifier.fillMaxWidth().navigationBarsPadding()
+                      .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+              Box(Modifier.weight(1f)) {
               GlassBottomBar(
                   // 262: feed 全屏时底栏不用真模糊——Haze 模糊的
                   // 是海报层而非视频 surface，每帧离屏渲染纯
@@ -2839,6 +2867,7 @@ fun LvguoApp(
                   tabCount = visibleTabs.size,
                   onDragSelect = { idx ->
                       visibleTabs.getOrNull(idx)?.let { t ->
+                          if (searchActive) searchCloseRequest++
                           tab = t; detailDrama = null
                           showResources = false
                           showDiagnostics = false
@@ -2904,6 +2933,7 @@ fun LvguoApp(
                                   interactionSource = tabInteraction,
                                   indication = null,
                               ) {
+                                  if (searchActive) searchCloseRequest++
                                   tab = t; detailDrama = null
                                   showResources = false
                                   showDiagnostics = false
@@ -2929,6 +2959,48 @@ fun LvguoApp(
                           )
                       }
                   }
+              }
+              }
+              // 圆形搜索钮：与胶囊同高 68dp，搜索态实心高亮
+              Box(
+                  Modifier.size(68.dp)
+                      .shadow(8.dp, CircleShape, clip = false)
+                      .clip(CircleShape)
+                      .then(
+                          if (searchActive) {
+                              Modifier.background(scheme.onSurface)
+                          } else {
+                              Modifier.glassSurface(
+                                  CircleShape, elevation = 0.dp,
+                                  specular = true, dense = true,
+                              )
+                          },
+                      )
+                      .semantics {
+                          role = Role.Tab
+                          this.selected = searchActive
+                          contentDescription = "搜索"
+                      }
+                      .clickable {
+                          if (!searchActive) {
+                              tabBeforeSearch = tab
+                              searchViaBottomBar = true
+                              tab = Tab.HOME
+                              detailDrama = null
+                              showResources = false
+                              showDiagnostics = false
+                              appState.closeWebPlay()
+                              searchRequest++
+                          }
+                      },
+                  contentAlignment = Alignment.Center,
+              ) {
+                  com.lvguo.video.ui.LvIconView(
+                      com.lvguo.video.ui.LvIcon.SEARCH, size = 27.dp,
+                      tint = if (searchActive) scheme.background
+                          else scheme.onSurface,
+                  )
+              }
               }
           }
         }

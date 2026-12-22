@@ -620,9 +620,8 @@ fun GlassBottomBar(
     // TV 禁 Haze backdrop 模糊：18dp 模糊压在滚动网格上
     // 每帧全屏采样，低端盒子卡顿主因；走实体玻璃面
     val realBlur = !isTv && Build.VERSION.SDK_INT >= 31
+    // 462 边距/安全区由调用方 Row 统一给（胶囊+搜索圆钮同排）
     var m = Modifier
-        .navigationBarsPadding()
-        .padding(start = 16.dp, end = 16.dp, bottom = 10.dp) // 459 底栏放大贴边距（iOS 口径）
         .shadow(
             if (isTv) 0.dp else 8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
             ambientColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
