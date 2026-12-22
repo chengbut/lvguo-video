@@ -625,6 +625,9 @@ fun GlassBottomBar(
     selectedIndex: Int = -1,
     tabCount: Int = 0,
     onDragSelect: (Int) -> Unit = {},
+    // 474 下滑收圆钮：0=四项胶囊，1=只剩左圆（宽由调用方动画到56dp）
+    collapseFraction: Float = 0f,
+    modifier: Modifier = Modifier,
     // 326 导航左右滑：外框不动，内部按钮按与滑动位置的
     // 距离动态缩放，scaleFor(index) 给每个按钮倍率。
     content: @Composable RowScope.((Int) -> Float) -> Unit,
@@ -649,7 +652,7 @@ fun GlassBottomBar(
     // 每帧全屏采样，低端盒子卡顿主因；走实体玻璃面
     val realBlur = !isTv && Build.VERSION.SDK_INT >= 31
     // 462 边距/安全区由调用方 Row 统一给（胶囊+搜索圆钮同排）
-    var m = Modifier
+    var m = modifier
         .shadow(
             if (isTv) 0.dp else 8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
             ambientColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
@@ -723,7 +726,9 @@ fun GlassBottomBar(
                 label = "tabIndicatorX",
             )
             val indicatorAlpha by animateFloatAsState(
-                targetValue = if (selectedIndex >= 0) 1f else 0f,
+                targetValue = if (selectedIndex >= 0) {
+                    (1f - collapseFraction * 1.8f).coerceIn(0f, 1f)
+                } else 0f,
                 animationSpec = tween(
                     lvMotionDuration(LvMotion.MEDIUM),
                     easing = LvMotion.standard,
@@ -835,8 +840,8 @@ fun GlassBottomBar(
             }
         }
         Row(
-            Modifier.height(56.dp) /*471 胶囊高 68->56*/.pointerInput(tabCount, selectedIndex) {
-                if (tabCount <= 0 || selectedIndex < 0) return@pointerInput
+            Modifier.height(56.dp) /*471 胶囊高 68->56*/.pointerInput(tabCount, selectedIndex, collapseFraction > 0.5f) {
+                if (tabCount <= 0 || selectedIndex < 0 || collapseFraction > 0.5f) return@pointerInput
                 val segmentPx = size.width.toFloat() / tabCount
                 val insetPx = 5.dp.toPx()
                 detectHorizontalDragGestures(

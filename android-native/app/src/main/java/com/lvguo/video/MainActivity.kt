@@ -36,6 +36,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -586,16 +587,47 @@ fun LvguoApp(
     }
     var detailDrama by remember { mutableStateOf<UiDrama?>(null) }
     var libraryFavorites by remember { mutableStateOf(true) }
-    // 394 下滑底栏收回/上滑弹回（短视频渐透不冲突）
-    var navHidden by remember { mutableStateOf(false) }
+    // 474 底栏下滑收圆钮（主人定，照 iOS 液态玻璃收起态）：
+    // 内容下滑（手指上推）四项胶囊收成左圆钮（当前页图标）+
+    // 右搜索圆钮，半透玻璃不变；上滑立即恢复，停滑约1.1秒
+    // 自动恢复，点左圆钮也恢复。原394整栏藏起口径废止。
+    var navCollapsed by remember { mutableStateOf(false) }
+    val navScope = rememberCoroutineScope()
     val navScrollConn = remember {
         object : NestedScrollConnection {
             var acc = 0f
+            var expandJob: Job? = null
+            var lastArmMs = 0L
+            fun armAutoExpand() {
+                // 停滑恢复：滚动事件持续续期，节流150ms免逐帧建协程
+                val now = System.currentTimeMillis()
+                if (now - lastArmMs < 150L && expandJob?.isActive == true) return
+                lastArmMs = now
+                expandJob?.cancel()
+                expandJob = navScope.launch {
+                    delay(1100L)
+                    navCollapsed = false
+                    acc = 0f
+                }
+            }
+            fun expandNow() {
+                expandJob?.cancel(); expandJob = null
+                navCollapsed = false; acc = 0f
+            }
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.Drag) {
+                if (!isTv && (source == NestedScrollSource.Drag ||
+                        source == NestedScrollSource.Fling)
+                ) {
                     acc += available.y
-                    if (acc < -90f) { navHidden = true; acc = 0f }
-                    else if (acc > 60f) { navHidden = false; acc = 0f }
+                    if (acc < -70f) {
+                        if (!navCollapsed) navCollapsed = true
+                        acc = 0f
+                        armAutoExpand()
+                    } else if (acc > 50f) {
+                        if (navCollapsed) expandNow() else acc = 0f
+                    } else if (navCollapsed) {
+                        armAutoExpand()
+                    }
                 }
                 return Offset.Zero
             }
@@ -2873,7 +2905,7 @@ fun LvguoApp(
               label = "shortNavAlpha",
           )
           if (!isTv) AnimatedVisibility(
-              visible = playRequest == null && appState.webPlayRequest == null && login == null && noSubPage && !shortSheetOpen && !navHidden, // 256: 进详情等子页藏底栏；418 网页播放藏底栏，免导航栏压播放画面且点tab黑层不走
+              visible = playRequest == null && appState.webPlayRequest == null && login == null && noSubPage && !shortSheetOpen, // 256: 进详情等子页藏底栏；418 网页播放藏底栏，免导航栏压播放画面且点tab黑层不走
               modifier = Modifier.align(Alignment.BottomCenter)
                   .graphicsLayer { alpha = navAlpha },
               // 262: 底栏显隐 350/300->250/150ms，玻璃+阴影
@@ -2896,13 +2928,29 @@ fun LvguoApp(
               val anySelected = detailDrama == null && !showResources &&
                   !showDiagnostics && !searchActive
               // 462 iOS 底栏：四项大胶囊 + 独立圆形搜索钮同排
-              Row(
+              // 474 收起态：胶囊宽弹簧收至56dp成左圆钮，搜索钮
+              // 钉右不动，中间让出画面；搜索态恒展开
+              BoxWithConstraints(
                   Modifier.fillMaxWidth().navigationBarsPadding()
                       .padding(start = 20.dp, end = 20.dp, bottom = 8.dp), // 471 底栏收窄：边距16->20
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
-              Box(Modifier.weight(1f)) {
+              val navCollapse by animateFloatAsState(
+                  targetValue = if (navCollapsed && !searchActive) 1f else 0f,
+                  animationSpec = if (lvMotionDuration(LvMotion.MEDIUM) == 0) {
+                      tween(0)
+                  } else {
+                      spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+                  },
+                  label = "navCollapse",
+              )
+              val capsuleWidth = (maxWidth - 64.dp) * (1f - navCollapse) +
+                  56.dp * navCollapse
+              Row(
+                  Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+              Box(Modifier.width(capsuleWidth)) {
               GlassBottomBar(
                   // 262: feed 全屏时底栏不用真模糊——Haze 模糊的
                   // 是海报层而非视频 surface，每帧离屏渲染纯
@@ -2914,6 +2962,8 @@ fun LvguoApp(
                       -1
                   },
                   tabCount = visibleTabs.size,
+                  collapseFraction = navCollapse,
+                  modifier = Modifier.fillMaxWidth(),
                   onDragSelect = { idx ->
                       visibleTabs.getOrNull(idx)?.let { t ->
                           if (searchActive) searchCloseRequest++
@@ -2968,9 +3018,12 @@ fun LvguoApp(
                           Modifier.weight(1f).fillMaxHeight()
                               .graphicsLayer {
                                   val buttonScale =
-                                      scaleFor(tabIndex) * iconScale
+                                      scaleFor(tabIndex) * iconScale *
+                                          (1f - navCollapse * 0.25f)
                                   scaleX = buttonScale
                                   scaleY = buttonScale
+                                  alpha = (1f - navCollapse * 1.7f)
+                                      .coerceIn(0f, 1f)
                               }
                               .tvFocusHighlight(RoundedCornerShape(18.dp))
                               .clip(RoundedCornerShape(18.dp))
@@ -3007,6 +3060,32 @@ fun LvguoApp(
                               color = tabTint,
                           )
                       }
+                  }
+              }
+              // 474 收起态左圆钮：当前页图标淡入居中，点按恢复四项
+              if (navCollapse > 0.02f) {
+                  Box(
+                      Modifier.matchParentSize()
+                          .graphicsLayer {
+                              alpha = ((navCollapse - 0.35f) / 0.65f)
+                                  .coerceIn(0f, 1f)
+                              val s = 0.8f + 0.2f * navCollapse
+                              scaleX = s; scaleY = s
+                          }
+                          .then(
+                              if (navCollapse > 0.6f) {
+                                  Modifier.clickable { navCollapsed = false }
+                              } else Modifier
+                          )
+                          .semantics {
+                              contentDescription = "展开导航栏，当前页" +
+                                  (if (searchActive) "搜索" else tab.label)
+                          },
+                      contentAlignment = Alignment.Center,
+                  ) {
+                      com.lvguo.video.ui.LvIconView(
+                          tab.icon, size = 23.dp, tint = scheme.onSurface,
+                      )
                   }
               }
               }
@@ -3069,6 +3148,7 @@ fun LvguoApp(
                       com.lvguo.video.ui.LvIcon.SEARCH, size = 23.dp, // 471 搜索图标27->23
                       tint = searchTint,
                   )
+              }
               }
               }
           }
