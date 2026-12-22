@@ -62,6 +62,15 @@ struct WebPlaybackTarget: Identifiable {
     /// 只认源取流出口，网页兜底时禁止宿主自行
     /// 截流猜流切原生（源契约 intercept=false）
     var suppressCapture: Bool = false
+    /// 236 官方试看集（源 webTrialOnly，腾讯
+    /// SVIP/付费 DRM 集）：试看就是官方给的
+    /// 全部权益，试看开播不算卡死——不调度
+    /// 30 秒试看久等切线/唤顶栏，不误切误拦；
+    /// 页内报 70013069 且无画面时无画面超时
+    /// 收紧到 12 秒，早切官方试看备线不干等
+    /// 30 秒（日记 585 第 10 集）。不绕 DRM、
+    /// 不补签名，权益仍由官方页决定
+    var webTrialOnly: Bool = false
     /// 集表与切集（223）：调用方（详情/历史的
     /// makeWebTarget）把集表标签、当前集号和
     /// 「按集号取新 target」的回调一起装进来，

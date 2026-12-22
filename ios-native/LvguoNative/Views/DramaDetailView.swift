@@ -701,6 +701,15 @@ struct DramaDetailView: View {
             }
         }
         .task {
+            // 236 身份预热提前到进详情：旧版只在
+            // 进首页触发，从历史/搜索直达详情点集
+            // 时预热没跑、播放前才串行注入（封顶
+            // 6 秒）。store 内 5 分钟节流+在途去重，
+            // 重复进详情不重复打源、不探活
+            if provider.manifest.hasOffHostPlayback {
+                moduleStore
+                    .warmupCurrentModuleInBackground()
+            }
             // 打开详情增量拉（159）：继续播放集数/
             // 进度以自有账号最新为准
             await OwnAccountStore.shared.pullIncremental(
@@ -2353,6 +2362,8 @@ struct DramaDetailView: View {
                     + chapters[index].episodeLabel)
         else { return nil }
         target.historyStart = start
+        target.webTrialOnly =
+            chapters[index].webTrialOnly
         // 预期时长（181）：计划 durationMs 优先，
         // 同集历史时长次之，剧目时长文案兜底
         let old = historyStore.entry(forDramaId: drama.id)
@@ -2509,6 +2520,11 @@ struct DramaDetailView: View {
                    box?.localTracker.canFetch(
                        index: index) == false {
                     webReason = "本地流重取一次后仍全线失败"
+                } else if allowLocalStream,
+                   chapters[index].webTrialOnly {
+                    // 236 同点集口径：试看集切集/
+                    // 刷新也不串行取流，直达官方页
+                    webReason = "试看集直达官方页"
                 } else if allowLocalStream,
                    let local = await LocalStreamPlayback
                     .attempt(
@@ -2998,14 +3014,31 @@ struct DramaDetailView: View {
                     // 本地播放器（选集/连播/刷新走
                     // captured 会话），失败回网页线
                     // （优酷同样先本地、网页备选）
-                    if let local = await LocalStreamPlayback
+                    // 236 试看线直达：源已标
+                    // webTrialOnly（DRM 加密集）时
+                    // 本地取流注定 drm/no-stream
+                    // （日记 585 第 9/10 集串行白等
+                    // 0.4-2 秒+一次官方请求），跳过
+                    // refreshVip+getinfo 直接进官方
+                    // 页播试看部分；普通集照旧先本地
+                    if chapter.webTrialOnly {
+                        DiaryStore.shared.add(
+                            "试看集直达官方页：跳过本地"
+                                + "取流串行等待 平台="
+                                + ext.accountId)
+                    }
+                    var localAttempt: PlaybackRequest?
+                    if !chapter.webTrialOnly {
+                        localAttempt = await LocalStreamPlayback
                         .attempt(
                             provider: provider, ext: ext,
                             drama: drama, chapter: chapter,
                             index: index,
                             title: "\(drama.title) · "
                                 + chapter.episodeLabel,
-                            start: webStart) {
+                            start: webStart)
+                    }
+                    if let local = localAttempt {
                         guard activeItem.id == itemId,
                               resolvingToken == token,
                               resolvingIndex == index,

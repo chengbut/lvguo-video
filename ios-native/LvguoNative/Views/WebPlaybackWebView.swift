@@ -614,8 +614,19 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private var noVideoTimeoutSeconds: Double {
             let declared = currentLine?
                 .noVideoTimeoutMs ?? 0
-            return declared > 0
+            let base = declared > 0
                 ? Double(declared) / 1000 : 8
+            // 236 试看集+官方已报 70013069：
+            // 桌面线物理上出不了画面（日记 585
+            // 第 10 集 video=0 干等满 30 秒），
+            // 12 秒落锤切官方试看备线/摆出口；
+            // 没报错照旧等满声明值，慢起播
+            // （正片约 17 秒首达）不误切
+            if target?.webTrialOnly == true,
+               drmOfficialErrorSeen {
+                return min(base, 12)
+            }
+            return base
         }
 
         /// 按地址/路线认线（228）：地址精确命中
@@ -729,6 +740,10 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 探针收集箱、切线次数与最近切线原因
         private var currentLineName = ""
         private var officialErrorSeen = false
+        /// 236 本页官方报错含 70013069（DRM
+        /// 不支持加密播放）：试看集无画面超时
+        /// 据此收紧，见 noVideoTimeoutSeconds
+        private var drmOfficialErrorSeen = false
         private var loggedErrorTexts = Set<String>()
         private var loginObservationLogged = false
         /// 本页记过的登录探针状态组合（登录钮/试看
@@ -1559,6 +1574,21 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 独立调度标记：试看标记流先到置
         /// trialLogged 时定时器照样装，不顺序失效
         private func scheduleTrialStallIfNeeded() {
+            // 236 官方试看集：试看播满就是预期
+            // 结果，不调度 30 秒久等切线/唤顶栏
+            // 误拦试看（切线还会丢已起播的试看
+            // 画面）；正片若意外到了照常认正片
+            if target?.webTrialOnly == true {
+                if !trialStallScheduled {
+                    trialStallScheduled = true
+                    DiaryStore.shared.add(
+                        "官方试看集试看开播：不切线"
+                            + "不唤顶栏，播满官方试看"
+                            + " 平台="
+                            + (target?.accountId ?? ""))
+                }
+                return
+            }
             guard !trialStallScheduled else { return }
             trialStallScheduled = true
             trialStallToken += 1
@@ -3551,6 +3581,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     guard !text.isEmpty else { continue }
                     if strongMarks.contains(
                         where: { text.contains($0) }) {
+                        if text.contains("70013069") {
+                            drmOfficialErrorSeen = true
+                        }
                         if !officialErrorSeen {
                             officialErrorSeen = true
                             onOfficialError(true)
@@ -3846,6 +3879,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 officialErrorSeen = false
                 onOfficialError(false)
             }
+            drmOfficialErrorSeen = false
             loggedErrorTexts = []
             loginObservationLogged = false
             loginProbeStates = []

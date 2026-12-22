@@ -554,6 +554,8 @@ struct HistoryView: View {
                     + chapters[index].episodeLabel)
         else { return nil }
         target.historyStart = start
+        target.webTrialOnly =
+            chapters[index].webTrialOnly
         // 源预期时长（198）可信时不被计划/历史
         // 覆盖：源 chapter 真值优先于文案估算
         // 202 同详情页：只认 >420 可信预期，
