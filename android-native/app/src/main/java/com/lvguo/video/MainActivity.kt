@@ -146,7 +146,7 @@ enum class Tab(val label: String, val icon: com.lvguo.video.ui.LvIcon) {
     HOME("首页", com.lvguo.video.ui.LvIcon.HOUSE),
     HISTORY("历史", com.lvguo.video.ui.LvIcon.HISTORY),
     FAVORITES("收藏", com.lvguo.video.ui.LvIcon.STAR_FILL),
-    FOLLOWS("追剧", com.lvguo.video.ui.LvIcon.HEART_FILL) // 460 对 iOS heart.fill，原与收藏同星形,
+    FOLLOWS("追剧", com.lvguo.video.ui.LvIcon.HEART_FILL), // 460 对 iOS heart.fill，原与收藏同星形
     DOWNLOADS("下载", com.lvguo.video.ui.LvIcon.DOWNLOAD),
     MINE("我的", com.lvguo.video.ui.LvIcon.PERSON),
 }
