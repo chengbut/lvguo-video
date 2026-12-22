@@ -4003,19 +4003,15 @@ fun PlayerScreen(
                             .padding(horizontal = 6.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                when {
-                                    sleepEndEpisode -> "播完"
-                                    sleepMinutes > 0 -> "${sleepMinutes}分"
-                                    else -> "定时"
-                                },
-                                color = Color.White, fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium, maxLines = 1,
-                                softWrap = false, lineHeight = 14.sp,
-                            )
-                            Text("定时", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
-                        }
+                        // 468 右胶囊：网速、当前时间、月亮（定时）、设置
+                        PlayerLabeledGlyph(
+                            PlayerGlyphKind.MOON,
+                            when {
+                                sleepEndEpisode -> "播完"
+                                sleepMinutes > 0 -> "${sleepMinutes}分"
+                                else -> "定时"
+                            },
+                        )
                     }
                     // 305 设置与小窗互换：设置上移顶栏右端
                     // （横屏顶栏同样显示设置，底栏小窗在右端）
@@ -4140,7 +4136,7 @@ fun PlayerScreen(
                             ) {
                                 PlayerLabeledGlyph(
                                     PlayerGlyphKind.FULLSCREEN,
-                                    if (isLandscape) "竖屏" else "横屏",
+                                    if (isLandscape) "竖屏" else "全屏",
                                 )
                             }
                         }
@@ -4386,233 +4382,22 @@ fun PlayerScreen(
                             )
                         }
                     }
-                    if (isLandscape) {
-                        // 465 控制上排、进度下排（对齐 iOS 底栏两层）
+                    // 468 底栏统一口径（竖屏/横屏同序，对齐参考图）：
+                    // 选集左，上一集/暂停/下一集中（暂停居中），
+                    // 倍速/画质/全屏/小窗右；下排时间在进度条两端。
+                    // 横屏原比例/设置钮撤下底栏（设置在顶右胶囊，
+                    // 比例在设置面板），不再两处重复。
+                    @Composable
+                    fun BottomControlRow() {
+                        val btnW = if (isLandscape) 52.dp else 44.dp
                         Row(
                             Modifier.fillMaxWidth()
                                 .height(if (isTv) 42.dp else 48.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (true) {
-                                // 461 对齐 iOS 横屏底栏：手机也常显
-                                // 上一集/暂停/下一集/选集（原仅 TV，
-                                // 手机只剩双击/竖滑，控件像摆设缺失）
-                                Spacer(Modifier.size(8.dp))
-                                Box(
-                                    Modifier.size(width = 52.dp, height = 48.dp)
-                                        .tvFocusHighlight(
-                                            RoundedCornerShape(12.dp),
-                                        )
-                                        .clickable {
-                                            pokeChrome()
-                                            if (chapterIndex > 0) {
-                                                switchChapter(chapterIndex - 1)
-                                            } else {
-                                                gestureText = "已经是第一集"
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Column(
-                                        horizontalAlignment =
-                                            Alignment.CenterHorizontally,
-                                    ) {
-                                        LvIconView(
-                                            LvIcon.CHEVRON_LEFT,
-                                            size = 16.dp, tint = Color.White,
-                                        )
-                                        Text(
-                                            "上一集", color = Color.White,
-                                            fontSize = 9.sp, lineHeight = 10.sp,
-                                        )
-                                    }
-                                }
-                                Box(
-                                    Modifier.size(width = 52.dp, height = 48.dp)
-                                        .focusRequester(
-                                            tvControlFocusRequester,
-                                        )
-                                        .tvFocusHighlight(
-                                            RoundedCornerShape(12.dp),
-                                        )
-                                        .clickable {
-                                            pokeChrome(); doToggle()
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Column(
-                                        horizontalAlignment =
-                                            Alignment.CenterHorizontally,
-                                    ) {
-                                        LvIconView(
-                                            if (intentPlaying) {
-                                                LvIcon.PAUSE
-                                            } else {
-                                                LvIcon.PLAY
-                                            },
-                                            size = 16.dp, tint = Color.White,
-                                        )
-                                        Text(
-                                            if (intentPlaying) "暂停" else "播放",
-                                            color = Color.White,
-                                            fontSize = 9.sp, lineHeight = 10.sp,
-                                        )
-                                    }
-                                }
-                                Box(
-                                    Modifier.size(width = 52.dp, height = 48.dp)
-                                        .tvFocusHighlight(
-                                            RoundedCornerShape(12.dp),
-                                        )
-                                        .clickable {
-                                            pokeChrome()
-                                            if (chapterIndex <
-                                                request.chapters.lastIndex
-                                            ) {
-                                                switchChapter(chapterIndex + 1)
-                                            } else {
-                                                gestureText = "已经是最后一集"
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Column(
-                                        horizontalAlignment =
-                                            Alignment.CenterHorizontally,
-                                    ) {
-                                        LvIconView(
-                                            LvIcon.CHEVRON_RIGHT,
-                                            size = 16.dp, tint = Color.White,
-                                        )
-                                        Text(
-                                            "下一集", color = Color.White,
-                                            fontSize = 9.sp, lineHeight = 10.sp,
-                                        )
-                                    }
-                                }
-                                Box(
-                                    Modifier.size(width = 52.dp, height = 48.dp)
-                                        .focusRequester(
-                                            tvEpisodesFocusRequester,
-                                        )
-                                        .tvFocusHighlight(
-                                            RoundedCornerShape(12.dp),
-                                        )
-                                        .clickable {
-                                            pokeChrome()
-                                            tvPanelReturnTarget =
-                                                "episodes"
-                                            showEpisodes = true
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Column(
-                                        horizontalAlignment =
-                                            Alignment.CenterHorizontally,
-                                    ) {
-                                        LvIconView(
-                                            LvIcon.GRID,
-                                            size = 16.dp, tint = Color.White,
-                                        )
-                                        Text(
-                                            "选集", color = Color.White,
-                                            fontSize = 9.sp, lineHeight = 10.sp,
-                                        )
-                                    }
-                                }
-                            }
-                            Spacer(Modifier.weight(1f))
-                            Box(Modifier.padding(horizontal = 4.dp)) {
-                                Box(
-                                    Modifier.size(width = 1.dp, height = 24.dp)
-                                        .background(Color.White.copy(alpha = 0.25f))
-                                )
-                            }
-                            Box(
-                                Modifier.heightIn(min = 48.dp).widthIn(min = 44.dp)
-                                    .focusRequester(tvQualityFocusRequester)
-                                    .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        pokeChrome()
-                                        if (variant == null) {
-                                            gestureText = "画质加载中"
-                                        } else {
-                                            tvPanelReturnTarget = "quality"
-                                            showQualityPanel = true
-                                        }
-                                    } // 305 只弹画质
-                                    .padding(horizontal = 4.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text(
-                                        variant?.label?.ifBlank { "自动" } ?: "自动",
-                                        color = Color.White, fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium, maxLines = 1,
-                                        softWrap = false,
-                                        lineHeight = 15.sp,
-                                    )
-                                    Text("画质", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
-                                }
-                            }
-                            Spacer(Modifier.size(4.dp))
-                            SpeedButton()
-                            Spacer(Modifier.size(4.dp))
-                            Box(
-                                Modifier.size(width = 44.dp, height = 48.dp)
-                                    .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        pokeChrome()
-                                        aspectIndex = (aspectIndex + 1) % ASPECT_OPTIONS.size
-                                        gestureText = "画面比例 ${ASPECT_OPTIONS[aspectIndex].label}"
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) { PlayerLabeledGlyph(PlayerGlyphKind.ASPECT, "比例") }
-                            Spacer(Modifier.size(4.dp))
-                            FullscreenButton()
-                            Spacer(Modifier.size(4.dp))
-                            // 305 设置与小窗互换位置
-                            Box(
-                                Modifier.size(width = 44.dp, height = 48.dp)
-                                    .focusRequester(tvSettingsFocusRequester)
-                                    .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        pokeChrome()
-                                        tvPanelReturnTarget = "settings"
-                                        showSettings = true
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
-                            Spacer(Modifier.size(4.dp))
-                            if (!isTv) {
-                                Box(
-                                    Modifier.size(width = 44.dp, height = 48.dp)
-                                        .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                        .clickable {
-                                            pokeChrome()
-                                            val pipOk = runCatching {
-                                                context.findActivity()
-                                                    ?.enterPictureInPictureMode(buildPipParams()) == true
-                                            }.getOrDefault(false)
-                                            if (!pipOk) gestureText = "小窗暂不可用"
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
-                            }
-                            Spacer(Modifier.size(4.dp))
-                        }
-                        TimeSliderRow()
-                    } else {
-                        // 467 横版视频竖屏播按参考图/iOS：底大胶囊只两层——
-                        // 上排一排控制（选集/上一集/暂停/下一集/倍速/画质/
-                        // 横屏/小窗），下排当前时间+进度+总时长。
-                        // 465 三排（时间画质一排、上下集一排、进度独占）作废
-                        Row(
-                            Modifier.fillMaxWidth().height(48.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
                             Box(
                                 Modifier.heightIn(min = 44.dp)
+                                    .widthIn(min = btnW)
                                     .focusRequester(tvEpisodesFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .clickable {
@@ -4632,30 +4417,65 @@ fun PlayerScreen(
                                     )
                                 }
                             }
-                            listOf("上一集", if (intentPlaying) "暂停" else "播放", "下一集").forEachIndexed { idx, label ->
+                            Spacer(Modifier.weight(1f))
+                            listOf(
+                                "上一集",
+                                if (intentPlaying) "暂停" else "播放",
+                                "下一集",
+                            ).forEachIndexed { idx, label ->
                                 Box(
-                                    Modifier.size(width = 44.dp, height = 48.dp)
+                                    Modifier.size(width = btnW, height = 48.dp)
+                                        .then(
+                                            if (idx == 1) {
+                                                Modifier.focusRequester(
+                                                    tvControlFocusRequester,
+                                                )
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
                                         .tvFocusHighlight(RoundedCornerShape(12.dp))
                                         .clickable {
                                             pokeChrome()
                                             when (idx) {
-                                                0 -> if (chapterIndex > 0) switchChapter(chapterIndex - 1) else gestureText = "已经是第一集"
+                                                0 -> if (chapterIndex > 0) {
+                                                    switchChapter(chapterIndex - 1)
+                                                } else {
+                                                    gestureText = "已经是第一集"
+                                                }
                                                 1 -> doToggle()
-                                                else -> if (chapterIndex < request.chapters.lastIndex) switchChapter(chapterIndex + 1) else gestureText = "已经是最后一集"
+                                                else -> if (
+                                                    chapterIndex <
+                                                    request.chapters.lastIndex
+                                                ) {
+                                                    switchChapter(chapterIndex + 1)
+                                                } else {
+                                                    gestureText = "已经是最后一集"
+                                                }
                                             }
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Column(
+                                        horizontalAlignment =
+                                            Alignment.CenterHorizontally,
+                                    ) {
                                         LvIconView(
                                             when (idx) {
                                                 0 -> LvIcon.CHEVRON_LEFT
-                                                1 -> if (intentPlaying) LvIcon.PAUSE else LvIcon.PLAY
+                                                1 -> if (intentPlaying) {
+                                                    LvIcon.PAUSE
+                                                } else {
+                                                    LvIcon.PLAY
+                                                }
                                                 else -> LvIcon.CHEVRON_RIGHT
                                             },
                                             size = 16.dp, tint = Color.White,
                                         )
-                                        Text(label, color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                                        Text(
+                                            label, color = Color.White,
+                                            fontSize = 9.sp, lineHeight = 10.sp,
+                                        )
                                     }
                                 }
                             }
@@ -4677,35 +4497,54 @@ fun PlayerScreen(
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Column(
+                                    horizontalAlignment =
+                                        Alignment.CenterHorizontally,
+                                ) {
                                     Text(
-                                        variant?.label?.ifBlank { "自动" } ?: "自动",
+                                        variant?.label?.ifBlank { "自动" }
+                                            ?: "自动",
                                         color = Color.White, fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium, maxLines = 1,
-                                        softWrap = false, lineHeight = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1, softWrap = false,
+                                        lineHeight = 15.sp,
                                     )
-                                    Text("画质", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                                    Text(
+                                        "画质", color = Color.White,
+                                        fontSize = 9.sp, lineHeight = 10.sp,
+                                    )
                                 }
                             }
                             FullscreenButton()
                             if (!isTv) {
                                 Box(
-                                    Modifier.size(44.dp)
-                                        .tvFocusHighlight(RoundedCornerShape(12.dp))
+                                    Modifier.size(width = 44.dp, height = 48.dp)
+                                        .tvFocusHighlight(
+                                            RoundedCornerShape(12.dp),
+                                        )
                                         .clickable {
                                             pokeChrome()
                                             val pipOk = runCatching {
                                                 context.findActivity()
-                                                    ?.enterPictureInPictureMode(buildPipParams()) == true
+                                                    ?.enterPictureInPictureMode(
+                                                        buildPipParams(),
+                                                    ) == true
                                             }.getOrDefault(false)
-                                            if (!pipOk) gestureText = "小窗暂不可用"
+                                            if (!pipOk) {
+                                                gestureText = "小窗暂不可用"
+                                            }
                                         },
                                     contentAlignment = Alignment.Center,
-                                ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
+                                ) {
+                                    PlayerLabeledGlyph(
+                                        PlayerGlyphKind.PIP, "小窗",
+                                    )
+                                }
                             }
                         }
-                        TimeSliderRow()
                     }
+                    BottomControlRow()
+                    TimeSliderRow()
                 }
             }
         }
@@ -5657,7 +5496,7 @@ private fun PlayerLabeledGlyph(kind: PlayerGlyphKind, label: String) {
     }
 }
 
-private enum class PlayerGlyphKind { GEAR, PIP, FULLSCREEN, ASPECT }
+private enum class PlayerGlyphKind { GEAR, PIP, FULLSCREEN, ASPECT, MOON }
 
 /** iOS SF Symbol 对应字形（Canvas 绘制，Icons.kt 无此几枚）。 */
 @Composable
@@ -5707,6 +5546,19 @@ private fun PlayerGlyph(kind: PlayerGlyphKind, size: androidx.compose.ui.unit.Dp
                         lineTo(x(pts[2].first), y(pts[2].second))
                     }, tint, style = stroke)
                 }
+            }
+            PlayerGlyphKind.MOON -> {
+                // 468 月亮（定时）：外弧 + 内弧挖出月牙
+                val moon = Path().apply {
+                    moveTo(x(0.72f), y(0.08f))
+                    cubicTo(x(0.38f), y(0.14f), x(0.14f), y(0.38f), x(0.14f), y(0.55f))
+                    cubicTo(x(0.14f), y(0.78f), x(0.36f), y(0.94f), x(0.62f), y(0.94f))
+                    cubicTo(x(0.72f), y(0.94f), x(0.82f), y(0.90f), x(0.90f), y(0.84f))
+                    cubicTo(x(0.68f), y(0.80f), x(0.52f), y(0.64f), x(0.52f), y(0.42f))
+                    cubicTo(x(0.52f), y(0.26f), x(0.60f), y(0.14f), x(0.72f), y(0.08f))
+                    close()
+                }
+                drawPath(moon, tint)
             }
             PlayerGlyphKind.ASPECT -> {
                 drawRect(
