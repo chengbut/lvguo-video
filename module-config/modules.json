@@ -93,12 +93,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.1.14",
-      "description": "腾讯源1.1.14:warmup声明+DRM试看标记透传,配合宿主231加密集点集提示与身份预热。含1.1.13全部。device-unverified。",
+      "version": "1.1.15",
+      "description": "腾讯源1.1.15:加密试看集直达官方试看+ m站H5试看备线,不干等30秒;含1.1.14全部。不绕DRM/权益。device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "345c20e2837d9956dda1e97e61f1aa0948231ff57367bb28a93b089f06c321a9",
-      "size": 138583
+      "sha256": "d1678304c9b0d981bd294da1c37c5aedb65522e0a521ad7b630392de5086b83e",
+      "size": 139107
     },
     {
       "id": "iqiyi",
