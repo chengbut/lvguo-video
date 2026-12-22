@@ -8,6 +8,8 @@ on:
     branches: [native-rewrite]
     paths:
       - 'android-native/**'
+      - 'ci/**'
+      - 'beta-channel/**'
       - '.github/workflows/build-android-native.yml'
 permissions:
   contents: write

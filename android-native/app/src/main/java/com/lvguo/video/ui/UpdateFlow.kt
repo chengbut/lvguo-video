@@ -178,7 +178,7 @@ class UpdateFlowController(
             if (gen != generation) return@launch
             when (result) {
                 is UpdateChecker.Result.Available -> {
-                    statusText = "发现新版本 ${result.update.version}"
+                    statusText = "发现${updateKindLabel(result.update)} ${result.update.version}"
                     if (autoDownload &&
                         result.update.asset != null
                     ) {
@@ -507,7 +507,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
         )
         is UpdateFlowState.Available -> GlassAlertDialog(
             onDismissRequest = { flow.dismissDialog() },
-            title = { Text("发现新版本 ${state.update.version}") },
+            title = { Text("发现${updateKindLabel(state.update)} ${state.update.version}") },
             text = {
                 Column {
                     Text(
@@ -751,4 +751,14 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
             },
         )
     }
+}
+
+
+/** 更新种类文案：内测/回滚与正式区分，不混称新版本。 */
+private fun updateKindLabel(
+    update: UpdateChecker.Update,
+): String = when {
+    update.isBeta -> "内测版"
+    update.isRollback -> "可回滚正式版"
+    else -> "新版本"
 }

@@ -1518,7 +1518,8 @@ struct DiagnosticsView: View {
                             .foregroundStyle(.secondary)
                     }
                     if let info = updateInfo,
-                       AppUpdate.isNewer(info) {
+                       AppUpdate.isNewer(info)
+                           || info.isRollback {
                         HStack(spacing: 10) {
                             if info.hasDelta,
                                info.deltaFromBuild
@@ -1713,12 +1714,14 @@ struct DiagnosticsView: View {
             do {
                 let info = try await AppUpdate.check()
                 updateInfo = info
-                if AppUpdate.isNewer(info) {
+                if AppUpdate.isNewer(info) || info.isRollback {
                     let delta = info.hasDelta
                         && info.deltaFromBuild
                             == AppUpdate.currentBuild
-                    updateStatus = "新版本 \(info.version)"
-                        + "（\(info.build)）"
+                    updateStatus = (info.isBeta
+                            ? "内测版 " : info.isRollback
+                                ? "可回滚正式版 " : "新版本 ")
+                        + "\(info.version)（\(info.build)）"
                         + (delta ? "，可增量更新" : "，全量下载")
                 } else {
                     updateStatus = "已是最新版本"

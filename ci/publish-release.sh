@@ -45,6 +45,27 @@ for pair in "手机:$VERSION:$CODE" "TV:$TV_VERSION:$TV_CODE"; do
   fi
 done
 
+# 内测构建守卫：beta-channel/android-beta-build.txt
+# 标记的手机/TV versionCode 与当前一致时，本次只产
+# CI artifact 供内测下发，绝不发公开 Release（内测包
+# 只走 lvguo-sync 签名直链按账号推送）。转正前删标记
+# 文件或升版本号，正式发布自动恢复。
+BETA_MARKER="beta-channel/android-beta-build.txt"
+PHONE_BETA=0; TV_BETA=0
+if [ -f "$BETA_MARKER" ]; then
+  grep -Fxq "phone=$CODE" "$BETA_MARKER" && PHONE_BETA=1
+  grep -Fxq "tv=$TV_CODE" "$BETA_MARKER" && TV_BETA=1
+fi
+if [ "$PHONE_BETA" = 1 ] && [ "$TV_BETA" = 1 ]; then
+  echo "内测构建（手机 $VERSION/$CODE、TV $TV_VERSION/$TV_CODE）：跳过公开 Release 发布，只留 CI artifact"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "内测构建：已跳过公开 Release（手机 $VERSION/$CODE、TV $TV_VERSION/$TV_CODE）" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  exit 0
+fi
+[ "$PHONE_BETA" = 1 ] && echo "手机 $VERSION/$CODE 为内测构建：跳过手机公开 Release，只留 CI artifact"
+[ "$TV_BETA" = 1 ] && echo "TV $TV_VERSION/$TV_CODE 为内测构建：跳过 TV 公开 Release，只留 CI artifact"
+
 TAG="v$VERSION"
 PHONE="lvguo-$VERSION-android-phone.apk"
 TV_TAG="tv-v$TV_VERSION"
@@ -163,18 +184,26 @@ check_badging_version "$PHONE_BADGING" "$VERSION" "$CODE" "手机"
 check_badging_version "$TV_BADGING" "$TV_VERSION" "$TV_CODE" "TV"
 echo "包内容核验通过：TV leanback+双 ABI，手机无 leanback，双端包内版本与 gradle 一致"
 
-ensure_release "$TAG" "绿果 $VERSION" \
-  "安卓手机 $VERSION ($CODE) 自动构建。TV 版独立发布见 $TV_TAG。"
-# 手机资产同版本不重传：TV 独立迭代的推送不覆盖手机包，
-# 手机发新包升 versionName（资产名变化）才上传。
-upload_if_new_version "$TAG" "$PHONE" "手机"
-PHONE_ACTION="$UPLOAD_ACTION"
+if [ "$PHONE_BETA" = 1 ]; then
+  PHONE_ACTION="内测构建跳过公开 Release"
+else
+  ensure_release "$TAG" "绿果 $VERSION" \
+    "安卓手机 $VERSION ($CODE) 自动构建。TV 版独立发布见 $TV_TAG。"
+  # 手机资产同版本不重传：TV 独立迭代的推送不覆盖手机包，
+  # 手机发新包升 versionName（资产名变化）才上传。
+  upload_if_new_version "$TAG" "$PHONE" "手机"
+  PHONE_ACTION="$UPLOAD_ACTION"
+fi
 
-ensure_release "$TV_TAG" "绿果 TV $TV_VERSION" \
-  "安卓 TV $TV_VERSION ($TV_CODE) 自动构建，独立版本号，同版本资产不重复上传，升版才换包。" \
-  "false"
-upload_if_new_version "$TV_TAG" "$TV" "TV"
-TV_ACTION="$UPLOAD_ACTION"
+if [ "$TV_BETA" = 1 ]; then
+  TV_ACTION="内测构建跳过公开 Release"
+else
+  ensure_release "$TV_TAG" "绿果 TV $TV_VERSION" \
+    "安卓 TV $TV_VERSION ($TV_CODE) 自动构建，独立版本号，同版本资产不重复上传，升版才换包。" \
+    "false"
+  upload_if_new_version "$TV_TAG" "$TV" "TV"
+  TV_ACTION="$UPLOAD_ACTION"
+fi
 
 # --latest 只给手机 tag：手机/iOS 更新走 releases/latest。
 # 放脚本末尾统一标回（TV Release 新建/手机 Release 被
@@ -183,6 +212,13 @@ TV_ACTION="$UPLOAD_ACTION"
 # 并发竞态：本 run 构建期间已有更新的手机版发布时，
 # 把 latest 标回本 run 的旧 tag 会让手机更新倒退。
 # 先比当前 latest 手机版本，本版更旧就跳过标记。
+if [ "$PHONE_BETA" = 1 ]; then
+  echo "手机为内测构建：不标 latest（latest 保持现有正式版）"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "Release $TAG：$PHONE（versionCode $CODE，$PHONE_ACTION）；$TV_TAG：$TV（versionCode $TV_CODE，$TV_ACTION）；latest 未改（手机内测）" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  exit 0
+fi
 CURRENT_LATEST=$(gh api "repos/$REPO/releases/latest" --jq '.tag_name' 2>/dev/null || echo "")
 CURRENT_VER="${CURRENT_LATEST#v}"
 if [ -n "$CURRENT_VER" ] && [ "$CURRENT_VER" != "$VERSION" ] && \

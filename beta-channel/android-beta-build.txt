@@ -1,0 +1,6 @@
+# 内测构建标记：手机/TV versionCode 与本文件一致时，
+# ci/publish-release.sh 跳过公开 GitHub Release 发布
+# （内测包只走 lvguo-sync 签名直链按账号下发，正式
+# 用户不受影响）。转正发布前删本文件或升版本号。
+phone=458
+tv=10093

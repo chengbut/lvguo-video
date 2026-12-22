@@ -346,6 +346,28 @@ class LvguoSyncClient(context: Context) {
     val isLoggedIn: Boolean get() = readToken().isNotEmpty()
     val username: String get() = prefs.getString("username", "") ?: ""
 
+    /** 内测通道清单（beta）：登录后带 token 查服务端
+     *  按账号下发的更新清单；未登录/失败回 null，
+     *  调用方 fail-open 回正式更新链。同步调用，
+     *  调用方放 IO 线程。 */
+    fun betaUpdateManifest(platform: String): JSONObject? {
+        if (!isLoggedIn) return null
+        return runCatching {
+            val r = http(
+                "GET", "/update/manifest?platform=$platform",
+                auth = true,
+            )
+            if (r.code == 200) r.json else null
+        }.getOrNull()
+    }
+
+    /** 内测签名直链下载鉴权（只给 UpdateDownloader
+     *  拼 Authorization 头，不进日志/界面）。 */
+    fun betaDownloadToken(): String = readToken()
+
+    /** 内测直链相对路径解析基准。 */
+    fun updateBaseUrl(): String = baseUrl()
+
     /** 离线队列标记：本地变更/同步失败落盘，进程被杀
      *  或断网后下次启动/联网补推，不丢本地账本变更。 */
     val hasPendingSync: Boolean

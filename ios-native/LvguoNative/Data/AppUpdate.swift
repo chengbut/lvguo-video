@@ -28,6 +28,12 @@ struct AppUpdateInfo {
     /// 这一版，对不上宁可不挂，绝不下错位包）
     var mirrorURL: String?
     var mirrorSHA256: String?
+    /// 内测包（按绿果账号下发，签名直链短时有效，
+    /// 下载前须刷新；提示须带内测标识）
+    var isBeta: Bool = false
+    /// 切回 stable 后的回滚正式版（降级，须明示；
+    /// 自动检查永不把普通低版本当回滚提示）
+    var isRollback: Bool = false
 
     var hasDelta: Bool {
         deltaURL != nil && !(deltaSHA256 ?? "").isEmpty
@@ -81,8 +87,100 @@ enum AppUpdate {
     /// 最大者（与模块商店同口径）。每轮带时间戳
     /// 防缓存 + no-cache 头
     static func check() async throws -> AppUpdateInfo {
+        // 内测通道优先查（仅登录后带 token；未登录/
+        // 非内测/接口失败一律 fail-open 回正式链，
+        // 内测接口挂了不能挡正式更新）
+        let beta = await checkBetaChannel()
+        if case .beta(let betaInfo) = beta {
+            // 正式源若已有更高 build（内测号被正式
+            // 反超但服务端 stable 元数据还没跟上），
+            // 以正式为准，不把内测用户卡在旧包
+            if let stable = try? await checkSource(),
+               (Int(stable.build) ?? 0)
+                   > (Int(betaInfo.build) ?? 0) {
+                return await attachMirror(stable)
+            }
+            return betaInfo
+        }
         let info = try await checkSource()
-        return await attachMirror(info)
+        let attached = await attachMirror(info)
+        // 已切回 stable 且本机装的是内测包：正式源
+        // 低 build 即回滚包，明示降级提示装回；
+        // 普通正式用户低版本永不走这条
+        if case .notEntitled = beta,
+           betaInstalledBuild == currentBuild,
+           !currentBuild.isEmpty,
+           (Int(attached.build) ?? 0)
+               < (Int(currentBuild) ?? 0) {
+            var rollback = attached
+            rollback.isRollback = true
+            return rollback
+        }
+        return attached
+    }
+
+    /// 本机曾装过的内测 build（下载校验通过时记）；
+    /// 切回 stable 后靠它判定回滚，装回正式即清
+    private static var betaInstalledBuild: String {
+        get {
+            UserDefaults.standard.string(
+                forKey: "lvguo.betaInstalledBuild") ?? ""
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: "lvguo.betaInstalledBuild")
+        }
+    }
+
+    private enum BetaChannel {
+        case beta(AppUpdateInfo)
+        /// 已登录且服务端明确非内测（切回 stable）
+        case notEntitled
+        /// 未登录/失败/无内测新包：走正式链
+        case unknown
+    }
+
+    /// 查内测清单：仅 channel=beta 且 betaEntitled
+    /// 且内测 build 高于当前才回包；非内测响应里
+    /// 本就不含内测信息，这里再 fail-closed 复核
+    /// 直链主机=账号端点、https、size/sha256 齐全
+    private static func checkBetaChannel() async -> BetaChannel {
+        let store = OwnAccountStore.shared
+        guard await store.isLoggedIn else { return .unknown }
+        guard let dict = try? await store.betaUpdateManifest(
+                platform: "ios") else { return .unknown }
+        let entitled = dict["betaEntitled"] as? Bool ?? false
+        guard entitled else { return .notEntitled }
+        guard dict["channel"] as? String == "beta",
+              let pkg = dict["package"] as? [String: Any],
+              let build = pkg["build"] as? Int,
+              build > (Int(currentBuild) ?? 0),
+              let version = pkg["version"] as? String,
+              !version.isEmpty,
+              let size = pkg["size"] as? Int, size > 0,
+              let sha = (pkg["sha256"] as? String)?.lowercased(),
+              sha.count == 64,
+              sha.allSatisfy({ $0.isHexDigit }),
+              let rawURL = pkg["downloadUrl"] as? String,
+              !rawURL.isEmpty
+        else { return .unknown }
+        let base = await store.updateEndpointBase
+        let resolved = rawURL.hasPrefix("https://")
+            ? rawURL
+            : base.trimmingCharacters(
+                in: CharacterSet(charactersIn: "/"))
+                + (rawURL.hasPrefix("/") ? rawURL : "/" + rawURL)
+        guard let url = URL(string: resolved),
+              url.scheme == "https",
+              url.host == URL(string: base)?.host
+        else { return .unknown }
+        return .beta(AppUpdateInfo(
+            version: version, build: String(build),
+            downloadURL: resolved, size: size,
+            deltaFromBuild: nil, deltaURL: nil,
+            deltaSHA256: nil, deltaSize: 0,
+            mirrorURL: nil, mirrorSHA256: sha,
+            isBeta: true, isRollback: false))
     }
 
     /// 唤醒镜像（免费机空闲会睡）+ 读清单：iOS 包
@@ -272,13 +370,36 @@ enum AppUpdate {
         _ info: AppUpdateInfo,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> URL {
+        var info = info
+        var authHeaders: [String: String] = [:]
+        if info.isBeta {
+            // 签名直链短时有效（10 分钟）且绑定账号：
+            // 下载前刷新清单拿新链，下载带账号 token；
+            // 内测包绝不走 gh-proxy/镜像等公开线路
+            guard case .beta(let fresh) = await checkBetaChannel(),
+                  fresh.build == info.build else {
+                throw UpdateError.message(
+                    "内测包链接已失效，请重新检查更新")
+            }
+            info = fresh
+            let token = OwnSyncKeychain.readToken()
+            guard !token.isEmpty else {
+                throw UpdateError.message(
+                    "登录已过期，请重新登录后再下载内测包")
+            }
+            authHeaders["Authorization"] = "Bearer \(token)"
+        }
         var routes: [(label: String, url: String)] = []
-        if let mirror = info.mirrorURL {
+        if info.isBeta {
+            routes.append(("内测直链", info.downloadURL))
+        } else if let mirror = info.mirrorURL {
             await wakeMirror()
             routes.append(("镜像", mirror))
         }
-        routes += candidates(info.downloadURL).map {
-            ("备用线路", $0)
+        if !info.isBeta {
+            routes += candidates(info.downloadURL).map {
+                ("备用线路", $0)
+            }
         }
         let cap = info.size > 0 ? info.size : 256 << 20
         var lastError: Error?
@@ -289,6 +410,7 @@ enum AppUpdate {
                 progress("下载全量包（\(route.label)）… 0%")
                 let file = try await DeltaDownloader.download(
                     url: url, cap: cap, label: "全量包",
+                    headers: authHeaders,
                     progress: { fraction in
                         progress(
                             "下载全量包（\(route.label)）… "
@@ -320,6 +442,11 @@ enum AppUpdate {
                 try? FileManager.default.removeItem(at: target)
                 try FileManager.default.moveItem(
                     at: file, to: target)
+                if info.isBeta {
+                    betaInstalledBuild = info.build
+                } else if info.isRollback {
+                    betaInstalledBuild = ""
+                }
                 return target
             } catch is CancellationError {
                 throw CancellationError()
@@ -689,6 +816,7 @@ private final class DeltaDownloader: NSObject,
 
     static func download(
         url: URL, cap: Int, label: String = "增量包",
+        headers: [String: String] = [:],
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
         let downloader = DeltaDownloader()
@@ -696,7 +824,8 @@ private final class DeltaDownloader: NSObject,
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 downloader.start(
-                    url: url, cap: cap, progress: progress,
+                    url: url, cap: cap, headers: headers,
+                    progress: progress,
                     continuation: cont)
             }
         } onCancel: {
@@ -706,6 +835,7 @@ private final class DeltaDownloader: NSObject,
 
     private func start(
         url: URL, cap: Int,
+        headers: [String: String] = [:],
         progress: @escaping @Sendable (Double) -> Void,
         continuation: CheckedContinuation<URL, Error>
     ) {
@@ -722,6 +852,9 @@ private final class DeltaDownloader: NSObject,
         self.session = session
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
         session.downloadTask(with: request).resume()
     }
 
@@ -856,7 +989,7 @@ final class AppUpdateChecker: ObservableObject {
         lastCheckAt = Date()
         do {
             let info = try await AppUpdate.check()
-            guard AppUpdate.isNewer(info) else {
+            guard AppUpdate.isNewer(info) || info.isRollback else {
                 DiaryStore.shared.add(
                     "检查更新（自动·\(reason)）当前 "
                         + "\(AppUpdate.currentVersion)"
@@ -866,9 +999,13 @@ final class AppUpdateChecker: ObservableObject {
             DiaryStore.shared.add(
                 "检查更新（自动·\(reason)）当前 "
                     + "\(AppUpdate.currentVersion)"
-                    + "(\(AppUpdate.currentBuild))：有新包 "
+                    + "(\(AppUpdate.currentBuild))："
+                    + (info.isBeta ? "有内测包 "
+                        : info.isRollback ? "可回滚正式版 "
+                        : "有新包 ")
                     + "\(info.version)(\(info.build))")
-            guard info.build != dismissedBuild else { return }
+            guard Self.dismissKey(info) != dismissedBuild
+            else { return }
             presentWhenIdle(info)
         } catch {
             DiaryStore.shared.add(
@@ -887,7 +1024,7 @@ final class AppUpdateChecker: ObservableObject {
                 if Task.isCancelled { return }
                 if !PlaybackEngine.anyAudibleIntent {
                     if self.promptInfo == nil,
-                       info.build != self.dismissedBuild {
+                       Self.dismissKey(info) != self.dismissedBuild {
                         self.promptInfo = info
                     }
                     return
@@ -900,9 +1037,18 @@ final class AppUpdateChecker: ObservableObject {
 
     func dismissPrompt() {
         if let info = promptInfo {
-            dismissedBuild = info.build
+            dismissedBuild = Self.dismissKey(info)
         }
         promptInfo = nil
+    }
+
+    /// 忽略记录按通道+build 记：忽略内测包不误杀
+    /// 同 build 正式包，反之亦然
+    private static func dismissKey(
+        _ info: AppUpdateInfo
+    ) -> String {
+        (info.isBeta ? "beta-" : info.isRollback
+            ? "rollback-" : "stable-") + info.build
     }
 
     /// 一键更新：增量匹配就下载合并、弹分享交
@@ -1008,19 +1154,44 @@ struct AppUpdateAlerts: ViewModifier {
         guard let info = checker.promptInfo else {
             return "发现新版本"
         }
+        if info.isBeta {
+            return "发现内测版 \(info.version)（\(info.build)）"
+        }
+        if info.isRollback {
+            return "可回滚正式版 \(info.version)（\(info.build)）"
+        }
         return "发现新版本 \(info.version)（\(info.build)）"
     }
 
     private var promptMessage: String {
-        "当前 " + AppUpdate.currentVersion + "（"
-            + AppUpdate.currentBuild
-            + "）。覆盖安装，数据与设置保留。"
+        let base = "当前 " + AppUpdate.currentVersion + "（"
+            + AppUpdate.currentBuild + "）。"
+        guard let info = checker.promptInfo else {
+            return base + "覆盖安装，数据与设置保留。"
+        }
+        if info.isBeta {
+            return base + "这是按你的绿果账号推送的内测包，"
+                + "下载校验后交 SideStore 手动覆盖安装"
+                + "（去扩展包优先），数据与设置保留。"
+        }
+        if info.isRollback {
+            return base + "你的账号已切回正式通道，这是"
+                + "降级回滚：低版本覆盖若被 SideStore "
+                + "拦截，需卸载后重装正式版，数据靠"
+                + "绿果账号同步恢复。"
+        }
+        return base + "覆盖安装，数据与设置保留。"
     }
 
     func body(content: Content) -> some View {
         content
             .alert(promptTitle, isPresented: promptBinding) {
-                Button("立即更新") {
+                Button(
+                    checker.promptInfo?.isBeta == true
+                        ? "下载内测包"
+                        : checker.promptInfo?.isRollback == true
+                            ? "下载正式版回滚" : "立即更新"
+                ) {
                     if let info = checker.promptInfo {
                         checker.startUpdate(info)
                     }

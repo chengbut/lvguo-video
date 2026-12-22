@@ -50,6 +50,8 @@ object UpdateChecker {
     // 全线路校验都不过的资产 digest：自动检查不再反复
     // 自动下载同一坏包（手动检查仍可重试）。
     private const val KEY_REJECTED_DIGEST = "rejectedAssetDigest"
+    private const val KEY_BETA_INSTALLED_CODE = "betaInstalledCode"
+    private const val BETA_HOST = "lvguo-sync.go.altare.global"
     private const val LATEST_URL =
         "https://api.github.com/repos/chengbut/lvguo-video" +
             "/releases/latest"
@@ -143,6 +145,12 @@ object UpdateChecker {
         val notes: String = "",
         /** 按设备形态选中的安装包；无匹配资产时 null。 */
         val asset: Asset? = null,
+        /** 内测包（按绿果账号下发，签名直链短时有效）。 */
+        val isBeta: Boolean = false,
+        /** 切回 stable 后的回滚正式版（降级，须明示）。 */
+        val isRollback: Boolean = false,
+        /** 内测/回滚包构建号（versionCode），0=未知。 */
+        val build: Long = 0L,
     )
 
     sealed class Result {
@@ -215,10 +223,17 @@ object UpdateChecker {
 
     fun recordInstalledAsset(context: Context, update: Update) {
         val digest = update.asset?.sha256 ?: return
-        prefs(context).edit()
+        val editor = prefs(context).edit()
             .putString(KEY_INSTALLED_DIGEST, digest)
             .putString(KEY_INSTALLED_VERSION, update.version)
-            .apply()
+        // 内测装包记 build：切回 stable 后靠它判定
+        // 回滚；装回正式版清掉，普通用户永不误报降级
+        if (update.isBeta && update.build > 0) {
+            editor.putLong(KEY_BETA_INSTALLED_CODE, update.build)
+        } else if (update.isRollback) {
+            editor.remove(KEY_BETA_INSTALLED_CODE)
+        }
+        editor.apply()
     }
 
     private fun prefs(context: Context) =
@@ -272,6 +287,64 @@ object UpdateChecker {
         val current = currentVersion(context)
         if (parseVersion(current) == null) {
             return Result.Failed("应用版本号无效")
+        }
+        // 内测通道优先（仅登录后带 token 查；未登录/
+        // 非内测/失败 fail-open 回正式链，不挡正式更新）
+        when (val beta = fetchBetaUpdate(context)) {
+            is BetaResult.Beta -> {
+                val betaResult = evaluateBetaCandidate(
+                    context, manual, beta.update,
+                )
+                if (betaResult != null) {
+                    // 正式镜像若已有更高版本（正式反超
+                    // 内测但服务端元数据没跟上），以正式
+                    // 为准，不把内测用户卡在旧包
+                    val mirror = runCatching {
+                        fetchEnzonicUpdate(context)
+                    }.getOrNull()
+                    val stableResult = mirror?.let {
+                        evaluateCandidate(context, manual, current, it)
+                    }
+                    if (stableResult != null &&
+                        compareVersions(
+                            stableResult.update.version,
+                            betaResult.update.version,
+                        ) > 0
+                    ) {
+                        return stableResult
+                    }
+                    return betaResult
+                }
+            }
+            BetaResult.NotEntitled -> {
+                // 已切回 stable 且本机装的是内测包：
+                // 正式镜像低版本即回滚包，明示降级；
+                // 普通正式用户永不走这条
+                val betaCode = prefs(context)
+                    .getLong(KEY_BETA_INSTALLED_CODE, 0L)
+                if (betaCode > 0 &&
+                    betaCode == currentVersionCode(context)
+                ) {
+                    val mirror = runCatching {
+                        fetchEnzonicUpdate(context)
+                    }.getOrNull()
+                    if (mirror?.asset != null &&
+                        compareVersions(mirror.version, current) < 0
+                    ) {
+                        return Result.Available(
+                            mirror.copy(
+                                isRollback = true,
+                                notes = "你的账号已切回正式通道，" +
+                                    "这是降级回滚：系统安装器" +
+                                    "拦截降级时需卸载后重装" +
+                                    "正式版，数据靠绿果账号" +
+                                    "同步恢复。",
+                            ),
+                        )
+                    }
+                }
+            }
+            BetaResult.Unknown -> Unit
         }
         // 主线：Enzonic 清单（唤醒+短超时，读不到当没有）
         val mirror = runCatching { fetchEnzonicUpdate(context) }
@@ -338,6 +411,116 @@ object UpdateChecker {
             return null
         }
         return Result.Available(update)
+    }
+
+    private sealed class BetaResult {
+        data class Beta(val update: Update) : BetaResult()
+        object NotEntitled : BetaResult()
+        object Unknown : BetaResult()
+    }
+
+    /** 内测候选过提醒口径：坏包抑制/忽略按 sha256
+     *  记（与正式同口径），判新只认 build。 */
+    private fun evaluateBetaCandidate(
+        context: Context,
+        manual: Boolean,
+        update: Update,
+    ): Result.Available? {
+        val asset = update.asset ?: return null
+        if (!manual && asset.sha256 != null &&
+            (prefs(context).getString(KEY_REJECTED_DIGEST, null) ==
+                asset.sha256 ||
+                prefs(context).getString(KEY_IGNORED_DIGEST, null) ==
+                asset.sha256)
+        ) {
+            return null
+        }
+        return Result.Available(update)
+    }
+
+    /** 查内测清单：仅 channel=beta 且 betaEntitled
+     *  且 build 高于当前 versionCode 才回包；直链
+     *  只认账号端点主机 /update/download、https、
+     *  size/sha256 齐全，任一不对 fail-closed。 */
+    private fun fetchBetaUpdate(context: Context): BetaResult {
+        val client = LvguoSyncClient(context)
+        if (!client.isLoggedIn) return BetaResult.Unknown
+        val tv = isTvFormFactor(context)
+        val dict = client.betaUpdateManifest(
+            if (tv) "tv" else "android",
+        ) ?: return BetaResult.Unknown
+        if (!dict.optBoolean("betaEntitled", false)) {
+            return BetaResult.NotEntitled
+        }
+        if (dict.optString("channel") != "beta") {
+            return BetaResult.Unknown
+        }
+        val pkg = dict.optJSONObject("package")
+            ?: return BetaResult.Unknown
+        val build = pkg.optLong("build", 0L)
+        if (build <= currentVersionCode(context)) {
+            return BetaResult.Unknown
+        }
+        val version = pkg.optString("version").trim()
+        if (parseVersion(version) == null) {
+            return BetaResult.Unknown
+        }
+        val file = pkg.optString("file").trim()
+        if (!file.matches(Regex("[A-Za-z0-9._-]+\\.apk"))) {
+            return BetaResult.Unknown
+        }
+        val size = pkg.optLong("size", 0L)
+        val sha256 = pkg.optString("sha256").trim().lowercase()
+            .takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+        if (size <= 0 || sha256 == null) return BetaResult.Unknown
+        val rawUrl = pkg.optString("downloadUrl").trim()
+        if (rawUrl.isEmpty()) return BetaResult.Unknown
+        val resolved = if (rawUrl.startsWith("https://")) {
+            rawUrl
+        } else {
+            client.updateBaseUrl().trimEnd('/') +
+                if (rawUrl.startsWith("/")) rawUrl else "/$rawUrl"
+        }
+        if (!isTrustedBetaUrl(resolved)) return BetaResult.Unknown
+        return BetaResult.Beta(
+            Update(
+                version = version,
+                url = "",
+                notes = "这是按你的绿果账号推送的内测包" +
+                    "（build $build），下载校验后在系统" +
+                    "安装器确认覆盖安装，数据保留。",
+                asset = Asset(
+                    name = file,
+                    downloadUrl = resolved,
+                    size = size,
+                    sha256 = sha256,
+                ),
+                isBeta = true,
+                build = build,
+            ),
+        )
+    }
+
+    /** 下载前刷新内测签名直链（短时有效）：同 build
+     *  才回新包，失效/已切通道回 null 不下旧链。 */
+    fun refreshBetaUpdate(
+        context: Context,
+        build: Long,
+    ): Update? {
+        val beta = fetchBetaUpdate(context)
+        return (beta as? BetaResult.Beta)?.update
+            ?.takeIf { it.build == build }
+    }
+
+    /** 内测签名直链白名单：只认账号端点主机
+     *  /update/download（https、无端口）。 */
+    fun isTrustedBetaUrl(url: String): Boolean {
+        val parsed = runCatching { URL(url) }.getOrNull()
+            ?: return false
+        return parsed.protocol == "https" &&
+            parsed.host == BETA_HOST &&
+            parsed.port == -1 &&
+            parsed.path == "/update/download"
     }
 
     /** 唤醒镜像（免费机空闲会睡，唤醒约数秒）；成败不抛。 */
@@ -884,6 +1067,7 @@ object UpdateChecker {
 
     /** 下载地址只认本仓库 releases/download 前缀（https + github.com）。 */
     fun isTrustedDownloadUrl(url: String): Boolean {
+        if (isTrustedBetaUrl(url)) return true
         if (!url.startsWith(DOWNLOAD_PREFIX)) return false
         val parsed = runCatching { URL(url) }.getOrNull()
             ?: return false

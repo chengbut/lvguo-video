@@ -365,6 +365,26 @@ final class OwnAccountStore: ObservableObject {
         !state.username.isEmpty && hasToken
     }
 
+    /// 内测通道清单（beta）：登录后带绿果账号 token
+    /// 查服务端按账号下发的更新清单；未登录调用方
+    /// 不许调（不暴露内测信息）。失败由调用方
+    /// fail-open 回正式更新链，不挡正式更新
+    func betaUpdateManifest(
+        platform: String
+    ) async throws -> [String: Any] {
+        try await request(
+            path: "update/manifest?platform=\(platform)",
+            method: "GET", body: nil, authed: true,
+            timeout: 8)
+    }
+
+    /// 内测签名直链是相对路径，解析基准（只认
+    /// 本账号端点主机，防清单被篡改指向外站）
+    var updateEndpointBase: String {
+        state.endpointURL?.absoluteString
+            ?? OwnAccountState.builtinEndpoint
+    }
+
 
     /// 进我的页/账号页时重读落盘态（备份恢复等外部
     /// 改动后不摆旧态）

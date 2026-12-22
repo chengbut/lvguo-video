@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 457 // 457 镜像直链带内容指纹破 CDN 旧包缓存
-        versionName = "2.9.60"
+        versionCode = 458 // 458 内测通道客户端（beta 按账号推送），内测构建不进公开 Release，见 beta-channel/android-beta-build.txt
+        versionName = "2.9.61"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10092
-            versionName = "1.0.91"
+            versionCode = 10093
+            versionName = "1.0.92"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

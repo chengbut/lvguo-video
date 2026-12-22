@@ -108,6 +108,8 @@ object UpdateDownloader {
         val prefix: String,
         val label: String,
         val directUrl: String? = null,
+        /** 内测直链鉴权（只发给账号端点主机）。 */
+        val authToken: String? = null,
     )
 
     /** 探活排序结果：routes 已按估时升序，scores 为估时毫秒。 */
@@ -343,14 +345,15 @@ object UpdateDownloader {
             AppData.sha256Hex(file) == asset.sha256
         }.getOrDefault(false)
         if (!hashOk) return false
-        return apkMatchesTag(context, update.version, file)
+        return apkMatchesTag(context, update, file)
     }
 
     private fun apkMatchesTag(
         context: Context,
-        version: String,
+        update: UpdateChecker.Update,
         file: File,
     ): Boolean {
+        val version = update.version
         val appContext = context.applicationContext
         val info = runCatching {
             @Suppress("DEPRECATION")
@@ -378,7 +381,17 @@ object UpdateDownloader {
                 installed.versionCode.toLong()
             }
         }.getOrDefault(0L)
-        if (archiveCode < installedCode) return false
+        // 内测包 build 必须与清单一致；回滚正式版
+        // 显式放行降级（系统安装器仍可能拦截，界面
+        // 已明示卸载重装），其余降级一律拒绝
+        if (update.isBeta && update.build > 0 &&
+            archiveCode != update.build
+        ) {
+            return false
+        }
+        if (archiveCode < installedCode && !update.isRollback) {
+            return false
+        }
         val apkVersion = info.versionName ?: return false
         val expected = UpdateChecker.parseVersion(version)
             ?: return false
@@ -459,6 +472,16 @@ object UpdateDownloader {
         onProgress: (downloaded: Long, total: Long) -> Unit =
             { _, _ -> },
     ): DownloadResult {
+        var update = update
+        if (update.isBeta) {
+            // 签名直链短时有效：下载前刷新，同 build
+            // 才下，失效就让用户重新检查，不下旧链
+            update = UpdateChecker.refreshBetaUpdate(
+                context, update.build,
+            ) ?: return DownloadResult.Failed(
+                "内测包链接已失效，请重新检查更新",
+            )
+        }
         val asset = update.asset
             ?: return DownloadResult.Failed(
                 "发布里没有适合本设备的安装包",
@@ -558,6 +581,45 @@ object UpdateDownloader {
             if (part.isFile) part.length() else 0L, asset.size,
         )
 
+        // 内测包单线签名直链：带账号鉴权，绝不走
+        // gh-proxy/GitHub/镜像等公开线路，失败不回落
+        // 公开线（会泄漏/下错包），让用户重新检查
+        if (update.isBeta) {
+            val token = LvguoSyncClient(context)
+                .betaDownloadToken()
+            if (token.isEmpty()) {
+                return DownloadResult.Failed(
+                    "登录已过期，请重新登录后再下载内测包",
+                )
+            }
+            val route = Route(
+                "", "内测直链",
+                directUrl = asset.downloadUrl,
+                authToken = token,
+            )
+            return try {
+                val done = downloadTo(
+                    context, update, asset, route, part,
+                    isCancelled, onProgress,
+                )
+                if (!done) {
+                    DownloadResult.Cancelled
+                } else {
+                    onProgress(asset.size, asset.size)
+                    finishPart(target, part)
+                }
+            } catch (e: DownloadException) {
+                DownloadResult.Failed(
+                    "内测包下载失败（${e.message ?: e.kind.human}），" +
+                        "请重新检查更新",
+                )
+            } catch (e: Exception) {
+                DownloadResult.Failed(
+                    "内测包下载失败（${e.message ?: "网络错误"}），" +
+                        "请重新检查更新",
+                )
+            }
+        }
         // 主线：Enzonic 镜像单线（2026-12-20）。总带宽
         // 约 17Mbps、多线程无增益，所以不进下面的分片
         // 竞速；downloadTo 自带断点续传、卡顿检测与
@@ -1603,6 +1665,16 @@ object UpdateDownloader {
             conn.readTimeout = readTimeoutMs
             conn.instanceFollowRedirects = false
             conn.setRequestProperty("User-Agent", "LvguoVideo Android")
+            // 内测鉴权只发给账号端点主机，跳转到别处
+            // 绝不带 token
+            if (!route.authToken.isNullOrEmpty() &&
+                runCatching { URL(url).host }.getOrNull() ==
+                "lvguo-sync.go.altare.global"
+            ) {
+                conn.setRequestProperty(
+                    "Authorization", "Bearer " + route.authToken,
+                )
+            }
             // 关透明 gzip：压缩会破坏 Range 与大小口径
             conn.setRequestProperty("Accept-Encoding", "identity")
             if (rangeFrom != null) {
@@ -1789,6 +1861,9 @@ object UpdateDownloader {
         context: Context,
         update: UpdateChecker.Update,
     ): List<String> {
+        // 内测签名直链不进浏览器（无鉴权下不了，
+        // 还会把短时链接留在浏览器历史）
+        if (update.isBeta) return emptyList()
         val asset = update.asset ?: return listOf(update.url)
         val lastPrefix = lastRoutePrefix(context)
         val mirrors = UpdateChecker.MIRROR_PREFIXES
