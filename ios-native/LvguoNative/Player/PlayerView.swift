@@ -2022,6 +2022,9 @@ struct PlayerPage: View {
             }
             lockPeekLayer
                 .zIndex(3)
+                // 锁定态锁钮显隐淡入淡出（与控件
+                // chrome 同基线），不再硬切
+                .transition(.opacity)
 
             if let secondaryPanel {
                 secondaryPanelView(secondaryPanel)
@@ -3938,8 +3941,12 @@ struct PlayerPage: View {
     }
 
     private func setLocked(_ value: Bool) {
-        locked = value
-        lockPeek = false
+        // 上锁/解锁与控件显隐同一条曲线：锁钮
+        // 图标替换、peek 层收起都跟这段动画走
+        withAnimation(PlayerPage.controlsAnim) {
+            locked = value
+            lockPeek = false
+        }
         // 锁定即结束自动隐藏宽限，透明 chrome 不留
         controlsGraceActive = false
         controlsGraceWork?.cancel()
@@ -4239,7 +4246,9 @@ struct PlayerPage: View {
         }
         controlsVisibleBeforeDoubleTap = controlsVisible
         if locked {
-            lockPeek.toggle()
+            withAnimation(PlayerPage.controlsAnim) {
+                lockPeek.toggle()
+            }
             if lockPeek { showHint("已锁定，点击锁图标解锁") }
             return
         }
@@ -5664,6 +5673,8 @@ struct PlayerPage: View {
             setLocked(!locked)
         } label: {
             Image(systemName: locked ? "lock.fill" : "lock.open")
+                .contentTransition(
+                    .symbolEffect(.replace))
                 .font(.headline)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())

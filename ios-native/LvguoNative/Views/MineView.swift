@@ -389,7 +389,7 @@ struct MineView: View {
             }
             .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CardPressButtonStyle())
             // 下载入口紧凑小行（底栏下载位已换追剧）
             NavigationLink { DownloadsView() } label: {
                 HStack(spacing: 8) {
@@ -407,7 +407,7 @@ struct MineView: View {
                 .frame(minHeight: 44)
                 .contentShape(RoundedRectangle(cornerRadius: 14))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CardPressButtonStyle())
             .background(
                 Color.primary.opacity(0.05),
                 in: RoundedRectangle(cornerRadius: 14))
@@ -421,7 +421,7 @@ struct MineView: View {
                     } label: {
                         capsuleLabel("注册", busy: false)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CardPressButtonStyle())
                     NavigationLink {
                         OwnAccountView(
                             initialMode: "login",
@@ -430,7 +430,7 @@ struct MineView: View {
                         capsuleLabel(
                             "登录", busy: false, prominent: true)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CardPressButtonStyle())
                 }
             }
         }
@@ -571,7 +571,7 @@ struct MineView: View {
         } label: {
             entryLabel(icon: icon, title: title, subtitle: subtitle)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CardPressButtonStyle())
     }
 
     /// 动作型入口行（2.2.21）：不跳转，只执行动作
@@ -582,7 +582,7 @@ struct MineView: View {
         Button(action: action) {
             entryLabel(icon: icon, title: title, subtitle: subtitle)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CardPressButtonStyle())
     }
 
     // 「旧版数据迁移」卡片已删（修复轮 32）：旧 Flutter

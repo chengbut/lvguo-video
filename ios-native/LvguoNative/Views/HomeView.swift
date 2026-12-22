@@ -814,6 +814,9 @@ struct HomeView: View {
         }
         .padding(12)
         .allowsHitTesting(false)
+        // 轮播点拉长/缩回走选中 spring，不再硬切
+        // （与安卓指示胶囊同口径，滑动落定触发）
+        .animation(GlassAnim.select, value: heroPageId)
     }
 
     private func heroCard(
@@ -865,7 +868,7 @@ struct HomeView: View {
             .contentShape(
                 RoundedRectangle(cornerRadius: heroCornerRadius))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CardPressButtonStyle())
         .simultaneousGesture(
             TapGesture().onEnded {
                 Haptics.tap()
@@ -1047,7 +1050,7 @@ struct HomeView: View {
                                 in: heroNamespace
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(CardPressButtonStyle())
                         .simultaneousGesture(
                             TapGesture().onEnded { Haptics.tap() })
                         // 分页提前量（修复轮 15，F4）：滚到

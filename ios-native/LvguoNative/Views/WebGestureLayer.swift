@@ -164,6 +164,9 @@ struct WebGestureLayer: View {
             }
             if mode == .locked, lockPeek {
                 lockButton(size: size, insets: insets)
+                    // 锁定态锁钮淡入淡出（与原生
+                    // 播放页 lockPeek 同口径）
+                    .transition(.opacity)
             }
             if mode == .webInteraction {
                 webModePill(size: size, insets: insets)
@@ -390,7 +393,9 @@ struct WebGestureLayer: View {
                now.timeIntervalSince(lastDoubleTapAt) < 0.25 {
                 return
             }
-            lockPeek.toggle()
+            withAnimation(GlassAnim.fade) {
+                lockPeek.toggle()
+            }
             if lockPeek { showHint("已锁定，点击锁图标解锁") }
             return
         }
@@ -609,13 +614,16 @@ struct WebGestureLayer: View {
     // MARK: 锁与逃生门
 
     private func setLocked(_ value: Bool) {
-        lockPeek = false
+        // 上锁/解锁动画与控件显隐同基线：锁钮
+        // 图标替换、peek 收起跟这段走
+        withAnimation(GlassAnim.fade) {
+            lockPeek = false
+            mode = value ? .locked : .gestures
+        }
         if value {
-            mode = .locked
             onSetControlsVisible(false)
             showHint("已锁定，点屏幕显示锁图标")
         } else {
-            mode = .gestures
             showHint("已解锁")
             onSetControlsVisible(true)
         }
@@ -674,13 +682,15 @@ struct WebGestureLayer: View {
         } label: {
             Image(systemName: mode == .locked
                 ? "lock.fill" : "lock.open")
+                .contentTransition(
+                    .symbolEffect(.replace))
                 .font(.headline)
                 .foregroundStyle(Color.white)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
                 .glassEffect(.clear.interactive(), in: Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WebPressButtonStyle())
         .accessibilityLabel(
             mode == .locked ? "解锁" : "锁定屏幕")
         .position(
@@ -708,7 +718,7 @@ struct WebGestureLayer: View {
             .contentShape(Capsule())
             .glassEffect(.clear.interactive(), in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WebPressButtonStyle())
         .accessibilityLabel(
             "网页操作模式，暂时撤下手势点官方页面")
         .position(
@@ -740,7 +750,7 @@ struct WebGestureLayer: View {
             .background(
                 Color.black.opacity(0.65), in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WebPressButtonStyle())
         .accessibilityLabel("退出网页操作，恢复手势")
         .position(
             x: size.width / 2,

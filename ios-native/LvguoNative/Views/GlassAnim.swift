@@ -14,6 +14,33 @@ enum GlassAnim {
         .spring(response: 0.32, dampingFraction: 0.86)
 }
 
+/// 卡片/入口行按压反馈（与安卓 GlassCard 同口径：
+/// 按下缩 0.98、springSnappy 回弹）：此前首页海报/
+/// 网格卡与我的页入口全是 .plain，点按零反馈、像
+/// 没生效。只动 scale/opacity 合成层，不触发重排；
+/// reduceMotion 时不缩放、只留轻微透明度变化
+struct CardPressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(
+                isEnabled && configuration.isPressed
+                    && !reduceMotion ? 0.98 : 1
+            )
+            .opacity(
+                isEnabled && configuration.isPressed
+                    ? 0.92 : 1
+            )
+            .animation(
+                reduceMotion ? nil : GlassAnim.select,
+                value: configuration.isPressed
+            )
+    }
+}
+
 /// 弹窗实体底（用户定：弹窗加深实体、不透）：
 /// 所有 sheet 统一不透明深色底 + 深色外观，
 /// 不再透出下层画面/文字，液态玻璃只留控件层。
