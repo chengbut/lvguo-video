@@ -63,15 +63,17 @@ private struct CoverFrameContent: View {
 /// 点到的是邻格溢出的图（点第一格进第二格）；只读
 /// 代码验不出来。本框改用 Color.clear 定框（颜色层
 /// 不会被内容撑大），图层 frame 定界 + clipped 双
-/// 重收口，点击形与可见框严格一致。四处网格共用
+/// 重收口，点击形与可见框严格一致。四处网格共用；
+/// 236 首页横版大卡传 16:9，其余网格默认 2:3 不变
 struct CoverFrame: View {
     let coverURL: String
     var cornerRadius: CGFloat = 14
     var maxPixelSize: CGFloat = 384
+    var aspectRatio: CGFloat = 2.0 / 3.0
 
     var body: some View {
         Color.clear
-            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .aspectRatio(aspectRatio, contentMode: .fit)
             .overlay {
                 CoverFrameContent(
                     coverURL: coverURL, cornerRadius: cornerRadius,

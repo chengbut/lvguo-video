@@ -31,6 +31,30 @@ struct HomeView: View {
         }
         return dynamicTypeSize >= .accessibility1 ? 260 : 232
     }
+
+    /// 236 首页横版大块（主人参考图，与安卓 459 统一）：
+    /// 手机全宽 16:9 海报 + 两列横版卡；pad/电视大
+    /// 布局保持原竖卡网格与横滚海报不变
+    private var isWideHome: Bool {
+        !appearance.prefersLargeLayout
+            && horizontalSizeClass != .regular
+    }
+
+    /// 首页网格列：手机固定两列，宽列/大布局自适应
+    private var homeGridColumns: [GridItem] {
+        if isWideHome {
+            return [
+                GridItem(.flexible(), spacing: 12),
+                GridItem(.flexible(), spacing: 12),
+            ]
+        }
+        return [GridItem(
+            .adaptive(minimum: gridMinimumWidth), spacing: 12)]
+    }
+
+    private var homeGridRowSpacing: CGFloat {
+        isWideHome ? 18 : 14
+    }
     /// 首页页头呈现的当前模块名字
     private var currentSourceName: String {
         store.currentModule?.name ?? "站源"
@@ -131,6 +155,9 @@ struct HomeView: View {
     /// （官方 matchedTransitionSource/
     /// navigationTransition）
     @Namespace private var heroNamespace
+    /// 横版海报当前页（236）：轮播点压图右下，
+    /// scrollPosition 跟随横滑更新
+    @State private var heroPageId: String?
     /// 切页签隐性重拉守门：TabView 切走再切回会
     /// 重跑 .task，旧版每次都全量刷新分类+第一页
     /// 打源。同源同代次 120 秒内已刷过且有内容
@@ -704,125 +731,174 @@ struct HomeView: View {
     }
 
 
-    /// 海报横滚（177：161 的 420 高全宽大海报
-    /// 一张占大半屏，缩到 232 高、一屏露两张多
-    /// 加下一张边，横滑滚动）：取当前分类前
-    /// 10 条，源胶囊、年份/类型/时长/评分胶囊、
-    /// 简介压图，点海报进详情走官方 zoom 共享
-    /// 动效；网格内容与功能原样保留在下方
+    /// 海报横滚（236 横版改版，与安卓 459 统一）：
+    /// 手机全宽 16:9 大海报整页横滑、轮播点压图
+    /// 右下；pad/电视大布局保持 177 的横滚小卡
+    /// （一屏两张多露边）。取当前分类前 10 条，
+    /// 源胶囊、年份/类型/时长/评分胶囊、简介压图，
+    /// 点海报进详情走官方 zoom 共享动效；网格
+    /// 内容与功能原样保留在下方
     @ViewBuilder
     private func heroCarousel(provider: ModuleProvider) -> some View {
         let heroItems = Array(items.prefix(10))
         if heroItems.count >= 2 {
-            GeometryReader { geo in
-                // 卡宽在下面 frame 里按屏宽算：一屏
-                // 两张整 + 下一张露边提示可滚；
-                // iPad 封顶 220 不再放大成巨图，
-                // 小屏保底 148
+            if isWideHome {
+                heroScroll(provider: provider, heroItems: heroItems)
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            } else {
+                heroScroll(provider: provider, heroItems: heroItems)
+                    .frame(height: heroHeight)
+            }
+        }
+    }
+
+    private func heroScroll(
+        provider: ModuleProvider, heroItems: [DramaItem]
+    ) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottomTrailing) {
                 ScrollView(
                     .horizontal, showsIndicators: false
                 ) {
-                    LazyHStack(spacing: 12) {
+                    LazyHStack(spacing: isWideHome ? 0 : 12) {
                         ForEach(heroItems) { item in
-                            NavigationLink {
-                                DramaDetailView(
-                                    provider: provider,
-                                    item: item,
-                                    zoomNamespace: heroNamespace,
-                                    zoomSourceID:
-                                        "hero-" + item.id
-                                )
-                            } label: {
-                                ZStack(
-                                    alignment: .bottomLeading
-                                ) {
-                                    Color.clear
-                                        .overlay {
-                                            CoverImageView(
-                                                url: CoverURL.make(
-                                                    item.coverURL),
-                                                maxPixelSize: 540
-                                            )
-                                            .frame(
-                                                maxWidth: .infinity,
-                                                maxHeight: .infinity
-                                            )
-                                            .clipped()
-                                        }
-                                        .coverBlur(
-                                            source:
-                                                provider.manifest.id,
-                                            explore: true
-                                        )
-                                    LinearGradient(
-                                        colors: [
-                                            .clear,
-                                            Color.black
-                                                .opacity(0.72),
-                                        ],
-                                        startPoint: .center,
-                                        endPoint: .bottom
-                                    )
-                                    VStack(
-                                        alignment: .leading,
-                                        spacing: 6
-                                    ) {
-                                        Text(item.title)
-                                            .font(
-                                                .headline
-                                                    .weight(.bold))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(2)
-                                        DramaMetaChips(
-                                            item: item,
-                                            sourceName:
-                                                currentSourceName,
-                                            onDark: true
-                                        )
-                                        if !item.desc.isEmpty {
-                                            Text(item.desc)
-                                                .font(.caption2)
-                                                .foregroundStyle(
-                                                    .white
-                                                        .opacity(0.88))
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    .padding(12)
-                                }
-                                .frame(
-                                    width: min(
-                                        appearance.prefersLargeLayout
-                                            ? 260 : 220,
-                                        max(
-                                            148,
-                                            (geo.size.width - 12)
-                                                / 2.18)),
-                                    height: heroHeight)
-                                .clipShape(
-                                    RoundedRectangle(
-                                        cornerRadius: 18))
-                                .matchedTransitionSource(
-                                    id: "hero-" + item.id,
-                                    in: heroNamespace
-                                )
-                                .contentShape(
-                                    RoundedRectangle(
-                                        cornerRadius: 18))
-                            }
-                            .buttonStyle(.plain)
-                            .simultaneousGesture(
-                                TapGesture().onEnded {
-                                    Haptics.tap()
-                                })
+                            heroCard(
+                                provider: provider, item: item,
+                                width: heroCardWidth(geo.size.width),
+                                height: heroCardHeight(geo.size)
+                            )
+                            .id(item.id)
                         }
                     }
                     .scrollTargetLayout()
                 }
                 .scrollTargetBehavior(.viewAligned)
+                .scrollPosition(id: $heroPageId)
+                if isWideHome {
+                    heroDots(heroItems: heroItems)
+                }
             }
-            .frame(height: heroHeight)
         }
+    }
+
+    /// 海报卡宽：手机全宽整页；大布局封顶 260、
+    /// 小屏保底 148，一屏两张整 + 下一张露边
+    private func heroCardWidth(_ available: CGFloat) -> CGFloat {
+        if isWideHome { return available }
+        return min(260, max(148, (available - 12) / 2.18))
+    }
+
+    private func heroCardHeight(_ size: CGSize) -> CGFloat {
+        isWideHome ? size.height : heroHeight
+    }
+
+    private var heroCornerRadius: CGFloat {
+        isWideHome ? 12 : 18
+    }
+
+    /// 轮播点（236 参考图）：压图右下，当前页
+    /// 拉长白点、其余半透明白点，不再占图下行
+    private func heroDots(heroItems: [DramaItem]) -> some View {
+        let current = heroItems.firstIndex {
+            $0.id == heroPageId
+        } ?? 0
+        return HStack(spacing: 5) {
+            ForEach(heroItems.indices, id: \.self) { index in
+                Capsule()
+                    .fill(Color.white.opacity(
+                        index == current ? 1 : 0.45))
+                    .frame(
+                        width: index == current ? 14 : 6,
+                        height: 6)
+            }
+        }
+        .padding(12)
+        .allowsHitTesting(false)
+    }
+
+    private func heroCard(
+        provider: ModuleProvider, item: DramaItem,
+        width: CGFloat, height: CGFloat
+    ) -> some View {
+        NavigationLink {
+            DramaDetailView(
+                provider: provider,
+                item: item,
+                zoomNamespace: heroNamespace,
+                zoomSourceID: "hero-" + item.id
+            )
+        } label: {
+            ZStack(alignment: .bottomLeading) {
+                Color.clear
+                    .overlay {
+                        CoverImageView(
+                            url: CoverURL.make(item.coverURL),
+                            maxPixelSize: isWideHome ? 720 : 540
+                        )
+                        .frame(
+                            maxWidth: .infinity,
+                            maxHeight: .infinity
+                        )
+                        .clipped()
+                    }
+                    .coverBlur(
+                        source: provider.manifest.id,
+                        explore: true
+                    )
+                LinearGradient(
+                    colors: [
+                        .clear,
+                        Color.black.opacity(0.72),
+                    ],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+                heroText(item: item)
+            }
+            .frame(width: width, height: height)
+            .clipShape(
+                RoundedRectangle(cornerRadius: heroCornerRadius))
+            .matchedTransitionSource(
+                id: "hero-" + item.id,
+                in: heroNamespace
+            )
+            .contentShape(
+                RoundedRectangle(cornerRadius: heroCornerRadius))
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                Haptics.tap()
+            })
+    }
+
+    /// 海报压图文字：手机横版标题 20 粗、简介
+    /// 15 单行（与安卓 459 同口径），右侧给轮播
+    /// 点留位；大布局保持原 headline/caption2
+    private func heroText(item: DramaItem) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(item.title)
+                .font(isWideHome
+                    ? .system(size: 20, weight: .bold)
+                    : .headline.weight(.bold))
+                .foregroundStyle(.white)
+                .lineLimit(isWideHome ? 1 : 2)
+            DramaMetaChips(
+                item: item,
+                sourceName: currentSourceName,
+                onDark: true
+            )
+            if !item.desc.isEmpty {
+                Text(item.desc)
+                    .font(isWideHome
+                        ? .system(size: 15) : .caption2)
+                    .foregroundStyle(
+                        .white.opacity(isWideHome ? 0.92 : 0.88))
+                    .lineLimit(1)
+            }
+        }
+        .padding(12)
+        .padding(.trailing, isWideHome ? 64 : 0)
     }
 
     @ViewBuilder
@@ -908,7 +984,9 @@ struct HomeView: View {
             if loading && items.isEmpty {
                 // 骨架占位（修复轮 17）：无缓存冷启动时
                 // 显示格子骨架，不再整屏只有一个转圈
-                HomeSkeletonGrid(minimumWidth: gridMinimumWidth)
+                HomeSkeletonGrid(
+                        minimumWidth: gridMinimumWidth,
+                        wide: isWideHome)
                     .transition(.opacity)
             } else if items.isEmpty && errorText == nil && !loading {
                 ContentUnavailableView(
@@ -921,14 +999,22 @@ struct HomeView: View {
                 .transition(.opacity)
             } else if let provider {
                 heroCarousel(provider: provider)
+                if isWideHome {
+                    // 内容块标题（236 参考图）：横版海报
+                    // 下大标题，与安卓 459「推荐」20 粗同口径
+                    Text("推荐")
+                        .font(.system(size: 20, weight: .bold))
+                        .frame(
+                            maxWidth: .infinity,
+                            alignment: .leading)
+                        .padding(.top, 2)
+                }
                 // 网格不再重复海报横滚的前 10 条：
                 // 旧版同 10 条出现两遍挤首屏、封面
                 // 双份加载。海报不足 2 条时网格全量
                 LazyVGrid(
-                    columns: [GridItem(
-                        .adaptive(minimum: gridMinimumWidth),
-                        spacing: 12)],
-                    spacing: 14
+                    columns: homeGridColumns,
+                    spacing: homeGridRowSpacing
                 ) {
                     // 不带下标枚举：旧版每帧 Array(enumerated())
                     // 全表拷贝 + 每格 onAppear 写 lastVisibleIndex
@@ -949,8 +1035,11 @@ struct HomeView: View {
                                 blurButton: appearance.blurCoversButton,
                                 blurAll: appearance.blurAllCovers,
                                 coverPixelSize:
-                                    gridMinimumWidth > 120
-                                        ? 540 : 384
+                                    isWideHome
+                                        ? 540
+                                        : (gridMinimumWidth > 120
+                                            ? 540 : 384),
+                                wide: isWideHome
                             )
                             .equatable()
                             .matchedTransitionSource(
@@ -1009,15 +1098,14 @@ struct HomeView: View {
                         // 原话：不能第一时间显示齐全、
                         // 老是转圈）
                         LazyVGrid(
-                            columns: [GridItem(
-                                .adaptive(
-                                    minimum: gridMinimumWidth),
-                                spacing: 12
-                            )],
-                            spacing: 14
+                            columns: homeGridColumns,
+                            spacing: homeGridRowSpacing
                         ) {
-                            ForEach(0..<3, id: \.self) { _ in
-                                HomeSkeletonCell()
+                            ForEach(
+                                0..<(isWideHome ? 4 : 3),
+                                id: \.self
+                            ) { _ in
+                                HomeSkeletonCell(wide: isWideHome)
                             }
                         }
                         .opacity(0.6)
@@ -2055,6 +2143,9 @@ struct HomeView: View {
 }
 
 /// 列表格子：封面 + 标题 + 集数（封面为空时用玻璃占位）
+/// 236 手机横版大卡（与安卓 459 同口径）：16:9 封面、
+/// 集数压图右下、标题 16 单行、副标题 13（简介优先，
+/// 无简介回落评分·年份）；大布局保持 2:3 竖卡原样
 private struct DramaCell: View, Equatable {
     let item: DramaItem
     var moduleId: String = ""
@@ -2064,48 +2155,119 @@ private struct DramaCell: View, Equatable {
     var blurButton: Bool = false
     var blurAll: Bool = false
     var coverPixelSize: CGFloat = 384
+    var wide: Bool = false
+
+    /// 副标题：横版简介优先、无简介评分·年份；
+    /// 竖版集数（集数已压图时不重复占行）
+    private var subtitle: String {
+        if wide {
+            if !item.desc.isEmpty { return item.desc }
+            return [item.ratingText, item.year]
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+        }
+        return item.totalEpisodes > 0
+            ? "共 \(item.totalEpisodes) 集" : ""
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // 封面框（修复轮 31 改 CoverFrame）：2:3 定
-            // 死 + 图层强制裁切；轮 29 补修的 overlay 写
-            // 法仍被图片撑出格外、串格误点，本框颜色层
-            // 定框、图层定界，详见 CoverFrame 注释
-            CoverFrame(
-                coverURL: item.coverURL, cornerRadius: 14,
-                maxPixelSize: coverPixelSize)
-                .coverBlur(source: moduleId, explore: true)
-
-            Text(item.title)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.primary)
-                // 预留两行高度（修复轮 15，UI-3）：一行
-                // 标题与两行标题的格子等高，网格行对齐
-                .lineLimit(2, reservesSpace: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            // 集数行恒占位（无集数透明）：与骨架格
-            // 等高，真实内容落地不跳版、行高齐
-            Text(item.totalEpisodes > 0
-                ? "共 \(item.totalEpisodes) 集" : "共 0 集")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .opacity(item.totalEpisodes > 0 ? 1 : 0)
+        VStack(alignment: .leading, spacing: wide ? 8 : 6) {
+            cover
+            titleText
+            subtitleText
         }
+    }
+
+    private var cover: some View {
+        // 封面框（修复轮 31 改 CoverFrame）：比例定
+        // 死 + 图层强制裁切；轮 29 补修的 overlay 写
+        // 法仍被图片撑出格外、串格误点，本框颜色层
+        // 定框、图层定界，详见 CoverFrame 注释
+        CoverFrame(
+            coverURL: item.coverURL,
+            cornerRadius: wide ? 12 : 14,
+            maxPixelSize: coverPixelSize,
+            aspectRatio: wide ? 16.0 / 9.0 : 2.0 / 3.0)
+            .coverBlur(source: moduleId, explore: true)
+            .overlay(alignment: .bottomTrailing) {
+                episodeBadge
+            }
+    }
+
+    /// 集数角标（236 参考图）：横版压封面右下，
+    /// 白字黑半透底；竖版集数在副标题行、不压图
+    @ViewBuilder
+    private var episodeBadge: some View {
+        if wide && item.totalEpisodes > 0 {
+            Text("共\(item.totalEpisodes)集")
+                .font(.system(size: 12))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    Color.black.opacity(0.45),
+                    in: RoundedRectangle(cornerRadius: 6))
+                .padding(8)
+        }
+    }
+
+    private var titleText: some View {
+        Text(item.title)
+            .font(wide
+                ? .system(size: 16, weight: .medium)
+                : .footnote.weight(.medium))
+            .foregroundStyle(.primary)
+            // 竖版预留两行高度（修复轮 15，UI-3）：
+            // 一行标题与两行标题的格子等高，网格行
+            // 对齐；横版单行省略保行高齐（安卓同）
+            .lineLimit(
+                wide ? 1 : 2, reservesSpace: !wide)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var subtitleText: some View {
+        // 副标题行恒占位（无内容透明）：与骨架格
+        // 等高，真实内容落地不跳版、行高齐
+        Text(subtitle.isEmpty ? "占位" : subtitle)
+            .font(wide ? .system(size: 13) : .caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .opacity(subtitle.isEmpty ? 0 : 1)
     }
 }
 
 /// 首页加载骨架（修复轮 17）：与真实网格同列宽的占位
 /// 格子（封面块 + 标题条），轻微呼吸透明度；只在无
 /// 缓存冷启动的加载期出现，有缓存时直接秒显内容
-/// 单个骨架格（首屏骨架与网格页脚加载行共用）
+/// 单个骨架格（首屏骨架与网格页脚加载行共用）；
+/// 236 手机横版骨架与横版大卡同形（16:9 + 大标题条），
+/// 搜索/榜单页不传 wide、保持竖版骨架原样
 struct HomeSkeletonCell: View {
+    var wide: Bool = false
+
     var body: some View {
-        // 与 DramaCell 等高：封面 2:3 + 两行标题
-        // 预留 + 集数行，骨架→真实不跳版
-        VStack(alignment: .leading, spacing: 6) {
-            RoundedRectangle(cornerRadius: 14)
+        // 与 DramaCell 等高：封面比例 + 标题行 +
+        // 副标题行，骨架→真实不跳版
+        VStack(alignment: .leading, spacing: wide ? 8 : 6) {
+            RoundedRectangle(cornerRadius: wide ? 12 : 14)
                 .fill(.quaternary)
-                .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                .aspectRatio(
+                    wide ? 16.0 / 9.0 : 2.0 / 3.0,
+                    contentMode: .fit)
+            titleBars
+            RoundedRectangle(cornerRadius: 4)
+                .fill(.quaternary)
+                .frame(width: 56, height: wide ? 14 : 12)
+        }
+    }
+
+    @ViewBuilder
+    private var titleBars: some View {
+        if wide {
+            RoundedRectangle(cornerRadius: 4)
+                .fill(.quaternary)
+                .frame(height: 16)
+        } else {
             VStack(alignment: .leading, spacing: 4) {
                 RoundedRectangle(cornerRadius: 4)
                     .fill(.quaternary)
@@ -2115,27 +2277,35 @@ struct HomeSkeletonCell: View {
                     .frame(width: 72, height: 12)
             }
             .frame(height: 34, alignment: .topLeading)
-            RoundedRectangle(cornerRadius: 4)
-                .fill(.quaternary)
-                .frame(width: 56, height: 12)
         }
     }
 }
 
 struct HomeSkeletonGrid: View {
     var minimumWidth: CGFloat = 104
+    var wide: Bool = false
     @Environment(\.accessibilityReduceMotion)
     private var reduceMotion
     @State private var pulsing = false
 
+    private var columns: [GridItem] {
+        if wide {
+            return [
+                GridItem(.flexible(), spacing: 12),
+                GridItem(.flexible(), spacing: 12),
+            ]
+        }
+        return [GridItem(
+            .adaptive(minimum: minimumWidth), spacing: 12)]
+    }
+
     var body: some View {
         LazyVGrid(
-            columns: [GridItem(
-                .adaptive(minimum: minimumWidth), spacing: 12)],
-            spacing: 14
+            columns: columns,
+            spacing: wide ? 18 : 14
         ) {
             ForEach(0..<9, id: \.self) { _ in
-                HomeSkeletonCell()
+                HomeSkeletonCell(wide: wide)
             }
         }
         .opacity(pulsing && !reduceMotion ? 0.55 : 1)
