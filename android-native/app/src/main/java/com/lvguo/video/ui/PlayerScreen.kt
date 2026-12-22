@@ -3851,27 +3851,30 @@ fun PlayerScreen(
                             onDrawBehind { drawRect(brush) }
                         }
                 )
-                // 286 顶栏单胶囊：返回/标题/时钟/小窗/设置同排，
-                // 标题 weight 占剩余宽尾部省略（删跑马灯两头截断），
-                // 时钟与小窗/设置固定宽完整显示，右上不显网速
+                // 465 顶栏左右两胶囊（对齐 iOS）：左胶囊返回+标题
+                // weight 占剩余宽尾部省略，右胶囊定时+设置固定宽，
+                // 两胶囊间留 10dp 缝，不再一整条
+                val topBarH = when {
+                    isTv -> 42.dp
+                    isLandscape -> 48.dp
+                    configuration.screenWidthDp < 360 -> 44.dp
+                    else -> 48.dp
+                }
                 Row(
                     Modifier.align(Alignment.TopCenter).fillMaxWidth()
                         .padding(
                             start = (if (isTv) 28.dp else 12.dp) + sideStart,
                             end = (if (isTv) 28.dp else 12.dp) + sideEnd,
                             top = if (isTv) topPad + 10.dp else topPad,
-                        )
-                        .height(
-                            when {
-                                isTv -> 42.dp
-                                isLandscape -> 48.dp
-                                configuration.screenWidthDp < 360 -> 44.dp
-                                else -> 48.dp
-                            }
-                        )
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                Row(
+                    Modifier.weight(1f).height(topBarH)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                         .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
-                        .padding(start = 2.dp, end = 2.dp),
+                        .padding(start = 2.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
@@ -3905,6 +3908,14 @@ fun PlayerScreen(
                         modifier = Modifier.weight(1f)
                             .padding(start = 2.dp, end = 8.dp),
                     )
+                }
+                Row(
+                    Modifier.height(topBarH)
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
+                        .padding(start = 2.dp, end = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     // 461 定时（对齐 iOS 顶栏右胶囊）：直达定时面板，
                     // 已设定时显示分钟/播完本集，不再埋设置底部
                     if (!isTv) Box(
@@ -3943,6 +3954,7 @@ fun PlayerScreen(
                             },
                         contentAlignment = Alignment.Center,
                     ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
+                }
                 }
                 // 锁定钮：左中，安全区 +10（TV 无触摸误触，隐藏）
                 if (!isTv) Box(
@@ -4276,7 +4288,7 @@ fun PlayerScreen(
                         }
                     }
                     if (isLandscape) {
-                        SliderRow()
+                        // 465 控制上排、进度下排（对齐 iOS 底栏两层）
                         Row(
                             Modifier.fillMaxWidth()
                                 .height(if (isTv) 42.dp else 48.dp),
@@ -4491,7 +4503,9 @@ fun PlayerScreen(
                             }
                             Spacer(Modifier.size(4.dp))
                         }
+                        SliderRow()
                     } else {
+                        // 465 竖屏同样控制上排、进度下排：两排控制在上，进度贴底
                         Row(
                             Modifier.fillMaxWidth().height(44.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -4530,7 +4544,6 @@ fun PlayerScreen(
                             Spacer(Modifier.size(4.dp))
                             FullscreenButton()
                         }
-                        SliderRow()
                         Row(
                             Modifier.fillMaxWidth().padding(top = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -4598,6 +4611,7 @@ fun PlayerScreen(
                                 ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
                             }
                         }
+                        SliderRow()
                     }
                 }
             }
