@@ -345,6 +345,7 @@ class LvguoSyncClient(context: Context) {
 
     val isLoggedIn: Boolean get() = readToken().isNotEmpty()
     val username: String get() = prefs.getString("username", "") ?: ""
+    val phone: String get() = prefs.getString("phone", "") ?: ""
 
     /** 内测通道清单（beta）：登录后带 token 查服务端
      *  按账号下发的更新清单；未登录/失败回 null，
@@ -601,6 +602,7 @@ class LvguoSyncClient(context: Context) {
             }
         prefs.edit()
             .putString("username", newName)
+            .putString("phone", json.optString("phone"))
             .putLong("since", 0L)
             .apply()
     }
@@ -691,6 +693,51 @@ class LvguoSyncClient(context: Context) {
         }
     }
 
+    /** 绑定/换绑手机号（登记式，不发短信，同 iOS）；
+     *  空串=解绑，调用方须先确认。 */
+    suspend fun bindPhone(raw: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val trimmed = raw.trim()
+                val value = if (trimmed.isEmpty()) "" else
+                    normalizedPhone(trimmed)
+                        ?: error("手机号格式不正确")
+                val r = http(
+                    "POST", "/account/phone",
+                    JSONObject().put("phone", value),
+                    auth = true,
+                )
+                if (r.code != 200) {
+                    error(errorOf(r, "绑定手机号失败"))
+                }
+                if (!r.json.has("phone")) {
+                    error("同步服务返回异常，请稍后再试")
+                }
+                val saved = if (r.json.isNull("phone")) ""
+                    else r.json.optString("phone")
+                prefs.edit().putString("phone", saved).apply()
+                saved
+            }
+        }
+
+    private fun normalizedPhone(raw: String): String? {
+        val text = raw.filter {
+            !it.isWhitespace() && it != '-' && it != '(' && it != ')'
+        }
+        fun isMobile(v: String) = v.length == 11 &&
+            v.all { it.isDigit() } && v[0] == '1' && v[1] in '3'..'9'
+        return when {
+            text.startsWith("+86") && isMobile(text.drop(3)) ->
+                text.drop(3)
+            text.startsWith("86") && isMobile(text.drop(2)) ->
+                text.drop(2)
+            isMobile(text) -> text
+            text.startsWith("+") && text.length in 8..16 &&
+                text.drop(1).all { it.isDigit() } -> text
+            else -> null
+        }
+    }
+
     fun logout() {
         val name = username
         writeToken("")
@@ -701,7 +748,7 @@ class LvguoSyncClient(context: Context) {
         val keyStore = SessionSyncKeyStore(appContext, name)
         if (name.isNotEmpty()) keyStore.clearAccount()
         keyStore.clearAllVerifiedSlots()
-        prefs.edit().remove("username").remove("since")
+        prefs.edit().remove("username").remove("phone").remove("since")
             .remove("lastSyncAt").apply()
     }
 

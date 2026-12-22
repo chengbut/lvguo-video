@@ -4150,6 +4150,8 @@ fun MineScreen(
             var userDraft by remember { mutableStateOf("") }
             var passDraft by remember { mutableStateOf("") }
             var inviteDraft by remember { mutableStateOf("") }
+            var phoneDraft by remember { mutableStateOf("") }
+            var confirmUnbind by remember { mutableStateOf(false) }
             val loggedIn = remember(syncTick) { syncClient.isLoggedIn }
             val accountName = remember(syncTick) { syncClient.username }
             fun afterAuth(result: Result<*>, okText: String) {
@@ -4315,6 +4317,89 @@ fun MineScreen(
                 ValueRow("立即同步", "推拉历史/收藏/进度") {
                     onLvguoSyncNow()
                     syncNotice = "同步中…"
+                }
+                OutlinedTextField(
+                    phoneDraft, { phoneDraft = it },
+                    label = {
+                        Text(
+                            if (syncClient.phone.isEmpty())
+                                "手机号（绑定后可用手机号登录）"
+                            else "已绑定 ${syncClient.phone}，填新号换绑"
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = glassFieldColors(),
+                )
+                ValueRow(
+                    if (syncClient.phone.isEmpty()) "绑定手机号"
+                    else "换绑手机号",
+                    "登记式绑定，不发短信；换绑后旧号立即失效",
+                ) {
+                    if (!syncBusy) {
+                        if (phoneDraft.isBlank()) {
+                            if (syncClient.phone.isEmpty()) {
+                                syncNotice = "请输入手机号"
+                            } else {
+                                confirmUnbind = true
+                            }
+                        } else {
+                            syncBusy = true
+                            mineScope.launch {
+                                val r = syncClient.bindPhone(phoneDraft)
+                                syncBusy = false
+                                syncNotice = r.fold(
+                                    { "手机号已绑定" },
+                                    { it.message ?: "绑定失败，稍后重试" },
+                                )
+                                if (r.isSuccess) {
+                                    phoneDraft = ""
+                                    syncTick++
+                                }
+                            }
+                        }
+                    }
+                }
+                if (syncClient.phone.isNotEmpty()) {
+                    ValueRow("解绑手机号", "解绑后不能再用该手机号登录") {
+                        if (!syncBusy) confirmUnbind = true
+                    }
+                }
+                if (confirmUnbind) {
+                    GlassAlertDialog(
+                        onDismissRequest = { confirmUnbind = false },
+                        title = { Text("解绑手机号？") },
+                        text = {
+                            Text("解绑后不能再用该手机号登录，用户名登录不受影响。")
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                confirmUnbind = false
+                                syncBusy = true
+                                mineScope.launch {
+                                    val r = syncClient.bindPhone("")
+                                    syncBusy = false
+                                    syncNotice = r.fold(
+                                        { "已解绑手机号" },
+                                        { it.message ?: "解绑失败，稍后重试" },
+                                    )
+                                    if (r.isSuccess) syncTick++
+                                }
+                            }) {
+                                Text(
+                                    "解绑",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = { confirmUnbind = false },
+                            ) { Text("取消") }
+                        },
+                    )
                 }
                 ValueRow("退出绿果账号", "本机历史保留，不再同步") {
                     syncClient.logout()

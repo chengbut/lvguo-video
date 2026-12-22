@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 468 // 468 播放器对齐参考图：右胶囊网速/时间/月亮/设置，底栏选集左上下集暂停中倍速画质全屏小窗右，时间进度两端
-        versionName = "2.9.71"
+        versionCode = 469 // 469 安卓账号详情补手机号绑定/换绑/解绑（同 iOS 接口）
+        versionName = "2.9.72"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
