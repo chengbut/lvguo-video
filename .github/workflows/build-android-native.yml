@@ -33,10 +33,17 @@ jobs:
           accept-android-sdk-licenses: true
       - name: Build debug APKs (phone + tv)
         working-directory: android-native
-        run: gradle assemblePhoneDebug assembleTvDebug --stacktrace --parallel --build-cache
+        run: |
+          set -o pipefail
+          gradle assemblePhoneDebug assembleTvDebug --stacktrace --parallel --build-cache 2>&1 | tee /tmp/android-build.log
       - name: Surface errors
         if: failure()
-        run: echo "::error::Android build failed, see assemblePhoneDebug/assembleTvDebug log"
+        run: |
+          grep -E "^e: |error:|FAILED" /tmp/android-build.log | head -n 20 | while IFS= read -r line; do
+            esc="$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g')"
+            echo "::error::$esc"
+          done
+          echo "::error::Android build failed, see assemblePhoneDebug/assembleTvDebug log"
       - uses: actions/upload-artifact@v4
         with:
           name: lvguo-android-2.6.0
