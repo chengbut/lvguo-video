@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 466 // 466 安卓动效补齐：海报轮播自动推进/指示点、卡片按压、锁屏解锁钮、我的子页进出、搜索钮图标渐变
-        versionName = "2.9.69"
+        versionCode = 467 // 467 横版竖屏播放按参考图：顶右网速时钟、底栏一排控制+时间进度时长
+        versionName = "2.9.70"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

@@ -58,6 +58,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
+import android.net.TrafficStats
 import android.os.Build
 import android.util.Rational
 import androidx.compose.foundation.background
@@ -380,6 +381,8 @@ fun PlayerScreen(
             }
         )
     }
+    // 467 顶栏右胶囊网速（对齐 iOS/参考图）：开关开才轮询
+    var netSpeedText by remember(showSpeedMeter) { mutableStateOf("") }
     var outroSkippedChapter by remember { mutableIntStateOf(-1) }
     var danmakuItems by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
     // Batch 2：播放设置 / A-B / 画面 EQ / 恢复链状态
@@ -2372,6 +2375,28 @@ fun PlayerScreen(
             delay(1000)
         }
     }
+    LaunchedEffect(showSpeedMeter) {
+        if (!showSpeedMeter) {
+            netSpeedText = ""
+            return@LaunchedEffect
+        }
+        var lastRx = TrafficStats.getTotalRxBytes()
+        var lastAt = System.currentTimeMillis()
+        while (true) {
+            delay(1000)
+            val rx = TrafficStats.getTotalRxBytes()
+            val now = System.currentTimeMillis()
+            val bps = if (rx >= lastRx && now > lastAt) {
+                (rx - lastRx) * 1000 / (now - lastAt)
+            } else 0L
+            lastRx = rx; lastAt = now
+            netSpeedText = when {
+                bps >= 1024 * 1024 -> "%.1f MB/s".format(bps / 1048576.0)
+                bps >= 1024 -> "${bps / 1024} KB/s"
+                else -> "$bps B/s"
+            }
+        }
+    }
     LaunchedEffect(gestureText, tvNumberBuffer) {
         if (gestureText.isNotEmpty()) {
             // TV 数字选集提示停留到跳集完成（1.2s 缓冲）之后
@@ -3951,6 +3976,22 @@ fun PlayerScreen(
                         .padding(start = 2.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    // 467 顶右胶囊补网速+时钟（参考图/iOS 同序：
+                    // 网速、当前时间、定时、设置；各自守开关）
+                    if (!isTv && showSpeedMeter && netSpeedText.isNotEmpty()) {
+                        Text(
+                            netSpeedText, color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 11.sp, maxLines = 1, softWrap = false,
+                            modifier = Modifier.padding(start = 10.dp, end = 2.dp),
+                        )
+                    }
+                    if (!isTv && showClock && clockText.isNotEmpty()) {
+                        Text(
+                            clockText, color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 11.sp, maxLines = 1, softWrap = false,
+                            modifier = Modifier.padding(start = 6.dp, end = 2.dp),
+                        )
+                    }
                     // 461 定时（对齐 iOS 顶栏右胶囊）：直达定时面板，
                     // 已设定时显示分钟/播完本集，不再埋设置底部
                     if (!isTv) Box(
@@ -4105,13 +4146,13 @@ fun PlayerScreen(
                         }
                     }
                     @Composable
-                    fun SliderRow() {
+                    fun SliderRow(modifier: Modifier = Modifier) {
                         // 305 进度条细一点，横屏更细；容器高保触摸面积
                         val trackH = if (isLandscape) 2.dp else 3.dp
                         val thumbW = if (isLandscape) 24.dp else 28.dp
                         val thumbH = if (isLandscape) 10.dp else 14.dp
                         Box(
-                            Modifier.fillMaxWidth()
+                            modifier
                                 .height(if (isTv) 24.dp else if (isLandscape) 30.dp else 36.dp)
                                 .then(
                                     if (isTv) {
@@ -4322,6 +4363,29 @@ fun PlayerScreen(
                             }
                         }
                     }
+                    @Composable
+                    fun TimeSliderRow() {
+                        // 467 下排：当前时间 + 进度条 + 总时长（参考图/iOS）
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                formatTime(
+                                    if (scrubbing) (scrubValue * durationMs).toLong()
+                                    else positionMs
+                                ),
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontSize = 11.sp, maxLines = 1, softWrap = false,
+                            )
+                            SliderRow(Modifier.weight(1f).padding(horizontal = 8.dp))
+                            Text(
+                                formatTime(durationMs),
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontSize = 11.sp, maxLines = 1, softWrap = false,
+                            )
+                        }
+                    }
                     if (isLandscape) {
                         // 465 控制上排、进度下排（对齐 iOS 底栏两层）
                         Row(
@@ -4329,7 +4393,6 @@ fun PlayerScreen(
                                 .height(if (isTv) 42.dp else 48.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            PlayTimeControls()
                             if (true) {
                                 // 461 对齐 iOS 横屏底栏：手机也常显
                                 // 上一集/暂停/下一集/选集（原仅 TV，
@@ -4538,55 +4601,40 @@ fun PlayerScreen(
                             }
                             Spacer(Modifier.size(4.dp))
                         }
-                        SliderRow()
+                        TimeSliderRow()
                     } else {
-                        // 465 竖屏同样控制上排、进度下排：两排控制在上，进度贴底
+                        // 467 横版视频竖屏播按参考图/iOS：底大胶囊只两层——
+                        // 上排一排控制（选集/上一集/暂停/下一集/倍速/画质/
+                        // 横屏/小窗），下排当前时间+进度+总时长。
+                        // 465 三排（时间画质一排、上下集一排、进度独占）作废
                         Row(
-                            Modifier.fillMaxWidth().height(44.dp),
+                            Modifier.fillMaxWidth().height(48.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            PlayTimeControls()
-                            Spacer(Modifier.weight(1f))
                             Box(
-                                Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp)
-                                    .focusRequester(tvQualityFocusRequester)
+                                Modifier.heightIn(min = 44.dp)
+                                    .focusRequester(tvEpisodesFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .clickable {
                                         pokeChrome()
-                                        if (variant == null) {
-                                            gestureText = "画质加载中"
-                                        } else {
-                                            tvPanelReturnTarget = "quality"
-                                            showQualityPanel = true
-                                        }
-                                    } // 305 只弹画质
+                                        tvPanelReturnTarget = "episodes"
+                                        showEpisodes = true
+                                    }
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    LvIconView(LvIcon.GRID, size = 16.dp, tint = Color.White)
                                     Text(
-                                        variant?.label?.ifBlank { "自动" } ?: "自动",
-                                        color = Color.White, fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium, maxLines = 1,
-                                        softWrap = false,
-                                        lineHeight = 15.sp,
+                                        "选集·${chapter?.episodeLabel?.ifBlank { "${chapterIndex + 1}" } ?: (chapterIndex + 1)}",
+                                        color = Color.White, fontSize = 9.sp,
+                                        lineHeight = 10.sp, maxLines = 1, softWrap = false,
                                     )
-                                    Text("画质", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
                                 }
                             }
-                            Spacer(Modifier.size(4.dp))
-                            SpeedButton()
-                            Spacer(Modifier.size(4.dp))
-                            FullscreenButton()
-                        }
-                        Row(
-                            Modifier.fillMaxWidth().padding(top = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            // 461 对齐 iOS 竖屏：上一集/暂停/下一集常显
                             listOf("上一集", if (intentPlaying) "暂停" else "播放", "下一集").forEachIndexed { idx, label ->
                                 Box(
-                                    Modifier.size(width = 48.dp, height = 44.dp)
+                                    Modifier.size(width = 44.dp, height = 48.dp)
                                         .tvFocusHighlight(RoundedCornerShape(12.dp))
                                         .clickable {
                                             pokeChrome()
@@ -4611,25 +4659,35 @@ fun PlayerScreen(
                                     }
                                 }
                             }
+                            Spacer(Modifier.weight(1f))
+                            SpeedButton()
                             Box(
-                                Modifier.weight(1f).heightIn(min = 44.dp)
-                                    .focusRequester(tvEpisodesFocusRequester)
+                                Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp)
+                                    .focusRequester(tvQualityFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .clickable {
                                         pokeChrome()
-                                        tvPanelReturnTarget = "episodes"
-                                        showEpisodes = true
-                                    },
-                                contentAlignment = Alignment.CenterStart,
+                                        if (variant == null) {
+                                            gestureText = "画质加载中"
+                                        } else {
+                                            tvPanelReturnTarget = "quality"
+                                            showQualityPanel = true
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    "选集 · 第 ${chapter?.episodeLabel?.ifBlank { "${chapterIndex + 1}" } ?: (chapterIndex + 1)} 集",
-                                    color = Color.White, fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium, maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        variant?.label?.ifBlank { "自动" } ?: "自动",
+                                        color = Color.White, fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium, maxLines = 1,
+                                        softWrap = false, lineHeight = 15.sp,
+                                    )
+                                    Text("画质", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                                }
                             }
-                            // 305 小窗下移底栏选集行右端（与设置互换）
+                            FullscreenButton()
                             if (!isTv) {
                                 Box(
                                     Modifier.size(44.dp)
@@ -4646,7 +4704,7 @@ fun PlayerScreen(
                                 ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
                             }
                         }
-                        SliderRow()
+                        TimeSliderRow()
                     }
                 }
             }
