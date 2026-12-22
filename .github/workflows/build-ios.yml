@@ -93,10 +93,10 @@ jobs:
 
 
       # 242: artifact 双包直接挂 Release（改名口径见 RELEASE.md），
-      # 只 macos-26 一条腿发布防双腿竞写同一资产；altstore 源
+      # 只 macos-15 一条腿发布防双腿竞写同一资产（26 腿排队久）；altstore 源
       # size 仍由发布后读回资产再更新，不在 CI 里改仓。
       - name: Publish IPA assets to Release
-        if: matrix.os == 'macos-26'
+        if: matrix.os == 'macos-15'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
