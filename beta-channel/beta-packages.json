@@ -29,6 +29,6 @@
     "android_artifact_id": 17515101199,
     "tv_artifact_id": 17515290050,
     "release_tag": "beta-235",
-    "release_state": "draft-prerelease"
+    "release_state": "prerelease"
   }
 }
