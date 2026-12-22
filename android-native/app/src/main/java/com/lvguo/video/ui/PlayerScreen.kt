@@ -335,6 +335,8 @@ fun PlayerScreen(
     // 305 点画质只弹画质、点倍速只弹倍速（不再开整设置面板/轮换）
     var showQualityPanel by remember { mutableStateOf(false) }
     var showSpeedPanel by remember { mutableStateOf(false) }
+    // 461 定时顶栏直达面板（对齐 iOS 顶栏定时胶囊）
+    var showSleepPanel by remember { mutableStateOf(false) }
     // 305 音频模式状态引用（生命周期回调在 audioOnly 定义前注册）
     val audioOnlyRef = remember { object { var v = false } }
     var showEpisodes by remember { mutableStateOf(false) }
@@ -3903,6 +3905,31 @@ fun PlayerScreen(
                         modifier = Modifier.weight(1f)
                             .padding(start = 2.dp, end = 8.dp),
                     )
+                    // 461 定时（对齐 iOS 顶栏右胶囊）：直达定时面板，
+                    // 已设定时显示分钟/播完本集，不再埋设置底部
+                    if (!isTv) Box(
+                        Modifier.height(44.dp).widthIn(min = 44.dp)
+                            .tvFocusHighlight(RoundedCornerShape(50))
+                            .clickable {
+                                pokeChrome(); showSleepPanel = true
+                            }
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                when {
+                                    sleepEndEpisode -> "播完"
+                                    sleepMinutes > 0 -> "${sleepMinutes}分"
+                                    else -> "定时"
+                                },
+                                color = Color.White, fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium, maxLines = 1,
+                                softWrap = false, lineHeight = 14.sp,
+                            )
+                            Text("定时", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                        }
+                    }
                     // 305 设置与小窗互换：设置上移顶栏右端
                     // （横屏顶栏同样显示设置，底栏小窗在右端）
                     Box(
@@ -3994,8 +4021,7 @@ fun PlayerScreen(
                     fun FullscreenButton() {
                         // TV 恒横屏：横竖屏钮隐藏（点了只会弹错误提示）
                         if (isTv) return
-                        // 301 竖版无横屏控件
-                        if (!isLandscape && !isLandscapeVideo) return
+                        // 461 全屏钮常显（对齐 iOS）；竖版视频点按给提示
                         // 298 横版可切横屏/回竖屏；竖版锁竖屏，
                         // 按钮保留但禁用变淡，点了给提示不转
                         val canToggle = !isTv && (isLandscape || isLandscapeVideo) // 300 TV不参与方向
@@ -4257,9 +4283,10 @@ fun PlayerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             PlayTimeControls()
-                            if (isTv) {
-                                // TV 无双击/竖滑兜底：补上/下集、
-                                // 播放暂停、选集钮（遥控焦点可达）
+                            run {
+                                // 461 对齐 iOS 横屏底栏：手机也常显
+                                // 上一集/暂停/下一集/选集（原仅 TV，
+                                // 手机只剩双击/竖滑，控件像摆设缺失）
                                 Spacer(Modifier.size(8.dp))
                                 Box(
                                     Modifier.size(width = 52.dp, height = 48.dp)
@@ -4453,10 +4480,11 @@ fun PlayerScreen(
                                         .tvFocusHighlight(RoundedCornerShape(12.dp))
                                         .clickable {
                                             pokeChrome()
-                                            buildPipParams().let { params ->
+                                            val pipOk = runCatching {
                                                 context.findActivity()
-                                                    ?.let { runCatching { it.enterPictureInPictureMode(params) } }
-                                            }
+                                                    ?.enterPictureInPictureMode(buildPipParams()) == true
+                                            }.getOrDefault(false)
+                                            if (!pipOk) gestureText = "小窗暂不可用"
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
@@ -4507,6 +4535,34 @@ fun PlayerScreen(
                             Modifier.fillMaxWidth().padding(top = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            // 461 对齐 iOS 竖屏：上一集/暂停/下一集常显
+                            listOf("上一集", if (intentPlaying) "暂停" else "播放", "下一集").forEachIndexed { idx, label ->
+                                Box(
+                                    Modifier.size(width = 48.dp, height = 44.dp)
+                                        .tvFocusHighlight(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            pokeChrome()
+                                            when (idx) {
+                                                0 -> if (chapterIndex > 0) switchChapter(chapterIndex - 1) else gestureText = "已经是第一集"
+                                                1 -> doToggle()
+                                                else -> if (chapterIndex < request.chapters.lastIndex) switchChapter(chapterIndex + 1) else gestureText = "已经是最后一集"
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        LvIconView(
+                                            when (idx) {
+                                                0 -> LvIcon.CHEVRON_LEFT
+                                                1 -> if (intentPlaying) LvIcon.PAUSE else LvIcon.PLAY
+                                                else -> LvIcon.CHEVRON_RIGHT
+                                            },
+                                            size = 16.dp, tint = Color.White,
+                                        )
+                                        Text(label, color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                                    }
+                                }
+                            }
                             Box(
                                 Modifier.weight(1f).heightIn(min = 44.dp)
                                     .focusRequester(tvEpisodesFocusRequester)
@@ -4532,10 +4588,11 @@ fun PlayerScreen(
                                         .tvFocusHighlight(RoundedCornerShape(12.dp))
                                         .clickable {
                                             pokeChrome()
-                                            buildPipParams().let { params ->
+                                            val pipOk = runCatching {
                                                 context.findActivity()
-                                                    ?.let { runCatching { it.enterPictureInPictureMode(params) } }
-                                            }
+                                                    ?.enterPictureInPictureMode(buildPipParams()) == true
+                                            }.getOrDefault(false)
+                                            if (!pipOk) gestureText = "小窗暂不可用"
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
@@ -5190,6 +5247,47 @@ fun PlayerScreen(
             )
         }
         Spacer(Modifier.height(8.dp))
+                }
+            }
+        }
+        // ===== 461 定时面板（顶栏直达，对齐 iOS 定时菜单）=====
+        if (showSleepPanel) {
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.35f))
+                    .clickable { showSleepPanel = false }
+            )
+            Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .padding(start = 12.dp + sideStart, end = 12.dp + sideEnd, bottom = safeBottom + chromeHeight + 12.dp)
+                    .glassSurface(RoundedCornerShape(24.dp), elevation = 2.dp, specular = true, solid = true)
+                    .background(Color(0xFF14161A).copy(alpha = 0.72f), RoundedCornerShape(24.dp))
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                Text("定时停止", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                Spacer(Modifier.height(10.dp))
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    PlayerSettingsChip("播完本集", selected = sleepEndEpisode) {
+                        sleepEndEpisode = !sleepEndEpisode
+                        if (sleepEndEpisode) sleepMinutes = 0
+                        showSleepPanel = false
+                        gestureText = if (sleepEndEpisode) "定时：播完本集停止" else "定时已关闭"
+                    }
+                    listOf(0, 15, 30, 60, 90).forEach { minutes ->
+                        PlayerSettingsChip(
+                            if (minutes == 0) "关闭" else "$minutes 分钟",
+                            selected = !sleepEndEpisode && sleepMinutes == minutes,
+                        ) {
+                            sleepMinutes = minutes; sleepEndEpisode = false
+                            showSleepPanel = false
+                            gestureText = if (minutes == 0) "定时已关闭" else "定时：$minutes 分钟后停止"
+                        }
+                    }
                 }
             }
         }
