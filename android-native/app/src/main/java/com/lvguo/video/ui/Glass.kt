@@ -738,7 +738,7 @@ fun GlassBottomBar(
                     // 动画值在布局/绘制相位读，不逐帧重组整条底栏
                     .offset { IntOffset(indicatorX.roundToPx(), 0) }
                     .width(segment - 10.dp)
-                    .height(56.dp) // 459 选中药丸随栏高放大
+                    .height(46.dp) // 471 底栏缩小：药丸 56->46
                     .graphicsLayer {
                         alpha = indicatorAlpha
                         scaleX = pillScale; scaleY = pillScale
@@ -831,11 +831,11 @@ fun GlassBottomBar(
                 val proximity = (1f - kotlin.math.abs(
                     buttonPos - index,
                 )).coerceIn(0f, 1f)
-                1f + 0.16f * proximity
+                1f + 0.10f * proximity // 471 选中放大收一档
             }
         }
         Row(
-            Modifier.height(68.dp) /*459 胶囊高放大*/.pointerInput(tabCount, selectedIndex) {
+            Modifier.height(56.dp) /*471 胶囊高 68->56*/.pointerInput(tabCount, selectedIndex) {
                 if (tabCount <= 0 || selectedIndex < 0) return@pointerInput
                 val segmentPx = size.width.toFloat() / tabCount
                 val insetPx = 5.dp.toPx()

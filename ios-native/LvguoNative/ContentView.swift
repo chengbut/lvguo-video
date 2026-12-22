@@ -132,7 +132,10 @@ struct ContentView: View {
                 ? Color.secondary : appearance.themeColor.seed
         )
         .preferredColorScheme(appearance.colorScheme)
-        .onAppear { applyWindowBackground() }
+        .onAppear {
+            applyWindowBackground()
+            applyCompactTabBarAppearance()
+        }
         .task(id: "\(moduleStore.currentSourceId)|\(moduleStore.revision(for: moduleStore.currentSourceId))") {
             await refreshFollowBadge()
         }
@@ -222,6 +225,27 @@ struct ContentView: View {
             succeeded.count < providers.count
             ? max(followBadge.updateCount, mergedCount)
             : mergedCount
+    }
+
+    /// 240 底栏缩小：系统液态玻璃胶囊外框尺寸由
+    /// 系统决定，宿主能收的是内容——标题字号压到
+    /// 9pt（图标/文字另有按钮基准缩放 0.92，见
+    /// TabBarSwipeInstaller.applyScales），下滑收回
+    /// （tabBarMinimizeBehavior）保持不变
+    private func applyCompactTabBarAppearance() {
+        let appearance = UITabBarAppearance()
+        appearance.configureWithDefaultBackground()
+        let font = UIFont.systemFont(ofSize: 9)
+        for item in [
+            appearance.stackedLayoutAppearance,
+            appearance.inlineLayoutAppearance,
+            appearance.compactInlineLayoutAppearance,
+        ] {
+            item.normal.titleTextAttributes = [.font: font]
+            item.selected.titleTextAttributes = [.font: font]
+        }
+        UITabBar.appearance().standardAppearance = appearance
+        UITabBar.appearance().scrollEdgeAppearance = appearance
     }
 
     /// 纯黑深色模式的窗口级落地：深色生效时把窗口底色压成
@@ -337,9 +361,11 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
             return []
         }
 
-        /// 动态缩放：选中按钮放大 1.08；横滑进度中
-        /// 当前按钮随进度收回 1.0、相邻目标按钮
-        /// 随进度放大到 1.12，液态玻璃弹性感。
+        /// 动态缩放（240 底栏缩小）：基准 0.92（图标/文字
+        /// 整体收一档，系统胶囊外框尺寸系统管、不动），
+        /// 选中放大到 0.92*1.08≈0.99；横滑进度中当前
+        /// 按钮随进度收回 0.92、相邻目标按钮随进度
+        /// 放大到 0.92*1.12，液态玻璃弹性感。
         /// progress: -1...1，负=左滑去下一个。
         func applyScales(progress: CGFloat, animated: Bool) {
             let buttons = tabButtons()
@@ -352,12 +378,12 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
             let target = progress < 0 ? current + 1 : current - 1
             let apply = {
                 for (i, button) in buttons.enumerated() {
-                    var scale: CGFloat = 1
+                    var scale: CGFloat = 0.92
                     if i == current {
-                        scale = 1.08 - 0.08 * amount
+                        scale = 0.92 * (1.08 - 0.08 * amount)
                     } else if i == target,
                               buttons.indices.contains(target) {
-                        scale = 1 + 0.12 * amount
+                        scale = 0.92 * (1 + 0.12 * amount)
                     }
                     button.transform = CGAffineTransform(
                         scaleX: scale, y: scale
@@ -377,8 +403,8 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
             }
         }
 
-        /// 切换落定：选中按钮先弹到 1.16 再弹性
-        /// 回到 1.08，其余回到 1.0。
+        /// 切换落定（239）：选中按钮先弹到 0.92*1.16
+        /// 再弹性回到 0.92*1.08，其余回到 0.92。
         func animateSelectionScale() {
             let buttons = tabButtons()
             let tags = effectiveTags(
@@ -387,7 +413,7 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
                   let current = tags.firstIndex(
                       of: selected) else { return }
             for (i, button) in buttons.enumerated() {
-                let peak: CGFloat = i == current ? 1.16 : 1
+                let peak: CGFloat = i == current ? 0.92 * 1.16 : 0.92
                 button.transform = CGAffineTransform(
                     scaleX: peak, y: peak
                 )

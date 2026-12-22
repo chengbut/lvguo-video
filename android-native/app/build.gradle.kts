@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 470 // 470 我的页放大调比例（账号卡/六卡/图标字号间距）
-        versionName = "2.9.73"
+        versionCode = 471 // 471 导航/播放界面缩小+短剧默认竖屏（含470我的页放大）
+        versionName = "2.9.74"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

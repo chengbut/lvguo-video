@@ -4936,12 +4936,12 @@ struct PlayerPage: View {
                     dismiss()
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 44, height: 44)
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 40, height: 40) // 240 顶胶囊44->40
                         .contentShape(Rectangle())
                 }
                 Text(displayTitle)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold)) // 240 标题16->15
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .shadow(color: .black.opacity(0.6), radius: 4)
@@ -4955,8 +4955,8 @@ struct PlayerPage: View {
                     )
             }
             .padding(.leading, 2)
-            .padding(.trailing, 12)
-            .frame(height: 44)
+            .padding(.trailing, 10)
+            .frame(height: 40) // 240 左胶囊高44->40
             .glassEffect(.clear, in: Capsule())
 
             Spacer()
@@ -4984,22 +4984,22 @@ struct PlayerPage: View {
                 // 定时停止（233 与小窗互换）：月亮挪到
                 // 顶栏右胶囊原小窗位置，逻辑不变，仍
                 // 打开 .sleep 二级面板
-                sleepMenuView(height: 44)
+                sleepMenuView(height: 40) // 239
                 Button {
                     showSettings = true
                     showControls()
                 } label: {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 44, height: 44)
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 40, height: 40) // 240 设置钮44->40
                         .contentShape(Rectangle())
                 }
             }
             .padding(.trailing, 2)
-            .frame(height: 44)
+            .frame(height: 40) // 240 右胶囊高44->40
             .glassEffect(.clear, in: Capsule())
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14) // 240 顶栏收窄边距12->14
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
     }
@@ -5022,11 +5022,11 @@ struct PlayerPage: View {
             toolbar
             sliderRow
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 2)
+        .padding(.horizontal, 6) // 240 底胶囊内边距收
+        .padding(.vertical, 1)
         .frame(maxWidth: .infinity)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
-        .padding(.horizontal, 10)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 14) // 240 底胶囊收窄边距10->14
     }
 
     /// 竖屏底部合并胶囊（修复轮 19）：旧版是控制块
@@ -5044,10 +5044,10 @@ struct PlayerPage: View {
             portraitToolbar
             sliderRow
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 2)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 6) // 240 底胶囊内边距收
+        .padding(.vertical, 1)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 14) // 240 底胶囊收窄边距10->14
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
     }
@@ -5080,7 +5080,7 @@ struct PlayerPage: View {
                                 .font(.caption.weight(.medium))
                                 .lineLimit(1)
                         }
-                        .frame(height: 40)
+                        .frame(height: 36) // 240 控制行40->36
                         .contentShape(Rectangle())
                     }
                 } else {
@@ -5088,7 +5088,7 @@ struct PlayerPage: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.75))
                         .lineLimit(1)
-                        .frame(height: 40)
+                        .frame(height: 36)
                 }
             } else if session?.onSelectEpisode != nil
                 || session?.onEpisodeWebFallback != nil {
@@ -5096,7 +5096,7 @@ struct PlayerPage: View {
                     showEpisodes = true
                 } label: {
                     Image(systemName: "list.number")
-                        .frame(width: 36, height: 40)
+                        .frame(width: 34, height: 36) // 239
                         .contentShape(Rectangle())
                 }
             }
@@ -5105,7 +5105,7 @@ struct PlayerPage: View {
                     Task { await switchEpisode(previous: true) }
                 } label: {
                     Image(systemName: "backward.end.fill")
-                        .frame(width: 36, height: 40)
+                        .frame(width: 34, height: 36) // 240 上下集/全屏钮收
                 }
                 .disabled(!session.canPrevious || switching)
             }
@@ -5115,15 +5115,15 @@ struct PlayerPage: View {
                 showControls()
             } label: {
                 Image(systemName: engine.isPaused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 26))
-                    .frame(width: 42, height: 40)
+                    .font(.system(size: 23)) // 240 暂停图标26->23
+                    .frame(width: 38, height: 36)
             }
             if let session {
                 Button {
                     Task { await switchEpisode(previous: false) }
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 36, height: 40)
+                        .frame(width: 34, height: 36) // 240 上下集/全屏钮收
                 }
                 .disabled(!session.canNext || switching)
             }
@@ -5133,7 +5133,7 @@ struct PlayerPage: View {
             } label: {
                 Text(speedLabel(settings.speed))
                     .font(.footnote.weight(.bold))
-                    .frame(minWidth: 36, minHeight: 40)
+                    .frame(minWidth: 34, minHeight: 36) // 240 倍速/画质钮收
                     .contentShape(Rectangle())
             }
             if showsQualityEntry {
@@ -5142,7 +5142,7 @@ struct PlayerPage: View {
                 } label: {
                     Text(qualityLabel)
                         .font(.footnote.weight(.medium))
-                        .frame(minWidth: 36, minHeight: 40)
+                        .frame(minWidth: 34, minHeight: 36) // 240 倍速/画质钮收
                         .contentShape(Rectangle())
                 }
             }
@@ -5150,10 +5150,10 @@ struct PlayerPage: View {
                 toggleFullscreen()
             } label: {
                 Image(systemName: fullscreenIconName)
-                    .frame(width: 36, height: 40)
+                    .frame(width: 34, height: 36) // 240 上下集/全屏钮收
             }
             // PiP 并入第一层右端（234，233 起在右下）
-            pipButton(height: 40)
+            pipButton(height: 36) // 239
         }
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
@@ -5166,7 +5166,7 @@ struct PlayerPage: View {
             startPiP()
         } label: {
             Image(systemName: "pip.enter")
-                .frame(width: 38, height: height)
+                .frame(width: 34, height: height) // 240 小窗钮宽38->34
                 .contentShape(Rectangle())
         }
     }
@@ -5178,8 +5178,8 @@ struct PlayerPage: View {
             openSecondaryPanel(.sleep)
         } label: {
             Image(systemName: sleepOption == .off ? "moon" : "moon.zzz.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .frame(width: 44, height: max(height, 44))
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 40, height: max(height, 40)) // 240 月亮钮44->40
                 .contentShape(Rectangle())
         }
     }
@@ -5191,18 +5191,18 @@ struct PlayerPage: View {
     private var sliderRow: some View {
         HStack(spacing: 8) {
             Text(clockText(displayPosition))
-                .font(.system(size: 11).monospacedDigit())
+                .font(.system(size: 10).monospacedDigit()) // 240 时间11->10
                 .foregroundStyle(.white.opacity(0.9))
                 .lineLimit(1)
                 .fixedSize()
             progressTrack
             Text(clockText(engine.duration))
-                .font(.system(size: 11).monospacedDigit())
+                .font(.system(size: 10).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.9))
                 .lineLimit(1)
                 .fixedSize()
         }
-        .frame(height: 32)
+        .frame(height: 28) // 240 进度行32->28
         .opacity(engine.duration <= 0 ? 0.35 : 1)
         .onChange(of: engine.currentTime) { _, now in
             if let target = scrubValue, abs(now - target) < 1.5 {
@@ -5230,7 +5230,7 @@ struct PlayerPage: View {
             let width = geometry.size.width
             let playedWidth = width * progressFraction
             let bufferedWidth = width * bufferedFraction
-            let thumbSize: CGFloat = isScrubbingProgress ? 18 : 12
+            let thumbSize: CGFloat = isScrubbingProgress ? 16 : 10 // 240 滑块收
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(.white.opacity(0.28))
@@ -5262,7 +5262,7 @@ struct PlayerPage: View {
                         )
                 }
             }
-            .frame(width: width, height: 32)
+            .frame(width: width, height: 28)
             .contentShape(Rectangle())
             .onAppear { sliderTrackWidth = width }
             .onChange(of: width) { _, newWidth in
@@ -5336,7 +5336,7 @@ struct PlayerPage: View {
                     Task { await switchEpisode(previous: true) }
                 } label: {
                     Image(systemName: "backward.end.fill")
-                        .frame(width: 40, height: 40)
+                        .frame(width: 36, height: 36) // 240 横屏工具钮40->36
                 }
                 .disabled(!session.canPrevious || switching)
             }
@@ -5346,15 +5346,15 @@ struct PlayerPage: View {
                 showControls()
             } label: {
                 Image(systemName: engine.isPaused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 26))
-                    .frame(width: 44, height: 40)
+                    .font(.system(size: 23))
+                    .frame(width: 40, height: 36) // 240 横屏暂停钮收
             }
             if let session {
                 Button {
                     Task { await switchEpisode(previous: false) }
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 40, height: 40)
+                        .frame(width: 36, height: 36)
                 }
                 .disabled(!session.canNext || switching)
             }
@@ -5376,7 +5376,7 @@ struct PlayerPage: View {
                 } label: {
                     Text(qualityLabel)
                         .font(.footnote.weight(.medium))
-                        .frame(minWidth: 40, minHeight: 40)
+                        .frame(minWidth: 36, minHeight: 36) // 240 横屏倍速/画质收
                         .contentShape(Rectangle())
                 }
             }
@@ -5385,14 +5385,14 @@ struct PlayerPage: View {
             } label: {
                 Text(speedLabel(settings.speed))
                     .font(.footnote.weight(.bold))
-                    .frame(minWidth: 40, minHeight: 40)
+                    .frame(minWidth: 36, minHeight: 36) // 240 横屏倍速/画质收
                     .contentShape(Rectangle())
             }
             Button {
                 openSecondaryPanel(.fit)
             } label: {
                 Image(systemName: "aspectratio")
-                    .frame(width: 40, height: 40)
+                    .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
             // 选集入口（181）：横屏旧版无选集钮，
@@ -5404,7 +5404,7 @@ struct PlayerPage: View {
                     showEpisodes = true
                 } label: {
                     Image(systemName: "list.number")
-                        .frame(width: 40, height: 40)
+                        .frame(width: 36, height: 36)
                 }
             }
             // 全屏按钮（优化轮 ⑲）：原选集列表按钮与
@@ -5414,13 +5414,13 @@ struct PlayerPage: View {
                 toggleFullscreen()
             } label: {
                 Image(systemName: fullscreenIconName)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 36, height: 36)
             }
             // 小窗按钮常显常亮（修复轮 13；233 起横屏
             // 亦在底部工具栏最右端，定时停止已挪顶栏；
             // 2.3.5 Q5 去半透明）；命中域宽度放大到
             // 44（修复轮 17）
-            pipButton(height: 40)
+            pipButton(height: 36) // 239
         }
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
@@ -5675,8 +5675,8 @@ struct PlayerPage: View {
             Image(systemName: locked ? "lock.fill" : "lock.open")
                 .contentTransition(
                     .symbolEffect(.replace))
-                .font(.headline)
-                .frame(width: 44, height: 44)
+                .font(.subheadline) // 240 锁钮44->40
+                .frame(width: 40, height: 40)
                 .contentShape(Circle())
                 // 透明度看齐首页（修复轮 21，条目 4）：
                 // 旧版 .glass 按钮样式是 .regular 量级，

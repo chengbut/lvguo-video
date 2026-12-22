@@ -2898,9 +2898,9 @@ fun LvguoApp(
               // 462 iOS 底栏：四项大胶囊 + 独立圆形搜索钮同排
               Row(
                   Modifier.fillMaxWidth().navigationBarsPadding()
-                      .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                      .padding(start = 20.dp, end = 20.dp, bottom = 8.dp), // 471 底栏收窄：边距16->20
                   verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
               Box(Modifier.weight(1f)) {
               GlassBottomBar(
@@ -2988,17 +2988,17 @@ fun LvguoApp(
                                   showDiagnostics = false
                                   appState.closeWebPlay()
                               }
-                              .padding(vertical = 3.dp),
+                              .padding(vertical = 2.dp), // 470
                           horizontalAlignment = Alignment.CenterHorizontally,
                           verticalArrangement = Arrangement.Center,
                       ) {
                           com.lvguo.video.ui.LvIconView(
-                              t.icon, size = 26.dp, // 460 底栏图标放大（iOS 口径；459 误改到 TV 顶栏）
+                              t.icon, size = 22.dp, // 471 底栏图标 26->22
                               tint = tabTint,
                               modifier = Modifier,
                           )
                           Text(
-                              t.label, fontSize = 12.sp, lineHeight = 14.sp, // 459 底栏字放大
+                              t.label, fontSize = 11.sp, lineHeight = 12.sp, // 471 底栏字 12->11
                               fontWeight = if (selected) {
                                   FontWeight.SemiBold
                               } else {
@@ -3010,7 +3010,7 @@ fun LvguoApp(
                   }
               }
               }
-              // 圆形搜索钮：与胶囊同高 68dp，搜索态实心高亮
+              // 圆形搜索钮：与胶囊同高 56dp（471 由68收），搜索态实心高亮
               // 466 图标切换补动画：实心高亮底色/图标色 250ms
               // 渐变（原硬切），玻璃面常驻、实心色以 alpha 叠上
               val searchFace by animateColorAsState(
@@ -3038,7 +3038,7 @@ fun LvguoApp(
                   label = "searchTint",
               )
               Box(
-                  Modifier.size(68.dp)
+                  Modifier.size(56.dp)
                       .shadow(8.dp, CircleShape, clip = false)
                       .clip(CircleShape)
                       .glassSurface(
@@ -3066,7 +3066,7 @@ fun LvguoApp(
                   contentAlignment = Alignment.Center,
               ) {
                   com.lvguo.video.ui.LvIconView(
-                      com.lvguo.video.ui.LvIcon.SEARCH, size = 27.dp,
+                      com.lvguo.video.ui.LvIcon.SEARCH, size = 23.dp, // 471 搜索图标27->23
                       tint = searchTint,
                   )
               }

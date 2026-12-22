@@ -398,17 +398,26 @@ fun PlayerScreen(
     var videoAspect by remember { mutableFloatStateOf(0f) }
     // 439 实际视频高：未知画质标签回填真实高度
     var videoHeightPx by remember { mutableIntStateOf(0) }
-    // 439 播放方向：横版(>1)自动横屏、竖版(<=1)锁竖屏；
-    // 未知(0)先竖屏等尺寸。用户手动切竖后本集不回弹
-    // （manualPortrait 守卫），手动切横清守卫；切集
-    // 重置守卫按新集尺寸再自动判定。TV 恒横屏不参与
-    var manualPortrait by remember(request.drama.id) {
+    // 471 播放方向：短剧默认竖屏（点开不自动横屏，
+    // 手动全屏仍可横）；普通横版剧保持 439 口径自动
+    // 横屏，竖版锁竖屏，未知先竖屏等尺寸。手动切过
+    // 方向后本集不回弹（manualOrientation 守卫），
+    // 切集重置守卫按新集再判定。TV 恒横屏不参与。
+    // 短剧判定：源标记 contentType=drama / 已知短剧源 /
+    // 多集(>=30)且单集<=12分钟，三者任一（普通剧单集
+    // 40分钟上下不会误判）
+    var manualOrientation by remember(request.drama.id) {
         mutableStateOf(false)
     }
+    val isShortDrama = request.drama.contentType == "drama" ||
+        request.drama.source in setOf(
+            "lvguo", "hgai", "ai2048", "douyin", "xifan",
+        ) || (request.chapters.size >= 30 &&
+            durationMs in 1..(12 * 60 * 1000L))
     val isLandscapeVideo = videoAspect > 1f
     LaunchedEffect(request.drama.id, isTv) {
         if (!isTv) {
-            manualPortrait = false
+            manualOrientation = false
             context.findActivity()?.requestedOrientation =
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         }
@@ -416,15 +425,18 @@ fun PlayerScreen(
     // 切集重置手动守卫按新集尺寸自动判定；实际高不清
     // （同尺寸新集尺寸回调可能不重放，清了标签回未知）
     LaunchedEffect(chapterIndex) {
-        manualPortrait = false
+        manualOrientation = false
     }
-    LaunchedEffect(videoAspect, isTv, manualPortrait) {
-        if (isTv || videoAspect <= 0f) return@LaunchedEffect
-        if (videoAspect <= 1f) {
+    LaunchedEffect(videoAspect, isTv, manualOrientation, isShortDrama) {
+        if (isTv || videoAspect <= 0f || manualOrientation) {
+            return@LaunchedEffect
+        }
+        if (videoAspect <= 1f || isShortDrama) {
+            // 471 短剧/竖版默认竖屏，不自动横屏
             context.findActivity()?.requestedOrientation =
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-        } else if (!manualPortrait) {
-            // 439 横版自动横屏（手动切竖后不回弹）
+        } else {
+            // 439 普通横版自动横屏（手动切竖后不回弹）
             context.findActivity()?.requestedOrientation =
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
@@ -3665,7 +3677,7 @@ fun PlayerScreen(
             ) {
                 Box(
                     Modifier.padding(start = sideStart + 10.dp)
-                        .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
+                        .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp) // 471 锁钮54->46
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                         .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
                         .tvFocusHighlight(RoundedCornerShape(50))
@@ -3914,11 +3926,12 @@ fun PlayerScreen(
                 // 465 顶栏左右两胶囊（对齐 iOS）：左胶囊返回+标题
                 // weight 占剩余宽尾部省略，右胶囊定时+设置固定宽，
                 // 两胶囊间留 10dp 缝，不再一整条
+                // 471 顶胶囊收一档：48->40（小屏44->38，TV不动）
                 val topBarH = when {
                     isTv -> 42.dp
-                    isLandscape -> 48.dp
-                    configuration.screenWidthDp < 360 -> 44.dp
-                    else -> 48.dp
+                    isLandscape -> 40.dp
+                    configuration.screenWidthDp < 360 -> 38.dp
+                    else -> 40.dp
                 }
                 Row(
                     Modifier.align(Alignment.TopCenter).fillMaxWidth()
@@ -3928,7 +3941,7 @@ fun PlayerScreen(
                             top = if (isTv) topPad + 10.dp else topPad,
                         ),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                 Row(
                     Modifier.weight(1f).height(topBarH)
@@ -3938,7 +3951,7 @@ fun PlayerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
-                        Modifier.size(44.dp)
+                        Modifier.size(40.dp) // 471 返回钮44->40
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .clickable {
                                 releaseMpv(); PlaybackHolder.release(context); onBack()
@@ -3956,7 +3969,7 @@ fun PlayerScreen(
                                 ""
                             },
                         color = Color.White,
-                        fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp, fontWeight = FontWeight.SemiBold, // 471 标题15->14
                         maxLines = 1, softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                         style = TextStyle(
@@ -3981,21 +3994,21 @@ fun PlayerScreen(
                     if (!isTv && showSpeedMeter && netSpeedText.isNotEmpty()) {
                         Text(
                             netSpeedText, color = Color.White.copy(alpha = 0.9f),
-                            fontSize = 11.sp, maxLines = 1, softWrap = false,
-                            modifier = Modifier.padding(start = 10.dp, end = 2.dp),
+                            fontSize = 10.sp, maxLines = 1, softWrap = false, // 471 网速11->10
+                            modifier = Modifier.padding(start = 8.dp, end = 2.dp),
                         )
                     }
                     if (!isTv && showClock && clockText.isNotEmpty()) {
                         Text(
                             clockText, color = Color.White.copy(alpha = 0.9f),
-                            fontSize = 11.sp, maxLines = 1, softWrap = false,
-                            modifier = Modifier.padding(start = 6.dp, end = 2.dp),
+                            fontSize = 10.sp, maxLines = 1, softWrap = false, // 471 时钟11->10
+                            modifier = Modifier.padding(start = 4.dp, end = 2.dp),
                         )
                     }
                     // 461 定时（对齐 iOS 顶栏右胶囊）：直达定时面板，
                     // 已设定时显示分钟/播完本集，不再埋设置底部
                     if (!isTv) Box(
-                        Modifier.height(44.dp).widthIn(min = 44.dp)
+                        Modifier.height(40.dp).widthIn(min = 40.dp) // 471 定时钮44->40
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .clickable {
                                 pokeChrome(); showSleepPanel = true
@@ -4016,7 +4029,7 @@ fun PlayerScreen(
                     // 305 设置与小窗互换：设置上移顶栏右端
                     // （横屏顶栏同样显示设置，底栏小窗在右端）
                     Box(
-                        Modifier.size(44.dp)
+                        Modifier.size(40.dp) // 471 设置钮44->40
                             .focusRequester(tvSettingsTopFocusRequester)
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .clickable {
@@ -4032,7 +4045,7 @@ fun PlayerScreen(
                 if (!isTv) Box(
                     Modifier.align(Alignment.CenterStart)
                         .padding(start = sideStart + 8.dp)
-                        .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
+                        .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp) // 471 锁钮54->46
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                         .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
                         .tvFocusHighlight(RoundedCornerShape(50))
@@ -4040,7 +4053,7 @@ fun PlayerScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        LvIconView(LvIcon.LOCK, size = 18.dp, tint = Color.White)
+                        LvIconView(LvIcon.LOCK, size = 16.dp, tint = Color.White) // 470
                         Text("锁定", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
                     }
                 }
@@ -4054,11 +4067,12 @@ fun PlayerScreen(
                             bottom = safeBottom + if (isTv) 18.dp else 0.dp,
                         )
                         .onSizeChanged { chromeHeight = with(density) { it.height.toDp() } }
-                        .glassSurface(RoundedCornerShape(28.dp), elevation = 2.dp, specular = true)
-                        .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(28.dp))
-                        .padding(horizontal = 16.dp, vertical = if (isTv) 3.dp else 6.dp),
+                        .glassSurface(RoundedCornerShape(22.dp), elevation = 2.dp, specular = true)
+                        .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(22.dp))
+                        // 471 底胶囊内边距 h16->12 v6->4、圆角28->22
+                        .padding(horizontal = 12.dp, vertical = if (isTv) 3.dp else 4.dp),
                 ) {
-                    val toolbarHeight = 44.dp
+                    val toolbarHeight = 40.dp // 471 工具钮高44->40
                     val timeText = formatTime(
                         if (scrubbing) (scrubValue * durationMs).toLong()
                         else positionMs
@@ -4078,7 +4092,7 @@ fun PlayerScreen(
                     fun SpeedButton() {
                         Box(
                             Modifier.heightIn(min = toolbarHeight)
-                                .widthIn(min = 44.dp)
+                                .widthIn(min = 40.dp) // 471 倍速钮宽收
                                 .focusRequester(tvSpeedFocusRequester)
                                 .tvFocusHighlight(RoundedCornerShape(12.dp))
                                 .clickable {
@@ -4092,7 +4106,7 @@ fun PlayerScreen(
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
-                                    speedLabel, color = Color.White, fontSize = 15.sp,
+                                    speedLabel, color = Color.White, fontSize = 13.sp, // 471 倍速15->13
                                     fontWeight = FontWeight.Bold, maxLines = 1,
                                     softWrap = false,
                                     lineHeight = 16.sp,
@@ -4110,7 +4124,7 @@ fun PlayerScreen(
                         // 按钮保留但禁用变淡，点了给提示不转
                         val canToggle = !isTv && (isLandscape || isLandscapeVideo) // 300 TV不参与方向
                         Box(
-                            Modifier.size(width = 44.dp, height = toolbarHeight)
+                            Modifier.size(width = 40.dp, height = toolbarHeight) // 471 全屏钮收
                                 .tvFocusHighlight(RoundedCornerShape(12.dp))
                                 .clickable {
                                     pokeChrome()
@@ -4118,8 +4132,8 @@ fun PlayerScreen(
                                         gestureText = "竖版视频锁定竖屏"
                                         return@clickable
                                     }
-                                    // 439 手动切竖守卫防自动回弹
-                                    manualPortrait = isLandscape
+                                    // 471 手动切方向守卫防自动回弹
+                                    manualOrientation = true
                                     context.findActivity()?.requestedOrientation =
                                         if (isLandscape) {
                                             ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -4145,11 +4159,11 @@ fun PlayerScreen(
                     fun SliderRow(modifier: Modifier = Modifier) {
                         // 305 进度条细一点，横屏更细；容器高保触摸面积
                         val trackH = if (isLandscape) 2.dp else 3.dp
-                        val thumbW = if (isLandscape) 24.dp else 28.dp
-                        val thumbH = if (isLandscape) 10.dp else 14.dp
+                        val thumbW = if (isLandscape) 20.dp else 24.dp // 471 滑块收
+                        val thumbH = if (isLandscape) 8.dp else 12.dp
                         Box(
                             modifier
-                                .height(if (isTv) 24.dp else if (isLandscape) 30.dp else 36.dp)
+                                .height(if (isTv) 24.dp else if (isLandscape) 26.dp else 30.dp) // 471 进度行36/30->30/26
                                 .then(
                                     if (isTv) {
                                         Modifier.tvFocusHighlight(
@@ -4372,13 +4386,13 @@ fun PlayerScreen(
                                     else positionMs
                                 ),
                                 color = Color.White.copy(alpha = 0.9f),
-                                fontSize = 11.sp, maxLines = 1, softWrap = false,
+                                fontSize = 10.sp, maxLines = 1, softWrap = false, // 471 时间11->10
                             )
-                            SliderRow(Modifier.weight(1f).padding(horizontal = 8.dp))
+                            SliderRow(Modifier.weight(1f).padding(horizontal = 6.dp))
                             Text(
                                 formatTime(durationMs),
                                 color = Color.White.copy(alpha = 0.9f),
-                                fontSize = 11.sp, maxLines = 1, softWrap = false,
+                                fontSize = 10.sp, maxLines = 1, softWrap = false,
                             )
                         }
                     }
@@ -4389,14 +4403,14 @@ fun PlayerScreen(
                     // 比例在设置面板），不再两处重复。
                     @Composable
                     fun BottomControlRow() {
-                        val btnW = if (isLandscape) 52.dp else 44.dp
+                        val btnW = if (isLandscape) 46.dp else 40.dp // 471 底栏钮宽52/44->46/40
                         Row(
                             Modifier.fillMaxWidth()
-                                .height(if (isTv) 42.dp else 48.dp),
+                                .height(if (isTv) 42.dp else 42.dp), // 471 控制行48->42
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Box(
-                                Modifier.heightIn(min = 44.dp)
+                                Modifier.heightIn(min = 40.dp)
                                     .widthIn(min = btnW)
                                     .focusRequester(tvEpisodesFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
@@ -4424,7 +4438,7 @@ fun PlayerScreen(
                                 "下一集",
                             ).forEachIndexed { idx, label ->
                                 Box(
-                                    Modifier.size(width = btnW, height = 48.dp)
+                                    Modifier.size(width = btnW, height = 42.dp)
                                         .then(
                                             if (idx == 1) {
                                                 Modifier.focusRequester(
@@ -4482,7 +4496,7 @@ fun PlayerScreen(
                             Spacer(Modifier.weight(1f))
                             SpeedButton()
                             Box(
-                                Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp)
+                                Modifier.heightIn(min = 40.dp).widthIn(min = 40.dp)
                                     .focusRequester(tvQualityFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .clickable {
@@ -4504,7 +4518,7 @@ fun PlayerScreen(
                                     Text(
                                         variant?.label?.ifBlank { "自动" }
                                             ?: "自动",
-                                        color = Color.White, fontSize = 14.sp,
+                                        color = Color.White, fontSize = 13.sp, // 471 画质14->13
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1, softWrap = false,
                                         lineHeight = 15.sp,
@@ -4518,7 +4532,7 @@ fun PlayerScreen(
                             FullscreenButton()
                             if (!isTv) {
                                 Box(
-                                    Modifier.size(width = 44.dp, height = 48.dp)
+                                    Modifier.size(width = 40.dp, height = 42.dp) // 471 小窗钮收
                                         .tvFocusHighlight(
                                             RoundedCornerShape(12.dp),
                                         )
@@ -5095,12 +5109,12 @@ fun PlayerScreen(
             if (!isTv) {
             // 298 横屏只给横版视频；竖版锁竖屏按钮禁用
             OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = isLandscapeVideo && !isTv, onClick = {
-                manualPortrait = false
+                manualOrientation = true
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }) { Text("横屏") }
             OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = !isTv, onClick = {
-                manualPortrait = true
+                manualOrientation = true
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             }) { Text("竖屏") }
@@ -5488,7 +5502,7 @@ private fun PlayerActionChip(
 @Composable
 private fun PlayerLabeledGlyph(kind: PlayerGlyphKind, label: String) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        PlayerGlyph(kind, 18.dp, Color.White)
+        PlayerGlyph(kind, 16.dp, Color.White) // 471 图标18->16
         Text(
             label, color = Color.White, fontSize = 9.sp,
             lineHeight = 10.sp, maxLines = 1,
