@@ -1573,7 +1573,7 @@ fun LvguoApp(
                                     Arrangement.spacedBy(8.dp),
                             ) {
                                 com.lvguo.video.ui.LvIconView(
-                                    t.icon, size = 20.dp,
+                                    t.icon, size = 26.dp, // 459 底栏图标放大（iOS 口径）
                                     tint = tabContentColor,
                                 )
                                 Text(
@@ -2919,7 +2919,7 @@ fun LvguoApp(
                               modifier = Modifier,
                           )
                           Text(
-                              t.label, fontSize = 10.sp, lineHeight = 11.sp,
+                              t.label, fontSize = 12.sp, lineHeight = 14.sp, // 459 底栏字放大
                               fontWeight = if (selected) {
                                   FontWeight.SemiBold
                               } else {

@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 458 // 458 内测通道客户端（beta 按账号推送），内测构建不进公开 Release，见 beta-channel/android-beta-build.txt
-        versionName = "2.9.61"
+        versionCode = 459 // 459 安卓首页改版：横版大海报+两列横版大卡+底栏按 iOS 放大（主人参考图）
+        versionName = "2.9.62"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

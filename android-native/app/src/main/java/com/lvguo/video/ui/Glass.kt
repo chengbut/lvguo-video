@@ -622,7 +622,7 @@ fun GlassBottomBar(
     val realBlur = !isTv && Build.VERSION.SDK_INT >= 31
     var m = Modifier
         .navigationBarsPadding()
-        .padding(start = 20.dp, end = 20.dp, bottom = 10.dp) // 301 微信式悬浮胶囊边距
+        .padding(start = 16.dp, end = 16.dp, bottom = 10.dp) // 459 底栏放大贴边距（iOS 口径）
         .shadow(
             if (isTv) 0.dp else 8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
             ambientColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
@@ -711,7 +711,7 @@ fun GlassBottomBar(
                     // 动画值在布局/绘制相位读，不逐帧重组整条底栏
                     .offset { IntOffset(indicatorX.roundToPx(), 0) }
                     .width(segment - 10.dp)
-                    .height(48.dp) // 301 选中药丸
+                    .height(56.dp) // 459 选中药丸随栏高放大
                     .graphicsLayer {
                         alpha = indicatorAlpha
                         scaleX = pillScale; scaleY = pillScale
@@ -808,7 +808,7 @@ fun GlassBottomBar(
             }
         }
         Row(
-            Modifier.height(58.dp) /*301胶囊高*/.pointerInput(tabCount, selectedIndex) {
+            Modifier.height(68.dp) /*459 胶囊高放大*/.pointerInput(tabCount, selectedIndex) {
                 if (tabCount <= 0 || selectedIndex < 0) return@pointerInput
                 val segmentPx = size.width.toFloat() / tabCount
                 val insetPx = 5.dp.toPx()

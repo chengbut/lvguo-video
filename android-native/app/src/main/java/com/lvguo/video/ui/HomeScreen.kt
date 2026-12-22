@@ -445,6 +445,8 @@ fun DramaCard(
     blurCover: Boolean = false,
     /** 瀑布流可变比例（1.12）：封面按真实比例钳制 0.55–0.9，未到位先 2:3。 */
     variableRatio: Boolean = false,
+    /** 459 首页横版大卡（主人参考图）：手机 16:9 两列，TV/其它页不变。 */
+    wide: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -459,7 +461,8 @@ fun DramaCard(
     // （瀑布流 VariableCoverFrame 圆角 10、比例钳制 2:3–16:9）、
     // 标题 footnote medium 13 预留两行、集数 caption2 11 secondary；
     // TV 三米外看标题放大到 15、副标题 12
-    val coverRadius = if (effectiveVariableRatio) 10.dp else 14.dp
+    val isWide = wide && !isTv
+    val coverRadius = if (isWide) 12.dp else if (effectiveVariableRatio) 10.dp else 14.dp
     // State 对象传给 tvCoverFocus：卡体内不读 .value，
     // 移焦不重组整卡（见 TvSupport.tvCoverFocus）
     val tvFocusedState = remember { mutableStateOf(false) }
@@ -495,7 +498,8 @@ fun DramaCard(
             CoverImage(drama.coverUrl, drama.title,
                 Modifier.fillMaxWidth()
                     .aspectRatio(
-                        if (effectiveVariableRatio) coverAspect else 2f / 3f,
+                        if (isWide) 16f / 9f
+                        else if (effectiveVariableRatio) coverAspect else 2f / 3f,
                     )
                     .clip(RoundedCornerShape(coverRadius)),
                 blur = blurCover,
@@ -504,6 +508,15 @@ fun DramaCard(
                 maxPixelSize = if (isTv) 320 else 512,
                 fade = !isTv,
                 onBitmapRatio = ratioCallback)
+            if (isWide && drama.totalEpisodes > 0) Text(
+                "共${drama.totalEpisodes}集", fontSize = 12.sp,
+                color = Color.White,
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
             if (progress > 0f) Box(Modifier.align(Alignment.BottomStart)
                 .clip(RoundedCornerShape(
                     bottomStart = coverRadius, bottomEnd = coverRadius,
@@ -511,26 +524,33 @@ fun DramaCard(
                 .fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp)
                 .background(MaterialTheme.colorScheme.primary))
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(if (isWide) 8.dp else 6.dp))
         // TV 深底：片名显式白色（跟主题会黑字不可见）、
         // 1 行省略保行高齐；手机保持原 2 行主题色
         Text(drama.title.ifBlank { "短剧" },
-            maxLines = if (isTv) 1 else 2,
-            minLines = if (isTv) 1 else 2,
-            fontSize = if (isTv) 14.sp else 13.sp,
-            lineHeight = if (isTv) 19.sp else 18.sp,
+            maxLines = if (isTv || isWide) 1 else 2,
+            minLines = if (isTv || isWide) 1 else 2,
+            fontSize = if (isWide) 16.sp else if (isTv) 14.sp else 13.sp,
+            lineHeight = if (isWide) 21.sp else if (isTv) 19.sp else 18.sp,
             color = if (isTv) Color.White
             else MaterialTheme.colorScheme.onSurface,
             overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-        val sub = remember(drama.totalEpisodes, drama.score, drama.year) {
-            listOf(
-                if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
-                drama.score, drama.year,
-            ).filter { it.isNotBlank() }.joinToString(" · ")
+        val sub = remember(drama.totalEpisodes, drama.score, drama.year, drama.desc, isWide) {
+            if (isWide) {
+                drama.desc.ifBlank {
+                    listOf(drama.score, drama.year)
+                        .filter { it.isNotBlank() }.joinToString(" · ")
+                }
+            } else {
+                listOf(
+                    if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
+                    drama.score, drama.year,
+                ).filter { it.isNotBlank() }.joinToString(" · ")
+            }
         }
         if (sub.isNotBlank()) Text(
-            sub, fontSize = if (isTv) 12.sp else 11.sp,
-            lineHeight = if (isTv) 16.sp else 14.sp,
+            sub, fontSize = if (isWide) 13.sp else if (isTv) 12.sp else 11.sp,
+            lineHeight = if (isWide) 17.sp else if (isTv) 16.sp else 14.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = if (isTv) Color.White.copy(alpha = 0.65f)
             else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -719,8 +739,9 @@ private fun HomeSkeletonGrid(columns: Int, topPadding: androidx.compose.ui.unit.
             label = "skeletonAlpha",
         )
     }
+    val skeletonWide = !isTv && !LocalIsPad.current
     LazyVerticalGrid(
-        GridCells.Fixed(columns),
+        GridCells.Fixed(if (skeletonWide) 2 else columns),
         // alpha 在绘制相位读，呼吸不逐帧重组整网格
         Modifier.fillMaxSize().graphicsLayer {
             this.alpha = alphaState.value
@@ -739,8 +760,9 @@ private fun HomeSkeletonGrid(columns: Int, topPadding: androidx.compose.ui.unit.
         items(9) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(
-                    Modifier.fillMaxWidth().aspectRatio(2f / 3f)
-                        .clip(RoundedCornerShape(14.dp))
+                    Modifier.fillMaxWidth()
+                        .aspectRatio(if (skeletonWide) 16f / 9f else 2f / 3f)
+                        .clip(RoundedCornerShape(if (skeletonWide) 12.dp else 14.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                 )
                 Box(
@@ -812,12 +834,12 @@ private fun HeroCarousel(
     Column {
         HorizontalPager(
             state = pager,
-            modifier = Modifier.fillMaxWidth().height(460.dp),
+            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f), // 459 横版大海报（主人参考图）
         ) { page ->
             val drama = heroes[page]
             Box(
                 Modifier.fillMaxSize()
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .clickable { onOpen(drama, page) },
             ) {
                 CoverImage(
@@ -836,6 +858,24 @@ private fun HeroCarousel(
                         ),
                     ),
                 )
+                // 459 轮播点压图右下（参考图），不再占图下行
+                Row(
+                    Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    heroes.indices.forEach { i ->
+                        Box(
+                            Modifier.size(
+                                width = if (i == pager.currentPage) 14.dp else 6.dp,
+                                height = 6.dp,
+                            ).clip(RoundedCornerShape(50))
+                                .background(
+                                    if (i == pager.currentPage) Color.White
+                                    else Color.White.copy(alpha = 0.45f),
+                                ),
+                        )
+                    }
+                }
                 if (sourceName.isNotBlank()) {
                     Text(
                         sourceName, fontSize = 12.sp,
@@ -887,52 +927,26 @@ private fun HeroCarousel(
                     if (drama.desc.isNotBlank()) {
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            drama.desc, fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.88f),
-                            maxLines = 2,
+                            drama.desc, fontSize = 15.sp,
+                            color = Color.White.copy(alpha = 0.92f),
+                            maxLines = 1,
                         )
                     }
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            heroes.indices.forEach { i ->
-                Box(
-                    Modifier.padding(horizontal = 3.dp)
-                        .size(
-                            width = if (i == pager.currentPage) {
-                                18.dp
-                            } else 6.dp,
-                            height = 6.dp,
-                        )
-                        .clip(RoundedCornerShape(50))
-                        .background(
-                            if (i == pager.currentPage) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                                    .copy(alpha = 0.25f)
-                            },
-                        ),
-                )
-            }
-        }
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(14.dp))
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "推荐", fontSize = 18.sp,
+                "推荐", fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
             Text(
-                "查看全部 ›", fontSize = 13.sp,
+                "查看全部 ›", fontSize = 14.sp,
                 color = MaterialTheme.colorScheme.primary,
             )
         }
@@ -2884,14 +2898,13 @@ fun HomeScreen(
                     }
                 }
             }
-            // iOS 首页网格：LazyVGrid adaptive min 104、列距 12、
-            // 行距 14、格子固定 2:3（旧版安卓瀑布流可变比例，
-            // 与 iOS 首页不一致、行高参差）。TV/平板保留固定列数
+            // 459 主人参考图：手机首页两列横版大卡（原三列
+            // 竖版小卡太小）；TV/平板保留原固定列数与竖卡
             else -> LazyVerticalGrid(
                 if (isTv || LocalIsPad.current) {
                     GridCells.Fixed(columns)
                 } else {
-                    GridCells.Adaptive(96.dp)
+                    GridCells.Fixed(2)
                 },
                 Modifier.fillMaxSize(),
                 state = homeGridState,
@@ -2905,7 +2918,7 @@ fun HomeScreen(
                     if (isTv) 10.dp else 12.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(
-                    if (isTv) 12.dp else 14.dp,
+                    if (isTv) 12.dp else 18.dp,
                 ),
             ) {
                 if (!isTv && items.isNotEmpty()) {
@@ -2921,6 +2934,7 @@ fun HomeScreen(
                 ) { index, drama ->
                     DramaCard(
                         drama, blurCover = blurCovers,
+                        wide = !isTv && !LocalIsPad.current,
                         modifier = when {
                             drama.id == restoreFocusId ->
                                 Modifier.tvInitialFocusOnce(
