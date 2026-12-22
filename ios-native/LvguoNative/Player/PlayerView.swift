@@ -4924,11 +4924,13 @@ struct PlayerPage: View {
         if windowSize.width > windowSize.height {
             return 200
         }
-        return nil
+        // 242 竖屏标题限宽130：长剧名截断，顶左右胶囊
+        // 之间保住缝，不再贴一起
+        return 130
     }
 
     private var topBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) { // 242 顶胶囊间距收6+Spacer保缝
             HStack(spacing: 2) {
                 Button {
                     saveProgressNow()
@@ -4959,7 +4961,7 @@ struct PlayerPage: View {
             .frame(height: 40) // 240 左胶囊高44->40
             .glassEffect(.clear, in: Capsule())
 
-            Spacer()
+            Spacer(minLength: 8) // 242 顶左右胶囊保缝≥20
 
             HStack(spacing: 2) {
                 if settings.showNetworkSpeed,
@@ -5064,7 +5066,7 @@ struct PlayerPage: View {
     }
 
     private var portraitToolbar: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) { // 242 竖屏底排间距2->4匀分
             // 选集并入第一层左端（234）：集数小字可点开选集，
             // 不再另起一行；无集数标签但可切集时出列表图标
             if let caption = currentEpisodeCaption {
@@ -5100,12 +5102,13 @@ struct PlayerPage: View {
                         .contentShape(Rectangle())
                 }
             }
+            Spacer(minLength: 4) // 242 左组与中组匀距
             if let session {
                 Button {
                     Task { await switchEpisode(previous: true) }
                 } label: {
                     Image(systemName: "backward.end.fill")
-                        .frame(width: 34, height: 36) // 240 上下集/全屏钮收
+                        .frame(width: 32, height: 36) // 242 上下集/全屏32省给间距
                 }
                 .disabled(!session.canPrevious || switching)
             }
@@ -5116,24 +5119,24 @@ struct PlayerPage: View {
             } label: {
                 Image(systemName: engine.isPaused ? "play.fill" : "pause.fill")
                     .font(.system(size: 23)) // 240 暂停图标26->23
-                    .frame(width: 38, height: 36)
+                    .frame(width: 36, height: 36) // 242 暂停钮36省给间距
             }
             if let session {
                 Button {
                     Task { await switchEpisode(previous: false) }
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 34, height: 36) // 240 上下集/全屏钮收
+                        .frame(width: 32, height: 36) // 242 上下集/全屏32省给间距
                 }
                 .disabled(!session.canNext || switching)
             }
-            Spacer(minLength: 2)
+            Spacer(minLength: 4)
             Button {
                 openSecondaryPanel(.speed)
             } label: {
                 Text(speedLabel(settings.speed))
                     .font(.footnote.weight(.bold))
-                    .frame(minWidth: 34, minHeight: 36) // 240 倍速/画质钮收
+                    .frame(minWidth: 38, minHeight: 36) // 242 倍速/画质保38不粘字
                     .contentShape(Rectangle())
             }
             if showsQualityEntry {
@@ -5142,7 +5145,7 @@ struct PlayerPage: View {
                 } label: {
                     Text(qualityLabel)
                         .font(.footnote.weight(.medium))
-                        .frame(minWidth: 34, minHeight: 36) // 240 倍速/画质钮收
+                        .frame(minWidth: 38, minHeight: 36) // 242 倍速/画质保38不粘字
                         .contentShape(Rectangle())
                 }
             }
@@ -5150,7 +5153,7 @@ struct PlayerPage: View {
                 toggleFullscreen()
             } label: {
                 Image(systemName: fullscreenIconName)
-                    .frame(width: 34, height: 36) // 240 上下集/全屏钮收
+                    .frame(width: 32, height: 36) // 242 上下集/全屏32省给间距
             }
             // PiP 并入第一层右端（234，233 起在右下）
             pipButton(height: 36) // 239

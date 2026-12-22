@@ -3941,7 +3941,7 @@ fun PlayerScreen(
                             top = if (isTv) topPad + 10.dp else topPad,
                         ),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (!isTv && !isLandscape) 12.dp else 8.dp), // 472 竖屏顶胶囊留缝12
                 ) {
                 Row(
                     Modifier.weight(1f).height(topBarH)
@@ -4061,8 +4061,8 @@ fun PlayerScreen(
                 Column(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .padding(
-                            start = (if (isTv) 28.dp else 12.dp) + sideStart,
-                            end = (if (isTv) 28.dp else 12.dp) + sideEnd,
+                            start = (if (isTv) 28.dp else if (isLandscape) 12.dp else 10.dp) + sideStart,
+                            end = (if (isTv) 28.dp else if (isLandscape) 12.dp else 10.dp) + sideEnd,
                             // TV overscan 安全边距, 控件不被切
                             bottom = safeBottom + if (isTv) 18.dp else 0.dp,
                         )
@@ -4070,7 +4070,7 @@ fun PlayerScreen(
                         .glassSurface(RoundedCornerShape(22.dp), elevation = 2.dp, specular = true)
                         .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(22.dp))
                         // 471 底胶囊内边距 h16->12 v6->4、圆角28->22
-                        .padding(horizontal = 12.dp, vertical = if (isTv) 3.dp else 4.dp),
+                        .padding(horizontal = if (!isTv && !isLandscape) 8.dp else 12.dp, vertical = if (isTv) 3.dp else 4.dp), // 472 竖屏内边距让给底排间距
                 ) {
                     val toolbarHeight = 40.dp // 471 工具钮高44->40
                     val timeText = formatTime(
@@ -4124,7 +4124,7 @@ fun PlayerScreen(
                         // 按钮保留但禁用变淡，点了给提示不转
                         val canToggle = !isTv && (isLandscape || isLandscapeVideo) // 300 TV不参与方向
                         Box(
-                            Modifier.size(width = 40.dp, height = toolbarHeight) // 471 全屏钮收
+                            Modifier.size(width = if (isLandscape) 40.dp else 36.dp, height = toolbarHeight) // 472 竖屏全屏钮36给间距
                                 .tvFocusHighlight(RoundedCornerShape(12.dp))
                                 .clickable {
                                     pokeChrome()
@@ -4403,15 +4403,23 @@ fun PlayerScreen(
                     // 比例在设置面板），不再两处重复。
                     @Composable
                     fun BottomControlRow() {
-                        val btnW = if (isLandscape) 46.dp else 40.dp // 471 底栏钮宽52/44->46/40
+                        val btnW = if (isLandscape) 46.dp else 36.dp // 472 竖屏钮40->36，省出间距匀分
                         Row(
                             Modifier.fillMaxWidth()
                                 .height(if (isTv) 42.dp else 42.dp), // 471 控制行48->42
                             verticalAlignment = Alignment.CenterVertically,
+                            // 472 竖屏底排间距匀分（SpaceBetween），
+                            // 不再靠两处 weight 弹性缝被挤到零致字粘；
+                            // 横屏/TV 保持原三组布局
+                            horizontalArrangement = if (!isTv && !isLandscape) {
+                                Arrangement.SpaceBetween
+                            } else {
+                                Arrangement.Start
+                            },
                         ) {
                             Box(
                                 Modifier.heightIn(min = 40.dp)
-                                    .widthIn(min = btnW)
+                                    .widthIn(min = if (isLandscape) btnW else 40.dp) // 472 选集保40不挤字
                                     .focusRequester(tvEpisodesFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .clickable {
@@ -4431,7 +4439,7 @@ fun PlayerScreen(
                                     )
                                 }
                             }
-                            Spacer(Modifier.weight(1f))
+                            if (isTv || isLandscape) Spacer(Modifier.weight(1f))
                             listOf(
                                 "上一集",
                                 if (intentPlaying) "暂停" else "播放",
@@ -4493,7 +4501,7 @@ fun PlayerScreen(
                                     }
                                 }
                             }
-                            Spacer(Modifier.weight(1f))
+                            if (isTv || isLandscape) Spacer(Modifier.weight(1f))
                             SpeedButton()
                             Box(
                                 Modifier.heightIn(min = 40.dp).widthIn(min = 40.dp)
@@ -4532,7 +4540,7 @@ fun PlayerScreen(
                             FullscreenButton()
                             if (!isTv) {
                                 Box(
-                                    Modifier.size(width = 40.dp, height = 42.dp) // 471 小窗钮收
+                                    Modifier.size(width = if (isLandscape) 40.dp else 36.dp, height = 42.dp) // 472 竖屏小窗钮36给间距
                                         .tvFocusHighlight(
                                             RoundedCornerShape(12.dp),
                                         )
