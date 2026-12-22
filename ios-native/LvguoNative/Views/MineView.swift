@@ -116,7 +116,7 @@ struct MineView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(spacing: 12) { // 239 我的页放大：卡间距 8->12
+                LazyVStack(spacing: 12 * mineScale) { // 241 按安卓470定版：卡间距12*scale
                     // 绿果账号卡置顶（红果昵称头像），
                     // 源登录块在账号详情页内
                     ownAccountCard
@@ -154,13 +154,13 @@ struct MineView: View {
                         subtitle: "代理、诊断、备份与更新"
                     ) { SystemHubView() }
                     Text(AppVersion.display)
-                        .font(.subheadline)
+                        .font(.system(size: 13.5)) // 241 同安卓470版本号
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 8)
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 16)
+                .padding(.top, 10) // 241 同安卓470顶部留白10
                 // 浮动底栏净空：滚到底版本号不被遮
                 .padding(.bottom, 110)
             }
@@ -334,20 +334,36 @@ struct MineView: View {
             || postLoginBusy
     }
 
+    /// 241 我的页比例定版：照安卓 470 mineScale
+    /// 档位（屏高<700/800/900/以上 =
+    /// 0.92/1/1.08/1.18），不再来回放大缩小；
+    /// 六卡约76pt、账号卡约125pt（800-900档）
+    private var mineScale: CGFloat {
+        let h = UIScreen.main.bounds.height
+        if h < 700 { return 0.92 }
+        if h < 800 { return 1 }
+        if h < 900 { return 1.08 }
+        return 1.18
+    }
+
     /// 绿果账号置顶卡：未登录整卡可点进登录，
     /// 卡内另给「注册」直达注册档；已登录显示
     /// 账号名与同步状态，点进账号页同步/绑手机。
     /// 服务地址内置不展示
     private var ownAccountCard: some View {
-        VStack(alignment: .leading, spacing: 10) { // 239 账号卡放大
+        VStack(alignment: .leading, spacing: 8) {
+            // 241 标签移出卡外，同安卓470（14sp、
+            // 左缩进到卡内文字线），卡高回到约125
             Text("绿果账号 · 主账号")
-                .font(.subheadline.weight(.semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.secondary)
+                .padding(.leading, 12)
+            VStack(alignment: .leading, spacing: 0) {
             NavigationLink {
                 OwnAccountView(
                     sourceSection: AnyView(moduleLoginSection))
             } label: {
-            HStack(spacing: 14) {
+            HStack(spacing: 14 * mineScale) {
                 // 红果头像优先，没登录红果回落通用图标
                 if let avatarURL = hongguoProfile?.avatarURL {
                     AsyncImage(url: avatarURL) { phase in
@@ -356,19 +372,19 @@ struct MineView: View {
                             image.resizable().scaledToFill()
                         default:
                             Image(systemName: "person.crop.circle.fill")
-                                .font(.system(size: 48))
+                                .font(.system(size: 46 * mineScale))
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(width: 52, height: 52)
+                    .frame(width: 50 * mineScale, height: 50 * mineScale)
                     .clipShape(Circle())
                 } else {
                     Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 48))
+                        .font(.system(size: 46 * mineScale))
                         .foregroundStyle(
                             ownAccount.isLoggedIn
                                 ? Color.green : Color.secondary)
-                        .frame(width: 52, height: 52)
+                        .frame(width: 50 * mineScale, height: 50 * mineScale)
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     // 红果昵称优先，其次绿果账号名
@@ -376,10 +392,10 @@ struct MineView: View {
                         ? hongguoProfile!.name
                         : (ownAccount.isLoggedIn
                             ? ownAccount.state.username : "未登录"))
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: 17 * max(mineScale, 0.95), weight: .semibold)) // 241 同安卓470标题
                         .lineLimit(1)
                     Text(ownAccountSubtitle)
-                        .font(.subheadline)
+                        .font(.system(size: 13.5 * max(mineScale, 0.95))) // 241 同安卓470副标
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
@@ -391,30 +407,32 @@ struct MineView: View {
             .contentShape(Rectangle())
             }
             .buttonStyle(CardPressButtonStyle())
+            .padding(.horizontal, 18 * mineScale)
+            .padding(.vertical, 12 * mineScale)
+            Divider().padding(.horizontal, 16) // 241 同安卓470分隔行
             // 下载入口紧凑小行（底栏下载位已换追剧）
             NavigationLink { DownloadsView() } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "arrow.down.circle")
-                        .font(.title3)
+                        .font(.system(size: 20)) // 241 同安卓470
                         .foregroundStyle(.secondary)
                     Text("我的下载")
-                        .font(.body.weight(.medium))
+                        .font(.system(size: 15.5, weight: .semibold)) // 241 同安卓470
                         .foregroundStyle(.primary)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 52)
-                .contentShape(RoundedRectangle(cornerRadius: 16))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(CardPressButtonStyle())
-            .background(
-                Color.primary.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 16))
             if !ownAccount.isLoggedIn {
                 HStack(spacing: 8) {
+                    // 241 未登录按钮行内缩进同卡内边距
                     Spacer(minLength: 8)
                     NavigationLink {
                         OwnAccountView(
@@ -434,12 +452,13 @@ struct MineView: View {
                     }
                     .buttonStyle(CardPressButtonStyle())
                 }
+                .padding(.horizontal, 18 * mineScale)
+                .padding(.bottom, 8)
             }
+            }
+            .liquidGlassCard(cornerRadius: 24) // 241 同安卓470圆角24
+            .contentShape(RoundedRectangle(cornerRadius: 24))
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-        .liquidGlassCard()
-        .contentShape(RoundedRectangle(cornerRadius: 20))
     }
 
     /// 绿果账号入口副标题：未登录/已登录两态
@@ -527,9 +546,9 @@ struct MineView: View {
     /// buttonEntry（动作，如全屏打开资源页）同一套
     /// 玻璃行，只差外层是 NavigationLink 还是 Button
     private var entryMinHeight: CGFloat {
-        let screen = UIScreen.main.bounds.height
-        // 239 放大：旧 0.068/52-62 太小太丑
-        let base = min(max(screen * 0.088, 68), 80)
+        // 241 同安卓470：图标圆46+上下内边距24
+        // =70*scale（800-900档约76pt）
+        let base = 70 * mineScale
         return dynamicTypeSize.isAccessibilitySize
             ? base + 20 : base
     }
@@ -537,17 +556,21 @@ struct MineView: View {
     private func entryLabel(
         icon: String, title: String, subtitle: String
     ) -> some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 14 * mineScale) {
+            // 241 同安卓470：46*scale 图标圆底
             Image(systemName: icon)
-                .font(.title2)
+                .font(.system(size: 22 * mineScale))
                 .foregroundStyle(.secondary)
-                .frame(width: 32)
-            VStack(alignment: .leading, spacing: 4) {
+                .frame(width: 46 * mineScale,
+                       height: 46 * mineScale)
+                .background(Color.primary.opacity(0.06),
+                            in: Circle())
+            VStack(alignment: .leading, spacing: 4 * mineScale) {
                 Text(title)
-                    .font(.headline)
+                    .font(.system(size: 17 * max(mineScale, 0.95), weight: .semibold))
                     .foregroundStyle(.primary)
                 Text(subtitle)
-                    .font(.subheadline)
+                    .font(.system(size: 13.5 * max(mineScale, 0.95)))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -557,13 +580,13 @@ struct MineView: View {
                 .font(.body.weight(.semibold))
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 18 * mineScale)
+        .padding(.vertical, 12 * mineScale)
         // 卡片动态大小：屏高+字体缩放，不写死，
         // 副标题不截断（lineLimit 2 + 自适应高）
         .frame(minHeight: entryMinHeight)
-        .liquidGlassCard()
-        .contentShape(RoundedRectangle(cornerRadius: 20))
+        .liquidGlassCard(cornerRadius: 24) // 241 同安卓470
+        .contentShape(RoundedRectangle(cornerRadius: 24))
     }
 
     private func entry<Destination: View>(
