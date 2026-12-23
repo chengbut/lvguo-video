@@ -68,6 +68,22 @@ stable（同 manifest，施工前后须保持不变）：
    非 200、未登录/假 token 只 stable、老板账号签名链接
    可下且过期/串号 403、stable 三包大小哈希不变。
 
-## 施工后读回
+## 施工后读回（2026-12-23 10:14–10:22 CST）
 
-（推送/workflow/镜像同步后补记于此，见回大主管证据。）
+- 提交 `667ecec` 已推 `chengbut/lvguo-video` native-rewrite，
+  远程读回一致。Beta Packages workflow run `51226126555`
+  completed/success。
+- GitHub 公开源头已关：未登录
+  `GET /repos/chengbut/lvguo-video/releases/tags/beta-235`
+  返回 **404**（release 已转 draft，资产未登录不可下）。
+- 镜像尚未关（须大主管部署）：02:21:02Z 一轮同步后
+  manifest 仍含 `beta` 键，三 beta 文件未登录 HEAD 仍 200。
+  即镜像 beta 桶不随 GitHub draft 自动摘除，syncOnce
+  须改代码摘 beta 并清文件/拦 `/files/*-beta*`。
+- stable 不受影响：同步后 manifest stable 三包版本/大小
+  与施工前逐项一致（安卓 v2.9.77 40,685,767、
+  TV tv-v1.0.93 63,432,897、iOS v2.7.0 16,508,351），
+  三 stable 文件未登录 HEAD 200。
+- lvguo-sync 未登录三端仍 `channel:"stable"`、
+  `betaEntitled:false`、无 beta 键（stable 登记仍旧版，
+  待大主管刷新）。
