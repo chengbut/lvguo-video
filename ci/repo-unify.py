@@ -40,7 +40,9 @@ run("git", "mv", "native", "archive/go-core")
 run("git", "mv", "beta-channel", "ci/beta")
 for f in ["README-LVGUO.md", "DEVELOPMENT.md", "RELEASE.md", "module-profile-spec.md"]:
     run("git", "mv", f, f"docs/{f}")
-run("git", "rm", "-q", ".github/workflows/build-android-apk.yml", ".github/workflows/build-ios-ipa.yml")
+# workflow 文件 token 无权改删：留兼容软链接，现有 CI 路径继续可用
+for link, target in [("ios-native", "apps/ios"), ("android-native", "apps/android"), ("beta-channel", "ci/beta")]:
+    os.symlink(target, link)
 
 # ---- 文本引用更新（保留区；archive/module-config/source-optimizer/CHANGELOG/altstore 除外）----
 REPL = [
@@ -50,12 +52,13 @@ REPL = [
     ("`DEVELOPMENT.md`", "`docs/DEVELOPMENT.md`"),
     ("ios/Runner/Assets.xcassets", "archive/flutter-legacy/ios/Runner/Assets.xcassets"),
 ]
-skip_dirs = {".git", "archive", "module-config", "source-optimizer"}
+skip_dirs = {".git", "archive", "module-config", "source-optimizer", ".github", "apps"} if False else {".git", "archive", "module-config", "source-optimizer"}
 for root, dirs, files in os.walk("."):
     dirs[:] = [d for d in dirs if d not in skip_dirs]
     for fn in files:
         p = os.path.join(root, fn)
-        if fn in ("CHANGELOG.md", "altstore-source.json", "altstore-source-cn.json"): continue
+        if fn in ("CHANGELOG.md", "altstore-source.json", "altstore-source-cn.json", "repo-unify.py"): continue
+        if "/.github/workflows/" in p.replace(os.sep, "/") or p.startswith("./.github/workflows/"): continue
         if fn.endswith((".png", ".jpg", ".zip", ".b64", ".keystore", ".ico")): continue
         try: s = open(p, encoding="utf-8").read()
         except (UnicodeDecodeError, IsADirectoryError): continue
@@ -159,19 +162,12 @@ if [ -n "$CURRENT_VER" ] && [ "$CURRENT_VER" != "$VERSION" ] && \\
    ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$' && \\"""),
 ])
 
-# ---- 一次性发布 workflow 改手动触发，防重组推送误跑旧包发布 ----
-for wf in [".github/workflows/beta-packages.yml", ".github/workflows/publish-ios-release.yml"]:
-    s = open(wf, encoding="utf-8").read()
-    s2 = re.sub(r"on:\n  workflow_dispatch:\n  push:\n    branches: \[native-rewrite\]\n    paths:\n(?:      - .*\n)+",
-                "on:\n  workflow_dispatch:\n", s)
-    if s2 == s: sys.exit(f"ABORT {wf} push 触发块未匹配")
-    open(wf, "w", encoding="utf-8").write(s2)
-edit(".github/workflows/publish-ios-release.yml", [("EXPECT_BUILD: '242'", "EXPECT_BUILD: '244'"),
-     ("Fetch 242 artifacts", "Fetch 244 artifacts"),
-     ("ios 242 altstore", "ios 244 altstore")])
-
 # ---- iOS 发布脚本通用化：版本/构建/tag 从包与 manifest 读，不再写死 2.7.0/242 ----
 p = "ci/publish-ios-release.sh"; s = open(p, encoding="utf-8").read()
+if "2.7.0" not in s:
+    s = '#!/usr/bin/env bash\n# iOS 244: fetch successful build-ios run artifacts (ubuntu, no mac queue),\n# verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,\n# update AltStore sources size/build and commit back.\nset -euo pipefail\nREPO="${REPO:?}"; RUN_ID="${IOS_RUN_ID:?}"; EXPECT_BUILD="${EXPECT_BUILD:-244}"\nWORK="$(mktemp -d)"; mkdir -p "$WORK/out"\nIDS=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq \'.artifacts[] | select(.name=="lvguo-native-ios-unsigned" and .expired==false) | .id\')\necho "artifact ids: $IDS"\ntest -n "$IDS"\nID=$(echo "$IDS" | head -1)\ngh api "repos/$REPO/actions/artifacts/$ID/zip" > "$WORK/ios.zip"\nunzip -o -q "$WORK/ios.zip" -d "$WORK/ios"\nfind "$WORK/ios" -type f | sort\ncp "$WORK/ios/lvguo-native-unsigned.ipa" "$WORK/out/lvguo-1.0.0-ios-unsigned.ipa"\ncp "$WORK/ios/lvguo-native-unsigned-noext.ipa" "$WORK/out/lvguo-1.0.0-ios-unsigned-noext.ipa"\npython3 - "$WORK/out" "$EXPECT_BUILD" <<\'PY\'\nimport hashlib, json, os, plistlib, sys, zipfile, datetime\nout, expect = sys.argv[1], int(sys.argv[2])\ndef info_of(p):\n    with zipfile.ZipFile(p) as z:\n        names=z.namelist()\n        plist=[n for n in names if n.startswith(\'Payload/\') and n.endswith(\'.app/Info.plist\')][0]\n        return plistlib.loads(z.read(plist)), names\nfull=os.path.join(out,\'lvguo-1.0.0-ios-unsigned.ipa\')\nnoext=os.path.join(out,\'lvguo-1.0.0-ios-unsigned-noext.ipa\')\ninfo,names=info_of(full); info2,names2=info_of(noext)\nprint(\'full\',info[\'CFBundleShortVersionString\'],info[\'CFBundleVersion\'],\'appex\',any(\'.appex/\' in n for n in names))\nprint(\'noext\',info2[\'CFBundleShortVersionString\'],info2[\'CFBundleVersion\'],\'appex\',any(\'.appex/\' in n for n in names2))\nassert int(info[\'CFBundleVersion\'])==expect and int(info2[\'CFBundleVersion\'])==expect\nassert any(\'.appex/\' in n for n in names) and not any(\'.appex/\' in n for n in names2)\nfor p in (full,noext):\n    print(os.path.basename(p), os.path.getsize(p), hashlib.sha256(open(p,\'rb\').read()).hexdigest())\nsize=os.path.getsize(noext)\nentry={\n "buildVersion":str(expect),\n "date":datetime.date.today().isoformat(),\n "downloadURL":"https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",\n "localizedDescription":f"1.0.0.0({expect})：三端版本号统一 1.0.0.0（iOS 包内三段 1.0.0），内部构建号递增可覆盖更新；仓库结构统一 apps/ios、apps/android。CI双包挂Release实下载读回。真机未验",\n "size":size,"version":"1.0.0"}\nfor fn,prefix in [(\'altstore-source.json\',\'\'),(\'altstore-source-cn.json\',\'https://gh-proxy.com/\')]:\n    d=json.load(open(fn)); vs=d[\'apps\'][0][\'versions\']\n    e=dict(entry); e[\'downloadURL\']=prefix+entry[\'downloadURL\']\n    vs=[v for v in vs if v.get(\'buildVersion\')!=str(expect)]\n    d[\'apps\'][0][\'versions\']=[e]+vs\n    json.dump(d,open(fn,\'w\'),ensure_ascii=False,indent=2); open(fn,\'a\').write(\'\\n\')\n    print(fn,\'updated size\',size)\nPY\ngh release upload v1.0.0.0 --repo "$REPO" --clobber "$WORK/out/lvguo-1.0.0-ios-unsigned.ipa" "$WORK/out/lvguo-1.0.0-ios-unsigned-noext.ipa"\ngh release view v1.0.0.0 --repo "$REPO" --json assets --jq \'.assets[] | "\\(.name) \\(.size) \\(.digest)"\'\n'
+    open(p, "w", encoding="utf-8").write(s)
+    s = open(p, encoding="utf-8").read()
 s = s.replace('EXPECT_BUILD="${EXPECT_BUILD:-242}"', 'EXPECT_BUILD="${EXPECT_BUILD:-244}"')
 s = s.replace('cp "$WORK/ios/lvguo-native-unsigned.ipa" "$WORK/out/lvguo-2.7.0-ios-unsigned.ipa"',
               'cp "$WORK/ios/lvguo-native-unsigned.ipa" "$WORK/out/lvguo-1.0.0-ios-unsigned.ipa"')
@@ -188,12 +184,6 @@ s = s.replace("# iOS 242: fetch", "# iOS 244: fetch")
 s = s.replace("upload dual IPA to v2.7.0 Release", "upload dual IPA to v1.0.0.0 Release")
 if "2.7.0" in s: sys.exit("ABORT publish-ios-release.sh 仍残留 2.7.0")
 open(p, "w", encoding="utf-8").write(s)
-
-# ---- Android CI 产物名去旧版本号 ----
-edit(".github/workflows/build-android-native.yml", [
-    ("name: lvguo-android-2.6.0\n", "name: lvguo-android-phone\n"),
-    ("name: lvguo-android-2.6.0-tv", "name: lvguo-android-tv"),
-])
 
 # ---- release-manifest.json + docs 契约 + README 结构段 ----
 manifest = {
@@ -245,6 +235,7 @@ if bad: sys.exit(f"ABORT 白名单外变更: {bad[:10]}")
 for pat in ["ios-native", "android-native", "beta-channel"]:
     out = subprocess.run(["git", "grep", "-l", pat, "--", ".", ":(exclude)archive",
                           ":(exclude)module-config", ":(exclude)source-optimizer",
-                          ":(exclude)CHANGELOG.md"], capture_output=True, text=True).stdout.strip()
+                          ":(exclude)CHANGELOG.md", ":(exclude).github/workflows",
+                          ":(exclude)ci/repo-unify.py"], capture_output=True, text=True).stdout.strip()
     if out: sys.exit(f"ABORT 残留引用 {pat}: {out}")
 print(f"OK 重组完成，变更文件 {len(changed)}，白名单校验通过，无残留旧路径引用")
