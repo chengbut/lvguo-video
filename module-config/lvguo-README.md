@@ -6,8 +6,8 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.25，sha256 `c038dcdcc3aaae1b5e8c0ccdd9995d4b1c8043e3d11e1326f0b1891074ac511e`，size 300477。
+当前版本 4.0.26，sha256 `4bfdd7c4f0d203f5cfc690be0de2414aae4a1b26274c43a8b78ade3effb62355`，size 301297。
 
-4.0.25 画质补全(2026-12-23游客态实测真人/漫剧/AI剧):官方档名优先于短边,横屏1080档(实际1280x720高码率)不再被压成720与真720档合并,菜单五档齐全默认1080;fallback原样请求不改签名参数(改参数恒回code=1),档位齐全零补打;App tab明文JSON直解修复App路,App路统一归一档位清单。登录/冷却/single-flight未动。仿真新版16项过+旧版对照复现,活体复验漫剧出1080档零补打,device-unverified待真机验证。
+4.0.26 新剧档位不全不冻缓存(主人验收重点):新剧/新集刚发布官方档位未全量时,不全清单只短缓存30秒(媒体+引擎模型双层),下次播放自动复查补齐高档;五档齐全才长缓存零补打。含4.0.25画质补全(档名优先/fallback原样/App路修复)。登录/冷却/single-flight未动。仿真21项过+旧版对照复现冻结,今日新剧活体五档齐,device-unverified待真机验证。
 
 更新方式：替换本目录下 `lvguo.zip`（同时保留 `lvguo-<版本>.zip`）并更新 `lvguo-latest.json`，app 内置链接不用改。
