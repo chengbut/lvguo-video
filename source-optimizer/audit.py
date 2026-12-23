@@ -16,6 +16,11 @@ def main():
     src,man=load(sys.argv[1]); issues=[]; notes=[]
     print("模块",man.get("id"),man.get("version"),"能力",",".join(man.get("capabilities",[]))[:120])
     if not man.get("hosts"): issues.append("manifest 无 hosts 域名声明")
+    KNOWN={"search","suggestions","recommendations","rankings","seasons","cover","metadata",
+      "catalogState","account","login","history","localHistory","danmaku","devices",
+      "officialQuality","continuousFeed","favorites","follow","comments"}
+    unknown=[c for c in man.get("capabilities",[]) if c not in KNOWN]
+    if unknown: notes.append("未知能力 "+",".join(unknown)+"：可能需要 App 先适配，确认宿主支持再发布")
     if re.search(r"delisted[^\n]{0,80}10\s*\*\s*minute",src): issues.append("下架负缓存 10 分钟：预取失败会秒拒重试（红果4.0.26教训），应≤60秒")
     if re.search(r"/未返回\|空\|404\|下架",src): issues.append("下架判定含裸「空/未返回」：空响应会被误判下架")
     if "backupUrls" not in src: notes.append("未见 backupUrls：备线可能没挂给宿主")
