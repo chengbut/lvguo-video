@@ -1,12 +1,12 @@
 {
   "id": "adult3",
   "name": "三站合一",
-  "version": "1.0.12",
-  "sha256": "1a08900640e1685d8a9d72596d961db76f4182016e56d2bc475dff943c1e1464",
-  "size": 19754,
+  "version": "1.0.13",
+  "sha256": "e5ebd1b2869f6b1c0c1cfd61f5405330f6f725a5f433d5efd22a194527061e6a",
+  "size": 21131,
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3-1.0.12.zip",
-  "released_at": "2026-12-19T14:28:45Z",
-  "note": "1.0.12：一站挂住不再拖垮整页（三站预算均分），验证页不冒充详情、自动换镜像取流，429 停扇出长冷却，真实档位不虚标、同档选高码率 HLS，空搜索不误判故障，诊断页不缓存。未真机验证。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3-1.0.13.zip",
+  "released_at": "2026-12-23T11:13:45Z",
+  "note": "1.0.13 画质补全：XV MP4 按官方文件名真档标注（实测 UrlHigh 实际 360p、旧版虚标 720），PH 展开最高档 master 补真码率/真实分辨率并捡漏档，无 RESOLUTION 变体不冒充 720 档，同档去重只留最优一条可切（备线进 backupUrls），竖屏按短边标档，猜档自适应默认标降级短缓存。未真机验证。"
 }
