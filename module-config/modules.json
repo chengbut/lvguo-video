@@ -53,12 +53,12 @@
     {
       "id": "xifan",
       "name": "西饭短剧",
-      "version": "1.0.4",
-      "description": "西饭短剧 1.0.4：官方匿名接口，分类/推荐/榜单浏览，搜索与详情分集拉全，只播官方免费解锁集（锁集只提示），画质官方单档如实标注。响应状态码风控停扇出、详情与取流共享缓存、聚合空页不冲好缓存。device-unverified，未经真机验证。",
+      "version": "1.0.3",
+      "description": "西饭短剧 1.0.3：官方匿名接口，分类/推荐/榜单浏览，搜索与详情分集拉全，只播官方免费解锁集（锁集只提示），画质官方单档如实标注。熔断落盘且不误伤播放，全部请求纳入预算，联想不钉死半页搜索、翻页不重叠，推荐流看完自动翻页。device-unverified，未经真机验证。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/xifan.zip",
-      "sha256": "b6fac623f5441d9dbf8d7ca3a765a6814aab4573561d594e5aab2a01b8d1d9eb",
-      "size": 14068
+      "sha256": "b873befe7e18590b86df293539a44a54876d5d72076e3fb2de3ba5eb7738e75e",
+      "size": 13215
     },
     {
       "id": "ncat",
@@ -83,12 +83,12 @@
     {
       "id": "tencent",
       "name": "tencent",
-      "version": "1.1.15",
-      "description": "腾讯源1.1.15:加密试看集直达官方试看+ m站H5试看备线,不干等30秒;含1.1.14全部。不绕DRM/权益。device-unverified。",
+      "version": "1.1.16",
+      "description": "腾讯源1.1.16:登录/播放/请求身份统一桌面UA131,quality()对齐txp DOM档位,ckVip假名改na;含1.1.15全部。不绕DRM/权益。device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "d1678304c9b0d981bd294da1c37c5aedb65522e0a521ad7b630392de5086b83e",
-      "size": 139107
+      "sha256": "63b0c6951b41eb786a1211e124f5939ce9c396325f300c0c09dd83468a0cab99",
+      "size": 139957
     },
     {
       "id": "iqiyi",
