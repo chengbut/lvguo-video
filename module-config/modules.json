@@ -64,7 +64,7 @@
       "id": "ncat",
       "name": "网飞猫",
       "version": "1.0.9",
-      "description": "1.0.7 TV详情/取流抗超时:详情8s封顶/取流7.5s封顶/极速蓝光优先/网格-only/不登官方",
+      "description": "1.0.9 晚高峰抗卡:极速蓝光/超清2/IK异构CDN三线,详情有界预热取流零请求,缺直达只短等1.6s,失败负缓存,熔断生效,token自动刷新;网格-only/不登官方;真机未验",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
       "sha256": "ff64e23d00e3c17b105ac0da36040470a928908fc592e83c031a3c4049c21b37",
