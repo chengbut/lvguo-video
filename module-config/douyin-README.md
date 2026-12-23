@@ -1,4 +1,4 @@
-# 抖音短剧源（douyin）1.0.16（device-unverified）
+# 抖音短剧源（douyin）1.0.17
 
 绿果模块：对齐抖音官方网页接口的短剧源。
 
@@ -16,9 +16,9 @@
 - 弹幕、源保护：限速、风控熔断停扇出、播放永不熔断、业务拒绝不扇出
 
 ## 包信息
-- version: 1.0.16
-- sha256: efe32c4e3de6e5034499ed7698e026656f9a7f48e55266540f7bb95bb5ec59f1
-- size: 119805 bytes
+- version: 1.0.17
+- sha256: 8c100e4b65df7921d8f262f1158d1dea93c9bab2cfb81ccf759bdb04e3bc3c0a
+- size: 121569 bytes
 - zip 结构: douyin/main.js + douyin/manifest.json（单层目录）
 
 ## 未验项
@@ -44,3 +44,5 @@
 ## 1.0.16 未验项
 - device-unverified：没打任何真实网络请求。真机需验：非首集播放认集、付费剧免费集与锁集提示、推荐刷新翻页连续、短视频流纯净度、评论发表与冷却、追剧/历史同步、登录保活不互踢。
 - 短视频 mix_info 误杀（普通视频进合集被丢）、广告/直播字段覆盖、mobile路线存废、分集cursor口径等依赖真实样本，本轮没按猜测改，见 REPORT.md。
+
+- 画质补全（1.0.17，device-unverified）：弱网档不再整档丢——低于正常最低档的 adapt_lowest/adapt_lower 作兜底档保留（weakNetwork 标注），同档弱网作该档最后备线，高于正常最高档的弱网不进梯子避免默认播低码率冒充最高档；内嵌梯子瘦身 bit_rate/dynamic_video_list/bitRateList 三表合池，选档先保证每档有代表（含最低档）再补第二编码，上限 10 条；entry 宽高/quality/definition 兜底认档。dash 无声档与 ByteVC2 档仍弃（宿主无声/解码风险，1.0.16 口径不变）。本地 mock 画质场景改前 3/9、改后 9/9，回归 40/40；官方活体档位本轮匿名请求被官方 blocked 未实测到，登录态档位待真机验。

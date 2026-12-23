@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.16",
+  "version": "1.0.17",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.16.zip",
-  "sha256": "efe32c4e3de6e5034499ed7698e026656f9a7f48e55266540f7bb95bb5ec59f1",
-  "size": 119805,
-  "released_at": "2026-12-19T15:18:14.826460+00:00",
-  "note": "1.0.16审计修复（device-unverified）：取流认集不播错集、付费门控在缓存前分账号、账号层熔断记账防打账号、推荐换批连续、评论不假成功、画质梯子保最优。本地mock 40/40，真机待验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.17.zip",
+  "sha256": "8c100e4b65df7921d8f262f1158d1dea93c9bab2cfb81ccf759bdb04e3bc3c0a",
+  "size": 121569,
+  "released_at": "2026-12-23T11:13:39.552635+00:00",
+  "note": "1.0.17画质补全（device-unverified）：弱网低档保留兜底、同档弱网作最后备线、内嵌瘦身每档保代表最低档不截、三表合池入梯子、档位字段兜底认档。本地mock画质9/9、回归40/40，真机待验。"
 }
