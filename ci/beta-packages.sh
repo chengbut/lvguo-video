@@ -3,14 +3,25 @@
 # exact size/sha256, create/update a DRAFT prerelease (tag beta-235),
 # and write beta-channel/beta-packages.json.
 #
-# Draft on purpose: the Enzonic mirror syncOnce still picks the first
-# matching release asset for stable. A draft is invisible to
-# unauthenticated readers, so stable cannot be overwritten. Publish the
-# draft (prerelease=true) only after the mirror skips prerelease/beta
-# releases when selecting stable and syncs beta assets separately.
+# Draft ONLY (2026-12-23, owner decision reversing public beta):
+# beta packages must never be publicly downloadable. The public
+# Enzonic manifest must not expose beta direct links, and this
+# GitHub release must stay draft (invisible to unauthenticated
+# readers). Beta is served only by lvguo-sync to entitled accounts
+# (owner) via short-lived signed /update/download links.
+# Stable packages/manifest are untouched by this script.
 set -euo pipefail
 
 REPO="${REPO:?REPO unset}"
+
+# Close the public source FIRST, before fetching artifacts, so the
+# release goes draft even if artifact retention has expired.
+TAG='beta-235'
+if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+  echo "release $TAG exists, forcing draft (close public beta)"
+  gh release edit "$TAG" --repo "$REPO" --draft=true --prerelease
+fi
+
 WORK="$(mktemp -d)"
 mkdir -p "$WORK/out"
 
@@ -74,7 +85,7 @@ data = {
         "android_run": 50980478482,
         "android_artifact_id": int(os.environ['ANDROID_ARTIFACT_ID']),
         "tv_artifact_id": int(os.environ['TV_ARTIFACT_ID']),
-        "release_tag": "beta-235", "release_state": "prerelease",
+        "release_tag": "beta-235", "release_state": "draft-prerelease",
     },
 }
 os.makedirs('beta-channel', exist_ok=True)
@@ -87,21 +98,18 @@ if os.environ.get('GITHUB_STEP_SUMMARY'):
         f.write('## Beta packages\n```json\n' + json.dumps(data, indent=2) + '\n```\n')
 PY
 
-TAG='beta-235'
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-  echo "release $TAG exists, uploading assets (clobber)"
+  echo "release $TAG exists, uploading assets (clobber, stays draft)"
   gh release upload "$TAG" "$WORK/out/"* --repo "$REPO" --clobber
 else
   gh release create "$TAG" "$WORK/out/"* --repo "$REPO" \
     --draft --prerelease \
     --target native-rewrite \
     --title '绿果内测 beta-235 (iOS 235 / 安卓 458 / TV 10093)' \
-    --notes '内测包：仅 beta 账号经 Altare manifest 下发。镜像 syncOnce 跳过 prerelease/beta 选 stable 并同步 beta 资产后，再把本 draft 发布为 prerelease。资产名 lvguo-*-beta.* 与 stable 隔离。'
+    --notes '内测包：仅内测账号（老板）经 lvguo-sync 签名短期链接下发。本 release 恒为 draft，禁止公开；公开 manifest 禁止暴露 beta 直链。'
 fi
-# Mirror now skips prerelease/beta for stable and syncs beta assets
-# separately (verified 2026-12-22: manifest stable sizes unchanged,
-# beta bucket present). Publish the draft as prerelease only; never
-# stable, never into the public AltStore sources.
-gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
+# NEVER publish: keep draft so unauthenticated readers and the
+# public mirror manifest cannot expose beta direct links.
+gh release edit "$TAG" --repo "$REPO" --draft=true --prerelease
 gh release view "$TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url,assets \
   --jq '{tag:.tagName,draft:.isDraft,prerelease:.isPrerelease,url:.url,assets:[.assets[]|{name,size,digest}]}'
