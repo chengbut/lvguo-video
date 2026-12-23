@@ -1,1 +1,0 @@
-fn main(){let _=std::any::type_name::<eframe::NativeOptions>();println!("bisect eframe-only ok");}
