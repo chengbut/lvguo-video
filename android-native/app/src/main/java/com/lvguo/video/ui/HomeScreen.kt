@@ -3618,7 +3618,6 @@ private fun FeedPage(
                     override fun onVideoSize(
                         width: Int,
                         height: Int,
-                        bitrate: Int,
                     ) {
                         if (width > 0 && height > 0) {
                             videoAspect =

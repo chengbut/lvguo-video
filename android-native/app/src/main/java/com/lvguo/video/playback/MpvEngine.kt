@@ -36,9 +36,7 @@ class MpvEngine private constructor(
         fun onFirstFrame() {}
         fun onPlayingChanged(playing: Boolean) {}
         fun onBufferingChanged(buffering: Boolean) {}
-        // bitrate 为 video-bitrate（bps，取不到为 0），只作
-        // 画质标签回填的日记佐证，不单凭码率猜档。
-        fun onVideoSize(width: Int, height: Int, bitrate: Int) {}
+        fun onVideoSize(width: Int, height: Int) {}
         fun onEnded() {}
         fun onError(message: String) {}
     }
@@ -516,12 +514,7 @@ class MpvEngine private constructor(
             .getOrNull()?.takeIf { it > 0 }
             ?: runCatching { mpv.getPropertyInt("video-params/h") }
                 .getOrNull() ?: 0
-        if (w > 0 && h > 0) {
-            val bitrate = runCatching {
-                mpv.getPropertyDouble("video-bitrate")
-            }.getOrNull()?.takeIf { it > 0 }?.toInt() ?: 0
-            post { listener.onVideoSize(w, h, bitrate) }
-        }
+        if (w > 0 && h > 0) post { listener.onVideoSize(w, h) }
     }
 
     /**

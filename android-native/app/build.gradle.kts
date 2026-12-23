@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 477 // 477 通用转圈停滞处理:位置+缓冲末端+在途字节+近窗占比判定,慢线提示可见,无供给/慢供给切备用线/解码停滞切内核,切不动落失败页重试
-        versionName = "2.9.80"
+        versionCode = 478 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
+        versionName = "2.9.81"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
