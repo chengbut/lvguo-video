@@ -1,12 +1,12 @@
 {
   "id": "taiav",
   "name": "Taiav",
-  "version": "1.1.10",
+  "version": "1.1.11",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-1.1.10.zip",
-  "sha256": "bf9942426adf003305b3ba95dbc3248d47dc5e8c184c8654dd1ba423e27e387d",
-  "size": 24397,
-  "released_at": "2026-12-19T14:31:45.758670+00:00",
-  "note": "1.1.10：请求预算动态分/后续页到底短缓存/API捞流与锚点解析不串卡/hots分类详情去重复回源；含1.1.9及更早全部优化；device-unverified"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-1.1.11.zip",
+  "sha256": "84b168c66697f3e3de87bba1e09be443201c895999e9108b042b9e1bc15d8423",
+  "size": 26719,
+  "released_at": "2026-12-23T11:11:19.672766Z",
+  "note": "1.1.11：画质封顶解除（官方渲染更高档选项自动用最高档、被拒回退720P；多候选按真实高度选；master多档不截断720、同档高码率优先）；2026-12-23实测官方现行仍只下发720P，不假装提升；含1.1.10及更早全部优化；device-unverified"
 }
