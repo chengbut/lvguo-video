@@ -97,7 +97,7 @@ python scripts/build_ios.py
 
 ## 开发相关
 
-开发文档见 `DEVELOPMENT.md`（已同步改名与包名）。Dart 代码用 `dart analyze`，Go 核心用
+开发文档见 `docs/DEVELOPMENT.md`（已同步改名与包名）。Dart 代码用 `dart analyze`，Go 核心用
 `go test ./...`（在 `native/` 目录下）。
 
 ## 二进制资源说明（.b64）

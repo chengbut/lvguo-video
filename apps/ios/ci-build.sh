@@ -1,6 +1,6 @@
 #!/bin/bash
 # CI build script for the native iOS app (unsigned).
-# Called by .github/workflows/build-ios.yml with working-directory ios-native.
+# Called by .github/workflows/build-ios.yml with working-directory apps/ios.
 # Kept in the repo (not in the workflow YAML) so the build command can be
 # iterated through the contents API — workflow files cannot.
 set -o pipefail

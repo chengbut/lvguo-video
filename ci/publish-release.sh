@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 绿果安卓 Release 自动同步。
 #
-# 版本号唯一来源：android-native/app/build.gradle.kts。
+# 版本号唯一来源：apps/android/app/build.gradle.kts。
 # 手机与 TV 独立版本号、独立发布（用户定：互不影响）：
 # - 手机：defaultConfig versionName/versionCode ->
 #   tag v<手机版本>，资产 lvguo-<手机版本>-android-phone.apk，
@@ -20,7 +20,7 @@
 # 普通推送（workflow 触发路径含 ci/**）。
 set -euo pipefail
 
-GRADLE_FILE="android-native/app/build.gradle.kts"
+GRADLE_FILE="apps/android/app/build.gradle.kts"
 
 # 手机版本：文件里第一处 versionName/versionCode 即
 # defaultConfig（tv flavor 在其后，单独解析见下）。
@@ -35,7 +35,7 @@ TV_CODE=$(echo "$TV_BLOCK" | grep -oE 'versionCode[[:space:]]*=[[:space:]]*[0-9]
 for pair in "手机:$VERSION:$CODE" "TV:$TV_VERSION:$TV_CODE"; do
   label="${pair%%:*}"; rest="${pair#*:}"
   ver="${rest%%:*}"; code="${rest##*:}"
-  if ! echo "$ver" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  if ! echo "$ver" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
     echo "::error::$label versionName 解析失败或格式不对: '$ver'"
     exit 1
   fi
@@ -45,12 +45,12 @@ for pair in "手机:$VERSION:$CODE" "TV:$TV_VERSION:$TV_CODE"; do
   fi
 done
 
-# 内测构建守卫：beta-channel/android-beta-build.txt
+# 内测构建守卫：ci/beta/android-beta-build.txt
 # 标记的手机/TV versionCode 与当前一致时，本次只产
 # CI artifact 供内测下发，绝不发公开 Release（内测包
 # 只走 lvguo-sync 签名直链按账号推送）。转正前删标记
 # 文件或升版本号，正式发布自动恢复。
-BETA_MARKER="beta-channel/android-beta-build.txt"
+BETA_MARKER="ci/beta/android-beta-build.txt"
 PHONE_BETA=0; TV_BETA=0
 if [ -f "$BETA_MARKER" ]; then
   grep -Fxq "phone=$CODE" "$BETA_MARKER" && PHONE_BETA=1
@@ -86,8 +86,8 @@ copy_single_apk() {
 
 echo "绿果手机 $VERSION ($CODE) -> Release $TAG"
 echo "绿果TV $TV_VERSION ($TV_CODE) -> Release $TV_TAG"
-copy_single_apk android-native/app/build/outputs/apk/phone/debug "$PHONE"
-copy_single_apk android-native/app/build/outputs/apk/tv/debug "$TV"
+copy_single_apk apps/android/app/build/outputs/apk/phone/debug "$PHONE"
+copy_single_apk apps/android/app/build/outputs/apk/tv/debug "$TV"
 
 # iOS 线先建了同 tag Release 就直接用；两边同时 create 撞车
 # 时回退到 view，不互相打架。第 4 参 latest 标记：TV 创建
@@ -221,7 +221,10 @@ if [ "$PHONE_BETA" = 1 ]; then
 fi
 CURRENT_LATEST=$(gh api "repos/$REPO/releases/latest" --jq '.tag_name' 2>/dev/null || echo "")
 CURRENT_VER="${CURRENT_LATEST#v}"
+# 版本纪元切换：四段版（1.0.0.0 起）恒新于旧三段版，
+# sort -V 会把 2.9.81 排在 1.0.0.0 前面，四段版跳过此守卫
 if [ -n "$CURRENT_VER" ] && [ "$CURRENT_VER" != "$VERSION" ] && \
+   ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' && \
    [ "$(printf '%s\n%s\n' "$CURRENT_VER" "$VERSION" | sort -V | tail -1)" = "$CURRENT_VER" ] && \
    ! printf '%s' "$CURRENT_LATEST" | grep -q '^tv-'; then
   echo "当前 latest $CURRENT_LATEST 比本版 $TAG 新，跳过 latest 标记防倒退"

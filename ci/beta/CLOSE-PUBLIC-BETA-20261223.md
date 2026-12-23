@@ -51,7 +51,7 @@ stable（同 manifest，施工前后须保持不变）：
   `beta-235` 转 draft（关 GitHub 公开源头，artifact 过期
   也不挡），打包后再次强制 `--draft=true`，永不 publish；
   `beta-packages.json` 登记改 `draft-prerelease`。
-- `beta-channel/SCHEME.md`：口径变更落档。
+- `ci/beta/SCHEME.md`：口径变更落档。
 
 ## 待大主管侧部署（开发者无此通道）
 

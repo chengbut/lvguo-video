@@ -125,11 +125,11 @@
 
 ## 最小落地（已完成部分）
 
-- `beta-channel/beta_channel.py`：服务端参考实现
+- `ci/beta/beta_channel.py`：服务端参考实现
   （`is_beta` / `set_beta` / `sign_download` /
   `verify_download` / `select_manifest`，标准库 only，
   可直接并入 server.py，接入点注释在文件头）。
-- `beta-channel/test_beta_channel.py`：本地 HTTP 实测
+- `ci/beta/test_beta_channel.py`：本地 HTTP 实测
   （模拟 lvguo-sync 契约，造内测/非内测/异常字段/未登录
   四类身份）：内测拉到 beta build + 签名链接，非内测与
   未登录只拉 stable 且响应无 beta 键，签名串号/篡改/

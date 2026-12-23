@@ -1,0 +1,26 @@
+{
+  "externalVersion": "1.0.0.0",
+  "rule": "三端对外版本号统一 1.0.0.0 为起点；三端同从 1.0.0.0 起步，之后各端独立计数、改谁谁递增（只改 iOS 就只有 iOS 升 1.0.0.1，安卓/TV 不动；改安卓只升安卓，改 TV 只升 TV，不锁步同号）；每端末位 +1：1.0.0.1、1.0.0.2……1.0.0.9，满 10 进位 1.0.1.0，每段 0-9 十进制进位。内部递增号绝不重置、每版各自 +1，保证系统判升级可覆盖安装。iOS 包内 CFBundleShortVersionString 按 Apple 三段规范写前三段（如 1.0.0），判新认 build。",
+  "nextVersionPerPlatform": {
+    "ios": "1.0.0.1",
+    "android": "1.0.0.1",
+    "tv": "1.0.0.1"
+  },
+  "ios": {
+    "version": "1.0.0.0",
+    "bundleShortVersion": "1.0.0",
+    "build": 244,
+    "previous": "2.7.0 (243)"
+  },
+  "android": {
+    "versionName": "1.0.0.0",
+    "versionCode": 479,
+    "previous": "2.9.81 (478)"
+  },
+  "tv": {
+    "versionName": "1.0.0.0",
+    "versionCode": 10097,
+    "previous": "1.0.95 (10096)"
+  },
+  "updated": "2026-12-24"
+}

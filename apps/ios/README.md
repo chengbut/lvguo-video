@@ -916,5 +916,5 @@ store/users/<active>/、SharedPreferences 的 flutter.* 键）。
 ## CI
 
 `.github/workflows/build-ios.yml`（仅 native-rewrite 分支）：macOS 构建机
-选最新 Xcode，运行 `ios-native/ci-build.sh` 无签名构建，产物为未签名 IPA
+选最新 Xcode，运行 `apps/ios/ci-build.sh` 无签名构建，产物为未签名 IPA
 （artifact 下载）。

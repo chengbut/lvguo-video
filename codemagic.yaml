@@ -19,11 +19,11 @@ workflows:
           xcrun --sdk iphoneos --show-sdk-version
       - name: Build (unsigned)
         script: |
-          cd ios-native
+          cd apps/ios
           bash ci-build.sh
       - name: Package unsigned IPA
         script: |
-          cd ios-native
+          cd apps/ios
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LvguoNative.app"
           test -d "$APP_PATH"
           rm -rf Payload lvguo-native-unsigned.ipa
@@ -32,4 +32,4 @@ workflows:
           /usr/bin/zip -qry lvguo-native-unsigned.ipa Payload
           ls -lh lvguo-native-unsigned.ipa
     artifacts:
-      - ios-native/lvguo-native-unsigned.ipa
+      - apps/ios/lvguo-native-unsigned.ipa

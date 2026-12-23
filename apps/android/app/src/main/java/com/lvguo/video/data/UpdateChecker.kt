@@ -1527,21 +1527,34 @@ object UpdateChecker {
     }
 
     /** "2.4.4" / "2.4.4+12" → [2,4,4,12]；无效返回 null。 */
+    // 2026-12-24 版本纪元切换：对外版统一 1.0.0.0（四段），
+    // 内部 versionCode 只增不重置（手机 479 / TV 10097）保证
+    // 系统可覆盖安装。四段版整体高于旧三段版（手机 2.9.81、
+    // TV 1.0.95），判新认纪元+段位，不因 1.0.0.0 数值小误判降级。
     fun parseVersion(raw: String): List<Int>? {
-        val match = Regex("""^(\d+)\.(\d+)\.(\d+)(?:\+(\d+))?$""")
-            .matchEntire(raw.trim()) ?: return null
+        val match = Regex(
+            """^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:\+(\d+))?$""",
+        ).matchEntire(raw.trim()) ?: return null
         // toIntOrNull：镜像返回超大数字段时判无效，不抛异常崩检查
         return listOf(
             match.groupValues[1].toIntOrNull() ?: return null,
             match.groupValues[2].toIntOrNull() ?: return null,
             match.groupValues[3].toIntOrNull() ?: return null,
             match.groupValues[4].toIntOrNull() ?: 0,
+            match.groupValues[5].toIntOrNull() ?: 0,
         )
     }
+
+    /** 四段版=新纪元；旧三段版恒低于任何四段版。 */
+    private fun isNewEpoch(raw: String): Boolean =
+        Regex("""^\d+\.\d+\.\d+\.\d+(?:\+\d+)?$""")
+            .matches(raw.trim())
 
     fun compareVersions(a: String, b: String): Int {
         val left = parseVersion(a) ?: return -1
         val right = parseVersion(b) ?: return 1
+        val ea = isNewEpoch(a); val eb = isNewEpoch(b)
+        if (ea != eb) return if (ea) 1 else -1
         for (i in left.indices) {
             if (left[i] != right[i]) return left[i].compareTo(right[i])
         }

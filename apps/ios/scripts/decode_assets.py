@@ -8,7 +8,7 @@ xcodebuild (see ci-build.sh):
 
     python3 scripts/decode_assets.py
 
-It walks ios-native/ for `*.b64` files and writes each decoded file to
+It walks apps/ios/ for `*.b64` files and writes each decoded file to
 the same path without the `.b64` suffix, skipping files that already
 exist with identical content.
 """

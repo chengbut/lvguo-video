@@ -397,10 +397,10 @@ object UpdateDownloader {
             ?: return false
         val actual = UpdateChecker.parseVersion(apkVersion)
             ?: return false
-        if (expected.take(3) != actual.take(3)) return false
+        if (expected.take(4) != actual.take(4)) return false
         // +build 后缀：两边都带时必须相等，只一边带可接受
-        if (expected[3] > 0 && actual[3] > 0 &&
-            expected[3] != actual[3]
+        if (expected[4] > 0 && actual[4] > 0 &&
+            expected[4] != actual[4]
         ) {
             return false
         }

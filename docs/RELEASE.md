@@ -27,7 +27,7 @@ https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/altstore-s
 
 1. **版本号**：iOS 工程 `MARKETING_VERSION` 与
    `CURRENT_PROJECT_VERSION`（build 号）升到新版
-   （`ios-native/LvguoNative.xcodeproj/project.pbxproj`，
+   （`apps/ios/LvguoNative.xcodeproj/project.pbxproj`，
    App 与 Widgets 两个 target 都要改，保持一致）。
 2. **GitHub Release**：tag 用 `v<版本>`（如 `v2.4.6`；如需同版本
    重发只升 build，tag 可写 `v2.4.6+74`，应用内检查会用 `+` 后的
@@ -90,5 +90,5 @@ https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/altstore-s
   `bundleIdentifier`（`com.lvguo.video`）、`iconURL`、`tintColor`
   发布时不用改；改了 identifier 用户那边会变成两个源。
 - 应用内检查的接口地址、SideStore/AltStore 跳转 scheme 写在
-  `ios-native/LvguoNative/Data/UpdateChecker.swift`，仓库改名或
+  `apps/ios/LvguoNative/Data/UpdateChecker.swift`，仓库改名或
   源文件挪位置时才需要同步改那里的 `sourceURLString` 等常量。

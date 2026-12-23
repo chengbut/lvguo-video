@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fetch beta CI artifacts, rename to beta-isolated asset names, compute
 # exact size/sha256, create/update a DRAFT prerelease (tag beta-235),
-# and write beta-channel/beta-packages.json.
+# and write ci/beta/beta-packages.json.
 #
 # Draft ONLY (2026-12-23, owner decision reversing public beta):
 # beta packages must never be publicly downloadable. The public
@@ -88,8 +88,8 @@ data = {
         "release_tag": "beta-235", "release_state": "draft-prerelease",
     },
 }
-os.makedirs('beta-channel', exist_ok=True)
-with open('beta-channel/beta-packages.json', 'w') as f:
+os.makedirs('ci/beta', exist_ok=True)
+with open('ci/beta/beta-packages.json', 'w') as f:
     json.dump(data, f, indent=2, ensure_ascii=False)
     f.write('\n')
 print(json.dumps(data, indent=2))

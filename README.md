@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png" width="120" alt="绿果视频图标">
+<img src="archive/flutter-legacy/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png" width="120" alt="绿果视频图标">
 
 # 绿果视频
 
@@ -21,6 +21,14 @@ Flutter 多端独立影视应用，手机、平板、电脑和电视分别适配
 
 > [!WARNING]
 > 项目处于开发阶段，不对用户数据做担保，数据可能在版本更新时丢失。
+
+## 仓库结构（2026-12-24 统一）
+
+- `apps/ios/`：iOS 原生版（Swift）；`apps/android/`：安卓手机 + TV（Kotlin 同工程双 flavor）
+- `module-config/`：源模块包与清单（公开直链不变）；`source-optimizer/`：源巡检自愈
+- `ci/`：发布脚本（`ci/beta/` 内测）；`docs/`：开发/发布/契约文档；`tools/`：桌面小工具
+- `archive/flutter-legacy/`：旧 Flutter 线归档；`archive/go-core/`：旧 Go 核心归档
+- 版本登记：`release-manifest.json`（三端对外统一 1.0.0.0，内部号递增可覆盖）
 
 ## 功能
 
@@ -108,7 +116,7 @@ iOS 画中画是会话保活：开小窗后播放页退回详情页，视频只�
 | 站源 | 开关、卸载站源，点卡片查看站源会访问的域名；组头「+ 添加」走手动安装：「选择本地文件」安装 `.zip` 模块，或「输入下载地址」填模块 zip 的链接。随安装包附带的内置模块也列在这里（当前版本没有附带模块） |
 | 文件源 | 组头「+ 添加文件源」挂载天翼云盘、中国移动云盘（WebDAV 挂载，或 App 内打开官方网页登录的原生模式，实验）、WebDAV 服务器、FTP 服务器或 HTTP 直链；逐层浏览文件夹，视频文件点开直接播放，进度自动续播，观看记录在历史页「文件源」模式里查看 |
 
-- 只能安装模块，不能直接填网站网址；没有对应模块的网站无法添加。想要新站源可以开 Issue 建议，或按 [DEVELOPMENT.md](DEVELOPMENT.md) 的站源模块说明自己编写模块。
+- 只能安装模块，不能直接填网站网址；没有对应模块的网站无法添加。想要新站源可以开 Issue 建议，或按 [DEVELOPMENT.md](docs/DEVELOPMENT.md) 的站源模块说明自己编写模块。
 - 模块文件由应用自己保存在数据目录的 `modules` 文件夹（Windows 为 `%APPDATA%\<包名>\modules`，便携版为程序旁的 `userdata\modules`），不需要手动放文件。
 - 卸载站源会保留它的追剧、观看记录和下载，重新安装后恢复显示。
 - 手动安装的模块未经任何商店收录，只装可信来源的。
@@ -172,4 +180,4 @@ iOS 画中画是会话保活：开小窗后播放页退回详情页，视频只�
 
 ## 开发
 
-构建、测试、架构和发布流程见 [DEVELOPMENT.md](DEVELOPMENT.md)，版本更新记录见 [CHANGELOG.md](CHANGELOG.md)。
+构建、测试、架构和发布流程见 [DEVELOPMENT.md](docs/DEVELOPMENT.md)，版本更新记录见 [CHANGELOG.md](CHANGELOG.md)。
