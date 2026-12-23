@@ -35,20 +35,20 @@
       "description": "Taiav。v1.1.10 请求预算动态分三线都试到、后续页到底短缓存、API捞流与锚点解析不串卡、hots/分类/详情去重复回源；含v1.1.9及更早全部优化，720p HLS，device-unverified",
       "id": "taiav",
       "name": "Taiav",
-      "sha256": "bf9942426adf003305b3ba95dbc3248d47dc5e8c184c8654dd1ba423e27e387d",
-      "size": 24397,
+      "sha256": "84b168c66697f3e3de87bba1e09be443201c895999e9108b042b9e1bc15d8423",
+      "size": 26719,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
-      "version": "1.1.10"
+      "version": "1.1.11"
     },
     {
       "adult": false,
       "description": "抖音短剧 1.0.16 取流认集账号熔断（device-unverified）",
       "id": "douyin",
       "name": "抖音短剧",
-      "sha256": "efe32c4e3de6e5034499ed7698e026656f9a7f48e55266540f7bb95bb5ec59f1",
-      "size": 119805,
+      "sha256": "8c100e4b65df7921d8f262f1158d1dea93c9bab2cfb81ccf759bdb04e3bc3c0a",
+      "size": 121569,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-      "version": "1.0.16"
+      "version": "1.0.17"
     },
     {
       "id": "xifan",
@@ -73,12 +73,12 @@
     {
       "id": "adult3",
       "name": "三站合一",
-      "version": "1.0.12",
+      "version": "1.0.13",
       "description": "三站合一 1.0.12：Pornhub + XVideos + MissAV 合并 18+ 源，默认亚洲/日本向。一站挂住不再拖垮整页（三站预算均分），验证页不冒充详情、自动换镜像取流，429 停扇出长冷却，真实档位不虚标、同档选高码率 HLS，空搜索不误判故障，诊断页不缓存。18+ 隔离，源保护限速退避。未真机验证。",
       "adult": true,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3.zip",
-      "sha256": "1a08900640e1685d8a9d72596d961db76f4182016e56d2bc475dff943c1e1464",
-      "size": 19754
+      "sha256": "e5ebd1b2869f6b1c0c1cfd61f5405330f6f725a5f433d5efd22a194527061e6a",
+      "size": 21131
     },
     {
       "id": "tencent",
