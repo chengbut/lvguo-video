@@ -5673,6 +5673,12 @@ final class PlaybackEngine: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isPlaying = false
     @Published private(set) var isStalled = false
+    /// 停滞提示文案（243 通用转圈处理）：ready 后
+    /// 位置冻结满 3 秒由 StallPolicy 定性后发布，
+    /// 空串 = 无提示。旧版停滞只有一只裸圈，用户
+    /// 分不清缓冲/线路慢/卡死；播放页圈下槽位
+    /// 渲染本串，位置恢复推进/暂停/新装载即清
+    @Published private(set) var stallHintText = ""
     @Published private(set) var loadingMessage = "正在准备播放"
     @Published private(set) var failureText = ""
     /// 锁集结构化信息（模块 DOUYIN_LOCKED 透传）：失败页
@@ -5968,6 +5974,157 @@ final class PlaybackEngine: ObservableObject {
     private var lastPosition: Double = 0
     private var lastProgressAt = Date()
     private var timedOut = false
+
+    // 通用停滞判定账本（243，StallPolicy）：近
+    // 30 秒窗口起点/缓冲累计/窗口起始位置、最近
+    // 供给时刻（缓冲末端实涨或 accessLog 字节
+    // 实涨）、上次评估时刻（软件内核 10Hz 回调
+    // 节流到 0.5 秒一评）、本轮停滞提示已记日记
+    private var stallWindowStartedAt = Date()
+    private var stallWindowBufferingSeconds: Double = 0
+    private var stallWindowStartPosition: Double = 0
+    private var stallLastSupplyAt = Date.distantPast
+    private var stallLastBufferedSample: Double = 0
+    private var stallLastAccessBytes: Int64 = 0
+    private var stallLastEvaluatedAt = Date.distantPast
+    private var stallHintLogged = false
+
+    /// 停滞账本复位：新装载/seek 落地/恢复链触发
+    /// 后窗口重开，旧集/旧位置的缓冲账不毒新判定
+    private func resetStallLedger(position: Double) {
+        stallWindowStartedAt = Date()
+        stallWindowBufferingSeconds = 0
+        stallWindowStartPosition = position
+        stallLastSupplyAt = Date()
+        stallLastBufferedSample = bufferedPosition
+        stallLastAccessBytes = 0
+        stallLastEvaluatedAt = Date()
+        stallHintLogged = false
+        if !stallHintText.isEmpty { stallHintText = "" }
+    }
+
+    /// 通用停滞评估（243）：系统内核 tick 与软件
+    /// 内核进度回调共用。返回 StallPolicy 定性；
+    /// 提示类直接发布文案，恢复类由调用方走各自
+    /// 既有恢复入口（handleFailure /
+    /// handleSoftwareStall），阶梯口径不变。守卫
+    /// 与旧 10 秒位置停滞一致：意图播放、ready、
+    /// 非恢复中、未播完、非外部暂停占用
+    private func evaluateStall(
+        position: Double, buffering: Bool
+    ) -> StallAction {
+        let now = Date()
+        guard intentToPlay, phase == .ready,
+              !recovering, !playbackEnded,
+              !externalPauseHold else {
+            if !stallHintText.isEmpty {
+                stallHintText = ""
+            }
+            return .none
+        }
+        // 供给信号：缓冲末端实涨 0.5 秒以上、或
+        // accessLog 已传字节实涨（系统内核），都
+        // 算线路还在供数，冻结 10 秒不误杀
+        if bufferedPosition
+            >= stallLastBufferedSample + 0.5 {
+            stallLastBufferedSample = bufferedPosition
+            stallLastSupplyAt = now
+        } else if bufferedPosition
+            < stallLastBufferedSample {
+            // 缓冲回落（seek/切线）：样本跟随下调，
+            // 否则旧高位样本挡住后续供给检出
+            stallLastBufferedSample = bufferedPosition
+        }
+        if activeKernel == .avplayer,
+           let bytes = player.currentItem?
+               .accessLog()?.events.last?
+               .numberOfBytesTransferred,
+           bytes > stallLastAccessBytes {
+            if stallLastAccessBytes > 0 {
+                stallLastSupplyAt = now
+            }
+            stallLastAccessBytes = bytes
+        }
+        // 窗口滚动：满 30 秒重开窗口（推进量以
+        // 窗口起始位置为锚，seek 由调用方复位）
+        var windowSeconds = now.timeIntervalSince(
+            stallWindowStartedAt)
+        if windowSeconds > StallPolicy.windowSeconds
+            + 5 {
+            stallWindowStartedAt = now
+            stallWindowBufferingSeconds = 0
+            stallWindowStartPosition = position
+            windowSeconds = 0
+        }
+        let dt = min(
+            1.0,
+            now.timeIntervalSince(stallLastEvaluatedAt))
+        if buffering || isStalled {
+            stallWindowBufferingSeconds += max(0, dt)
+        }
+        stallLastEvaluatedAt = now
+        let frozen = now.timeIntervalSince(
+            lastProgressAt)
+        let lead = max(0, bufferedPosition - position)
+        let supplyRecent = now.timeIntervalSince(
+            stallLastSupplyAt) <= 6
+        let action = StallPolicy.evaluate(
+            frozenSeconds: frozen,
+            buffering: buffering || isStalled,
+            bufferedLeadSeconds: lead,
+            supplyActiveRecently: supplyRecent,
+            windowSeconds: windowSeconds,
+            windowBufferingSeconds:
+                stallWindowBufferingSeconds,
+            windowAdvanceSeconds: max(
+                0, position - stallWindowStartPosition))
+        switch action {
+        case .none:
+            if frozen < StallPolicy.hintAfterSeconds,
+               !stallHintText.isEmpty {
+                stallHintText = ""
+                stallHintLogged = false
+            }
+        case .hint:
+            let text = StallPolicy.hintText(
+                frozenSeconds: frozen,
+                bufferedLeadSeconds: lead,
+                supplyActiveRecently: supplyRecent)
+            if stallHintText != text {
+                stallHintText = text
+            }
+            if !stallHintLogged {
+                stallHintLogged = true
+                DiaryStore.shared.add(
+                    "停滞提示：位置冻结 "
+                        + "\(safeSecondsInt(frozen)) 秒 · "
+                        + "缓冲领先 "
+                        + "\(safeSecondsInt(lead)) 秒 · "
+                        + "供给\(supplyRecent ? "活跃" : "停滞")"
+                        + "，提示「\(text)」")
+            }
+        case .recoverNoSupply, .recoverDecode,
+             .recoverSlowSupply:
+            DiaryStore.shared.add(
+                "停滞定性：\(action.diaryLabel)（位置"
+                    + "冻结 \(safeSecondsInt(frozen)) 秒"
+                    + " · 缓冲领先 "
+                    + "\(safeSecondsInt(lead)) 秒 · 近"
+                    + "\(safeSecondsInt(windowSeconds))"
+                    + " 秒窗口缓冲 "
+                    + "\(safeSecondsInt(stallWindowBufferingSeconds))"
+                    + " 秒 · 推进 "
+                    + "\(safeSecondsInt(max(0, position - stallWindowStartPosition)))"
+                    + " 秒），进既有恢复链")
+            stallHintText = "正在切换线路…"
+            resetStallLedger(position: position)
+            // reset 清了提示，恢复文案重新落上：
+            // 恢复链把 phase 打回 loading 后由
+            // loadingMessage 接管，此串只桥接空档
+            stallHintText = "正在切换线路…"
+        }
+        return action
+    }
 
     /// 首帧看门狗（2.2.2 线 C）：内核打开后 8 秒没
     /// 有首帧证据，按一次加载失败走 handleFailure
@@ -6835,6 +6992,7 @@ final class PlaybackEngine: ObservableObject {
         presentationSize = .zero
         lastPosition = 0
         lastProgressAt = Date()
+        resetStallLedger(position: pendingStartPosition)
         loadStartedAt = Date()
         loadWasSwitch = isSwitch
         timedOut = false
@@ -10030,10 +10188,13 @@ final class PlaybackEngine: ObservableObject {
         if let a = abA, let b = abB, time >= b {
             seek(to: a)
         }
-        if intentToPlay, phase == .ready,
-           !softwarePipActuallyBlocking,
-           !playbackEnded,
-           Date().timeIntervalSince(lastProgressAt) > 10 {
+        // 通用停滞判定（243）：与系统内核 tick 同
+        // 口径，恢复走 handleSoftwareStall 既有
+        // 解码阶梯（重建/软解/换变体）不变
+        if !softwarePipActuallyBlocking,
+           evaluateStall(
+               position: time,
+               buffering: isStalled).isRecovery {
             lastProgressAt = Date()
             handleSoftwareStall(generation: softwareSessionGeneration)
         }
@@ -11175,6 +11336,7 @@ final class PlaybackEngine: ObservableObject {
 
     func pause() {
         intentToPlay = false
+        if !stallHintText.isEmpty { stallHintText = "" }
         // 中断中用户明确暂停：中断结束不再续播
         wasPlayingBeforeInterruption = false
         // 用户暂停即结束租约（2.3.7，R1）：无播放
@@ -11284,6 +11446,7 @@ final class PlaybackEngine: ObservableObject {
         currentTime = target
         lastPosition = target
         lastProgressAt = Date()
+        resetStallLedger(position: target)
         // 连点/连拖时取消在飞 seek 直达最新目标，
         // 容差前后各 1 秒走关键帧快落（zero 容差
         // 精确 seek 是双击/拖拽落位慢的主因）
@@ -11380,6 +11543,7 @@ final class PlaybackEngine: ObservableObject {
         }
         currentTime = target
         softwareSeekLatestTarget = target
+        resetStallLedger(position: target)
         if softwareSeekInFlight { return }
         issueSoftwareSeek(target)
     }
@@ -13630,9 +13794,16 @@ final class PlaybackEngine: ObservableObject {
             }
         }
         recordChainSuccessIfNeeded(kernel: .avplayer, position: position)
-        if intentToPlay, phase == .ready, !recovering,
-           !playbackEnded,
-           Date().timeIntervalSince(lastProgressAt) > 10 {
+        // 通用停滞判定（243）：旧版位置冻结满 10
+        // 秒一刀切进恢复链、此前只有裸圈。现由
+        // StallPolicy 结合冻结/缓冲领先/供给/近窗
+        // 缓冲占比定性：3 秒出提示、解码停滞 6 秒
+        // 提前、反复缓冲窗口定性、无供给 10 秒、
+        // 还在供数延长到 20 秒封顶。恢复动作仍走
+        // handleFailure 既有阶梯，reason 名不变
+        if evaluateStall(
+            position: position,
+            buffering: isStalled).isRecovery {
             lastProgressAt = Date()
             handleFailure(reason: "position_stalled_20s", raw: lastRawError)
         }

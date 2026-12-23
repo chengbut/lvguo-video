@@ -33,6 +33,13 @@ struct WebPlaybackView: View {
     @EnvironmentObject private var settings:
         SettingsStore
     @State private var loading = true
+    /// 起播/切线慢提示（243 通用转圈处理）：旧版
+    /// loading 是死状态从不渲染，起播前/切线中
+    /// 宿主零指示、要等 16 秒看守才有 toast。
+    /// loading 持续满 4 秒才亮底部小胶囊（不盖
+    /// 官方页、不吃手势），播起来/报错即撤
+    @State private var loadingHintVisible = false
+    @State private var loadingHintToken = 0
     @State private var errorText: String?
     @State private var reloadToken = 0
     /// nativeHints 时顶部栏自动隐藏（只剩视频
@@ -1024,6 +1031,52 @@ struct WebPlaybackView: View {
             if let toast {
                 WebToastView(text: toast)
                     .padding(.bottom, 84)
+            } else if loadingHintVisible,
+                      errorText == nil, !webPlaying {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text("正在打开播放页，线路慢时会自动切换…")
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(
+                    Capsule().fill(
+                        Color.black.opacity(0.65)))
+                .padding(.bottom, 84)
+                .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: loading) { _, isLoading in
+            loadingHintToken += 1
+            let token = loadingHintToken
+            if !isLoading {
+                loadingHintVisible = false
+                return
+            }
+            Task { @MainActor in
+                try? await Task.sleep(
+                    nanoseconds: 4_000_000_000)
+                guard token == loadingHintToken,
+                      loading, !webPlaying,
+                      errorText == nil else { return }
+                loadingHintVisible = true
+            }
+        }
+        .onAppear {
+            // 首载 loading 初值即真，onChange 不
+            // 触发，手动武装一次 4 秒提示计时
+            let token = loadingHintToken
+            Task { @MainActor in
+                try? await Task.sleep(
+                    nanoseconds: 4_000_000_000)
+                guard token == loadingHintToken,
+                      loading, !webPlaying,
+                      errorText == nil else { return }
+                loadingHintVisible = true
             }
         }
         .sheet(isPresented: $showEpisodes) {

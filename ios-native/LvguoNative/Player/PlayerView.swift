@@ -4494,7 +4494,14 @@ struct PlayerPage: View {
             || softwarePipBridge.isActive
         let loading: Bool = engine.phase == .loading
             || initialResolving
-        let stalled: Bool = engine.isStalled && !engine.isPaused
+        // 停滞提示在场也出圈（243）：解码停滞时
+        // timeControlStatus 可能仍报 playing、
+        // isStalled 为假，旧版画面定格无圈无字；
+        // 引擎冻结满 3 秒发布 stallHintText 后
+        // 这里与缓冲停滞同圈同位呈现
+        let stalled: Bool = (engine.isStalled
+            || !engine.stallHintText.isEmpty)
+            && !engine.isPaused
         if engine.phase == .failed {
             failureOverlay
         } else if (loading || stalled), !suppressed {
@@ -4539,6 +4546,19 @@ struct PlayerPage: View {
                         .buttonStyle(.glass)
                     }
                     .offset(y: 76)
+                } else if !engine.stallHintText.isEmpty {
+                    // 停滞文案（243）：与 loading 文案
+                    // 同槽位同偏移，圈位不跳；只加字
+                    // 不加钮、不吃手势，短缓冲引擎不
+                    // 发布文案故不出字防闪烁
+                    Text(engine.stallHintText)
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                        .shadow(
+                            color: .black.opacity(0.6),
+                            radius: 4)
+                        .allowsHitTesting(false)
+                        .offset(y: 52)
                 }
             }
         }
