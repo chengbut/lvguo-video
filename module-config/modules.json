@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "4.0.24 历史回推防超时:18秒时间盒/本批优先/分集ID缓存/墓碑防复活",
+      "description": "4.0.25 画质补全:官方档名优先于短边,横屏1080档(实际1280x720高码率)不再被压成720,菜单五档齐全默认1080;fallback原样请求不改签名参数,档位齐全零补打;App tab明文JSON直解修复App路并统一归一档位清单。登录/冷却未动,device-unverified",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "d106557eb8e86b4be77e5f24416e8b4beb0620ec7be31ac3c6506687deee8b45",
-      "size": 298932,
+      "sha256": "c038dcdcc3aaae1b5e8c0ccdd9995d4b1c8043e3d11e1326f0b1891074ac511e",
+      "size": 300477,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.24"
+      "version": "4.0.25"
     },
     {
       "adult": true,
