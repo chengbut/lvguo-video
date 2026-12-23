@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 476 // 476 画质标签回填:播放器按实际轨道宽高/码率修正当前档与画质按钮(名义720实际1080/480),切集切线轨道变化更新,拿不到保留源标签
-        versionName = "2.9.79"
+        versionCode = 475 // 475 底栏收两圆钮点击才恢复+横竖屏全修(手动跨集/短剧闩锁/比例稳定/误判可覆盖)
+        versionName = "2.9.78"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10094 // 1.0.93 TV 界面/卡顿优化
-            versionName = "1.0.93"
+            versionCode = 10095 // 1.0.94 TV 画质标签按实际轨道回填
+            versionName = "1.0.94"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

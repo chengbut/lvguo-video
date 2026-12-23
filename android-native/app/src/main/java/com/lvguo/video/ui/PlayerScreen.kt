@@ -108,7 +108,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -190,6 +189,61 @@ object PipController {
     val isInPip = androidx.compose.runtime.mutableStateOf(false)
     const val ACTION_PIP_CONTROL = "com.lvguo.video.PIP_CONTROL"
     const val EXTRA_PIP_ACTION = "pip_action"
+}
+
+/**
+ * 实际轨道画质档：按短边映射标准档（竖屏 1080x1920
+ * 认 1080、横屏裁切 1920x800 认 720），比值最接近者
+ * 胜（900 短边归 1080、800 归 720）；尺寸未知回 0，
+ * 调用方保留源标签。通用口径，不认任何单源。
+ */
+internal fun qualityTierForSize(width: Int, height: Int): Int {
+    if (width <= 0 || height <= 0) return 0
+    val shortSide = minOf(width, height).toDouble()
+    return listOf(144, 240, 360, 480, 540, 720, 1080, 1440, 2160, 4320)
+        .minByOrNull {
+            kotlin.math.abs(kotlin.math.ln(shortSide / it))
+        } ?: 0
+}
+
+/**
+ * 当前档标签回填：源名义档（如名义 720 实为 1080/480）
+ * 用实际轨道档替换标签里的档位数字，线路名保留
+ * （超清2 · 720P -> 超清2 · 1080P）；标签无档位数字
+ * 时补「· 实际档」；实际档未知（0）原样保留源标签，
+ * 空标签回「自动」。只给正在播的当前档用，非当前档
+ * 没播过不许拿当前轨道冒充。
+ */
+internal fun backfilledQualityLabel(
+    rawLabel: String,
+    nominalQuality: Int,
+    actualTier: Int,
+): String {
+    val raw = rawLabel.trim()
+    if (actualTier <= 0) return raw.ifEmpty { "自动" }
+    val actualLabel = "${actualTier}P"
+    if (raw.isEmpty() || "未知" in raw ||
+        raw.equals("unknown", true)
+    ) {
+        return actualLabel
+    }
+    if (actualLabel in raw.uppercase()) return raw
+    val tierPattern = Regex("""(?i)\b(\d{3,4})\s*P\b""")
+    if (tierPattern.containsMatchIn(raw)) {
+        return tierPattern.replace(raw, actualLabel)
+    }
+    if (Regex("""(?i)\b[24]K\b""").containsMatchIn(raw)) {
+        return Regex("""(?i)\b[24]K\b""").replace(raw, actualLabel)
+    }
+    // quality-v 编码（1079 等）先归一标准档再找数字
+    val nominalTier = listOf(
+        360, 480, 540, 720, 1080, 1440, 2160,
+    ).firstOrNull { abs(it - nominalQuality) <= 10 }
+        ?: nominalQuality
+    if (nominalTier > 0 && nominalTier.toString() in raw) {
+        return raw.replace(nominalTier.toString(), actualTier.toString())
+    }
+    return "$raw · $actualLabel"
 }
 
 /** 8 档画面比例：前 5 档为 PlayerView resizeMode，后 3 档固定容器比例。 */
@@ -396,27 +450,10 @@ fun PlayerScreen(
     var eqContrast by remember { mutableIntStateOf(0) }
     var eqSaturation by remember { mutableIntStateOf(0) }
     var videoAspect by remember { mutableFloatStateOf(0f) }
-    // 439 实际视频高：未知画质标签回填真实高度
-    var videoHeightPx by remember { mutableIntStateOf(0) }
-    // 476 实际轨道画质：源档名只是名义值（名义720实际
-    // 1080/480），以 ExoPlayer 当前选中视频轨 / libmpv
-    // video-params 的宽高（+码率佐证）回填当前档与画质
-    // 按钮。actual 绑定集号+变体地址：切集/切线后旧轨
-    // 不许串到新档，拿不到新轨前保留源标签不虚标；轨道
-    // 自适应变化时 onTracksChanged/onVideoSizeChanged 更新。
-    var actualVideoWidthPx by remember { mutableIntStateOf(0) }
-    var actualVideoBitrate by remember { mutableIntStateOf(0) }
-    var actualQualityChapter by remember { mutableIntStateOf(-1) }
-    var actualQualityUrl by remember { mutableStateOf("") }
-    // 回调执行时当前变体身份（variant 定义在回调注册之后，
-    // 经 holder 在每次组合后同步，回调只认 holder 不认旧闭包）
-    val actualQualityOwner = remember {
-        object {
-            var chapter: Int = -1
-            var url: String = ""
-        }
-    }
-    var qualityDiaryKey by remember { mutableStateOf("") }
+    // 实际轨道画质档（短边映射，0=未探到）：当前档标签
+    // 回填真实档，源名义 720 实为 1080/480 不再误标；
+    // 切集/切线装载时清零，轨道到达再填，拿不到保留源标签
+    var actualQualityTier by remember { mutableIntStateOf(0) }
     // 471 播放方向：短剧默认竖屏（点开不自动横屏，
     // 手动全屏仍可横）；普通横版剧保持 439 口径自动
     // 横屏，竖版默认竖屏，未知先竖屏等尺寸。475 全修：
@@ -478,72 +515,9 @@ fun PlayerScreen(
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
     }
-    // 476 当前档标签：实际轨道属于本集本变体才回填真实
-    // 档（菜单当前档与画质按钮共用此口径），非当前档/
-    // 轨道未到/切线未稳一律保留源标签。归档口径见
-    // QualityLabel.kt（横竖屏短边、裁切画幅长边加权）。
-    fun actualTierOf(v: UiVariant): Int =
-        if (actualQualityChapter == chapterIndex &&
-            actualQualityUrl.isNotEmpty() &&
-            actualQualityUrl == v.url
-        ) {
-            actualQualityTier(
-                actualVideoWidthPx, videoHeightPx,
-                actualVideoBitrate,
-            )
-        } else {
-            0
-        }
+    // 当前档标签：实际轨道档回填（见 backfilledQualityLabel）
     fun qualityLabelOf(v: UiVariant): String =
-        correctedQualityLabel(v.label, v.quality, actualTierOf(v))
-    // 轨道回调统一入口：只认当前 owner（集+地址），旧流
-    // 迟到回调/变体未到时的旧轨一律不写，防串档。
-    fun updateActualQuality(
-        width: Int,
-        height: Int,
-        bitrate: Int = 0,
-        rotationDegrees: Int = 0,
-    ) {
-        val ownerChapter = actualQualityOwner.chapter
-        val ownerUrl = actualQualityOwner.url
-        if (ownerChapter != chapterIndex || ownerUrl.isEmpty()) {
-            return
-        }
-        if (width <= 0 || height <= 0) {
-            // 当前轨宽高拿不到：清掉本变体旧实际档，标签
-            // 回落源档名，不拿上一轨的档继续虚标。
-            if (actualQualityChapter == ownerChapter &&
-                actualQualityUrl == ownerUrl
-            ) {
-                actualVideoWidthPx = 0
-                videoHeightPx = 0
-                actualVideoBitrate = 0
-                actualQualityChapter = -1
-                actualQualityUrl = ""
-            }
-            return
-        }
-        val rotated = rotationDegrees % 180 == 90 ||
-            rotationDegrees % 180 == -90
-        val sameOwner = actualQualityChapter == ownerChapter &&
-            actualQualityUrl == ownerUrl
-        actualVideoWidthPx = if (rotated) height else width
-        videoHeightPx = if (rotated) width else height
-        actualVideoBitrate = when {
-            bitrate > 0 -> bitrate
-            sameOwner -> actualVideoBitrate
-            else -> 0
-        }
-        actualQualityChapter = ownerChapter
-        actualQualityUrl = ownerUrl
-    }
-    fun clearActualQuality() {
-        actualVideoWidthPx = 0
-        videoHeightPx = 0
-        actualVideoBitrate = 0
-        actualQualityChapter = -1
-        actualQualityUrl = ""
-    }
+        backfilledQualityLabel(v.label, v.quality, actualQualityTier)
     var overrideVariant by remember { mutableStateOf<UiVariant?>(null) }
     var overrideChapter by remember { mutableIntStateOf(-1) }
     var loadTick by remember { mutableIntStateOf(0) }
@@ -1056,18 +1030,10 @@ fun PlayerScreen(
                 videoSize: androidx.media3.common.VideoSize,
             ) {
                 if (videoSize.height > 0 && videoSize.width > 0) {
-                    // 476 实际档认当前轨尺寸（mpv 播时系统核
-                    // 已让位，其迟到尺寸不许覆盖 mpv 实际档）
                     if (mpvEngine == null) {
-                        updateActualQuality(
+                        actualQualityTier = qualityTierForSize(
                             videoSize.width, videoSize.height,
-                            rotationDegrees =
-                                videoSize.unappliedRotationDegrees,
                         )
-                    } else {
-                        videoHeightPx = if (
-                            videoSize.unappliedRotationDegrees % 180 == 90
-                        ) videoSize.width else videoSize.height
                     }
                     // 300 旋转元数据:90/270度显示比例取倒数
                     val raw = videoSize.width *
@@ -1084,30 +1050,21 @@ fun PlayerScreen(
                 hasVideoTrack = tracks.groups.any {
                     it.type == C.TRACK_TYPE_VIDEO && it.length > 0
                 }
-                // 476 实际档认当前选中视频轨 format（宽高+
-                // 码率）：自适应切轨/切线/切集后轨道变化即
-                // 更新；无选中轨或宽高缺失清实际档回落源标。
+                // 画质回填：已选视频轨道 format 的真实宽高
+                // 为准（自适应切档/切线/切集都经此更新）；
+                // 轨道未选或 format 无尺寸时不动，等
+                // onVideoSizeChanged 兜底，仍拿不到保留源标签
                 if (mpvEngine == null) {
-                    var format: androidx.media3.common.Format? = null
                     for (group in tracks.groups) {
                         if (group.type != C.TRACK_TYPE_VIDEO) continue
                         for (i in 0 until group.length) {
-                            if (group.isTrackSelected(i)) {
-                                format = group.getTrackFormat(i)
-                                break
-                            }
+                            if (!group.isTrackSelected(i)) continue
+                            val format = group.getTrackFormat(i)
+                            val tier = qualityTierForSize(
+                                format.width, format.height,
+                            )
+                            if (tier > 0) actualQualityTier = tier
                         }
-                        if (format != null) break
-                    }
-                    val f = format
-                    if (f != null && f.width > 0 && f.height > 0) {
-                        updateActualQuality(
-                            f.width, f.height,
-                            bitrate = f.bitrate,
-                            rotationDegrees = f.rotationDegrees,
-                        )
-                    } else {
-                        updateActualQuality(0, 0)
                     }
                 }
             }
@@ -1131,13 +1088,8 @@ fun PlayerScreen(
             videoAspect = if (
                 player.videoSize.unappliedRotationDegrees % 180 == 90
             ) 1f / raw else raw
-            videoHeightPx = if (
-                player.videoSize.unappliedRotationDegrees % 180 == 90
-            ) player.videoSize.width else player.videoSize.height
-            updateActualQuality(
+            actualQualityTier = qualityTierForSize(
                 player.videoSize.width, player.videoSize.height,
-                rotationDegrees =
-                    player.videoSize.unappliedRotationDegrees,
             )
         }
         onDispose {
@@ -1312,39 +1264,6 @@ fun PlayerScreen(
     // val variant 是启动时快照，切集后日记主机记上一集；
     // 经 rememberUpdatedState 读当前变体
     val variantState = rememberUpdatedState(variant)
-    // 476 轨道回调认的当前变体身份，每次组合后同步；
-    // 切集/切线当帧即换 owner，旧轨回调写不进新档。
-    SideEffect {
-        actualQualityOwner.chapter = chapterIndex
-        actualQualityOwner.url = variant?.url ?: ""
-    }
-    // 476 实际档与源名义档不一致时低频落一条日记（同集
-    // 同址同档只记一次），真机验标签回填有据可查；码率
-    // 只作佐证记录，不参与猜档。
-    LaunchedEffect(
-        chapterIndex, variant?.url, actualQualityChapter,
-        actualQualityUrl, actualVideoWidthPx, videoHeightPx,
-        actualVideoBitrate,
-    ) {
-        val v = variant ?: return@LaunchedEffect
-        val tier = actualTierOf(v)
-        if (tier <= 0) return@LaunchedEffect
-        val nominal = nominalQualityTier(v.quality, v.label)
-        if (nominal <= 0 || nominal == tier) return@LaunchedEffect
-        val key = "$chapterIndex|${v.url}|$nominal>$tier"
-        if (qualityDiaryKey == key) return@LaunchedEffect
-        qualityDiaryKey = key
-        DiaryStore.add(
-            "画质标签回填：第${chapterIndex + 1}集 源标${nominal}P " +
-                "实际${actualVideoWidthPx}x$videoHeightPx" +
-                (if (actualVideoBitrate > 0) {
-                    "/${actualVideoBitrate / 1000}kbps"
-                } else {
-                    ""
-                }) +
-                " 显示${tier}P",
-        )
-    }
     // 切集画质恢复：新集变体到达后挑延续档（同档优先、
     // 无同档取不高于它的最高档、再无取最低已知档），
     // 只在切集待恢复时执行一次，不干扰同集手动选档/恢复链
@@ -2086,13 +2005,6 @@ fun PlayerScreen(
 
     LaunchedEffect(chapterIndex, variant?.url, loadTick) {
         if (variant == null || variant.url.isBlank()) return@LaunchedEffect
-        // 476 切集/切线清旧实际档（同集同址重装保留，轨道
-        // 回调随后刷新）；新轨未到前标签回落源档名。
-        if (actualQualityChapter != chapterIndex ||
-            actualQualityUrl != variant.url
-        ) {
-            clearActualQuality()
-        }
         // 影子接管消费：variant 未到时上面已早退、登记不被吃掉；
         // 到达且同址 = 影子内容就是要播的，不重装源不 prepare，
         // 只补音量/播放意图/续播点。异址（切画质/地址刷新）放弃接管，
@@ -2101,6 +2013,10 @@ fun PlayerScreen(
             val adoptedUrl = shadow.adoptedUrl
             shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
             if (variant.url == adoptedUrl) {
+                // 影子同址接管不重装：实际档从现轨道播种
+                actualQualityTier = qualityTierForSize(
+                    player.videoSize.width, player.videoSize.height,
+                )
                 player.volume = if (muted) 0f else 1f
                 if (pendingStartMs > 0 &&
                     player.currentPosition < pendingStartMs
@@ -2111,42 +2027,13 @@ fun PlayerScreen(
                 // 变体刷新再跑装载会跳回旧续播点
                 pendingStartMs = 0L
                 player.playWhenReady = true
-                // 476 影子接管不重装源、轨道回调不重放：从
-                // 接管播放器现选中轨播种实际档，免标签停在
-                // 源名义档。取不到保留源标签。
-                var seeded = false
-                for (group in player.currentTracks.groups) {
-                    if (group.type != C.TRACK_TYPE_VIDEO) continue
-                    for (i in 0 until group.length) {
-                        if (group.isTrackSelected(i)) {
-                            val f = group.getTrackFormat(i)
-                            if (f.width > 0 && f.height > 0) {
-                                updateActualQuality(
-                                    f.width, f.height,
-                                    bitrate = f.bitrate,
-                                    rotationDegrees = f.rotationDegrees,
-                                )
-                                seeded = true
-                            }
-                            break
-                        }
-                    }
-                    if (seeded) break
-                }
-                if (!seeded && player.videoSize.width > 0 &&
-                    player.videoSize.height > 0
-                ) {
-                    updateActualQuality(
-                        player.videoSize.width,
-                        player.videoSize.height,
-                        rotationDegrees = player.videoSize
-                            .unappliedRotationDegrees,
-                    )
-                }
                 return@LaunchedEffect
             }
         }
         if (recoveryText == "正在准备播放") recoveryText = ""
+        // 切集/切线/恢复重装：旧实际档作废，先回源标签，
+        // 新轨道到达（onTracksChanged/onVideoSize）再回填
+        actualQualityTier = 0
         firstFrameSeen = false
         // 379 每代装载重新武装 375 成功门槛（同 reloadWith）
         successCleared = false
@@ -2180,17 +2067,11 @@ fun PlayerScreen(
                     override fun onBufferingChanged(isBuffering: Boolean) {
                         buffering = isBuffering
                     }
-                    override fun onVideoSize(
-                        width: Int,
-                        height: Int,
-                        bitrate: Int,
-                    ) {
-                        if (width > 0 && height > 0) {
+                    override fun onVideoSize(width: Int, height: Int) {
+                        if (height > 0) {
                             videoAspect = width.toFloat() / height
-                            // 476 libmpv 同口径回填实际档
-                            updateActualQuality(
-                                width, height, bitrate = bitrate,
-                            )
+                            actualQualityTier =
+                                qualityTierForSize(width, height)
                         }
                     }
                     override fun onEnded() {
@@ -4701,11 +4582,8 @@ fun PlayerScreen(
                                         Alignment.CenterHorizontally,
                                 ) {
                                     Text(
-                                        // 476 按钮显实际档（轨道未到
-                                        // 保留源标签）
-                                        variant?.let {
-                                            qualityLabelOf(it)
-                                        } ?: "自动",
+                                        variant?.let { qualityLabelOf(it) }
+                                            ?: "自动",
                                         color = Color.White, fontSize = 13.sp, // 471 画质14->13
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1, softWrap = false,
@@ -4837,13 +4715,11 @@ fun PlayerScreen(
                                     .ifBlank {
                                         "线路${group.first().index + 1}"
                                     }
-                                // 476 菜单当前档显实际档，非当前
-                                // 档保留源标签（无轨道证据不改）
+                                // 当前档组显实际轨道回填档，
+                                // 其余组没播过保留源标签
                                 val displayLabel = if (
-                                    label.equals(
-                                        variant.label,
-                                        ignoreCase = true,
-                                    )
+                                    overrideVariant == null &&
+                                    group.any { it.index == variantIndex }
                                 ) {
                                     qualityLabelOf(variant)
                                 } else {
@@ -5054,12 +4930,9 @@ fun PlayerScreen(
                         groups.values.forEach { group ->
                             val label = group.first().value.label
                                 .ifBlank { "线路${group.first().index + 1}" }
-                            // 476 设置面板画质行同口径：当前档
-                            // 实际档、非当前档源标签
                             val displayLabel = if (
-                                label.equals(
-                                    variant.label, ignoreCase = true,
-                                )
+                                overrideVariant == null &&
+                                group.any { it.index == variantIndex }
                             ) {
                                 qualityLabelOf(variant)
                             } else {
