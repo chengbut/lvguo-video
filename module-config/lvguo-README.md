@@ -6,8 +6,8 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.26，sha256 `4bfdd7c4f0d203f5cfc690be0de2414aae4a1b26274c43a8b78ade3effb62355`，size 301297。
+当前版本 4.0.27，sha256 `88c1b45ccf7a737a63d54fd2db3469bc221cd8acb59fb42760f0db73395cb376`，size 301993。
 
-4.0.26 新剧档位不全不冻缓存(主人验收重点):新剧/新集刚发布官方档位未全量时,不全清单只短缓存30秒(媒体+引擎模型双层),下次播放自动复查补齐高档;五档齐全才长缓存零补打。含4.0.25画质补全(档名优先/fallback原样/App路修复)。登录/冷却/single-flight未动。仿真21项过+旧版对照复现冻结,今日新剧活体五档齐,device-unverified待真机验证。
+4.0.27 下架误判修复(日记640《一昭成名》第49集):空响应/限流不再误判官方下架,明确下架才负缓存60秒(旧10分钟),重试真重试;取流预算重分配给换身份/分集id重映射留恢复时间,第6集起跳过无权益网页路,重映射按集号标题匹配。含4.0.26全部。仿真分类/搜索/详情/取流通,真机未验。
 
 更新方式：替换本目录下 `lvguo.zip`（同时保留 `lvguo-<版本>.zip`）并更新 `lvguo-latest.json`，app 内置链接不用改。
