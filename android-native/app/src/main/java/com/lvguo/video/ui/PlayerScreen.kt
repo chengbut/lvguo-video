@@ -2538,13 +2538,14 @@ fun PlayerScreen(
                 now - loadStartedAt > 4_000L &&
                 recoveryText.isBlank()
             ) {
+                val waitedSec = (now - loadStartedAt) / 1000L
                 val hint = if (
                     now - lastBufferedGrowthAt < 6_000L ||
                     now - lastRxGrowthAt < 6_000L
                 ) {
-                    "线路较慢，正在缓冲…"
+                    "线路较慢，正在缓冲…已等 $waitedSec 秒"
                 } else {
-                    "线路无响应，正在尝试连接…"
+                    "线路无响应，正在尝试连接…已等 $waitedSec 秒"
                 }
                 if (stallHintText != hint) stallHintText = hint
             }
@@ -2653,9 +2654,11 @@ fun PlayerScreen(
                 when (effectiveStallAction) {
                     StallAction.HINT -> {
                         val hint = if (supplyActive) {
-                            "线路较慢，正在缓冲…"
+                            "线路较慢，正在缓冲…" +
+                                "已等 ${frozenMs / 1000L} 秒"
                         } else {
-                            "缓冲停滞，正在等待线路…"
+                            "缓冲停滞，正在等待线路…" +
+                                "已等 ${frozenMs / 1000L} 秒"
                         }
                         if (stallHintText != hint) {
                             stallHintText = hint
@@ -4035,7 +4038,9 @@ fun PlayerScreen(
                         Spacer(Modifier.height(10.dp))
                         Text(
                             stallHintText, color = Color.White,
-                            fontSize = 13.sp,
+                            // TV 远看大字，手机保持原字号
+                            fontSize = if (isTv) 20.sp else 13.sp,
+                            fontWeight = FontWeight.Bold,
                             modifier = Modifier
                                 .background(
                                     Color.Black.copy(alpha = 0.55f),
@@ -4048,6 +4053,25 @@ fun PlayerScreen(
                         )
                     }
                 }
+            }
+            // 冻帧无转圈（非缓冲态停滞）也要看得见提示：
+            // 477 判定会给 hint，但旧 UI 只在转圈/准备态
+            // 显示，冻帧期无声。独立胶囊补上，不与转圈同现。
+            if (stallHintText.isNotBlank() &&
+                failureText.isBlank() && !preparing &&
+                !bufferingShown
+            ) {
+                Text(
+                    stallHintText, color = Color.White,
+                    fontSize = if (isTv) 20.sp else 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.Center)
+                        .background(
+                            Color.Black.copy(alpha = 0.65f),
+                            RoundedCornerShape(50),
+                        )
+                        .padding(horizontal = 18.dp, vertical = 9.dp),
+                )
             }
             if (gestureText.isNotEmpty()) {
                 Text(
@@ -4141,16 +4165,21 @@ fun PlayerScreen(
                     },
                 ) {
                     Text(
-                        "暂时无法播放", color = Color.White, fontSize = 16.sp,
+                        "暂时无法播放", color = Color.White,
+                        fontSize = if (isTv) 24.sp else 16.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     Spacer(Modifier.height(8.dp))
-                    Text(failureText, color = Color.White, fontSize = 13.sp)
+                    Text(
+                        failureText, color = Color.White,
+                        fontSize = if (isTv) 18.sp else 13.sp,
+                    )
                     Spacer(Modifier.height(6.dp))
                     // 版本号透出失败页（10.7，同 iOS AppVersion 全场景）
                     Text(
                         "绿果视频 ${BuildConfig.VERSION_NAME}",
-                        color = Color.White.copy(alpha = 0.55f), fontSize = 11.sp,
+                        color = Color.White.copy(alpha = 0.55f),
+                        fontSize = if (isTv) 13.sp else 11.sp,
                     )
                     Spacer(Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -4191,7 +4220,7 @@ fun PlayerScreen(
                                     }
                                 }
                             }
-                        }) { Text("重试") }
+                        }) { Text("重试", fontSize = if (isTv) 18.sp else 14.sp) }
                         if (curPosMs() > 0) {
                             OutlinedButton(
                                 modifier = Modifier.tvFocusHighlight(
@@ -4223,7 +4252,7 @@ fun PlayerScreen(
                                         }
                                     }
                                 }
-                            }) { Text("从头播放") }
+                            }) { Text("从头播放", fontSize = if (isTv) 18.sp else 14.sp) }
                         }
                         OutlinedButton(
                             modifier = Modifier.tvFocusHighlight(
@@ -4234,7 +4263,7 @@ fun PlayerScreen(
                                 PlaybackHolder.release(context)
                                 onBack()
                             },
-                        ) { Text("返回") }
+                        ) { Text("返回", fontSize = if (isTv) 18.sp else 14.sp) }
                     }
                 }
             } else if (preparing &&
@@ -4252,7 +4281,9 @@ fun PlayerScreen(
                         recoveryText.ifBlank {
                             stallHintText.ifBlank { "正在准备播放" }
                         },
-                        color = Color.White, fontSize = 13.sp,
+                        color = Color.White,
+                        fontSize = if (isTv) 22.sp else 13.sp,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
             }
