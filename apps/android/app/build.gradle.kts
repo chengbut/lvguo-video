@@ -24,7 +24,7 @@ android {
     }
     // TV banner 320x180 PNG 以 base64 文本随仓（ci/tv_banner.png.b64），
     // 配置期还原到 drawable-nodpi（国产启动器不渲染矢量 banner）。
-    val bannerB64 = rootProject.file("../ci/tv_banner.png.b64")
+    val bannerB64 = rootProject.file("../../ci/tv_banner.png.b64")
     if (bannerB64.exists()) {
         val bannerPng = layout.projectDirectory.file("src/tv/res/drawable-nodpi/tv_banner.png").asFile
         bannerPng.parentFile.mkdirs()
