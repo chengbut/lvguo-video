@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 475 // 475 底栏收两圆钮点击才恢复+横竖屏全修(手动跨集/短剧闩锁/比例稳定/误判可覆盖)
-        versionName = "2.9.78"
+        versionCode = 476 // 476 画质标签回填:播放器按实际轨道宽高/码率修正当前档与画质按钮(名义720实际1080/480),切集切线轨道变化更新,拿不到保留源标签
+        versionName = "2.9.79"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
