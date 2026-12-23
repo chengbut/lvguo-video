@@ -15,20 +15,20 @@
       "description": "2.1.11 黄果短剧：官方加密封面走 WebP 候选+coverCrypto 解密声明+原图回退，需宿主 216+，device-unverified；接口抖动重试换线不烧预算，iOS 不误选 hevc 省流备线，发布页多源发现，接口改版降级网页解析",
       "id": "hgai",
       "name": "黄果短剧",
-      "sha256": "4355827e839dd8bf050bcc4cf8de60c2a6e410a24dda2218ef3444d562a16dd2",
-      "size": 20926,
+      "sha256": "6c01b5b4e019ba22e7fdd77a48aad1f43d10a377680ef5499d0c826639067a0f",
+      "size": 22243,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
-      "version": "2.1.11"
+      "version": "2.1.12"
     },
     {
       "adult": true,
       "description": "2048AI短剧。v1.0.17 取流与稳定性：双代理线优先、签名直连垫底，单线抖动同线重试，空响应不进缓存回 stale，429 熔断与线路冷却落盘，榜单兜底共用预算；TV分页防超时、搜索提速与源保护、动态分类/三榜单、官方变化自适应。",
       "id": "ai2048",
       "name": "2048AI短剧",
-      "sha256": "aef6d25ea69ad9a0ee4bbfeb222be908ecad84eaf2ed148587df9de400126280",
-      "size": 18116,
+      "sha256": "7595c98f7fe64963fa6b3da398828068b9c7bb423795faeb9ee8a2fba7a47dbf",
+      "size": 19539,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
-      "version": "1.0.17"
+      "version": "1.0.18"
     },
     {
       "adult": true,
@@ -53,22 +53,22 @@
     {
       "id": "xifan",
       "name": "西饭短剧",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "description": "西饭短剧 1.0.3：官方匿名接口，分类/推荐/榜单浏览，搜索与详情分集拉全，只播官方免费解锁集（锁集只提示），画质官方单档如实标注。熔断落盘且不误伤播放，全部请求纳入预算，联想不钉死半页搜索、翻页不重叠，推荐流看完自动翻页。device-unverified，未经真机验证。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/xifan.zip",
-      "sha256": "b873befe7e18590b86df293539a44a54876d5d72076e3fb2de3ba5eb7738e75e",
-      "size": 13215
+      "sha256": "b6fac623f5441d9dbf8d7ca3a765a6814aab4573561d594e5aab2a01b8d1d9eb",
+      "size": 14068
     },
     {
       "id": "ncat",
       "name": "网飞猫",
-      "version": "1.0.7",
+      "version": "1.0.9",
       "description": "1.0.7 TV详情/取流抗超时:详情8s封顶/取流7.5s封顶/极速蓝光优先/网格-only/不登官方",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
-      "sha256": "14714c9f3d1fa1bbf33c5999060c600f74f6f136d54b22d4bc8ac2794bbd5b57",
-      "size": 11763
+      "sha256": "ff64e23d00e3c17b105ac0da36040470a928908fc592e83c031a3c4049c21b37",
+      "size": 12757
     },
     {
       "id": "adult3",
@@ -103,12 +103,12 @@
     {
       "id": "youku",
       "name": "youku",
-      "version": "1.1.2",
+      "version": "1.1.3",
       "description": "优酷源 1.1.2 诊断版：本地流从没成功过，这版给点播本来就发的那一次取流请求装上诊断行（官方错误码/流字段/逐集权益/负缓存标记，零新增探测、请求形态没改），修登录提示 version 改回 1、cookie 七域膨胀、逐集 VIP、失效同步、墓碑复活、原页节目上下文、试看守卫。能播的 embed 线一项没动，不承诺本地正片。device-unverified。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/youku.zip",
-      "sha256": "ec294f04590cd0318dd10eef0093f076d309aa968af9f32675b3e12a00b87ff9",
-      "size": 113533
+      "sha256": "dc6b8c9f5f90fb49b76e73f9de7c96b4dc9adfaebb220f316207d7d79527896a",
+      "size": 115169
     }
   ]
 }
