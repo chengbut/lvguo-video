@@ -18,8 +18,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Patrol and auto-fix catalog
         run: python3 source-optimizer/patrol.py --fix
+      - name: Probe anonymous sources (categories only, account sources skipped)
+        run: node source-optimizer/probe.js module-config
+        continue-on-error: true
+      - name: Diary classification
+        env:
+          DIARY_TOKEN: ${{ secrets.DIARY_TOKEN }}
+        run: python3 source-optimizer/diary_classify.py
+        continue-on-error: true
       - name: Commit fix if changed
         run: |
           if git diff --quiet; then echo "no change"; exit 0; fi
