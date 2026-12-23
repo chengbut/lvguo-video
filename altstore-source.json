@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "244",
+          "date": "2026-12-23",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.0.0(244)：三端版本号统一 1.0.0.0（iOS 包内三段 1.0.0），内部构建号递增可覆盖更新；仓库结构统一 apps/ios、apps/android。CI双包挂Release实下载读回。真机未验",
+          "size": 16517001,
+          "version": "1.0.0"
+        },
+        {
           "buildVersion": "242",
           "date": "2026-12-22",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned-noext.ipa",
