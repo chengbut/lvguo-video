@@ -293,6 +293,11 @@ fun PlayerScreen(
     // 266 转圈持续门槛：buffering 持续 800ms 才显示，
     // 低速（10KB/s 级）cache-pause 反复进出不闪圈
     var bufferingShown by remember { mutableStateOf(false) }
+    // 477 转圈提示文字：缓冲/停滞超过几秒就给用户看得见
+    // 的说明（线路较慢/正在自动切换），不无声一直转圈；
+    // 位置推进、首帧、暂停、进恢复链即清。判定见
+    // StallPolicy.kt（位置+缓冲末端+在途字节+近窗占比）。
+    var stallHintText by remember { mutableStateOf("") }
     LaunchedEffect(buffering) {
         if (buffering) {
             delay(800L)
@@ -1043,6 +1048,7 @@ fun PlayerScreen(
                     chainStartedAt = System.currentTimeMillis()
                 }
                 recoveryText = "" // 374 首帧无条件清恢复文字，防残留盖画面双圈
+                stallHintText = ""
                 if (prefetchedChapter != chapterIndex &&
                     request.chapterVariants.isEmpty()
                 ) {
@@ -1512,13 +1518,15 @@ fun PlayerScreen(
         recovering = false; recoveryText = ""; recoveryInFlight = false
         buffering = false // 终局失败停转圈，只留失败提示+重试/返回
         releaseShadow() // 终局失败不再投机预开下一集
-        val symptom = when (reason) {
-            "position_stalled_20s" -> "画面长时间没有进度"
-            "early_completion" -> "视频提前结束"
-            "open_exception" -> "视频打开失败"
-            "swap_no_start" -> "切集后没有开始播放"
+        val symptom = when {
+            reason.startsWith("position_stalled") ->
+                "线路缓冲停滞，画面长时间没有进度"
+            reason == "early_completion" -> "视频提前结束"
+            reason == "open_exception" -> "视频打开失败"
+            reason == "swap_no_start" -> "起播长时间没有画面"
             else -> "播放器报错"
         }
+        stallHintText = ""
         failureText = when {
             is403 -> "视频打开失败：播放节点拒绝访问（403），" +
                 "已等待节点恢复并多次重试仍未成功。" +
@@ -1526,7 +1534,8 @@ fun PlayerScreen(
             isLocalSource ->
                 "$symptom，本地视频没能播放。可重试或重新下载，也可以改为在线播放。"
             else ->
-                "$symptom，自动恢复未成功。可重试、换一集或选择其他清晰度。"
+                "$symptom，自动切换线路/内核未成功。" +
+                "可重试、换一集，或在画质菜单换线路/清晰度。"
         } + "\n原始错误：${sanitizeRaw(raw)}"
         doPause()
         // 终局行是日记上报触发键（MainActivity 写「播放失败：」前缀）
@@ -1546,6 +1555,11 @@ fun PlayerScreen(
         // maxOf(curPos, positionMs) 会拿重装前的旧位置误判
         positionMs = keepPosMs
         firstFrameSeen = false
+        buffering = true
+        stallHintText = ""
+        if (recoveryText.isBlank()) {
+            recoveryText = "正在重新连接线路"
+        }
         loadTick++
     }
 
@@ -1640,10 +1654,15 @@ fun PlayerScreen(
         // 提前结束同理。内置核失败后 url 已在此集，不再
         // 切回，落恢复链换线（新线系统核优先）。
         val failedNow = variant
+        // 477 无供给/供给跟不上是线路问题，同址换内核只会
+        // 在同一条慢线上再等一轮，直接走换备用线路；解码
+        // 停滞（缓冲够、位置冻）与起播/报错才先换内核。
+        val supplyStall = reason == "position_stalled_no_supply" ||
+            reason == "position_stalled_slow_supply"
         if (mpvEngine == null && failedNow != null &&
             failedNow.isPlayable && !usesMpvKernel(failedNow) &&
             failedNow.url !in mpvFallbackUrls && !is403 &&
-            reason != "early_completion"
+            reason != "early_completion" && !supplyStall
         ) {
             mpvFallbackUrls = mpvFallbackUrls + failedNow.url
             DiaryStore.add(
@@ -1651,6 +1670,11 @@ fun PlayerScreen(
                     "同址切内置libmpv试播 主机 ${hostOf(failedNow.url)}",
             )
             buffering = true
+            recoveryText = if (firstFrameSeen) {
+                "画面停滞，正在切换播放内核"
+            } else {
+                "起播较慢，正在切换播放内核"
+            }
             reloadWith(failedNow, keepPos)
             return
         }
@@ -1778,8 +1802,11 @@ fun PlayerScreen(
                 // 1080 线）：第一轮直接换线，跳过退避+
                 // force 重取址（旧版等 attempt>3，转圈
                 // 多拖 6-18s+重取+重 prepare）
+                // 477 中途停滞同口径：已有异主机备线第一轮
+                // 直接切，不先同线重取址空等几轮
                 val earlyAlternative = if (
-                    !firstFrameSeen &&
+                    (!firstFrameSeen ||
+                        lastReason.startsWith("position_stalled")) &&
                     request.variantsChapterIndex == chapterIndex
                 ) {
                     request.variants.firstOrNull {
@@ -2070,6 +2097,7 @@ fun PlayerScreen(
             chainStartedAt = System.currentTimeMillis()
         }
         recoveryText = "" // 374 首帧无条件清恢复文字，防残留盖画面双圈
+        stallHintText = ""
         if (prefetchedChapter != chapterIndex &&
             request.chapterVariants.isEmpty()
         ) {
@@ -2288,6 +2316,20 @@ fun PlayerScreen(
         var lastBuffered = 0L
         var watchdogExtensions = 0
         var watchdogForLoad = 0L
+        // 477 停滞供给信号：缓冲末端推进、在途字节到达
+        // （本应用 uid 接收字节，影子预开/下载也会计入，
+        // 只作「还在供数」的延长证据且有封顶，不单独定性）、
+        // 近窗缓冲占比。判定口径见 StallPolicy.kt。
+        var lastBufferedMark = 0L
+        var lastBufferedGrowthAt = 0L
+        var lastRxMark = -1L
+        var lastRxGrowthAt = 0L
+        var lastWatchdogRx = -1L
+        var lastTickAt = System.currentTimeMillis()
+        var stallWindowStartAt = System.currentTimeMillis()
+        var stallWindowBufferingMs = 0L
+        var stallWindowAdvanceMs = 0L
+        var stallWindowPrevPos = 0L
         // 379 Exo 状态日记限频限量（对齐 mpv 5s/40条）：
         // 旧版 ticks%20 无上限，AB 循环 100ms tick 时
         // 2s 一条、长卡顿刷爆 500 条环形日记
@@ -2400,8 +2442,42 @@ fun PlayerScreen(
                 watchdogForLoad = loadStartedAt
                 watchdogExtensions = 0
                 lastBuffered = curBufferedMs()
+                lastBufferedMark = lastBuffered
+                lastBufferedGrowthAt = now
+                lastRxMark = TrafficStats.getUidRxBytes(
+                    android.os.Process.myUid(),
+                )
+                lastRxGrowthAt = now
+                lastWatchdogRx = lastRxMark
                 lastAdvancePos = sampledPosMs
                 lastAdvanceAt = now
+                stallWindowStartAt = now
+                stallWindowBufferingMs = 0L
+                stallWindowAdvanceMs = 0L
+                stallWindowPrevPos = sampledPosMs
+                stallHintText = ""
+            }
+            // 477 供给信号采样：缓冲末端涨 >=500ms、接收
+            // 字节涨 >=64KB 各记一次「还在供数」时刻
+            val bufferedNow = curBufferedMs()
+            if (bufferedNow - lastBufferedMark >= 500L) {
+                lastBufferedMark = bufferedNow
+                lastBufferedGrowthAt = now
+            } else if (bufferedNow < lastBufferedMark - 1_000L) {
+                // seek 回退/切线缓冲末端回落，标记跟随不误判涨
+                lastBufferedMark = bufferedNow
+            }
+            val rxNow = TrafficStats.getUidRxBytes(
+                android.os.Process.myUid(),
+            )
+            if (rxNow >= 0L) {
+                if (lastRxMark < 0L) {
+                    lastRxMark = rxNow
+                    lastWatchdogRx = rxNow
+                } else if (rxNow - lastRxMark >= 64_000L) {
+                    lastRxMark = rxNow
+                    lastRxGrowthAt = now
+                }
             }
             // 375 成功清零门槛抬高：越过起始点 30s 或缓冲
             // 领先 10s 才清。旧 1s 口径下每代播 4 秒即清零，
@@ -2421,52 +2497,202 @@ fun PlayerScreen(
             // 同样算活动，免长 AB 片段被误判停滞进恢复链
             val intentPlaying =
                 mpvEngine?.isPlaying ?: player.playWhenReady
-            if (!intentPlaying) {
+            // 477 近窗统计：本 tick 间隔计入缓冲时长，位置
+            // 正向小步推进计入推进量；seek 大跳/切集重置
+            // 窗口，免把用户操作算成停滞。窗口超 45 秒滚动
+            // 重置，只看最近一段的转圈占比。
+            val tickDeltaMs = (now - lastTickAt).coerceIn(0L, 2_000L)
+            lastTickAt = now
+            val posDeltaMs = sampledPosMs - stallWindowPrevPos
+            if (abs(posDeltaMs) > 2_000L || scrubbing ||
+                now - stallWindowStartAt > 45_000L
+            ) {
+                stallWindowStartAt = now
+                stallWindowBufferingMs = 0L
+                stallWindowAdvanceMs = 0L
+            } else {
+                if (buffering && intentPlaying && appForeground) {
+                    stallWindowBufferingMs += tickDeltaMs
+                }
+                if (posDeltaMs in 1L..2_000L) {
+                    stallWindowAdvanceMs += posDeltaMs
+                }
+            }
+            stallWindowPrevPos = sampledPosMs
+            if (!intentPlaying || scrubbing || !appForeground) {
+                // 暂停/拖进度/后台时间不计停滞，回前台重计
                 lastAdvancePos = sampledPosMs
                 lastAdvanceAt = now
+                if (stallHintText.isNotEmpty()) stallHintText = ""
             } else if (abs(sampledPosMs - lastAdvancePos) > 250L) {
                 lastAdvancePos = sampledPosMs
                 lastAdvanceAt = now
+                if (stallHintText.isNotEmpty()) stallHintText = ""
+            }
+            // 477 慢起播提示：装载超 4 秒还没首帧就明说，
+            // 不让用户对着裸转圈猜。恢复文字已有更具体
+            // 说明（换线/换核）时不覆盖。
+            if (appForeground && loadStartedAt > 0 &&
+                !firstFrameSeen && failureText.isBlank() &&
+                intentPlaying && !scrubbing &&
+                now - loadStartedAt > 4_000L &&
+                recoveryText.isBlank()
+            ) {
+                val hint = if (
+                    now - lastBufferedGrowthAt < 6_000L ||
+                    now - lastRxGrowthAt < 6_000L
+                ) {
+                    "线路较慢，正在缓冲…"
+                } else {
+                    "线路无响应，正在尝试连接…"
+                }
+                if (stallHintText != hint) stallHintText = hint
             }
             // 首帧看门狗 6s 起判（日记正常首帧 300-900ms）：
-            // 缓冲一轮内实涨 >=1.5s 才延长，最多 2 次，
-            // 最坏 18s 进恢复链换源。旧版 8s×4、缓冲涨
-            // 1ms 也延长，慢链能拖到 24-32s 才换（日记
-            // 系统内核首帧 24.3s）；涨速 <1.5s/6s 的链
-            // 本就供不上实时播放，陪等不如换源。恢复链
-            // 已派发重装（inFlight=false）但新源迟迟不出
+            // 477 缓冲末端实涨 >=1.5s 或在途字节 >=256KB
+            // 说明慢启动还在供数，延长观察（最多 3 次、
+            // 最坏 24s），不按固定超时误杀；供数太慢或
+            // 完全没动静才进恢复链换核/换线。恢复链已
+            // 派发重装（inFlight=false）但新源迟迟不出
             // 首帧也要再进链，不能被 recovering 挡住干等
             if (appForeground && loadStartedAt > 0 && !firstFrameSeen &&
                 !recoveryInFlight && failureText.isBlank() &&
+                intentPlaying && !scrubbing &&
                 now - loadStartedAt > 6000L * (watchdogExtensions + 1)
             ) {
                 val buffered = curBufferedMs()
-                if (buffered - lastBuffered >= 1500L &&
-                    watchdogExtensions < 2
+                val bytesGrowth = if (rxNow >= 0L &&
+                    lastWatchdogRx >= 0L
+                ) {
+                    rxNow - lastWatchdogRx
+                } else {
+                    0L
+                }
+                if (firstFrameShouldExtend(
+                        buffered - lastBuffered, bytesGrowth,
+                        watchdogExtensions,
+                    )
                 ) {
                     watchdogExtensions++
+                    DiaryStore.add(
+                        "起播慢但仍在供数：缓冲涨" +
+                            "${buffered - lastBuffered}ms " +
+                            "字节涨${bytesGrowth / 1000}KB，" +
+                            "延长观察第$watchdogExtensions 次",
+                    )
                     lastBuffered = buffered
+                    lastWatchdogRx = rxNow
                 } else if (mpvEngine != null ||
                     player.playbackState != Player.STATE_ENDED
                 ) {
                     DiaryStore.add(
                         "起播首帧超时 ${6 * (watchdogExtensions + 1)} 秒（" +
                             (if (mpvEngine != null) "libmpv" else "ExoPlayer") +
-                            "），进入恢复链",
+                            " 缓冲末端=${buffered}ms " +
+                            "字节涨=${bytesGrowth / 1000}KB），进入恢复链",
                     )
+                    stallHintText = ""
                     startRecovery("swap_no_start", "起播首帧超时", null)
                 }
             }
-            // 位置停滞 10s（意图播放 + ready + 未播完）
-            if ((mpvEngine?.isPlaying == true ||
-                    (mpvEngine == null && player.playWhenReady &&
-                        player.playbackState == Player.STATE_READY)) &&
-                firstFrameSeen && !recovering && failureText.isBlank() &&
-                now - lastAdvanceAt > 10_000L && sampledDurationMs > 0 &&
-                sampledPosMs < sampledDurationMs - 1000L
+            // 477 中途停滞统一判定（旧版只认 Exo READY，
+            // 缓冲态位置冻结永不触发、无声一直转圈）：
+            // 位置冻结时长 + 缓冲领先 + 供给活动（缓冲
+            // 末端/在途字节近 6 秒动过）+ 近窗转圈占比
+            // 定性，见 StallPolicy。解码停滞走换内核，
+            // 无供给/慢供给走换备用线路，恢复链预算与
+            // 失败页重试沿用既有口径。
+            if (appForeground && intentPlaying && !scrubbing &&
+                firstFrameSeen && !recovering &&
+                !recoveryInFlight && failureText.isBlank() &&
+                (sampledDurationMs <= 0L ||
+                    sampledPosMs < sampledDurationMs - 1_000L) &&
+                (mpvEngine != null ||
+                    player.playbackState != Player.STATE_ENDED)
             ) {
-                lastAdvanceAt = now
-                startRecovery("position_stalled_20s", "画面长时间没有进度", null)
+                val frozenMs = now - lastAdvanceAt
+                val leadMs = bufferedNow - sampledPosMs
+                val supplyActive =
+                    now - lastBufferedGrowthAt < 6_000L ||
+                        now - lastRxGrowthAt < 6_000L
+                val stallAction = evaluateStall(
+                    frozenMs = frozenMs,
+                    buffering = buffering,
+                    bufferedLeadMs = leadMs,
+                    supplyActiveRecently = supplyActive,
+                    windowMs = now - stallWindowStartAt,
+                    windowBufferingMs = stallWindowBufferingMs,
+                    windowAdvanceMs = stallWindowAdvanceMs,
+                )
+                // 慢供给但无异主机备线可切时不进恢复链
+                // 杀掉一条还能看的慢线：只提示并重置近窗，
+                // 继续观察；有备线才自动切。
+                val hasBackupLine =
+                    request.variantsChapterIndex == chapterIndex &&
+                        request.variants.any {
+                            it.isPlayable &&
+                                it.url != variantState.value?.url &&
+                                hostOf(it.url) !=
+                                hostOf(variantState.value?.url ?: "") &&
+                                it.url !in excludedUrls &&
+                                hostOf(it.url) !in deadHosts &&
+                                it.probeReachable != false
+                        }
+                val effectiveStallAction = if (
+                    stallAction ==
+                    StallAction.RECOVER_SLOW_SUPPLY &&
+                    !hasBackupLine
+                ) {
+                    stallWindowStartAt = now
+                    stallWindowBufferingMs = 0L
+                    stallWindowAdvanceMs = 0L
+                    StallAction.HINT
+                } else {
+                    stallAction
+                }
+                when (effectiveStallAction) {
+                    StallAction.HINT -> {
+                        val hint = if (supplyActive) {
+                            "线路较慢，正在缓冲…"
+                        } else {
+                            "缓冲停滞，正在等待线路…"
+                        }
+                        if (stallHintText != hint) {
+                            stallHintText = hint
+                        }
+                    }
+                    StallAction.RECOVER_NO_SUPPLY,
+                    StallAction.RECOVER_DECODE,
+                    StallAction.RECOVER_SLOW_SUPPLY -> {
+                        val reason = when (stallAction) {
+                            StallAction.RECOVER_DECODE ->
+                                "position_stalled_decode"
+                            StallAction.RECOVER_SLOW_SUPPLY ->
+                                "position_stalled_slow_supply"
+                            else -> "position_stalled_no_supply"
+                        }
+                        DiaryStore.add(
+                            "播放停滞判定：$reason 冻结" +
+                                "${frozenMs / 1000}秒 位置" +
+                                "${sampledPosMs}ms 缓冲领先" +
+                                "${leadMs}ms 供给活动=$supplyActive " +
+                                "近窗缓冲${stallWindowBufferingMs}ms/" +
+                                "推进${stallWindowAdvanceMs}ms " +
+                                "主机=${hostOf(variantState.value?.url ?: "")}",
+                        )
+                        lastAdvanceAt = now
+                        stallHintText = ""
+                        recoveryText = when (stallAction) {
+                            StallAction.RECOVER_DECODE ->
+                                "画面停滞，正在自动恢复"
+                            else -> "线路停滞，正在切换备用线路"
+                        }
+                        startRecovery(
+                            reason, "画面长时间没有进度", null,
+                        )
+                    }
+                    StallAction.NONE -> Unit
+                }
             }
             // A-B 循环（优先于跳片尾判定）
             val abA = abAMs
@@ -3798,7 +4024,30 @@ fun PlayerScreen(
             if (bufferingShown && failureText.isBlank() && !preparing &&
                 !(firstFrameSeen && !buffering)
             ) {
-                CircularProgressIndicator(color = Color.White)
+                // 477 裸转圈带说明：停滞/慢线时用户看得见
+                // 在等什么，不无声一直转
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(20.dp),
+                ) {
+                    CircularProgressIndicator(color = Color.White)
+                    if (stallHintText.isNotBlank()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            stallHintText, color = Color.White,
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .background(
+                                    Color.Black.copy(alpha = 0.55f),
+                                    RoundedCornerShape(50),
+                                )
+                                .padding(
+                                    horizontal = 14.dp,
+                                    vertical = 7.dp,
+                                ),
+                        )
+                    }
+                }
             }
             if (gestureText.isNotEmpty()) {
                 Text(
@@ -4000,7 +4249,9 @@ fun PlayerScreen(
                     CircularProgressIndicator(color = Color.White)
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        recoveryText.ifBlank { "正在准备播放" },
+                        recoveryText.ifBlank {
+                            stallHintText.ifBlank { "正在准备播放" }
+                        },
                         color = Color.White, fontSize = 13.sp,
                     )
                 }

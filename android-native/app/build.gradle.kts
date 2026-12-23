@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 476 // 476 画质标签回填:播放器按实际轨道宽高/码率修正当前档与画质按钮(名义720实际1080/480),切集切线轨道变化更新,拿不到保留源标签
-        versionName = "2.9.79"
+        versionCode = 477 // 477 通用转圈停滞处理:位置+缓冲末端+在途字节+近窗占比判定,慢线提示可见,无供给/慢供给切备用线/解码停滞切内核,切不动落失败页重试
+        versionName = "2.9.80"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
