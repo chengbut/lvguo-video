@@ -1,12 +1,12 @@
 {
   "id": "ai2048",
   "name": "2048AI短剧",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048-1.0.17.zip",
-  "sha256": "aef6d25ea69ad9a0ee4bbfeb222be908ecad84eaf2ed148587df9de400126280",
-  "size": 18116,
-  "released_at": "2026-12-19T14:24:55.898389+00:00",
-  "note": "1.0.17 取流与稳定性：双代理线优先、签名直连垫底，单线抖动同线重试，空响应不进缓存，429熔断落盘"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048-1.0.18.zip",
+  "sha256": "7595c98f7fe64963fa6b3da398828068b9c7bb423795faeb9ee8a2fba7a47dbf",
+  "size": 19539,
+  "released_at": "2026-12-23T13:56:11.454579+00:00",
+  "note": "1.0.18 首帧稳定性：api主机冷却/慢成功时decode线提前、缓存plan按当前线路重建、搜索预算留宿主余量"
 }
