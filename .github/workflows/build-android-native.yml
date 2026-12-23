@@ -7,9 +7,9 @@ on:
   push:
     branches: [native-rewrite]
     paths:
-      - 'android-native/**'
+      - 'apps/android/**'
       - 'ci/**'
-      - 'beta-channel/**'
+      - 'ci/beta/**'
       - '.github/workflows/build-android-native.yml'
 permissions:
   contents: write
@@ -32,7 +32,7 @@ jobs:
           packages: "platforms;android-36 build-tools;36.0.0"
           accept-android-sdk-licenses: true
       - name: Build debug APKs (phone + tv)
-        working-directory: android-native
+        working-directory: apps/android
         run: |
           set -o pipefail
           gradle assemblePhoneDebug assembleTvDebug --stacktrace --parallel --build-cache 2>&1 | tee /tmp/android-build.log
@@ -47,13 +47,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: lvguo-android-2.6.0
-          path: android-native/app/build/outputs/apk/phone/debug/*.apk
+          path: apps/android/app/build/outputs/apk/phone/debug/*.apk
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
           name: lvguo-android-2.6.0-tv
-          path: android-native/app/build/outputs/apk/tv/debug/*.apk
+          path: apps/android/app/build/outputs/apk/tv/debug/*.apk
           if-no-files-found: error
           retention-days: 3
       - name: Publish Release
