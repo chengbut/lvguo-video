@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 474 // 474 底栏下滑收左右两圆钮，停滑/上滑恢复
-        versionName = "2.9.77"
+        versionCode = 475 // 475 底栏收两圆钮点击才恢复+横竖屏全修(手动跨集/短剧闩锁/比例稳定/误判可覆盖)
+        versionName = "2.9.78"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

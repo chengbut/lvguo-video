@@ -399,21 +399,44 @@ fun PlayerScreen(
     var videoHeightPx by remember { mutableIntStateOf(0) }
     // 471 播放方向：短剧默认竖屏（点开不自动横屏，
     // 手动全屏仍可横）；普通横版剧保持 439 口径自动
-    // 横屏，竖版锁竖屏，未知先竖屏等尺寸。手动切过
-    // 方向后本集不回弹（manualOrientation 守卫），
-    // 切集重置守卫按新集再判定。TV 恒横屏不参与。
+    // 横屏，竖版默认竖屏，未知先竖屏等尺寸。475 全修：
+    // 手动切过方向后跨集保留（上下滑/自动切集都不回弹，
+    // 换剧或退播放页才重置）；短剧时长判定闩锁，切集
+    // durationMs 清零不翻假；尺寸比例稳定 400ms 才作
+    // 自动方向依据，防瞬时误报把横版判竖版；误判时
+    // 全屏钮恒可手动覆盖。TV 恒横屏不参与。
     // 短剧判定：源标记 contentType=drama / 已知短剧源 /
     // 多集(>=30)且单集<=12分钟，三者任一（普通剧单集
     // 40分钟上下不会误判）
     var manualOrientation by remember(request.drama.id) {
         mutableStateOf(false)
     }
+    var shortDramaLatched by remember(request.drama.id) {
+        mutableStateOf(false)
+    }
     val isShortDrama = request.drama.contentType == "drama" ||
         request.drama.source in setOf(
             "lvguo", "hgai", "ai2048", "douyin", "xifan",
-        ) || (request.chapters.size >= 30 &&
+        ) || shortDramaLatched ||
+        (request.chapters.size >= 30 &&
             durationMs in 1..(12 * 60 * 1000L))
+    LaunchedEffect(request.drama.id, durationMs) {
+        if (request.chapters.size >= 30 &&
+            durationMs in 1..(12 * 60 * 1000L)
+        ) {
+            shortDramaLatched = true
+        }
+    }
     val isLandscapeVideo = videoAspect > 1f
+    var stableVideoAspect by remember(request.drama.id) {
+        mutableFloatStateOf(0f)
+    }
+    LaunchedEffect(videoAspect) {
+        if (videoAspect > 0f) {
+            delay(400L)
+            stableVideoAspect = videoAspect
+        }
+    }
     LaunchedEffect(request.drama.id, isTv) {
         if (!isTv) {
             manualOrientation = false
@@ -421,16 +444,11 @@ fun PlayerScreen(
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         }
     }
-    // 切集重置手动守卫按新集尺寸自动判定；实际高不清
-    // （同尺寸新集尺寸回调可能不重放，清了标签回未知）
-    LaunchedEffect(chapterIndex) {
-        manualOrientation = false
-    }
-    LaunchedEffect(videoAspect, isTv, manualOrientation, isShortDrama) {
-        if (isTv || videoAspect <= 0f || manualOrientation) {
+    LaunchedEffect(stableVideoAspect, isTv, manualOrientation, isShortDrama) {
+        if (isTv || stableVideoAspect <= 0f || manualOrientation) {
             return@LaunchedEffect
         }
-        if (videoAspect <= 1f || isShortDrama) {
+        if (stableVideoAspect <= 1f || isShortDrama) {
             // 471 短剧/竖版默认竖屏，不自动横屏
             context.findActivity()?.requestedOrientation =
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -4094,18 +4112,14 @@ fun PlayerScreen(
                         // TV 恒横屏：横竖屏钮隐藏（点了只会弹错误提示）
                         if (isTv) return
                         // 461 全屏钮常显（对齐 iOS）；竖版视频点按给提示
-                        // 298 横版可切横屏/回竖屏；竖版锁竖屏，
-                        // 按钮保留但禁用变淡，点了给提示不转
-                        val canToggle = !isTv && (isLandscape || isLandscapeVideo) // 300 TV不参与方向
+                        // 475 全屏钮恒可手动切方向：竖版默认竖屏，
+                        // 但比例误判（横版被判竖版）时不许锁死，
+                        // 手动选择跨集保留。TV 不参与方向。
                         Box(
                             Modifier.size(width = if (isLandscape) 40.dp else 36.dp, height = toolbarHeight) // 472 竖屏全屏钮36给间距
                                 .tvFocusHighlight(RoundedCornerShape(12.dp))
                                 .clickable {
                                     pokeChrome()
-                                    if (!canToggle) {
-                                        gestureText = "竖版视频锁定竖屏"
-                                        return@clickable
-                                    }
                                     // 471 手动切方向守卫防自动回弹
                                     manualOrientation = true
                                     context.findActivity()?.requestedOrientation =
@@ -4117,11 +4131,7 @@ fun PlayerScreen(
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                Modifier.graphicsLayer {
-                                    alpha = if (canToggle) 1f else 0.35f
-                                },
-                            ) {
+                            Box {
                                 PlayerLabeledGlyph(
                                     PlayerGlyphKind.FULLSCREEN,
                                     if (isLandscape) "竖屏" else "全屏",
@@ -5089,8 +5099,8 @@ fun PlayerScreen(
         ) {
             // TV 恒横屏且不进小窗：横/竖屏/小窗钮 TV 隐藏
             if (!isTv) {
-            // 298 横屏只给横版视频；竖版锁竖屏按钮禁用
-            OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = isLandscapeVideo && !isTv, onClick = {
+            // 475 横屏恒可手动选，比例误判不锁死
+            OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = !isTv, onClick = {
                 manualOrientation = true
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE

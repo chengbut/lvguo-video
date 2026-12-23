@@ -589,31 +589,13 @@ fun LvguoApp(
     var libraryFavorites by remember { mutableStateOf(true) }
     // 474 底栏下滑收圆钮（主人定，照 iOS 液态玻璃收起态）：
     // 内容下滑（手指上推）四项胶囊收成左圆钮（当前页图标）+
-    // 右搜索圆钮，半透玻璃不变；上滑立即恢复，停滑约1.1秒
-    // 自动恢复，点左圆钮也恢复。原394整栏藏起口径废止。
+    // 右搜索圆钮，半透玻璃不变。475 纠正：收起后保持两圆钮，
+    // 停滑、上滑都不自动恢复，只有点击左圆钮才恢复四项。
+    // 原394整栏藏起口径废止。
     var navCollapsed by remember { mutableStateOf(false) }
-    val navScope = rememberCoroutineScope()
     val navScrollConn = remember {
         object : NestedScrollConnection {
             var acc = 0f
-            var expandJob: Job? = null
-            var lastArmMs = 0L
-            fun armAutoExpand() {
-                // 停滑恢复：滚动事件持续续期，节流150ms免逐帧建协程
-                val now = System.currentTimeMillis()
-                if (now - lastArmMs < 150L && expandJob?.isActive == true) return
-                lastArmMs = now
-                expandJob?.cancel()
-                expandJob = navScope.launch {
-                    delay(1100L)
-                    navCollapsed = false
-                    acc = 0f
-                }
-            }
-            fun expandNow() {
-                expandJob?.cancel(); expandJob = null
-                navCollapsed = false; acc = 0f
-            }
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 // TV 不显示底栏，收起态无视觉影响，不必守卫 isTv
                 // （isTv 在下方 rememberDisplayMode 才定义）
@@ -624,11 +606,9 @@ fun LvguoApp(
                     if (acc < -70f) {
                         if (!navCollapsed) navCollapsed = true
                         acc = 0f
-                        armAutoExpand()
                     } else if (acc > 50f) {
-                        if (navCollapsed) expandNow() else acc = 0f
-                    } else if (navCollapsed) {
-                        armAutoExpand()
+                        // 上滑只清累计量，不恢复导航（475 点击才恢复）
+                        acc = 0f
                     }
                 }
                 return Offset.Zero
