@@ -32,13 +32,13 @@
     },
     {
       "adult": true,
-      "description": "成人影片合集 · 热门榜单 · 分类标签（v1.1.11：画质封顶解除——详情页官方渲染更高档选项时自动用最高档、被拒回退720P，多候选按真实高度选，master多档不再截断720且同档高码率优先；官方现行仍只下发720P如实标注；含v1.1.10及更早全部优化；播放referer不变）",
+      "description": "Taiav。v1.1.10 请求预算动态分三线都试到、后续页到底短缓存、API捞流与锚点解析不串卡、hots/分类/详情去重复回源；含v1.1.9及更早全部优化，720p HLS，device-unverified",
       "id": "taiav",
       "name": "Taiav",
-      "sha256": "84b168c66697f3e3de87bba1e09be443201c895999e9108b042b9e1bc15d8423",
-      "size": 26719,
+      "sha256": "bf9942426adf003305b3ba95dbc3248d47dc5e8c184c8654dd1ba423e27e387d",
+      "size": 24397,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
-      "version": "1.1.11"
+      "version": "1.1.10"
     },
     {
       "adult": false,
@@ -69,16 +69,6 @@
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
       "sha256": "14714c9f3d1fa1bbf33c5999060c600f74f6f136d54b22d4bc8ac2794bbd5b57",
       "size": 11763
-    },
-    {
-      "id": "triple",
-      "name": "triple",
-      "version": "1.2.1",
-      "description": "爱优腾源：榜单缓存兜底，退避不整平台连坐",
-      "adult": false,
-      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "e0143b4767a8eb8fe405fe2c5a9bd17add8a5801a8f8ba9a72f9ae9aafc7233c",
-      "size": 112367
     },
     {
       "id": "adult3",
