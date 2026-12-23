@@ -1,0 +1,9 @@
+{
+  "id": "example",
+  "name": "示例源",
+  "version": "1.0.0",
+  "description": "1.0.0 首版：分类/搜索/详情/取流。真机未验。",
+  "capabilities": ["search", "recommendations", "rankings", "catalogState"],
+  "continuousFeed": false,
+  "hosts": ["example.com", "*.example.com"]
+}
