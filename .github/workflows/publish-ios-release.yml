@@ -20,7 +20,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       IOS_RUN_ID: '51023106001'
-      EXPECT_BUILD: '242'
+      EXPECT_BUILD: '244'
     steps:
       - uses: actions/checkout@v4
         with:
