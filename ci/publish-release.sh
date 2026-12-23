@@ -236,3 +236,5 @@ fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   echo "Release $TAG：$PHONE（versionCode $CODE，$PHONE_ACTION）；$TV_TAG：$TV（versionCode $TV_CODE，$TV_ACTION）；latest=$TAG" >> "$GITHUB_STEP_SUMMARY"
 fi
+
+# 2026-12-24 repo unify: trigger android CI verify 1.0.0.0 (479/10097)
