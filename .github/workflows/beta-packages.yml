@@ -1,7 +1,7 @@
 # Beta packages: fetch CI artifacts, rename with beta-isolated names,
 # publish as DRAFT prerelease (invisible to mirror/public until the
 # mirror syncOnce skips prerelease/beta for stable), and commit exact
-# size/sha256 metadata back to beta-channel/beta-packages.json.
+# size/sha256 metadata back to ci/beta/beta-packages.json.
 name: Beta Packages (draft prerelease)
 
 on:
@@ -42,7 +42,7 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add beta-channel/beta-packages.json
+          git add ci/beta/beta-packages.json
           if git diff --cached --quiet; then
             echo 'metadata unchanged'
           else
