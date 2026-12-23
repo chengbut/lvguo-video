@@ -1,0 +1,30 @@
+name: Source Patrol
+on:
+  schedule:
+    - cron: "17 19 * * *"
+  workflow_dispatch:
+  push:
+    branches: [native-rewrite]
+    paths: ["source-optimizer/**", ".github/workflows/source-patrol.yml"]
+permissions:
+  contents: write
+jobs:
+  patrol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: native-rewrite
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Patrol and auto-fix catalog
+        run: python3 source-optimizer/patrol.py --fix
+      - name: Commit fix if changed
+        run: |
+          if git diff --quiet; then echo "no change"; exit 0; fi
+          git config user.name "source-patrol"
+          git config user.email "source-patrol@users.noreply.github.com"
+          git add module-config/modules.json
+          git commit -m "source-patrol: auto-fix catalog alignment"
+          git push
