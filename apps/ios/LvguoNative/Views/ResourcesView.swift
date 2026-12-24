@@ -1,3 +1,4 @@
+import LocalAuthentication
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
@@ -231,6 +232,10 @@ struct ResourcesView: View {
     @State private var pendingLoginTarget:
         (target: ModuleLoginWebTarget, moduleId: String)?
     @State private var pendingDelete: InstalledModule?
+    /// 18+ 密码面板模式（改动17）：nil = 不开；
+    /// set 首次设置 / unlock 输密码显示 /
+    /// change 修改密码（先验当前密码）
+    @State private var adultPasswordMode: AdultPasswordMode?
     @State private var showAddModule = false
     @State private var showModuleFilePicker = false
     /// 正在唤起登录的模块 id（修复轮 20 条目 8）
@@ -319,26 +324,27 @@ struct ResourcesView: View {
                     .disabled(accountBusy)
                 }
 
-                // 已安装模块按 manifest.adult 分组：
-                // 非 18+ 在前、18+ 在后，组内保持
-                // 原有顺序；空组不显示
+                // 改动16/17 站源界面：顶部当前源大卡，
+                // 下面其余源块状两列网格；18+ 源默认
+                // 隐藏，开关输对密码后本次会话才显示
+                // （含仓库清单里的 18+ 模块）
+                currentSourceSection
                 if store.modules.isEmpty {
                     Section("已安装模块") {
                         Text("还没有安装站源模块。点「添加模块」，选择本地文件或输入下载地址安装。")
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    installedModuleSection(
+                    installedGridSection(
                         title: "已安装模块 · 非 18+",
-                        modules: store.modules.filter {
-                            $0.manifest?.adult != true
-                        }
+                        modules: gridModules(adult: false)
                     )
-                    installedModuleSection(
+                }
+                adultGateSection
+                if adultUnlocked {
+                    installedGridSection(
                         title: "已安装模块 · 18+",
-                        modules: store.modules.filter {
-                            $0.manifest?.adult == true
-                        }
+                        modules: gridModules(adult: true)
                     )
                 }
             }
@@ -384,6 +390,20 @@ struct ResourcesView: View {
                 }
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
+                .solidSheet()
+                .onAppear { Haptics.tap() }
+            }
+            // 18+ 密码面板（改动17）：设置/解锁/
+            // 改密同一面板，关完补弹排队文案
+            .sheet(
+                item: $adultPasswordMode,
+                onDismiss: { flushQueuedMessage() }
+            ) { mode in
+                AdultPasswordSheet(mode: mode) { text in
+                    queuedMessages.append(text)
+                }
+                .environmentObject(settings)
+                .presentationDetents([.medium])
                 .solidSheet()
                 .onAppear { Haptics.tap() }
             }
@@ -455,6 +475,7 @@ struct ResourcesView: View {
     private var presentationBusy: Bool {
         showAddModule || loginWebTarget != nil
             || showModuleFilePicker || pendingDelete != nil
+            || adultPasswordMode != nil
             || messageAlert != nil
             || presentationCoolingDown
     }
@@ -508,23 +529,232 @@ struct ResourcesView: View {
         }
     }
 
-    /// 已安装模块的一个分组（非 18+ / 18+）：
-    /// 空组整段不渲染
+    /// 本次会话是否已解锁 18+（改动17）：开关
+    /// 状态与显示口径都认它，关开关即清回隐藏
+    private var adultUnlocked: Bool {
+        settings.adultSessionUnlocked
+    }
+
+    /// 顶部大卡要显示的当前源：当前源是 18+ 且
+    /// 未解锁时不显示（默认隐藏，连名字都不露），
+    /// 只给占位说明，解锁后大卡恢复
+    private var visibleCurrentModule: InstalledModule? {
+        guard let current = store.currentModule else {
+            return nil
+        }
+        if current.manifest?.adult == true, !adultUnlocked {
+            return nil
+        }
+        return current
+    }
+
+    private var currentIsHiddenAdult: Bool {
+        store.currentModule?.manifest?.adult == true
+            && !adultUnlocked
+    }
+
+    /// 网格里的源：按 18+ 分组、组内保持原有
+    /// 顺序，顶部大卡已占的当前源不在网格重复
+    private func gridModules(
+        adult: Bool
+    ) -> [InstalledModule] {
+        store.modules.filter { module in
+            (module.manifest?.adult == true) == adult
+                && module.id != visibleCurrentModule?.id
+        }
+    }
+
+    /// 顶部当前源大卡（改动16）：当前源整宽大
+    /// 卡，动作与网格块一致（右上角菜单卸载、
+    /// 登录/同步/首页展示/源开关都不丢）
     @ViewBuilder
-    private func installedModuleSection(
+    private var currentSourceSection: some View {
+        if let current = visibleCurrentModule {
+            Section("当前源") {
+                moduleCard(current, prominent: true)
+                    .listRowInsets(EdgeInsets(
+                        top: 8, leading: 14,
+                        bottom: 8, trailing: 14
+                    ))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
+        } else if currentIsHiddenAdult {
+            Section("当前源") {
+                Text("当前源为 18+ 源，已按默认隐藏。开启下方「显示 18+ 站源」并输入密码后显示。")
+                    .foregroundStyle(.secondary)
+            }
+        } else if !store.modules.isEmpty {
+            Section("当前源") {
+                Text("还没有当前源，从下方选择一个源设为当前。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// 已安装模块两列块状网格（改动16）：一块
+    /// 一个源，设为当前浅绿胶囊、卸载进右上角
+    /// 菜单（改动17 样图）；空组整段不渲染
+    @ViewBuilder
+    private func installedGridSection(
         title: String, modules: [InstalledModule]
     ) -> some View {
         if !modules.isEmpty {
             Section(title) {
-                ForEach(modules) { module in
-                    moduleRow(module)
-                        .listRowInsets(EdgeInsets(
-                            top: 6, leading: 14,
-                            bottom: 6, trailing: 14
-                        ))
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 12),
+                        GridItem(.flexible(), spacing: 12),
+                    ],
+                    spacing: 12
+                ) {
+                    ForEach(modules) { module in
+                        moduleCard(module, prominent: false)
+                    }
                 }
+                .listRowInsets(EdgeInsets(
+                    top: 8, leading: 14,
+                    bottom: 8, trailing: 14
+                ))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
         }
+    }
+
+    /// 18+ 开关区（改动17/18）：单独开关默认
+    /// 关、18+ 源默认不显示；开启先设密码（没
+    /// 设过）或输密码（设过），输对本次会话显
+    /// 示，关开关立即隐藏。首选源选择与密码修
+    /// 改也在这区（改动18 相关设置）
+    private var adultGateSection: some View {
+        Section {
+            Toggle(
+                isOn: Binding(
+                    get: { adultUnlocked },
+                    set: { on in
+                        if on {
+                            adultPasswordMode =
+                                settings.hasAdultPassword
+                                ? .unlock : .set
+                        } else {
+                            settings.adultSessionUnlocked =
+                                false
+                        }
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("显示 18+ 站源")
+                    Text(
+                        adultUnlocked
+                            ? "本次会话已解锁，关闭开关立即隐藏"
+                            : settings.hasAdultPassword
+                                ? "开启需输入密码，默认隐藏"
+                                : "首次开启先设置密码，默认隐藏"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(accountBusy || installBusy)
+            // 改动19：面容/指纹解锁设置开关；没设
+            // 密码时禁用（改动20 先设密码才谈开启）
+            Toggle(isOn: $settings.adultBiometricEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("面容 / 指纹解锁")
+                    Text(
+                        settings.hasAdultPassword
+                            ? "开启后先走系统验证，失败回退密码；设备不支持时自动只用密码"
+                            : "还没设置密码，先开启上方开关设置密码后可用"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(
+                !settings.hasAdultPassword
+                    || accountBusy || installBusy
+            )
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("首选源")
+                    Text("当前源为 18+ 时开应用输错三次密码，自动切换到首选源")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Menu {
+                    let candidates = preferredCandidates
+                    if candidates.isEmpty {
+                        Text("暂无可用的非 18+ 源")
+                    } else {
+                        ForEach(candidates) { module in
+                            Button {
+                                settings.preferredSourceId =
+                                    module.id
+                            } label: {
+                                if module.id
+                                    == settings
+                                        .preferredSourceId {
+                                    Label(
+                                        module.name,
+                                        systemImage: "checkmark"
+                                    )
+                                } else {
+                                    Text(module.name)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(preferredSourceName)
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                        Image(
+                            systemName:
+                                "chevron.up.chevron.down"
+                        )
+                        .font(.caption2.weight(.semibold))
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 44)
+                    .background(
+                        Color.primary.opacity(0.08),
+                        in: Capsule()
+                    )
+                    .contentShape(Rectangle())
+                }
+                .disabled(accountBusy || installBusy)
+            }
+            if settings.hasAdultPassword {
+                Button {
+                    adultPasswordMode = .change
+                } label: {
+                    Label("修改 18+ 密码", systemImage: "key")
+                }
+                .disabled(accountBusy || installBusy)
+            }
+        } header: {
+            Text("18+ 站源")
+        } footer: {
+            Text("18+ 源默认不显示；没设密码不许开启，首次开启必须先设置密码，取消设置开关保持关闭。密码只以加盐哈希存在本机，不存明文。输对后本次会话显示，关闭开关或重启应用后重新隐藏。忘记密码时，可在开应用的密码页切换到首选源。")
+        }
+    }
+
+    /// 首选源候选：可用的非 18+ 源（停用也可
+    /// 选，切换时 setCurrent 会一并启用）
+    private var preferredCandidates: [InstalledModule] {
+        store.modules.filter {
+            $0.isUsable && $0.manifest?.adult != true
+        }
+    }
+
+    private var preferredSourceName: String {
+        preferredCandidates.first {
+            $0.id == settings.preferredSourceId
+        }?.name ?? "未选择（自动）"
     }
 
     /// 18+ 标记徽标（已安装行与仓库行共用）
@@ -548,7 +778,7 @@ struct ResourcesView: View {
     private func capsuleLabel(
         _ title: String, systemImage: String? = nil,
         busy: Bool = false, destructive: Bool = false,
-        prominent: Bool = false
+        prominent: Bool = false, green: Bool = false
     ) -> some View {
         HStack(spacing: 5) {
             if busy {
@@ -568,11 +798,16 @@ struct ResourcesView: View {
         .frame(height: 28)
         .foregroundStyle(
             prominent ? Color(.systemBackground)
-                : destructive ? Color.red : Color.primary
+                : destructive ? Color.red
+                // 改动17 样图：设为当前浅绿胶囊
+                : green
+                    ? Color(red: 0.05, green: 0.55, blue: 0.25)
+                    : Color.primary
         )
         .background(
             prominent ? Color.primary
                 : destructive ? Color.red.opacity(0.10)
+                : green ? Color.green.opacity(0.16)
                 : Color.primary.opacity(0.08),
             in: Capsule()
         )
@@ -581,7 +816,15 @@ struct ResourcesView: View {
         .contentShape(Rectangle())
     }
 
-    private func moduleRow(_ module: InstalledModule) -> some View {
+    /// 一个源的块（改动16/17）：顶部大卡
+    /// prominent=true 整宽大字，网格块两列小
+    /// 卡。设为当前是浅绿胶囊，卸载进右上角菜
+    /// 单并走既有二次确认弹窗；启用开关、模块
+    /// 登录、同步历史、首页展示、源设置开关与
+    /// 旧行式一致，一项不丢
+    private func moduleCard(
+        _ module: InstalledModule, prominent: Bool
+    ) -> some View {
         // 「当前」徽标只认 currentSourceId + enabled：
         // 优化轮 ⑨：叠一层 module.enabled——存储层
         // currentModule 本就要求启用中才算当前（首页取
@@ -590,24 +833,22 @@ struct ResourcesView: View {
         // 却亮着」的状态矛盾；当前源必然是启用态
         let isCurrent = module.id == store.currentSourceId
             && module.enabled
-        // 动作呈现对齐 Flutter _InstalledCard（修复轮 11
-        // 第 6 项）：「设为当前」「卸载」是卡片上的直达
-        // 按钮，不再藏进省略号菜单；启用开关仍在行尾。
-        // 「设为当前」只在可切换时出现（已启用且不是
-        // 当前），「卸载」恒显示、走既有确认弹窗
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 10) {
+        let canSetCurrent = !isCurrent && module.enabled
+            && module.isUsable && !accountBusy && !installBusy
+        return VStack(
+            alignment: .leading, spacing: prominent ? 8 : 6
+        ) {
+            HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(module.name)
-                            .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .layoutPriority(1)
-                        Text("\(module.id) · v\(module.manifest?.version ?? "-")")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .font(
+                                prominent
+                                    ? .title3.weight(.semibold)
+                                    : .subheadline
+                                        .weight(.semibold)
+                            )
+                            .lineLimit(prominent ? 1 : 2)
                             .truncationMode(.tail)
                         if module.manifest?.adult == true {
                             adultBadge
@@ -615,17 +856,26 @@ struct ResourcesView: View {
                         }
                         if isCurrent {
                             Text("当前")
-                                .font(.caption2.weight(.semibold))
+                                .font(
+                                    .caption2.weight(.semibold)
+                                )
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 // 内容层徽标不用玻璃（批次 B）
                                 .background(
-                                    Color.primary.opacity(0.08),
+                                    Color.green.opacity(0.16),
                                     in: Capsule()
                                 )
                                 .fixedSize()
                         }
                     }
+                    Text(
+                        "\(module.id) · v\(module.manifest?.version ?? "-")"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     if !module.loadError.isEmpty {
                         Text(module.loadError)
                             .font(.caption2)
@@ -634,6 +884,30 @@ struct ResourcesView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // 卸载进右上角菜单（改动17 样图）：
+                // 点卸载只挂 pendingDelete，二次确
+                // 认弹窗与旧版同一套
+                Menu {
+                    Button(role: .destructive) {
+                        pendingDelete = module
+                    } label: {
+                        Label("卸载", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .disabled(accountBusy || installBusy)
+                .accessibilityLabel("更多操作")
+            }
+            HStack(spacing: 8) {
+                Text(module.enabled ? "已启用" : "已停用")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
                 Toggle(
                     "",
                     isOn: Binding(
@@ -647,23 +921,33 @@ struct ResourcesView: View {
                 // 会打断正在跑的登录/同步/安装收尾
                 .disabled(accountBusy || installBusy)
             }
-            CapsuleFlowLayout(spacing: 8, lineSpacing: 6) {
-                if !isCurrent, module.enabled {
-                    Button {
-                        DiaryStore.shared.add(
-                            "资源页点按：设模块「\(module.name)」为当前"
-                        )
-                        store.setCurrent(module.id)
-                    } label: {
-                        // 优化轮 ⑩：按钮文字不许折行——旧版
-                        // 「设为当前」折成两行把胶囊撑得比
-                        // 单行的「卸载」高，同排必须等高
-                        capsuleLabel("设为当前", systemImage: "checkmark.circle")
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!module.isUsable
-                        || accountBusy || installBusy)
+            // 设为当前浅绿胶囊（改动17 样图）：每块
+            // 都配，停用/不可用时禁用并在下方给原
+            // 因，不藏起来让用户猜；当前源显状态胶囊
+            if isCurrent {
+                capsuleLabel(
+                    "当前使用中",
+                    systemImage: "checkmark.circle.fill",
+                    green: true
+                )
+            } else {
+                Button {
+                    DiaryStore.shared.add(
+                        "资源页点按：设模块「\(module.name)」为当前"
+                    )
+                    store.setCurrent(module.id)
+                } label: {
+                    capsuleLabel(
+                        "设为当前",
+                        systemImage: "checkmark.circle",
+                        green: true
+                    )
+                    .opacity(canSetCurrent ? 1 : 0.45)
                 }
+                .buttonStyle(.plain)
+                .disabled(!canSetCurrent)
+            }
+            CapsuleFlowLayout(spacing: 8, lineSpacing: 6) {
                 // 模块登录入口（修复轮 20 条目 8）：仅当
                 // 模块在清单里声明了 loginEntry 才出现；
                 // 点按只是把命令交给模块自己的登录流程，
@@ -681,7 +965,10 @@ struct ResourcesView: View {
                         if invokingLoginId == module.id {
                             capsuleLabel("打开中…", busy: true)
                         } else {
-                            capsuleLabel("模块登录", systemImage: "person.circle")
+                            capsuleLabel(
+                                "模块登录",
+                                systemImage: "person.circle"
+                            )
                         }
                     }
                     .buttonStyle(.plain)
@@ -703,24 +990,23 @@ struct ResourcesView: View {
                         } else {
                             capsuleLabel(
                                 "同步历史",
-                                systemImage: "arrow.triangle.2.circlepath"
+                                systemImage:
+                                    "arrow.triangle.2.circlepath"
                             )
                         }
                     }
                     .buttonStyle(.plain)
                     .disabled(accountBusy || installBusy)
                 }
-                Button(role: .destructive) {
-                    pendingDelete = module
-                } label: {
-                    capsuleLabel("卸载", systemImage: "trash", destructive: true)
-                }
-                .buttonStyle(.plain)
-                .disabled(accountBusy || installBusy)
             }
             // 禁用/隐藏都给原因，不让用户猜
             if !isCurrent, module.enabled, !module.isUsable {
                 Text("模块不可用（清单加载失败），修复后才能设为当前。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if !isCurrent, !module.enabled {
+                Text("已停用，启用后可设为当前。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -732,40 +1018,22 @@ struct ResourcesView: View {
                     .foregroundStyle(.secondary)
             }
             // 源下方设置（修复轮 29 追加，用户定）：这个
-            // 模块在首页怎么呈现——推荐流还是网格
-            HStack(spacing: 8) {
-                Text("首页展示")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                // 源声明只网格（continuousFeed=false，
-                // 网飞猫）：不给推荐流选项，只显网格
-                if module.manifest?.gridOnlyHome == true {
-                    Text("网格（源声明）")
+            // 模块在首页怎么呈现——推荐流还是网格。
+            // 网格块窄，标签与分段上下排；大卡横排
+            if prominent {
+                HStack(spacing: 8) {
+                    Text("首页展示")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                } else {
-                    Picker(
-                        "首页展示",
-                        selection: Binding(
-                            get: { settings.moduleHomeMode(module.id) },
-                            set: { settings.moduleHomeModes[module.id] = $0 }
-                        )
-                    ) {
-                        Text("推荐流").tag("feed")
-                        Text("网格").tag("grid")
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 168, minHeight: 44)
-                    // 短视频模式开时首页固定推荐流，展示
-                    // 选择暂不生效，禁用防误解
-                    .disabled(
-                        module.manifest?.hasShortVideoMode == true
-                    && settings.moduleSwitch(
-                        module.id,
-                        key: module.manifest?
-                            .shortVideoSettingKey ?? "",
-                        default: module.manifest?
-                            .shortVideoDefault ?? false))
+                    homeModeControl(module)
+                        .frame(maxWidth: 168)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("首页展示")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    homeModeControl(module)
                 }
             }
             if module.manifest?.gridOnlyHome != true,
@@ -818,6 +1086,67 @@ struct ResourcesView: View {
                     .labelsHidden()
                 }
             }
+        }
+        .padding(prominent ? 16 : 12)
+        .frame(
+            maxWidth: .infinity,
+            // 网格块同排等高填满，大卡按内容高
+            maxHeight: prominent ? nil : .infinity,
+            alignment: .topLeading
+        )
+        .background(
+            prominent
+                ? Color.green.opacity(0.10)
+                : Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 16)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(
+                    prominent
+                        ? Color.green.opacity(0.35)
+                        : Color.primary.opacity(0.06),
+                    lineWidth: 1
+                )
+        )
+    }
+
+    /// 首页展示分段控件（大卡/网格块共用）：
+    /// 源声明只网格（continuousFeed=false，
+    /// 网飞猫）不给推荐流选项，只显网格
+    @ViewBuilder
+    private func homeModeControl(
+        _ module: InstalledModule
+    ) -> some View {
+        if module.manifest?.gridOnlyHome == true {
+            Text("网格（源声明）")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(minHeight: 44, alignment: .leading)
+        } else {
+            Picker(
+                "首页展示",
+                selection: Binding(
+                    get: { settings.moduleHomeMode(module.id) },
+                    set: { settings.moduleHomeModes[module.id] = $0 }
+                )
+            ) {
+                Text("推荐流").tag("feed")
+                Text("网格").tag("grid")
+            }
+            .pickerStyle(.segmented)
+            .frame(minHeight: 44)
+            // 短视频模式开时首页固定推荐流，展示
+            // 选择暂不生效，禁用防误解
+            .disabled(
+                module.manifest?.hasShortVideoMode == true
+                    && settings.moduleSwitch(
+                        module.id,
+                        key: module.manifest?
+                            .shortVideoSettingKey ?? "",
+                        default: module.manifest?
+                            .shortVideoDefault ?? false)
+            )
         }
     }
 
@@ -1100,6 +1429,12 @@ struct ResourcesView: View {
         if wasInstalled {
             return "模块「\(manifest.name)」更新成功。"
         }
+        // 改动17：手动装入的 18+ 源在未解锁时不
+        // 自动设为当前（否则绕过密码直接进入），
+        // 解锁后在网格里手动设为当前
+        if manifest.adult == true, !adultUnlocked {
+            return "模块「\(manifest.name)」安装成功。18+ 源默认隐藏，开启「显示 18+ 站源」并输入密码后可设为当前源。"
+        }
         if store.currentModule == nil {
             store.setCurrent(manifest.id)
             return "模块「\(manifest.name)」安装成功，已设为当前源。"
@@ -1253,22 +1588,39 @@ struct ResourcesView: View {
             } footer: {
                 Text("模块来自 GitHub 仓库 chengbut/lvguo-video 的 module-config 目录，点「安装」即下载安装；仓库更新后这里会出现「更新」。")
             }
+        } else if !adultUnlocked,
+                  catalogModules.allSatisfy({ $0.adult }) {
+            // 改动17：未解锁时仓库里的 18+ 模块
+            // 同样不显示（名字都不露），只给开启
+            // 路径，不让添加面板成为绕过密码的门
+            Section {
+                Text("18+ 模块已隐藏。在站源页开启「显示 18+ 站源」并输入密码后，这里才会显示。")
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("模块仓库")
+            }
         } else {
             // 仓库列表同样按清单 adult 分组：非 18+
             // 在前、18+ 在后，组内保持清单顺序，
-            // 空组不显示；说明页脚只挂最后一组
+            // 空组不显示；说明页脚只挂最后一组。
+            // 未解锁时 18+ 组整段不渲染（改动17）
+            let visibleCatalog = adultUnlocked
+                ? catalogModules
+                : catalogModules.filter { !$0.adult }
             catalogModuleSection(
                 title: "模块仓库 · 非 18+",
-                modules: catalogModules.filter { !$0.adult },
-                showFooter: catalogModules.allSatisfy { !$0.adult },
+                modules: visibleCatalog.filter { !$0.adult },
+                showFooter: visibleCatalog.allSatisfy { !$0.adult },
                 showRefresh: true
             )
-            catalogModuleSection(
-                title: "模块仓库 · 18+",
-                modules: catalogModules.filter { $0.adult },
-                showFooter: catalogModules.contains { $0.adult },
-                showRefresh: catalogModules.allSatisfy { $0.adult }
-            )
+            if adultUnlocked {
+                catalogModuleSection(
+                    title: "模块仓库 · 18+",
+                    modules: visibleCatalog.filter { $0.adult },
+                    showFooter: visibleCatalog.contains { $0.adult },
+                    showRefresh: visibleCatalog.allSatisfy { $0.adult }
+                )
+            }
         }
     }
 
@@ -1487,6 +1839,441 @@ struct ResourcesView: View {
         presentInstallMessage(
             lastError.map { "\($0)" }
                 ?? "下载失败：仓库没有给出可用的下载地址。")
+    }
+}
+
+/// 18+ 密码面板模式（改动17）：set 首次设
+/// 置 / unlock 输密码显示 / change 改密码
+enum AdultPasswordMode: Identifiable {
+    case set
+    case unlock
+    case change
+
+    var id: Self { self }
+}
+
+/// 系统面容/指纹验证（改动19）：
+/// LocalAuthentication 只验生物识别、不走设
+/// 备锁屏密码，失败由调用方回退 18+ 密码
+enum AdultBiometric {
+    static var isAvailable: Bool {
+        var error: NSError?
+        return LAContext().canEvaluatePolicy(
+            .deviceOwnerAuthenticationWithBiometrics,
+            error: &error
+        )
+    }
+
+    static var label: String {
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(
+            .deviceOwnerAuthenticationWithBiometrics,
+            error: &error
+        )
+        switch context.biometryType {
+        case .faceID: return "面容"
+        case .touchID: return "指纹"
+        default: return "面容 / 指纹"
+        }
+    }
+
+    static func authenticate() async -> Bool {
+        let context = LAContext()
+        context.localizedFallbackTitle = "使用密码"
+        var error: NSError?
+        guard context.canEvaluatePolicy(
+            .deviceOwnerAuthenticationWithBiometrics,
+            error: &error
+        ) else { return false }
+        do {
+            return try await context.evaluatePolicy(
+                .deviceOwnerAuthenticationWithBiometrics,
+                localizedReason: "验证身份后显示 18+ 站源"
+            )
+        } catch {
+            return false
+        }
+    }
+}
+
+/// 18+ 密码面板（改动17）：密码只交
+/// SettingsStore 做加盐哈希校验/存储，明文
+/// 不落盘、不进日记。set/unlock 成功即本次
+/// 会话解锁；change 先验当前密码、改完不改
+/// 变当前解锁状态。结果文案经 onDone 回站源
+/// 页排队补弹（面板关完才弹，不抢呈现）
+private struct AdultPasswordSheet: View {
+    let mode: AdultPasswordMode
+    var onDone: (String) -> Void
+
+    @EnvironmentObject private var settings: SettingsStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var currentPassword = ""
+    @State private var newPassword = ""
+    @State private var confirmPassword = ""
+    @State private var errorText: String?
+    @State private var failedAttempts = 0
+    @State private var biometricInFlight = false
+
+    private var title: String {
+        switch mode {
+        case .set: return "设置 18+ 密码"
+        case .unlock: return "输入 18+ 密码"
+        case .change: return "修改 18+ 密码"
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if mode == .change {
+                        SecureField(
+                            "当前密码", text: $currentPassword
+                        )
+                        .textContentType(.password)
+                    }
+                    if mode == .unlock {
+                        SecureField(
+                            "密码", text: $currentPassword
+                        )
+                        .textContentType(.password)
+                        .onSubmit(submit)
+                    } else {
+                        SecureField(
+                            mode == .set ? "设置密码" : "新密码",
+                            text: $newPassword
+                        )
+                        .textContentType(.newPassword)
+                        SecureField(
+                            "再次输入确认",
+                            text: $confirmPassword
+                        )
+                        .textContentType(.newPassword)
+                        .onSubmit(submit)
+                    }
+                } footer: {
+                    Text(
+                        mode == .unlock
+                            ? "输对后 18+ 站源在本次会话显示，关闭开关或重启应用后重新隐藏。"
+                            : "密码至少 4 位，只以加盐哈希存在本机，不存明文。忘记密码时可在开应用的密码页切换到首选源。"
+                    )
+                }
+                if let errorText {
+                    Section {
+                        Text(errorText)
+                            .foregroundStyle(.red)
+                    }
+                }
+                // 改动19：解锁模式可先走面容/指纹，
+                // 失败留在本页输密码（不计错次）
+                if mode == .unlock,
+                   settings.adultBiometricEnabled,
+                   AdultBiometric.isAvailable {
+                    Section {
+                        Button {
+                            Task { await tryBiometric() }
+                        } label: {
+                            Label(
+                                "使用\(AdultBiometric.label)解锁",
+                                systemImage: "faceid"
+                            )
+                        }
+                        .disabled(biometricInFlight)
+                    }
+                }
+            }
+            .task {
+                // 打开解锁面板先自动验一次生物识别
+                if mode == .unlock,
+                   settings.adultBiometricEnabled,
+                   AdultBiometric.isAvailable {
+                    await tryBiometric()
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(mode == .unlock ? "解锁" : "确定") {
+                        submit()
+                    }
+                    .disabled(submitDisabled)
+                }
+            }
+        }
+    }
+
+    private func tryBiometric() async {
+        guard !biometricInFlight else { return }
+        biometricInFlight = true
+        defer { biometricInFlight = false }
+        if await AdultBiometric.authenticate() {
+            settings.adultSessionUnlocked = true
+            Haptics.success()
+            onDone("18+ 站源已显示（本次会话）。")
+            dismiss()
+        } else {
+            errorText =
+                "\(AdultBiometric.label)验证未通过，请输入密码。"
+        }
+    }
+
+    private var submitDisabled: Bool {
+        switch mode {
+        case .unlock:
+            return currentPassword.isEmpty
+        case .set:
+            return newPassword.isEmpty || confirmPassword.isEmpty
+        case .change:
+            return currentPassword.isEmpty
+                || newPassword.isEmpty
+                || confirmPassword.isEmpty
+        }
+    }
+
+    private func submit() {
+        switch mode {
+        case .unlock:
+            if settings.verifyAdultPassword(currentPassword) {
+                settings.adultSessionUnlocked = true
+                Haptics.success()
+                onDone("18+ 站源已显示（本次会话）。")
+                dismiss()
+            } else {
+                failedAttempts += 1
+                currentPassword = ""
+                errorText =
+                    "密码不正确（已错 \(failedAttempts) 次），请重试。"
+                Haptics.error()
+            }
+        case .set, .change:
+            if mode == .change,
+               !settings.verifyAdultPassword(currentPassword) {
+                failedAttempts += 1
+                currentPassword = ""
+                errorText =
+                    "当前密码不正确（已错 \(failedAttempts) 次），请重试。"
+                Haptics.error()
+                return
+            }
+            guard newPassword.count >= 4 else {
+                errorText = "密码至少 4 位。"
+                Haptics.error()
+                return
+            }
+            guard newPassword == confirmPassword else {
+                confirmPassword = ""
+                errorText = "两次输入的密码不一致，请重新确认。"
+                Haptics.error()
+                return
+            }
+            settings.setAdultPassword(newPassword)
+            Haptics.success()
+            if mode == .set {
+                settings.adultSessionUnlocked = true
+                onDone("18+ 密码已设置，18+ 站源已显示（本次会话）。")
+            } else {
+                onDone("18+ 密码已修改。")
+            }
+            dismiss()
+        }
+    }
+}
+
+/// 开应用启动门（改动18）：当前源为 18+ 时
+/// 冷启动先过这一页，内容页不先加载。输对密
+/// 码本次会话解锁进入；错三次自动切换到首选
+/// 源并提示，点「进入」才进内容页；也可主动
+/// 切换到首选源（忘记密码的出口）。还没设过
+/// 密码时先在这里设置（与改动17 同一套哈希）
+struct AdultLaunchGateView: View {
+    var onResolved: () -> Void
+
+    @EnvironmentObject private var store: ModuleStore
+    @EnvironmentObject private var settings: SettingsStore
+    @State private var password = ""
+    @State private var confirmPassword = ""
+    @State private var errorText: String?
+    @State private var failedAttempts = 0
+    /// 已切换到首选源的提示文案：非 nil 时只显
+    /// 提示与「进入」，不再给密码输入
+    @State private var switchedMessage: String?
+    @State private var biometricInFlight = false
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Spacer()
+            Image(systemName: "lock.shield")
+                .font(.system(size: 52))
+                .foregroundStyle(.secondary)
+            Text("当前源为 18+ 源")
+                .font(.title2.weight(.semibold))
+            if let switchedMessage {
+                Text(switchedMessage)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("进入") { onResolved() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+            } else {
+                Text(
+                    settings.hasAdultPassword
+                        ? "输入密码后进入。密码错误三次将自动切换到首选源。"
+                        : "还没设置 18+ 密码。先设置密码后进入，或切换到首选源。"
+                )
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                VStack(spacing: 12) {
+                    SecureField(
+                        settings.hasAdultPassword
+                            ? "输入密码" : "设置密码（至少 4 位）",
+                        text: $password
+                    )
+                    .textContentType(
+                        settings.hasAdultPassword
+                            ? .password : .newPassword
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(submit)
+                    if !settings.hasAdultPassword {
+                        SecureField(
+                            "再次输入确认", text: $confirmPassword
+                        )
+                        .textContentType(.newPassword)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(submit)
+                    }
+                }
+                if let errorText {
+                    Text(errorText)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                }
+                Button(
+                    settings.hasAdultPassword
+                        ? "解锁进入" : "设置密码并进入"
+                ) {
+                    submit()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(password.isEmpty)
+                if settings.hasAdultPassword,
+                   settings.adultBiometricEnabled,
+                   AdultBiometric.isAvailable {
+                    Button("使用\(AdultBiometric.label)解锁") {
+                        Task { await tryBiometric() }
+                    }
+                    .disabled(biometricInFlight)
+                }
+                Button("切换到首选源") {
+                    switchToPreferred(manual: true)
+                }
+            }
+            Spacer()
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task {
+            // 改动19：开应用先自动验面容/指纹，
+            // 失败回退下方密码（不计入错三次）
+            if settings.hasAdultPassword,
+               settings.adultBiometricEnabled,
+               AdultBiometric.isAvailable {
+                await tryBiometric()
+            }
+        }
+    }
+
+    private func tryBiometric() async {
+        guard !biometricInFlight, switchedMessage == nil
+        else { return }
+        biometricInFlight = true
+        defer { biometricInFlight = false }
+        if await AdultBiometric.authenticate() {
+            settings.adultSessionUnlocked = true
+            Haptics.success()
+            onResolved()
+        } else {
+            errorText =
+                "\(AdultBiometric.label)验证未通过，请输入密码。"
+        }
+    }
+
+    private func submit() {
+        if settings.hasAdultPassword {
+            if settings.verifyAdultPassword(password) {
+                settings.adultSessionUnlocked = true
+                Haptics.success()
+                onResolved()
+            } else {
+                failedAttempts += 1
+                password = ""
+                Haptics.error()
+                if failedAttempts >= 3 {
+                    switchToPreferred(manual: false)
+                } else {
+                    errorText =
+                        "密码不正确，还可尝试 \(3 - failedAttempts) 次。"
+                }
+            }
+            return
+        }
+        guard password.count >= 4 else {
+            errorText = "密码至少 4 位。"
+            Haptics.error()
+            return
+        }
+        guard password == confirmPassword else {
+            confirmPassword = ""
+            errorText = "两次输入的密码不一致，请重新确认。"
+            Haptics.error()
+            return
+        }
+        settings.setAdultPassword(password)
+        settings.adultSessionUnlocked = true
+        Haptics.success()
+        onResolved()
+    }
+
+    /// 切到首选源：先认站源页选定的首选源（须
+    /// 是可用的非 18+ 源），未选/失效时回落第
+    /// 一个启用的非 18+ 源、再回落任一可用非
+    /// 18+ 源（setCurrent 会一并启用）。一个都
+    /// 没有时不硬切，留在密码页并说明，错误计
+    /// 数清零可继续输密码
+    private func switchToPreferred(manual: Bool) {
+        let candidates = store.modules.filter {
+            $0.isUsable && $0.manifest?.adult != true
+        }
+        let target = candidates.first {
+            $0.id == settings.preferredSourceId
+        } ?? candidates.first { $0.enabled }
+            ?? candidates.first
+        guard let target else {
+            failedAttempts = 0
+            errorText =
+                "没有可用的非 18+ 首选源，请先输入正确密码进入，再到站源页选择首选源。"
+            Haptics.error()
+            return
+        }
+        store.setCurrent(target.id)
+        DiaryStore.shared.add(
+            manual
+                ? "18+ 启动门：手动切换到首选源"
+                : "18+ 启动门：密码错误三次，自动切换到首选源"
+        )
+        errorText = nil
+        switchedMessage = manual
+            ? "已切换到首选源「\(target.name)」。"
+            : "密码错误三次，已自动切换到首选源「\(target.name)」。"
+        Haptics.success()
     }
 }
 

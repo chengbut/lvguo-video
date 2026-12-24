@@ -16,6 +16,11 @@ struct LvguoNativeApp: App {
     @StateObject private var coverBlurState: CoverBlurState
     /// 启动/回前台自动检查更新（218），弹窗挂根视图
     @ObservedObject private var updateChecker = AppUpdateChecker.shared
+    /// 18+ 启动门（改动18）：冷启动时当前源为
+    /// 18+ 就先过密码门，内容页不先加载；输对/
+    /// 切首选源后由门回调关掉。只在 init 按当
+    /// 时当前源定一次，运行中切源不回头锁门
+    @State private var adultGateActive: Bool
 
     init() {
         // 崩溃取证（2.3.0 闪退修复）：MetricKit 订阅越早越好——
@@ -177,6 +182,10 @@ struct LvguoNativeApp: App {
         }
         _historyStore = StateObject(wrappedValue: history)
         _settingsStore = StateObject(wrappedValue: SettingsStore(dataDirectory: dataDirectory))
+        _adultGateActive = State(
+            initialValue: modules.currentModule?
+                .manifest?.adult == true
+        )
         _downloadManager = StateObject(wrappedValue: downloads)
         _appearanceStore = StateObject(wrappedValue: appearance)
         _resourceSettingsStore = StateObject(wrappedValue: resources)
@@ -224,7 +233,18 @@ struct LvguoNativeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(initialTab: appearanceStore.launchOnFavorites ? 2 : 0)
+            Group {
+                if adultGateActive {
+                    AdultLaunchGateView {
+                        adultGateActive = false
+                    }
+                } else {
+                    ContentView(
+                        initialTab: appearanceStore
+                            .launchOnFavorites ? 2 : 0
+                    )
+                }
+            }
                 .environmentObject(moduleStore)
                 .environmentObject(historyStore)
                 .environmentObject(settingsStore)

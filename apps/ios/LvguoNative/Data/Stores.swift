@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// App 数据目录：与 ModuleStore 同一个位置
@@ -289,6 +290,118 @@ final class SettingsStore: ObservableObject {
         moduleSwitchSettings["\(moduleId)/\(key)"] = value
     }
 
+    /// 18+ 站源密码记录（改动17/18 同一套）：
+    /// 只存「盐hex:迭代哈希hex:轮数」，明文永不
+    /// 落盘；空串 = 还没设过密码。站源页开关与
+    /// 开应用启动门共用这一份校验
+    @Published var adultPasswordRecord: String {
+        didSet { save() }
+    }
+
+    /// 首选源 id（改动18）：当前源为 18+、开应
+    /// 用输错三次密码时自动切到它；空串 = 未选，
+    /// 切换时回落第一个可用的非 18+ 源。站源页
+    /// 18+ 区选择，持久化在本文件
+    @Published var preferredSourceId: String {
+        didSet { save() }
+    }
+
+    /// 本次会话是否已输对 18+ 密码（改动17）：
+    /// 只在内存，杀进程重开必须重新输，不落盘；
+    /// 站源页关开关即清回 false 立即隐藏
+    @Published var adultSessionUnlocked = false
+
+    /// 18+ 面容/指纹解锁开关（改动19）：默认
+    /// 开，站源页 18+ 区可关；开且设备支持时
+    /// 启动门/解锁面板先走系统生物识别，失败
+    /// 回退密码。没设密码时不生效（改动20）
+    @Published var adultBiometricEnabled: Bool {
+        didSet { save() }
+    }
+
+    var hasAdultPassword: Bool {
+        !adultPasswordRecord.isEmpty
+    }
+
+    /// 设置/修改 18+ 密码：每次换新盐，迭代
+    /// SHA256 后只存盐+哈希+轮数
+    func setAdultPassword(_ password: String) {
+        var rng = SystemRandomNumberGenerator()
+        let salt = Data((0..<16).map { _ in
+            UInt8.random(in: .min ... .max, using: &rng)
+        })
+        let iterations = 120_000
+        let hash = Self.adultPasswordHash(
+            password: password, salt: salt,
+            iterations: iterations)
+        adultPasswordRecord = [
+            Self.hexString(salt), Self.hexString(hash),
+            String(iterations),
+        ].joined(separator: ":")
+    }
+
+    /// 校验 18+ 密码：记录缺失/损坏一律不通过
+    /// （不拿空记录当无密码放行）
+    func verifyAdultPassword(_ password: String) -> Bool {
+        let parts = adultPasswordRecord.split(
+            separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let salt = Self.data(fromHex: String(parts[0])),
+              let expected = Self.data(fromHex: String(parts[1])),
+              let iterations = Int(parts[2]),
+              (1...1_000_000).contains(iterations),
+              !salt.isEmpty, !expected.isEmpty
+        else { return false }
+        let actual = Self.adultPasswordHash(
+            password: password, salt: salt,
+            iterations: iterations)
+        guard actual.count == expected.count else {
+            return false
+        }
+        // 定长异或比较，不因前几字节不同提前返回
+        var diff: UInt8 = 0
+        for index in actual.indices {
+            diff |= actual[index] ^ expected[index]
+        }
+        return diff == 0
+    }
+
+    private static func adultPasswordHash(
+        password: String, salt: Data, iterations: Int
+    ) -> Data {
+        var input = salt
+        input.append(Data(password.utf8))
+        var digest = Data(SHA256.hash(data: input))
+        if iterations > 1 {
+            for _ in 1..<iterations {
+                var next = digest
+                next.append(salt)
+                digest = Data(SHA256.hash(data: next))
+            }
+        }
+        return digest
+    }
+
+    private static func hexString(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func data(fromHex hex: String) -> Data? {
+        guard hex.count % 2 == 0 else { return nil }
+        var data = Data()
+        data.reserveCapacity(hex.count / 2)
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = hex.index(index, offsetBy: 2)
+            guard let byte = UInt8(
+                hex[index..<next], radix: 16)
+            else { return nil }
+            data.append(byte)
+            index = next
+        }
+        return data
+    }
+
     private let file: URL
     private var loading = true
 
@@ -348,6 +461,13 @@ final class SettingsStore: ObservableObject {
         moduleHomeModes = dict["moduleHomeModes"] as? [String: String] ?? [:]
         moduleSwitchSettings =
             dict["moduleSwitchSettings"] as? [String: Bool] ?? [:]
+        adultPasswordRecord =
+            JSON.dictString(dict["adultPasswordRecord"])
+        preferredSourceId =
+            JSON.dictString(dict["preferredSourceId"])
+        adultBiometricEnabled =
+            dict["adultBiometricEnabled"] == nil
+            ? true : JSON.dictBool(dict["adultBiometricEnabled"])
         loading = false
     }
 
@@ -380,6 +500,9 @@ final class SettingsStore: ObservableObject {
             "rememberedSpeed": rememberedSpeed,
             "moduleHomeModes": moduleHomeModes,
             "moduleSwitchSettings": moduleSwitchSettings,
+            "adultPasswordRecord": adultPasswordRecord,
+            "preferredSourceId": preferredSourceId,
+            "adultBiometricEnabled": adultBiometricEnabled,
         ]
         AppData.writeJSON(dict, to: file)
     }
