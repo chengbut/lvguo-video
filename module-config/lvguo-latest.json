@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.35",
+  "version": "4.0.36",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.35.zip",
-  "sha256": "9df54538637cabc8f878e1e5279a40e1ef25e906aaa92cdc929223e6f1c4440c",
-  "size": 300588,
-  "released_at": "2026-12-24T10:02:04.238795+00:00",
-  "note": "4.0.35修日记677/678四路格式异常:video_model为JSON字符串,旧解析先base64解码被iOS宽容解码器解成垃圾;改先直解析仅base64形态才解码,兼容多层嵌套/dynamic_video;清4.0.32旧空冷却残留;失败带响应形态诊断(状态/字节/脱敏前200字)。全档五档/账号隔离匿名/单套画像不变。离线单测过,真机未验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.36.zip",
+  "sha256": "ae52b8349996d0fd1b00fbf1349049c592f5b7449bd5157c967bb2566bd7ae0b",
+  "size": 301350,
+  "released_at": "2026-12-24T10:14:54.914678+00:00",
+  "note": "4.0.36老板改定缺档能播:任意档即播默认最高,缺档记录missingTiers不拦截,多路合并尽量补齐,零档才报错;现行路device_level4->1(日记681安卓只剩720根因),player优先,档位映射补quality_type/gear。账号隔离匿名不变。离线单测过,真机未验。"
 }
