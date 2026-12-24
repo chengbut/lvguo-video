@@ -973,29 +973,11 @@ struct ResourcesView: View {
                             moduleId: moduleId,
                             platform: slotId)
                 }
-                // 登录后自动同步一次历史（只认 history
-                // 能力，无账号同步的源不触发）；同步
-                // 结果前缀登录成功，一条文案说清
-                if let module,
-                   module.manifest?.hasHistoryCapability == true
-                    || !(payload?["accountId"] as? String ?? "")
-                        .isEmpty {
-                    syncingHistoryId = module.id
-                    let slotId = payload?["accountId"]
-                        as? String ?? ""
-                    let text = await HistorySyncRunner.run(
-                        module: module, provider: provider,
-                        historyStore: historyStore,
-                        accountId: slotId,
-                        accountName: slotId
-                    )
-                    syncingHistoryId = nil
-                    presentMessage(
-                        "模块「\(moduleName)」登录成功。" + text)
-                } else {
-                    presentMessage(
-                        "模块「\(moduleName)」登录成功。")
-                }
+                // 改动8：登录页关闭后不再自动同步
+                // 历史，源账号同步只手动触发（我的
+                // 页/资源页「同步历史」按钮）
+                presentMessage(
+                    "模块「\(moduleName)」登录成功。")
             } else {
                 presentMessage(
                     "未确认模块「\(moduleName)」登录成功：如已在登录页完成登录，请稍后查看账号状态；未完成可重新登录。")

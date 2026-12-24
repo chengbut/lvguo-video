@@ -1,4 +1,6 @@
+import PhotosUI
 import SwiftUI
+import UIKit
 
 /// 绿果账号页：自有账号登录/注册/手机号绑定/
 /// 手动同步。服务地址内置不展示（用户定），
@@ -34,6 +36,10 @@ struct OwnAccountView: View {
     @State private var alignPassword = ""
     @State private var aligning = false
     @State private var confirmResetKey = false
+    /// 更换头像选图（改动8）：选完压成小图存绿果
+    /// 账号名下，本机持久化，不碰源账号头像
+    @State private var avatarPickerItem: PhotosPickerItem?
+    @State private var avatarSaving = false
 
     private var busy: Bool {
         account.busyAction != nil
@@ -45,6 +51,11 @@ struct OwnAccountView: View {
                 accountCard
             } else {
                 statusCard
+                // 改动9：我的设备挪进绿果账号界面，
+                // 未登录也留入口（页内明说登录后查看）
+                GlassSettingsCard {
+                    devicesContent
+                }
                 if let notice {
                     SettingsNote(
                         text: notice,
@@ -67,11 +78,9 @@ struct OwnAccountView: View {
         }
         .onAppear {
             account.reload()
-            // 进账号页强制拉一次会话：密钥未对齐时
-            // needsKeyAlignment 置真、对齐卡立刻出现
-            if account.isLoggedIn {
-                SessionSyncCoordinator.shared.pullAll(force: true)
-            }
+            // 改动8：源账号同步只手动触发，进账号页
+            // 不再自动 pullAll 拉源会话；绿果账号自
+            // 身状态只读重读，同步走「立即同步」按钮
             if username.isEmpty {
                 username = account.state.username
             }
@@ -79,6 +88,10 @@ struct OwnAccountView: View {
             if account.state.sessionExpired, notice == nil {
                 showNotice("登录已过期，请重新登录", isError: true)
             }
+        }
+        .onChange(of: avatarPickerItem) { _, item in
+            guard let item else { return }
+            Task { await saveAvatar(item) }
         }
         .confirmationDialog(
             "退出绿果账号？",
@@ -137,6 +150,8 @@ struct OwnAccountView: View {
                 cardDivider
                 phoneContent
                 cardDivider
+                devicesContent
+                cardDivider
                 logoutContent
             }
         }
@@ -155,11 +170,13 @@ struct OwnAccountView: View {
 
     private var statusContent: some View {
             HStack(spacing: 12) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 34))
-                    .foregroundStyle(
-                        account.isLoggedIn ? Color.green : Color.secondary)
-                    .frame(width: 34, height: 34)
+                // 绿果头像优先、其次默认图标，永不回
+                // 落源头像（改动8）
+                OwnAccountAvatarView(
+                    data: account.isLoggedIn
+                        ? account.avatarImageData : nil,
+                    isLoggedIn: account.isLoggedIn,
+                    size: 38)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(account.isLoggedIn
                         ? account.state.username : "未登录")
@@ -171,9 +188,124 @@ struct OwnAccountView: View {
                         .lineLimit(2)
                 }
                 Spacer(minLength: 8)
+                if account.isLoggedIn {
+                    PhotosPicker(
+                        selection: $avatarPickerItem,
+                        matching: .images
+                    ) {
+                        Text(avatarSaving ? "保存中…" : "更换头像")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 32)
+                            .background(
+                                Color.primary.opacity(0.08),
+                                in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(avatarSaving || busy)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
+    }
+
+    /// 选图落盘：中心裁方、缩到 256px、JPEG 压缩
+    /// 后按绿果用户名存本机（见 OwnAccountStore），
+    /// 我的页账号卡与本页状态卡随即显示新头像
+    private func saveAvatar(_ item: PhotosPickerItem) async {
+        guard !avatarSaving else { return }
+        avatarSaving = true
+        defer {
+            avatarSaving = false
+            avatarPickerItem = nil
+        }
+        do {
+            guard let raw = try await item.loadTransferable(
+                    type: Data.self),
+                  let image = UIImage(data: raw),
+                  let small = Self.avatarJPEGData(image)
+            else {
+                showNotice("这张图片读不出来，换一张试试",
+                           isError: true)
+                return
+            }
+            if account.setAvatarImageData(small) {
+                Haptics.success()
+                showNotice("头像已更换", isError: false)
+            } else {
+                showNotice("请先登录绿果账号再更换头像",
+                           isError: true)
+            }
+        } catch {
+            showNotice("头像保存失败，请重试", isError: true)
+        }
+    }
+
+    /// 中心裁正方形后缩到 256×256 再 JPEG 压缩，
+    /// 小图进 UserDefaults 不占地方
+    private static func avatarJPEGData(
+        _ image: UIImage
+    ) -> Data? {
+        let side = min(image.size.width, image.size.height)
+        guard side > 0 else { return nil }
+        let cropRect = CGRect(
+            x: (image.size.width - side) / 2,
+            y: (image.size.height - side) / 2,
+            width: side, height: side)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: 256, height: 256),
+            format: format)
+        let resized = renderer.image { _ in
+            // 把裁剪区映射到 256 方图：整图按比例
+            // 放大后偏移绘制，超出部分自然裁掉
+            let scale = 256 / side
+            image.draw(in: CGRect(
+                x: -cropRect.minX * scale,
+                y: -cropRect.minY * scale,
+                width: image.size.width * scale,
+                height: image.size.height * scale))
+        }
+        return resized.jpegData(compressionQuality: 0.82)
+    }
+
+    /// 我的设备入口行（改动9，自我的页挪入）：
+    /// 紧凑一行，副标题跟随绿果登录态
+    private var devicesContent: some View {
+        NavigationLink {
+            MyDevicesView()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "iphone.and.arrow.forward")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 38)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("我的设备")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text(account.isLoggedIn
+                        ? "已绑定绿果账号 "
+                            + account.state.username
+                        : "登录绿果账号后查看同账号设备")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var statusSubtitle: String {
@@ -308,7 +440,8 @@ struct OwnAccountView: View {
                     confirmResetKey = true
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
             .confirmationDialog(
                 "重置免登密钥？",
                 isPresented: $confirmResetKey,
@@ -382,21 +515,26 @@ struct OwnAccountView: View {
     }
 
     private var syncContent: some View {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("跨设备同步")
-                    .font(.body.weight(.semibold))
-                Text("把本机全部源的历史、收藏、进度与云端合并"
-                    + "（新者胜），删除也会同步到其他设备。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("跨设备同步")
+                        .font(.body.weight(.semibold))
+                    Text("本机全部源的历史、收藏、进度与云端合并（新者胜），删除也会同步。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 8)
                 primaryButton(
                     "立即同步", busyTitle: "同步中…",
-                    isBusy: account.busyAction == "同步"
+                    isBusy: account.busyAction == "同步",
+                    compact: true
                 ) {
                     Task { await sync() }
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
     }
 
     private func sync() async {
@@ -420,7 +558,7 @@ struct OwnAccountView: View {
     }
 
     private var phoneContent: some View {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(account.state.phone.isEmpty
                     ? "绑定手机号" : "手机号")
                     .font(.body.weight(.semibold))
@@ -459,7 +597,8 @@ struct OwnAccountView: View {
                     }
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
     }
 
     private func bindPhone(_ value: String) async {
@@ -485,7 +624,7 @@ struct OwnAccountView: View {
                 Text("退出登录")
                     .font(.body.weight(.medium))
                     .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .frame(maxWidth: .infinity, minHeight: 40)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -547,6 +686,7 @@ struct OwnAccountView: View {
 
     private func primaryButton(
         _ title: String, busyTitle: String, isBusy: Bool,
+        compact: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button {
@@ -564,7 +704,10 @@ struct OwnAccountView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(Color(.systemBackground))
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, compact ? 14 : 0)
+            .frame(
+                maxWidth: compact ? nil : .infinity,
+                minHeight: compact ? 38 : 44)
             .background(Color.primary, in: Capsule())
             .contentShape(Capsule())
         }
@@ -608,5 +751,32 @@ struct OwnAccountView: View {
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
         return formatter.string(from: date)
+    }
+}
+
+/// 绿果账号头像（改动8）：只认绿果账号本机小图，
+/// 没有就默认图标，永不回落任何源账号头像。
+/// 我的页账号卡与账号页状态卡共用
+struct OwnAccountAvatarView: View {
+    let data: Data?
+    let isLoggedIn: Bool
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let data, let image = UIImage(data: data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "person.crop.circle.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(
+                        isLoggedIn ? Color.green : Color.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
     }
 }

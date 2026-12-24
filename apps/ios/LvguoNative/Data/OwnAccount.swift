@@ -333,8 +333,43 @@ final class OwnAccountStore: ObservableObject {
     /// 最近同步异常（181）：连不上/401 不再只进
     /// 日记，我的页/账号页据此明说，成功后清除
     @Published private(set) var syncError: String?
+    /// 绿果账号头像（本机小图，改动8）：按用户名
+    /// 键存 UserDefaults，登录态下才展示；永不回
+    /// 落任何源账号头像。换账号/退出即清展示值，
+    /// 存量按用户名留着，同账号重登恢复
+    @Published private(set) var avatarImageData: Data?
 
-    private init() {}
+    private static func avatarDefaultsKey(
+        username: String
+    ) -> String {
+        "ownAccount.avatarData." + username
+    }
+
+    /// 按当前登录用户名重读头像（进页/登录/退出后）
+    private func refreshAvatar() {
+        guard isLoggedIn else {
+            avatarImageData = nil
+            return
+        }
+        avatarImageData = UserDefaults.standard.data(
+            forKey: Self.avatarDefaultsKey(
+                username: state.username))
+    }
+
+    /// 保存更换后的头像小图（调用方已压缩）；
+    /// 未登录无用户名可绑，直接拒绝不落盘
+    @discardableResult
+    func setAvatarImageData(_ data: Data) -> Bool {
+        guard isLoggedIn, !data.isEmpty else { return false }
+        UserDefaults.standard.set(
+            data,
+            forKey: Self.avatarDefaultsKey(
+                username: state.username))
+        avatarImageData = data
+        return true
+    }
+
+    private init() { refreshAvatar() }
 
     var isLoggedIn: Bool {
         !state.username.isEmpty && hasToken
@@ -366,6 +401,7 @@ final class OwnAccountStore: ObservableObject {
     func reload() {
         state = OwnAccountState.load()
         hasToken = !OwnSyncKeychain.readToken().isEmpty
+        refreshAvatar()
     }
 
     private func persist() { state.save() }
@@ -379,6 +415,7 @@ final class OwnAccountStore: ObservableObject {
         state.tokenIssuedAt = nil
         syncError = "登录已过期，请重新登录"
         persist()
+        refreshAvatar()
         DiaryUploader.shared.reportDeviceBinding()
     }
 
@@ -480,6 +517,7 @@ final class OwnAccountStore: ObservableObject {
         pendingRestoredFor = nil
         syncError = nil
         persist()
+        refreshAvatar()
         SessionSyncCoordinator.shared.noteAccountChanged()
         DiaryStore.shared.add(hasToken
             ? "绿果账号：退出时钥匙串令牌删除失败"
@@ -521,6 +559,7 @@ final class OwnAccountStore: ObservableObject {
         state.tokenIssuedAt = Date()
         state.sessionExpired = false
         persist()
+        refreshAvatar()
     }
 
     // MARK: 手机号绑定

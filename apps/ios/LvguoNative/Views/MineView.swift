@@ -17,16 +17,14 @@ struct MineView: View {
     @ObservedObject private var sessionSync =
         SessionSyncCoordinator.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    /// 红果昵称/头像（绿果卡展示用）：独立于当前源
-    @State private var hongguoProfile: ModuleAccountProfile?
     @State private var loginWebTarget: ModuleLoginWebTarget?
     @State private var loginNotice: LoginNotice?
     @State private var invokingModuleId: String?
     @State private var syncingModuleId: String?
     @State private var statusModuleId: String?
-    /// 登录页关掉后要自动同步历史的模块（修复轮 35，
-    /// 用户口径「登录了就抓取」）：唤起登录时若模块声
-    /// 明了 historySyncEntry 就登记，网页页一关就同步
+    /// 登录页对应的模块/槽位（关页后 pullSession
+    /// 确认登录态用）：改动8 起关页不再自动同步
+    /// 历史，同步只走手动「同步历史/刷新同步」
     @State private var syncAfterLoginId: String?
     @State private var syncAfterLoginSlotId: String = ""
     @State private var syncAfterLoginSlotName: String = ""
@@ -117,17 +115,12 @@ struct MineView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 12 * mineScale) { // 241 按安卓470定版：卡间距12*scale
-                    // 绿果账号卡置顶（红果昵称头像），
-                    // 源登录块在账号详情页内
+                    // 绿果账号卡置顶（绿果头像/账号名，
+                    // 永不回落源头像昵称），源登录块在
+                    // 账号详情页内
                     ownAccountCard
-                    entry(
-                        icon: "iphone.and.arrow.forward",
-                        title: "我的设备",
-                        subtitle: ownAccount.isLoggedIn
-                            ? "已绑定绿果账号 "
-                                + ownAccount.state.username
-                            : "登录绿果账号后查看同账号设备"
-                    ) { MyDevicesView() }
+                    // 改动9：「我的设备」入口已挪进绿果
+                    // 账号界面（OwnAccountView 紧凑行）
                     // 改动1：「我的资源」站源入口去掉，站源改走首页网格页头
                     entry(
                         icon: "paintpalette", title: "外观",
@@ -238,19 +231,19 @@ struct MineView: View {
             } message: {
                 Text("会先退出本机这组登录并清掉它的网页 cookie，再打开官方扫码页。登录成功前不会把退出同步到其他设备；中途取消的话，其他设备也会随之退出。本机历史和收藏保留。")
             }
-            // 进页刷新顶部账号资料（2.2.20）：已登录
-            // 就显示模块给的头像 + 账号名
+            // 进页刷新源账号状态（只读，改动8）
             .onAppear {
+                // 进页只读刷新源账号状态（改动8）：
+                // 源同步不自动触发，走手动按钮
                 Task { await refreshLoginProfile() }
-                Task { await refreshHongguoProfile() }
                 if UserDefaults.standard.bool(
                     forKey: BackupService.restartPendingKey) {
                     showRestoreRestart = true
                 }
                 ownAccount.reload()
-                // 已登录且距上次同步超半小时：后台
-                // 自动同步一次（单飞+失败只记日记，
-                // 不弹窗不卡页面）
+                // 绿果账号自身同步口径不动（改动8）：
+                // 已登录且距上次同步超半小时后台同步
+                // 一次（单飞+失败只记日记，不弹窗）
                 if ownAccount.isLoggedIn,
                    ownAccount.busyAction == nil,
                    ownAccount.state.lastSyncAt.map({
@@ -265,7 +258,6 @@ struct MineView: View {
             // 切源后账号卡跟随当前源刷新（只显示当前源登录）
             .onChange(of: sessionSync.importRevision) { _, _ in
                 Task { await refreshLoginProfile(force: true) }
-                Task { await refreshHongguoProfile(force: true) }
             }
             .alert("备份已恢复", isPresented: $showRestoreRestart) {
                 Button("知道了", role: .cancel) {
@@ -356,34 +348,17 @@ struct MineView: View {
                     sourceSection: AnyView(moduleLoginSection))
             } label: {
             HStack(spacing: 14 * mineScale) {
-                // 红果头像优先，没登录红果回落通用图标
-                if let avatarURL = hongguoProfile?.avatarURL {
-                    AsyncImage(url: avatarURL) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().scaledToFill()
-                        default:
-                            Image(systemName: "person.crop.circle.fill")
-                                .font(.system(size: 46 * mineScale))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(width: 50 * mineScale, height: 50 * mineScale)
-                    .clipShape(Circle())
-                } else {
-                    Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 46 * mineScale))
-                        .foregroundStyle(
-                            ownAccount.isLoggedIn
-                                ? Color.green : Color.secondary)
-                        .frame(width: 50 * mineScale, height: 50 * mineScale)
-                }
+                // 绿果头像优先、其次默认图标，永不回
+                // 落源头像（改动8）
+                OwnAccountAvatarView(
+                    data: ownAccount.isLoggedIn
+                        ? ownAccount.avatarImageData : nil,
+                    isLoggedIn: ownAccount.isLoggedIn,
+                    size: 50 * mineScale)
                 VStack(alignment: .leading, spacing: 4) {
-                    // 红果昵称优先，其次绿果账号名
-                    Text(hongguoProfile?.name.isEmpty == false
-                        ? hongguoProfile!.name
-                        : (ownAccount.isLoggedIn
-                            ? ownAccount.state.username : "未登录"))
+                    // 只显示绿果账号名，不显示源昵称
+                    Text(ownAccount.isLoggedIn
+                        ? ownAccount.state.username : "未登录")
                         .font(.system(size: 17 * max(mineScale, 0.95), weight: .semibold)) // 241 同安卓470标题
                         .lineLimit(1)
                     Text(ownAccountSubtitle)
@@ -624,8 +599,8 @@ struct MineView: View {
     /// 顶部登录区：用户定放「我的」页最上面。登录页与
     /// 登录流程归模块（loginEntry 唤起、返回 url 开模
     /// 块自有页面），宿主只放入口；声明了同步命令的模
-    /// 块多一个「同步历史」，登录页关闭后也会自动同
-    /// 步一次（用户口径：登录了就抓取）
+    /// 块多一个「同步历史」（只手动触发，改动8：
+    /// 登录页关闭后不再自动同步）
     @ViewBuilder
     private var moduleLoginSection: some View {
         let modules = loginModules
@@ -1477,22 +1452,6 @@ struct MineView: View {
         }
     }
 
-    /// 红果资料刷新（181）：未登录/查不到一律清
-    /// 掉，绿果卡不残留旧头像昵称串人
-    private func refreshHongguoProfile(
-        force: Bool = false
-    ) async {
-        guard let provider = moduleStore.provider(for: "lvguo")
-        else {
-            hongguoProfile = nil
-            return
-        }
-        let profile = await provider.accountProfile(
-            force: force)
-        hongguoProfile = profile?.loggedIn == true
-            ? profile : nil
-    }
-
     /// 刷新顶部账号资料（2.2.20）：逐个读登录模块
     /// 的 status，取第一个已登录的；都不登录或都查
     /// 不到时清掉，顶部回落通用图标 +「模块登录」
@@ -1610,20 +1569,10 @@ struct MineView: View {
         loggedInProfile = firstProfile
         socialProvider = firstSocialProvider
         loggedInModuleIds = loggedInIds
-        // longLogin 能力接住（181）：声明长久登录
-        // 的源刷新资料后顺手推会话，页内续命的
-        // cookie 同步到其他端，不等下次登录
-        if let module = modules.first,
-           module.manifest?.capabilities
-               .contains("longLogin") == true,
-           obtainedProfile.accounts.contains(
-               where: { $0.loggedIn })
-               || obtainedProfile.loggedIn,
-           let provider = moduleStore.provider(
-               for: module.id) {
-            SessionSyncCoordinator.shared
-                .exportAndPush(provider: provider)
-        }
+        // 改动8：状态刷新只读——旧版 longLogin 源
+        // 刷新资料后顺手 exportAndPush 推会话，进
+        // 页即自动同步源账号，已去掉；推会话只在
+        // 登录/退出/手动刷新同步等主动动作里做
         // 214 补回收触发顺序：进账号页资料刷新
         // 完、已登录但 VIP 档位未知且源声明自愈+
         // 补回收契约时，自动唤起一次登录入口开
@@ -1705,11 +1654,6 @@ struct MineView: View {
                 SessionSyncCoordinator.shared
                     .exportAndPush(provider: provider)
             }
-            if module.id == "lvguo" {
-                // 红果退出绿果卡立刻清旧头像昵称
-                // （181），不等下次进页
-                hongguoProfile = nil
-            }
             await refreshLoginProfile(force: true)
             presentLoginNotice(loggedOut
                     ? "已退出模块「\(module.name)」的账号。"
@@ -1724,9 +1668,9 @@ struct MineView: View {
         }
     }
 
-    /// 登录页关闭后（修复轮 39）：先让模块经会话桥
-    /// 取回登录会话（pullSession），再自动同步一次
-    /// 历史到本机
+    /// 登录页关闭后（修复轮 39）：让模块经会话桥
+    /// 取回登录会话（pullSession）并确认状态；
+    /// 改动8 起不再自动同步历史（手动按钮触发）
     private func handleLoginSheetDismiss() {
         let moduleId = syncAfterLoginId
         let slotId = syncAfterLoginSlotId
@@ -1817,31 +1761,14 @@ struct MineView: View {
                 provider: provider)
             if loggedIn {
                 Haptics.success()
-                // 登录后必推会话（181）+ 红果卡刷新
+                // 登录后必推会话（181）：这是用户主动
+                // 登录动作的收尾，保留；改动8 起关页
+                // 不再自动同步历史，历史/收藏同步只
+                // 走手动「同步历史/刷新同步」按钮
                 SessionSyncCoordinator.shared
                     .exportAndPush(provider: provider)
-                Task { await refreshHongguoProfile(force: true) }
-                // 登录后自动同步一次（只认 history 能力，
-                // 无账号同步的源不触发）；同步结果前
-                // 缀登录成功，一条文案说清两件事
-                if !slotId.isEmpty {
-                    let text = await HistorySyncRunner.run(
-                        module: module,
-                        provider: provider,
-                        historyStore: historyStore,
-                        manual: false,
-                        accountId: slotId,
-                        accountName: slotName)
-                    presentLoginNotice(
-                        "\(slotName.isEmpty ? module.name : slotName)登录成功。" + text)
-                } else if module.manifest?.hasHistoryCapability == true {
-                    await invokeSyncHistory(
-                        module,
-                        noticePrefix: "模块「\(module.name)」登录成功。")
-                } else {
-                    presentLoginNotice(
-                        "模块「\(module.name)」登录成功。")
-                }
+                presentLoginNotice(
+                    "\(slotName.isEmpty ? module.name : slotName)登录成功。")
             } else {
                 presentLoginNotice(
                     "未确认模块「\(module.name)」登录成功：如已在登录页完成登录，请稍后查看账号状态；未完成可重新登录。")
@@ -1861,9 +1788,9 @@ struct MineView: View {
             module: module,
             provider: moduleStore.provider(for: module.id),
             historyStore: historyStore,
-            // 无前缀=用户手动点同步，可绕失败退避；
-            // 登录关页自动同步走退避口径
-            manual: noticePrefix.isEmpty
+            // 手动点同步（改动8 后唯一入口），
+            // 可绕失败退避
+            manual: true
         )
         presentLoginNotice(noticePrefix + text)
     }
