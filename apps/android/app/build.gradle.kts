@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 493 // 493手机复制qyin-liquid-glass v3.0.1源码进工程(底栏GlassTabsWithIcons搜索独立槽+弹窗GlassSurface+播放器GlassButton/GlassSlider deferred气泡/设置GlassSwitch滑杆,自研LiquidGlass改空壳,TV不动) // 492手机液态玻璃(qyin v3.0.1三档反光+按压弹簧+玻璃滑杆开关+Governor降档,TV不动) // 491手机恢复重取址带forceRefresh清模块缓存换死主机+死主机不空等(日记694) // 490手机取流首路即播单链去叠加 // 485学官方降请求密度防红果限流 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
-        versionName = "1.0.1.2"
+        versionCode = 494 // 494手机修1.0.1.2构建:删LiquidGlassPreview与旧单测(引用已删LvGlass符号),TV不动 // 493 493手机复制qyin-liquid-glass v3.0.1源码进工程(底栏GlassTabsWithIcons搜索独立槽+弹窗GlassSurface+播放器GlassButton/GlassSlider deferred气泡/设置GlassSwitch滑杆,自研LiquidGlass改空壳,TV不动) // 492手机液态玻璃(qyin v3.0.1三档反光+按压弹簧+玻璃滑杆开关+Governor降档,TV不动) // 491手机恢复重取址带forceRefresh清模块缓存换死主机+死主机不空等(日记694) // 490手机取流首路即播单链去叠加 // 485学官方降请求密度防红果限流 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
+        versionName = "1.0.1.3"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
