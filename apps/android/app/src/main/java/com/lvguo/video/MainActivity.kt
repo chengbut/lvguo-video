@@ -127,6 +127,7 @@ import com.lvguo.video.ui.LocalIsPad
 import com.lvguo.video.ui.LocalIsTv
 import com.lvguo.video.ui.LocalTvGridDensity
 import com.lvguo.video.ui.LoginWebViewScreen
+import com.lvguo.video.ui.TvImmersiveBackground
 import com.lvguo.video.ui.WebPlaybackScreen
 import com.lvguo.video.ui.SmsLoginDialog
 import com.lvguo.video.ui.MineScreen
@@ -1432,6 +1433,15 @@ fun LvguoApp(
             }
         }
         Box(Modifier.fillMaxSize().then(if (isTv) Modifier.tvGradientBackground(dark) else Modifier.background(scheme.background))) {
+          // TV 沉浸式背景：焦点海报全屏衬底（浏览页才显，
+          // 子页/播放/短视频全屏淡出）；静态玻璃顶栏浮其上
+          if (isTv) {
+              TvImmersiveBackground(
+                  enabled = settings.tvImmersiveBackdrop &&
+                      tvTopBarVisible,
+                  dark = dark,
+              )
+          }
           Column(
             Modifier.fillMaxSize().padding(
                 // overscan 覆盖登录页（完成钮不贴边被裁），

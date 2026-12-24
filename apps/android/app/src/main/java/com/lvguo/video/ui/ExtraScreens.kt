@@ -3139,6 +3139,15 @@ fun DiagnosticsScreen(
                     UpdateFlowDialog(updateFlow)
                 }
             }
+            if (isTv) {
+                Spacer(Modifier.height(16.dp))
+                GlassCard(
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                ) {
+                    TvSelfTestCard()
+                }
+            }
             if (crashText.isNotEmpty()) {
                 Spacer(Modifier.height(16.dp))
                 GlassCard(

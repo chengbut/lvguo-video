@@ -8329,6 +8329,9 @@ class AppState(context: Context) {
             } ?: "standard",
         )
         settingsStore.put("tvShowQualityBadge", next.tvShowQualityBadge)
+        settingsStore.put(
+            "tvImmersiveBackdrop", next.tvImmersiveBackdrop,
+        )
         settingsStore.put("diaryUploadRepo", next.diaryUploadRepo)
         settingsStore.put("danmakuEnabled", next.danmakuEnabled)
         val danmaku = next.danmakuPrefs
@@ -8595,6 +8598,8 @@ class AppState(context: Context) {
             ?: "standard",
         tvShowQualityBadge = settingsStore
             .getBoolean("tvShowQualityBadge", false),
+        tvImmersiveBackdrop = settingsStore
+            .getBoolean("tvImmersiveBackdrop", true),
         diaryUploadRepo = settingsStore.getString("diaryUploadRepo", "")
             .trim().ifEmpty { "chengbut/lvguo-diary" },
         danmakuEnabled = settingsStore.getBoolean("danmakuEnabled", true),

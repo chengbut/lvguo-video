@@ -491,7 +491,14 @@ fun DramaCard(
             if (isTv) {
                 // 焦点框只框海报（见 CoverImage 外层 Box），
                 // 整卡只感知焦点状态，片名/副标题在框外
-                Modifier.onFocusChanged { tvFocusedState.value = it.hasFocus }
+                Modifier.onFocusChanged {
+                    tvFocusedState.value = it.hasFocus
+                    if (it.hasFocus) {
+                        // 沉浸背景上报焦点海报（只写 State，
+                        // 背景层防抖取图，不重组网格）
+                        TvImmersiveBackdrop.report(drama.coverUrl)
+                    }
+                }
             } else {
                 Modifier.tvFocusHighlight(RoundedCornerShape(14.dp))
             },

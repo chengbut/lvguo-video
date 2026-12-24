@@ -199,6 +199,9 @@ data class UiSettings(
     val tvGridDensity: String = "standard",
     /** TV 画质角标开关（播放器渲染由播放线接，此处只存设置）。 */
     val tvShowQualityBadge: Boolean = false,
+    /** TV 沉浸式背景：焦点海报全屏衬底（防抖+单图交叉淡入，
+     *  默认开；卡顿可在外观关）。 */
+    val tvImmersiveBackdrop: Boolean = true,
     val diaryUploadRepo: String = "chengbut/lvguo-diary",
     val danmakuEnabled: Boolean = true,
     val danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
@@ -516,7 +519,14 @@ private fun PosterGridCell(
                 // 标题/状态在框外下方完整显示
                 Modifier.onFocusChanged {
                     tvFocusedState.value = it.hasFocus
-                    if (it.hasFocus) onFocusGained()
+                    if (it.hasFocus) {
+                        onFocusGained()
+                        // 沉浸背景上报焦点海报（只写 State，
+                        // 背景层防抖取图，不重组网格）
+                        coverUrl?.let { url ->
+                            TvImmersiveBackdrop.report(url)
+                        }
+                    }
                 }
             } else {
                 Modifier.tvFocusHighlight(RoundedCornerShape(16.dp))
@@ -4788,6 +4798,10 @@ fun MineScreen(
                         " · 画质角标"
                     } else {
                         ""
+                    } + if (settings.tvImmersiveBackdrop) {
+                        " · 沉浸背景"
+                    } else {
+                        ""
                     }
             } else settings.appearance + " · " + when (settings.themeColor) {
                 "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
@@ -4874,6 +4888,14 @@ fun MineScreen(
             ) {
                 onSettingsChange(
                     settings.copy(tvShowQualityBadge = it),
+                )
+            }
+            if (isTv) SwitchRow(
+                "沉浸式背景", "焦点海报做全屏背景，停稳才换图",
+                settings.tvImmersiveBackdrop,
+            ) {
+                onSettingsChange(
+                    settings.copy(tvImmersiveBackdrop = it),
                 )
             }
             ChoiceRow("界面模式", when (settings.displayMode) {

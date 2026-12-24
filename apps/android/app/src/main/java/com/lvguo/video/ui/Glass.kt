@@ -373,16 +373,43 @@ fun Modifier.glassSurface(
                     // 滚动海报上既透字又逼 GPU 逐帧混合，抬高
                     // 不透明度近实体
                     alpha = when {
+                        // TV 静态玻璃（学 Aerial Dock 参数）：
+                        // 半透明透出沉浸背景+细描边+顶部高光，
+                        // 不实时折射；弹窗 solid 保近实底可读
                         isTv && solid -> 0.96f
-                        isTv && dense -> 0.92f
-                        isTv -> 0.88f
+                        isTv && dense -> 0.80f
+                        isTv -> 0.76f
                         solid -> 0.68f
                         dense -> 0.52f
                         else -> 0.44f
                     },
                 )
-                // TV 跳过顶部柔光渐变层（少一层混合）
-                if (!isTv) drawRect(faceBrush)
+                if (isTv) {
+                    // TV 静态玻璃顶部高光：上沿柔光带+1dp
+                    // 顶亮线，drawWithCache 缓存 Brush 零逐帧
+                    // 分配；不叠 specular 四层渐变保跟手
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(
+                                    alpha = if (dark) 0.10f else 0.16f,
+                                ),
+                                Color.Transparent,
+                            ),
+                            startY = 0f,
+                            endY = size.height * 0.5f,
+                        ),
+                        size = Size(size.width, size.height * 0.5f),
+                    )
+                    drawRect(
+                        color = Color.White.copy(
+                            alpha = if (dark) 0.35f else 0.55f,
+                        ),
+                        size = Size(size.width, 1.dp.toPx()),
+                    )
+                } else {
+                    drawRect(faceBrush)
+                }
                 // 描边同理走有限终点（旧 border 渐变 endY=∞）
                 drawGlassBorder(shape, dark, borderBrush)
             }
