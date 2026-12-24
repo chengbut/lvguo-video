@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "绿果视频 4.0.36 缺档能播全档补齐",
+      "description": "绿果视频 4.0.38 首路即播提速",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "432bdd1973bfbcec13f499e4c72d6984553aa9be82b5aef4258853fb90e1579a",
-      "size": 301634,
+      "sha256": "62a9e0cd4a3d6fdac7f7ede3563a81ee1103e3985d781d8776bfaea2149696d0",
+      "size": 303229,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.37"
+      "version": "4.0.38"
     },
     {
       "adult": true,
