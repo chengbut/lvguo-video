@@ -280,7 +280,7 @@ struct PlaybackHubView: View {
                 subtitle: "内核、倍速、静音、跳过片头片尾、手势与显示"
             ) { PlaybackSettingsView() }
             SettingsNavRow(
-                icon: "captions.bubble", title: "弹幕",
+                icon: "text.bubble", title: "弹幕设置",
                 subtitle: "字号、颜色、显示区域与屏蔽词"
             ) { DanmakuSettingsView() }
         }
@@ -612,7 +612,23 @@ struct SleepTimerSettingsView: View {
 
 /// 关于绿果视频（改动10）：版本号 + 简介。原「我的
 /// 系统」入口收进本页，代理/诊断/备份/更新不丢。
+/// 改动15：日记自动上报整组从播放设置挪到本页——
+/// 令牌内置时不展示令牌/仓库，只显状态与手动按钮；
+/// 未内置的包才显示手填配置（与旧播放设置页同口径）。
 struct AboutLvguoView: View {
+    @EnvironmentObject private var settings: SettingsStore
+    /// 日记上报令牌草稿（未内置包的手填入口）：真值
+    /// 只存 Keychain，本 State 仅作安全输入框缓冲
+    @State private var diaryTokenDraft = ""
+    @State private var diaryTokenLoaded = false
+    @State private var diaryTokenSaveFailed = false
+    @State private var diaryConnState: DiaryConnectionState?
+    @State private var diaryConnCheckedAt: Date?
+    @State private var diaryConnCurrent = false
+    @State private var diaryConnChecking = false
+    @State private var diaryUploadStatusText: String?
+    @State private var diaryUploadBusy = false
+
     var body: some View {
         SettingsGroupPage(title: "关于绿果视频") {
             GlassSettingsCard {
@@ -625,10 +641,280 @@ struct AboutLvguoView: View {
             SettingsNote(
                 text: "绿果视频把各站源的剧集、收藏与观看进度收在一起，方便接着上次的位置继续看。"
             )
+            diaryCard
             SettingsNavRow(
                 icon: "gearshape", title: "我的系统",
                 subtitle: "代理、诊断、备份与更新"
             ) { SystemHubView() }
+        }
+        .onAppear {
+            guard !DiaryUploadToken.isBuiltInMode else { return }
+            if !diaryTokenLoaded {
+                diaryTokenDraft = DiaryUploadKeychain.readToken()
+                diaryTokenLoaded = true
+            }
+            refreshDiaryConnDisplay()
+            if diaryShouldAutoValidate {
+                runDiaryValidation()
+            }
+        }
+        .onChange(of: diaryTokenDraft) { _, newValue in
+            if !DiaryUploadToken.isBuiltInMode, diaryTokenLoaded {
+                let result = DiaryUploadKeychain.writeToken(newValue)
+                let readBack = DiaryUploadKeychain.readToken()
+                let expected = newValue.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+                if !result.ok {
+                    if !diaryTokenSaveFailed {
+                        DiaryStore.shared.add("日记自动上报：令牌写入钥匙串失败（OSStatus \(result.status)）")
+                    }
+                    diaryTokenSaveFailed = true
+                } else if readBack != expected {
+                    if !diaryTokenSaveFailed {
+                        DiaryStore.shared.add("日记自动上报：令牌保存后回读不一致")
+                    }
+                    diaryTokenSaveFailed = true
+                } else {
+                    diaryTokenSaveFailed = false
+                }
+                refreshDiaryConnDisplay()
+            }
+        }
+        .onChange(of: settings.diaryUploadRepo) { _, _ in
+            if !DiaryUploadToken.isBuiltInMode {
+                refreshDiaryConnDisplay()
+            }
+        }
+    }
+
+    /// 日记自动上报卡：失败自动上报（脱敏后发送、
+    /// 同类错误限频，见 DiaryUploader）+ 手动按钮。
+    /// 内置令牌模式不展示令牌与仓库，也不摆假开关
+    /// （上报器强制启用），只显已开启状态
+    @ViewBuilder
+    private var diaryCard: some View {
+        GlassSettingsCard {
+            if DiaryUploadToken.isBuiltInMode {
+                ValueSettingsRow(
+                    title: "日记自动上报",
+                    subtitle: "播放失败后自动上报调试日记（已脱敏，同类错误限频），省去手动截图导出",
+                    value: "已开启"
+                )
+            } else {
+                SwitchSettingsRow(
+                    title: "日记自动上报",
+                    subtitle: "播放失败后自动上报调试日记（已脱敏，同类错误限频），也可手动上报",
+                    isOn: $settings.diaryUploadEnabled
+                )
+                if settings.diaryUploadEnabled {
+                    SettingsRowDivider()
+                    HStack {
+                        Text("上报仓库")
+                        TextField(
+                            "owner/repo",
+                            text: $settings.diaryUploadRepo
+                        )
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    SettingsRowDivider()
+                    HStack {
+                        Text("上报令牌")
+                        SecureField("GitHub 令牌", text: $diaryTokenDraft)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    if diaryTokenSaveFailed {
+                        Text("令牌保存失败，请重新粘贴")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 16)
+                    }
+                    SettingsRowDivider()
+                    ValueSettingsRow(
+                        title: "连接状态",
+                        value: diaryConnStatusText
+                    )
+                }
+            }
+            if DiaryUploadToken.isBuiltInMode
+                || settings.diaryUploadEnabled {
+                SettingsRowDivider()
+                HStack(spacing: 12) {
+                    if !DiaryUploadToken.isBuiltInMode {
+                        Button(
+                            diaryConnChecking ? "检测中…" : "检测连接"
+                        ) { runDiaryValidation() }
+                        .disabled(diaryConnChecking)
+                    }
+                    Spacer()
+                    Button(
+                        diaryUploadBusy
+                            ? "上报中…" : "立即上报全部日记"
+                    ) { runDiaryManualUpload() }
+                    .disabled(diaryUploadBusy)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                if let diaryUploadStatusText {
+                    Text(diaryUploadStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                }
+            }
+        }
+        if !DiaryUploadToken.isBuiltInMode,
+           settings.diaryUploadEnabled {
+            SettingsNote(text: DiaryUploader.deviceReportDisclosure)
+        }
+    }
+
+    private static let diaryTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private var diaryConnStatusText: String {
+        if diaryConnChecking { return "检测中…" }
+        guard let state = diaryConnState,
+              let at = diaryConnCheckedAt else {
+            return "尚未检测"
+        }
+        if !diaryConnCurrent {
+            return "令牌或仓库已变更，待重新检测"
+        }
+        return "\(state.label) · \(Self.diaryTimeFormatter.string(from: at))"
+    }
+
+    private var diaryShouldAutoValidate: Bool {
+        guard !DiaryUploadToken.isBuiltInMode,
+              settings.diaryUploadEnabled else { return false }
+        let token = DiaryUploadToken.effectiveToken()
+        guard !token.isEmpty else { return false }
+        if DiaryUploader.lastConnectionCheck == nil { return true }
+        return !DiaryUploader.connectionCheckMatches(
+            token: token, repo: settings.diaryUploadRepo
+        )
+    }
+
+    private func refreshDiaryConnDisplay() {
+        if let record = DiaryUploader.lastConnectionCheck {
+            diaryConnState = record.state
+            diaryConnCheckedAt = record.at
+            diaryConnCurrent = DiaryUploader.connectionCheckMatches(
+                token: DiaryUploadToken.effectiveToken(),
+                repo: settings.diaryUploadRepo
+            )
+        } else {
+            diaryConnState = nil
+            diaryConnCheckedAt = nil
+            diaryConnCurrent = false
+        }
+    }
+
+    private func runDiaryValidation() {
+        diaryConnChecking = true
+        Task { @MainActor in
+            _ = await DiaryUploader.shared.validateConnection()
+            refreshDiaryConnDisplay()
+            diaryConnChecking = false
+        }
+    }
+
+    private func runDiaryManualUpload() {
+        diaryUploadBusy = true
+        Task { @MainActor in
+            let outcome = await DiaryUploader.shared.manualUpload()
+            diaryUploadStatusText = outcome.label
+            diaryUploadBusy = false
+        }
+    }
+}
+
+/// 字幕设置（改动14）：开关 + 字号，UserDefaults
+/// 持久化（lvguo.subtitle.*），播放器双内核起播时
+/// 读取应用（系统内核 legible 选轨 + textStyleRules
+/// 相对字号，软件内核字幕轨开关 + 浮层字号）。
+/// 关 = 新播放默认关字幕，播放器内仍可手动选轨；
+/// 开 = 有字幕轨时按片源/系统默认显示，选轨在
+/// 播放器设置面板里。
+struct SubtitleSettingsView: View {
+    @AppStorage("lvguo.subtitle.enabled")
+    private var subtitleEnabled = true
+    @AppStorage("lvguo.subtitle.fontScale")
+    private var subtitleFontScale = 1.0
+
+    private static let fontScales: [(String, String)] = [
+        ("0.8", "小"), ("1.0", "标准"),
+        ("1.2", "大"), ("1.5", "特大"),
+    ]
+
+    var body: some View {
+        SettingsGroupPage(title: "字幕设置") {
+            GlassSettingsCard {
+                SwitchSettingsRow(
+                    title: "显示字幕",
+                    subtitle: "关闭后新播放默认不显示字幕，播放器里仍可手动选字幕轨",
+                    isOn: $subtitleEnabled
+                )
+                SettingsRowDivider()
+                MenuSettingsRow(
+                    title: "字幕字号",
+                    subtitle: "下次播放生效",
+                    options: Self.fontScales,
+                    selection: Binding(
+                        get: {
+                            Self.fontScales.first {
+                                Double($0.0) == subtitleFontScale
+                            }?.0 ?? "1.0"
+                        },
+                        set: { subtitleFontScale = Double($0) ?? 1.0 }
+                    ),
+                    disabled: !subtitleEnabled
+                )
+            }
+            SettingsNote(
+                text: "片源带字幕轨时才有字幕；具体选哪条字幕轨，在播放器设置面板的「字幕」区切换。"
+            )
+        }
+    }
+}
+
+/// 流量播放提醒（改动14）：开关 UserDefaults 持久化
+/// （lvguo.cellularPlayReminder，默认开）。开时蜂窝
+/// 网络下进播放页先弹确认，确认才取址/装载，取消
+/// 返回；Wi-Fi 与本地文件不提醒。消费点
+/// PlayerPage.start 的蜂窝门。
+struct CellularPlayReminderSettingsView: View {
+    @AppStorage("lvguo.cellularPlayReminder")
+    private var cellularPlayReminder = true
+
+    var body: some View {
+        SettingsGroupPage(title: "流量播放提醒") {
+            GlassSettingsCard {
+                SwitchSettingsRow(
+                    title: "蜂窝网络播放前提醒",
+                    subtitle: "使用移动网络播放前先确认，避免误耗流量",
+                    isOn: $cellularPlayReminder
+                )
+            }
+            SettingsNote(
+                text: "Wi-Fi 下播放和播放已下载的本地文件不提醒。切集、自动下一集不重复提醒，只在进入播放页时确认一次。"
+            )
         }
     }
 }
@@ -639,7 +925,7 @@ struct DanmakuSettingsView: View {
     @EnvironmentObject private var danmaku: DanmakuPreferencesStore
 
     var body: some View {
-        SettingsGroupPage(title: "弹幕") {
+        SettingsGroupPage(title: "弹幕设置") {
             GlassSettingsCard {
                 SwitchSettingsRow(
                     title: "显示弹幕",
@@ -669,7 +955,7 @@ struct DownloadSettingsView: View {
     @EnvironmentObject private var downloadManager: DownloadManager
 
     var body: some View {
-        SettingsGroupPage(title: "下载") {
+        SettingsGroupPage(title: "下载设置") {
             GlassSettingsCard {
                 MenuSettingsRow(
                     title: "默认画质",

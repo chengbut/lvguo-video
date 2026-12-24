@@ -1,5 +1,6 @@
 import AVKit
 import MediaPlayer
+import Network
 import SwiftUI
 import UIKit
 
@@ -1276,6 +1277,46 @@ struct PlayerPage: View {
     /// 首启已完成（优化轮 ㉕㉑）：同一页第二次 start
     /// 只同步设置，不重走取址/加载全链
     @State private var didStart = false
+    /// 流量播放提醒（改动14）：蜂窝门确认态。进页
+    /// 首次 start 前若开关开 + 蜂窝网络 + 非本地
+    /// 文件，先弹确认、暂不取址装载；确认后置位
+    /// 并重走 start，取消返回。切集/连播不重问
+    @AppStorage("lvguo.cellularPlayReminder")
+    private var cellularPlayReminder = true
+    @State private var cellularConfirmed = false
+    @State private var cellularGateChecking = false
+    @State private var showCellularConfirm = false
+    /// 倍速记忆（改动15）：本页临时倍速。播放器里
+    /// 改速先记这里（显示与引擎同源）；记忆开时
+    /// 另落盘 rememberedSpeed，关时只管本页
+    @State private var sessionSpeed: Double?
+    /// 手动切过画质（改动15）：默认画质只管起播/
+    /// 切集，手动选档后重试/重装不许被默认画质
+    /// 覆盖回去；切集时复位
+    @State private var qualityManuallyChosen = false
+
+    /// 当前生效倍速：本页临时 > 记忆的上次倍速
+    /// （记忆开）> 默认倍速
+    private var currentSpeed: Double {
+        if let sessionSpeed { return sessionSpeed }
+        if settings.speedMemoryEnabled,
+           settings.rememberedSpeed > 0 {
+            return settings.rememberedSpeed
+        }
+        return settings.speed
+    }
+
+    /// 播放器里改速（倍速记忆改动15）：引擎即时
+    /// 生效 + 本页显示跟随；记忆开才落盘，默认
+    /// 倍速 settings.speed 不被播放器改速污染
+    private func applySpeedChoice(_ speed: Double) {
+        sessionSpeed = speed
+        engine.playbackRate = Float(speed)
+        if settings.speedMemoryEnabled {
+            settings.rememberedSpeed = speed
+        }
+        if !engine.isPaused { engine.play() }
+    }
     /// 创建留痕已记（2.2.12）：见 init 处注释
     @State private var didLogPageCreated = false
     @State private var initialResolveTask: Task<Void, Never>?
@@ -2051,7 +2092,7 @@ struct PlayerPage: View {
                 qualityOptions: qualityDisplayOptions(
                     for: activeRequest
                 ),
-                currentSpeed: settings.speed,
+                currentSpeed: currentSpeed,
                 fit: fit,
                 eqBrightness: $eqBrightness,
                 eqContrast: $eqContrast,
@@ -2059,9 +2100,7 @@ struct PlayerPage: View {
                 sleepLabel: sleepSectionLabel,
                 sleepSelection: sleepSelection,
                 onSpeed: { speed in
-                    engine.playbackRate = Float(speed)
-                    settings.speed = speed
-                    if !engine.isPaused { engine.play() }
+                    applySpeedChoice(speed)
                 },
                 onQuality: { variant in switchQuality(variant) },
                 onFit: { fitOverride = $0 },
@@ -2090,6 +2129,20 @@ struct PlayerPage: View {
             }
             .presentationDetents([.medium, .large])
             .onAppear { Haptics.tap() }
+        }
+        // 流量播放提醒确认（改动14）：确认才继续
+        // start 取址装载；取消直接返回上一页
+        .alert(
+            "正在使用移动网络",
+            isPresented: $showCellularConfirm
+        ) {
+            Button("继续播放") {
+                cellularConfirmed = true
+                start()
+            }
+            Button("取消", role: .cancel) { dismiss() }
+        } message: {
+            Text("当前为蜂窝网络，播放会消耗流量。")
         }
         .onAppear {
             // 创建留痕（2.2.12，原在 init，见该处注释）：
@@ -2549,6 +2602,51 @@ struct PlayerPage: View {
     // MARK: 生命周期
 
     private func start() {
+        // 流量播放提醒蜂窝门（改动14）：首次进页、
+        // 开关开、非本地文件时，先查当前网络——
+        // 蜂窝则弹确认并暂缓整个 start（不取址、
+        // 不装载、不耗流量），确认后 cellularConfirmed
+        // 置位重走 start；Wi-Fi/查不到直接放行。
+        // 本地文件与已确认/已启动的恢复路径不拦
+        if !didStart, cellularPlayReminder,
+           !cellularConfirmed, !request.isLocal {
+            guard !cellularGateChecking else { return }
+            cellularGateChecking = true
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [self] path in
+                monitor.cancel()
+                let cellular = path.status == .satisfied
+                    && path.usesInterfaceType(.cellular)
+                    && !path.usesInterfaceType(.wifi)
+                Task { @MainActor in
+                    cellularGateChecking = false
+                    if cellular {
+                        DiaryStore.shared.add(
+                            "流量播放提醒：蜂窝网络，播放前待确认"
+                        )
+                        showCellularConfirm = true
+                    } else {
+                        cellularConfirmed = true
+                        start()
+                    }
+                }
+            }
+            monitor.start(
+                queue: DispatchQueue(label: "lvguo.cellular.gate")
+            )
+            // 查网兜底：1.5 秒没回路径就放行，不许
+            // 提醒功能把正常起播卡死
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 1.5
+            ) { [self] in
+                guard cellularGateChecking else { return }
+                monitor.cancel()
+                cellularGateChecking = false
+                cellularConfirmed = true
+                start()
+            }
+            return
+        }
         // 恢复防重入（优化轮 ㉕㉑）：小窗恢复/前台回
         // 归可能让 onAppear 重跑 start——同一页第二
         // 次只同步小窗设置，绝不重走取址/变体门控/
@@ -2633,7 +2731,7 @@ struct PlayerPage: View {
             }
         engine.pipAutoEnabled =
             settings.autoPictureInPicture && isOnScreen
-        engine.playbackRate = Float(settings.speed)
+        engine.playbackRate = Float(currentSpeed)
         engine.outroThreshold = settings.autoAdvance
             ? Double(settings.skipOutroSeconds) : 0
         if settings.startMuted {
@@ -3149,6 +3247,27 @@ struct PlayerPage: View {
     /// 跳过片头：起始位置不足片头秒数时抬到片头结束处
     private func effectiveRequest(_ base: PlaybackRequest) -> PlaybackRequest {
         var result = base
+        // 默认画质（改动15）：起播/切集优先选设置
+        // 档——有该档用该档，无则不高于它的最高档，
+        // 都没有用最低档；自动（0）、单档、本地文件、
+        // 已手动切过画质时不动（手动选择不被覆盖）
+        let targetQuality = settings.defaultQuality
+        if targetQuality > 0, !qualityManuallyChosen,
+           !result.isLocal, result.variants.count > 1 {
+            let playable = result.variants.filter(\.isPlayable)
+            let chosen = playable.first {
+                $0.quality == targetQuality
+            } ?? playable.filter {
+                $0.quality > 0 && $0.quality < targetQuality
+            }.max { $0.quality < $1.quality }
+                ?? playable.filter { $0.quality > 0 }
+                    .min { $0.quality < $1.quality }
+            if let chosen,
+               chosen.quality != result.quality
+                   || chosen.url != result.url {
+                result = result.withVariant(chosen)
+            }
+        }
         let intro = Double(settings.skipIntroSeconds)
         if intro > 0, result.startPosition < intro {
             result.startPosition = intro
@@ -3633,6 +3752,8 @@ struct PlayerPage: View {
             return
         }
         currentRequest = next
+        // 切集复位手动画质标记：新集重新按默认画质
+        qualityManuallyChosen = false
         switchLoadActive = true
         // 旧集的拖动/滑动提示残留清掉：scrubValue 与
         // dragSeekTarget 会把新集进度条与时间钉在旧集
@@ -3674,6 +3795,7 @@ struct PlayerPage: View {
             || variant.playlistText != current.playlistText
         else { return }
         var switched = current.withVariant(variant)
+        qualityManuallyChosen = true
         switched.startPosition = engine.currentTime
         currentRequest = switched
         // 保留暂停态：旧版恒 autoplay，用户暂停中换
@@ -5154,7 +5276,7 @@ struct PlayerPage: View {
             Button {
                 openSecondaryPanel(.speed)
             } label: {
-                Text(speedLabel(settings.speed))
+                Text(speedLabel(currentSpeed))
                     .font(.footnote.weight(.bold))
                     .frame(minWidth: 38, minHeight: 36) // 242 倍速/画质保38不粘字
                     .contentShape(Rectangle())
@@ -5406,7 +5528,7 @@ struct PlayerPage: View {
             Button {
                 openSecondaryPanel(.speed)
             } label: {
-                Text(speedLabel(settings.speed))
+                Text(speedLabel(currentSpeed))
                     .font(.footnote.weight(.bold))
                     .frame(minWidth: 36, minHeight: 36) // 240 横屏倍速/画质收
                     .contentShape(Rectangle())
@@ -5611,11 +5733,9 @@ struct PlayerPage: View {
             ) { speed in
                 secondaryRow(
                     title: speedLabel(speed),
-                    selected: speed == settings.speed
+                    selected: speed == currentSpeed
                 ) {
-                    engine.playbackRate = Float(speed)
-                    settings.speed = speed
-                    if !engine.isPaused { engine.play() }
+                    applySpeedChoice(speed)
                 }
             }
         case .quality:

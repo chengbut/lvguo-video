@@ -247,6 +247,20 @@ final class SettingsStore: ObservableObject {
     /// 占比；横屏中间切集区域同用此宽度
     @Published var boostZoneWidth: Double { didSet { save() } }
     @Published var videoFit: String { didSet { save() } }
+    /// 默认画质（改动15）：0 = 自动（源给什么播什么，
+    /// 旧行为）；1080/720/480 = 起播/切集时优先选该
+    /// 档（无该档选不高于它的最高档，都没有选最低
+    /// 档），播放器里手动切画质不受它覆盖。消费点
+    /// PlayerPage.effectiveRequest
+    @Published var defaultQuality: Int { didSet { save() } }
+    /// 倍速记忆（改动15）：默认开。开 = 播放器里选的
+    /// 倍速记进 rememberedSpeed，下次进播放（含推荐
+    /// 流）自动用它；关 = 每次进播放按默认倍速
+    /// speed，播放器里临时改速只管本页不落盘
+    @Published var speedMemoryEnabled: Bool { didSet { save() } }
+    /// 上次在播放器里选的倍速（倍速记忆开时写）；
+    /// 0 = 还没记过，进播放回落默认倍速 speed
+    @Published var rememberedSpeed: Double { didSet { save() } }
     /// 每个模块在首页的展示方式（修复轮 29 追加）：
     /// moduleId → "feed"（推荐流，默认）/ "grid"（网格）；
     /// 在资源页该源下方的设置里改
@@ -323,6 +337,14 @@ final class SettingsStore: ObservableObject {
         boostZoneWidth = min(max(storedZoneWidth, 0.2), 0.6)
         let storedFit = JSON.dictString(dict["videoFit"])
         videoFit = VideoFitMode(rawValue: storedFit) != nil ? storedFit : VideoFitMode.auto.rawValue
+        let storedQuality = JSON.dictInt(dict["defaultQuality"])
+        defaultQuality = [0, 1080, 720, 480].contains(storedQuality)
+            ? storedQuality : 0
+        speedMemoryEnabled = dict["speedMemoryEnabled"] == nil
+            ? true : JSON.dictBool(dict["speedMemoryEnabled"])
+        let storedRemembered =
+            (dict["rememberedSpeed"] as? NSNumber)?.doubleValue ?? 0
+        rememberedSpeed = storedRemembered > 0 ? storedRemembered : 0
         moduleHomeModes = dict["moduleHomeModes"] as? [String: String] ?? [:]
         moduleSwitchSettings =
             dict["moduleSwitchSettings"] as? [String: Bool] ?? [:]
@@ -353,6 +375,9 @@ final class SettingsStore: ObservableObject {
             "boostZone": boostZone,
             "boostZoneWidth": boostZoneWidth,
             "videoFit": videoFit,
+            "defaultQuality": defaultQuality,
+            "speedMemoryEnabled": speedMemoryEnabled,
+            "rememberedSpeed": rememberedSpeed,
             "moduleHomeModes": moduleHomeModes,
             "moduleSwitchSettings": moduleSwitchSettings,
         ]

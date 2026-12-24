@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// 我的：账号卡置顶，其下设置列表（改动10 定版顺序）：
-/// 首页推荐设置 / 播放设置 / 缓存设置 / 推送设置 /
-/// 定时关闭 / 深色设置 / 关于绿果视频。原外观/播放/
-/// 我的储存/我的系统入口按此表替换，功能不丢：播放进
-/// PlaybackHubView、缓存进 StorageHubView、深色进
-/// AppearanceSettingsView、我的系统收进关于页。
+/// 我的：账号卡置顶，其下设置列表（改动10 七项 +
+/// 改动14 补四项）：首页推荐设置 / 播放设置 /
+/// 字幕设置 / 弹幕设置 / 流量播放提醒 / 缓存设置 /
+/// 下载设置 / 推送设置 / 定时关闭 / 深色设置 /
+/// 关于绿果视频。播放进 PlaybackHubView、缓存进
+/// StorageHubView、深色进 AppearanceSettingsView、
+/// 我的系统与日记上报收进关于页（改动15）。
 struct MineView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var moduleStore: ModuleStore
@@ -129,12 +130,29 @@ struct MineView: View {
                     ) { HomeRecommendSettingsView() }
                     entry(
                         icon: "play.circle", title: "播放设置",
-                        subtitle: "播放设置、弹幕、倍速与手势"
+                        subtitle: "倍速、画质、手势与显示"
                     ) { PlaybackHubView() }
                     entry(
+                        icon: "captions.bubble", title: "字幕设置",
+                        subtitle: "字幕开关与字号，播放时生效"
+                    ) { SubtitleSettingsView() }
+                    entry(
+                        icon: "text.bubble", title: "弹幕设置",
+                        subtitle: "字号、颜色、显示区域与屏蔽词"
+                    ) { DanmakuSettingsView() }
+                    entry(
+                        icon: "antenna.radiowaves.left.and.right",
+                        title: "流量播放提醒",
+                        subtitle: "蜂窝网络播放前先提醒确认"
+                    ) { CellularPlayReminderSettingsView() }
+                    entry(
                         icon: "internaldrive", title: "缓存设置",
-                        subtitle: "储存空间、下载设置、清理缓存"
+                        subtitle: "储存空间、清理缓存"
                     ) { StorageHubView() }
+                    entry(
+                        icon: "arrow.down.circle", title: "下载设置",
+                        subtitle: "默认画质、VIP 集、同时下载数量"
+                    ) { DownloadSettingsView() }
                     entry(
                         icon: "bell.badge", title: "推送设置",
                         subtitle: "本机推送偏好，仅保存在本机"
@@ -1852,26 +1870,6 @@ func speedLabel(_ speed: Double) -> String {
 /// 播放设置子页：内容与 Flutter 设置页「播放」组一致。
 struct PlaybackSettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
-    /// 日记上报令牌草稿（2.2.6 线 3）：真值只存 Keychain，
-    /// 本 State 仅作安全输入框的编辑缓冲，进页时从
-    /// Keychain 载入、改动即写回（不经 SettingsStore，
-    /// 不落设置 JSON 明文）
-    @State private var diaryTokenDraft = ""
-    @State private var diaryTokenLoaded = false
-    /// 令牌保存失败标记（2.2.7）：写入 Keychain 后回读
-    /// 不一致时置位，字段下方红字提示，不再静默无痕
-    @State private var diaryTokenSaveFailed = false
-    /// 连接状态显示（2.2.7）：从 DiaryUploader 的最近
-    /// 一次检测记录刷新，检测本身在上报器里跑
-    @State private var diaryConnState: DiaryConnectionState?
-    @State private var diaryConnCheckedAt: Date?
-    @State private var diaryConnCurrent = false
-    @State private var diaryConnChecking = false
-    /// 手动上报结果行（2.2.7）：点「立即上报全部日
-    /// 记」后把结果显示在这里，同时上报器写日记行
-    @State private var diaryUploadStatusText: String?
-    @State private var diaryUploadBusy = false
-
     private static let speeds: [Double] = [0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0]
     private static let introOptions: [(Int, String)] = [
         (0, "关闭"), (5, "5 秒"), (10, "10 秒"), (15, "15 秒"), (30, "30 秒"),
@@ -1892,6 +1890,38 @@ struct PlaybackSettingsView: View {
                 }
             }
             .pickerStyle(.inline)
+            // 倍速记忆（改动15）：开则下次播放用上次在
+            // 播放器里选的倍速；关则每次按上方默认倍速，
+            // 播放器里临时改速不落盘
+            Toggle(isOn: $settings.speedMemoryEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("倍速记忆")
+                    Text("记住上次在播放器里选的倍速，下次播放自动使用；关闭后每次按默认倍速")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            // 默认画质（改动15）：起播/切集优先选该档，
+            // 无该档选不高于它的最高档；播放器里手动
+            // 切画质不受覆盖。自动 = 源给什么播什么
+            Picker("默认画质", selection: $settings.defaultQuality) {
+                Text("自动").tag(0)
+                Text("1080P").tag(1080)
+                Text("720P").tag(720)
+                Text("480P").tag(480)
+            }
+            // 自动下一集（改动15 补开关）：字段与播放
+            // 逻辑早有（autoAdvance，播完/片尾阈值切
+            // 下一集），此前设置页没摆开关；关掉后播
+            // 完停在本集，不自动切集
+            Toggle(isOn: $settings.autoAdvance) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自动下一集")
+                    Text("播完或到达片尾自动切到下一集，关闭后停在本集")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
             Toggle(isOn: $settings.startMuted) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("默认静音播放")
@@ -1900,10 +1930,8 @@ struct PlaybackSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            // 注意：Flutter 设置页没有「自动连播」开关条目——
-            // 只有 PlaybackPreferences.autoAdvance 字段（默认开）
-            // 与播放逻辑。按先照搬原则此处不摆开关，字段与
-            // 默认值在 SettingsStore 里保留、行为不变。
+            // 自动下一集开关见上方（改动15 补摆，字段
+            // autoAdvance 与播放逻辑不变、默认开）
             Picker("跳过片头", selection: $settings.skipIntroSeconds) {
                 ForEach(Self.introOptions, id: \.0) { option in
                     Text(option.1).tag(option.0)
@@ -1944,77 +1972,8 @@ struct PlaybackSettingsView: View {
                 }
             }
             Toggle("自动画中画", isOn: $settings.autoPictureInPicture)
-            // 日记上报入口：包里带内置令牌时整组隐藏、
-            // 全自动上报（用户 2026-12-16 定规：内置后
-            // 不再显示上传日记）；未内置的包才显示下方
-            // 手动配置入口，行为与旧版一致
-            if !DiaryUploadToken.isBuiltInMode {
-                // 日记自动上报（2.2.6 线 3，用户全权授权）：
-                // 与后台播放同组——落失败页后自动把日记发到
-                // 私有仓库，Muse 侧直接读，用户不再截图。
-                // 默认关；令牌存 Keychain，此处只摆输入行
-                Toggle(isOn: $settings.diaryUploadEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("日记自动上报")
-                        Text("播放失败后自动把全部调试日记发到上报仓库，也可手动上报，省去手动截图导出")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if settings.diaryUploadEnabled {
-                    HStack {
-                        Text("上报仓库")
-                        TextField("owner/repo", text: $settings.diaryUploadRepo)
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                    }
-                    HStack {
-                        Text("上报令牌")
-                        SecureField("GitHub 令牌", text: $diaryTokenDraft)
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                    }
-                    // 本组只在未内置令牌时显示（内置整组隐藏）。
-                    // 披露与设备注册表共用同一份文案（153：
-                    // 开启上报后设备登记随之开启，不得再写
-                    // 「不带账号与设备信息」）
-                    Text(DiaryUploader.deviceReportDisclosure)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if diaryTokenSaveFailed {
-                        Text("令牌保存失败，请重新粘贴")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                    // 连接状态（2.2.7）：最近一次自检结果+
-                    // 时间；令牌/仓库变更后记录即过期，显
-                    // 示待重检——用户当场就知道连没连上
-                    HStack {
-                        Text("连接状态")
-                        Spacer()
-                        Text(diaryConnStatusText)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Button(diaryConnChecking ? "检测中…" : "检测连接") { runDiaryValidation() }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                            .disabled(diaryConnChecking)
-                        Spacer()
-                        Button(diaryUploadBusy ? "上报中…" : "立即上报全部日记") { runDiaryManualUpload() }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                            .disabled(diaryUploadBusy)
-                    }
-                    if let diaryUploadStatusText {
-                        Text(diaryUploadStatusText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
+            // 日记自动上报已挪到「关于绿果视频」页
+            // （改动15），本页不再摆上报入口
             Section("手势与显示") {
                 Toggle("双击快进 / 快退", isOn: $settings.doubleTapSeek)
                 Toggle("滑动调节亮度 / 音量", isOn: $settings.swipeLevels)
@@ -2064,120 +2023,5 @@ struct PlaybackSettingsView: View {
         .neutralPageBackground()
         .navigationTitle("播放设置")
         .navigationBarTitleDisplayMode(.inline)
-        // 令牌草稿与 Keychain 同步（2.2.6 线 3）：进页载
-        // 入一次，之后每次改动写回 Keychain（清空即删除）。
-        // 内置模式整组入口隐藏：不载草稿、不自动检测，
-        // 上报全自动走 DiaryUploader 的启动/失败触发
-        .onAppear {
-            guard !DiaryUploadToken.isBuiltInMode else { return }
-            if !diaryTokenLoaded {
-                diaryTokenDraft = DiaryUploadKeychain.readToken()
-                diaryTokenLoaded = true
-            }
-            refreshDiaryConnDisplay()
-            // 进页自动检测（2.2.7）：令牌非空且从未检
-            // 测、或令牌/仓库已变更时自动测一次
-            if diaryShouldAutoValidate {
-                runDiaryValidation()
-            }
-        }
-        // 令牌保存后回读校验（2.2.7）：写入结果带回
-        // OSStatus，存完立即回读比对——不一致/写失败
-        // 就红字提示+写日记行，堵住 2.2.6「粘了像存
-        // 了、实际没存进去」的静默坑
-        .onChange(of: diaryTokenDraft) { _, newValue in
-            // 内置模式不碰 Keychain（草稿从未载入，
-            // 此守卫防残留状态误写回/误删旧手填令牌）
-            if !DiaryUploadToken.isBuiltInMode, diaryTokenLoaded {
-                let result = DiaryUploadKeychain.writeToken(newValue)
-                let readBack = DiaryUploadKeychain.readToken()
-                let expected = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !result.ok {
-                    if !diaryTokenSaveFailed {
-                        DiaryStore.shared.add("日记自动上报：令牌写入钥匙串失败（OSStatus \(result.status)）")
-                    }
-                    diaryTokenSaveFailed = true
-                } else if readBack != expected {
-                    if !diaryTokenSaveFailed {
-                        DiaryStore.shared.add("日记自动上报：令牌保存后回读不一致")
-                    }
-                    diaryTokenSaveFailed = true
-                } else {
-                    diaryTokenSaveFailed = false
-                }
-                refreshDiaryConnDisplay()
-            }
-        }
-        .onChange(of: settings.diaryUploadRepo) { _, _ in
-            if !DiaryUploadToken.isBuiltInMode {
-                refreshDiaryConnDisplay()
-            }
-        }
-    }
-
-    // MARK: - 日记上报自检与手动上报（2.2.7）
-
-    private static let diaryTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
-
-    private var diaryConnStatusText: String {
-        if diaryConnChecking { return "检测中…" }
-        guard let state = diaryConnState, let at = diaryConnCheckedAt else {
-            return "尚未检测"
-        }
-        if !diaryConnCurrent {
-            return "令牌或仓库已变更，待重新检测"
-        }
-        return "\(state.label) · \(Self.diaryTimeFormatter.string(from: at))"
-    }
-
-    private var diaryShouldAutoValidate: Bool {
-        // 内置模式入口隐藏、不做连接检测（全自动上报）
-        guard !DiaryUploadToken.isBuiltInMode,
-              settings.diaryUploadEnabled else { return false }
-        let token = DiaryUploadToken.effectiveToken()
-        guard !token.isEmpty else { return false }
-        if DiaryUploader.lastConnectionCheck == nil { return true }
-        return !DiaryUploader.connectionCheckMatches(
-            token: token, repo: settings.diaryUploadRepo
-        )
-    }
-
-    /// 从上报器的持久记录刷新连接状态显示
-    private func refreshDiaryConnDisplay() {
-        if let record = DiaryUploader.lastConnectionCheck {
-            diaryConnState = record.state
-            diaryConnCheckedAt = record.at
-            diaryConnCurrent = DiaryUploader.connectionCheckMatches(
-                token: DiaryUploadToken.effectiveToken(),
-                repo: settings.diaryUploadRepo
-            )
-        } else {
-            diaryConnState = nil
-            diaryConnCheckedAt = nil
-            diaryConnCurrent = false
-        }
-    }
-
-    private func runDiaryValidation() {
-        diaryConnChecking = true
-        Task { @MainActor in
-            _ = await DiaryUploader.shared.validateConnection()
-            refreshDiaryConnDisplay()
-            diaryConnChecking = false
-        }
-    }
-
-    private func runDiaryManualUpload() {
-        diaryUploadBusy = true
-        Task { @MainActor in
-            let outcome = await DiaryUploader.shared.manualUpload()
-            diaryUploadStatusText = outcome.label
-            diaryUploadBusy = false
-        }
     }
 }

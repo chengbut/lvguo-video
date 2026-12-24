@@ -1800,7 +1800,13 @@ final class FeedShadowBox: ObservableObject {
     @MainActor
     private func wireEngine(session: PlaybackSession) {
         let settings = context.settings
-        engine.playbackRate = Float(settings.speed)
+        // 倍速记忆（改动15）：开则用上次在播放器里
+        // 选的倍速，关则用默认倍速（与全屏页同口径）
+        engine.playbackRate = Float(
+            settings.speedMemoryEnabled
+                && settings.rememberedSpeed > 0
+                ? settings.rememberedSpeed : settings.speed
+        )
         engine.outroThreshold = settings.autoAdvance
             ? Double(settings.skipOutroSeconds) : 0
         // 闭包快照（2.2.16 编译修复）：onEnded/
@@ -2312,7 +2318,8 @@ struct StationFeedView: View {
         // 给取址留出两条的观看时长；引擎预热（影子
         // 预开）2.2.14 起同为 +1/+2 两条（根因 3，
         // 见 body 里的下标判定）
-        for offset in [1] // 485学官方:只预取下一条 {
+        // 485学官方:只预取下一条
+        for offset in [1] {
             if items.indices.contains(index + offset) {
                 let ahead = items[index + offset]
                 detailCache.prefetch(ahead, provider: provider)

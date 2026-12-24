@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import CommonCrypto
+import CoreMedia
 import Foundation
 import UIKit
 import UniformTypeIdentifiers
@@ -13839,7 +13840,49 @@ final class PlaybackEngine: ObservableObject {
 
     // MARK: 音轨 / 字幕
 
+    /// 字幕设置已应用的条目（改动14）：每个新条目
+    /// 只在首次 refreshTracks 时套用字幕偏好，之后
+    /// 播放器内手动选轨（selectSubtitle 也走
+    /// refreshTracks）不被偏好覆盖回去
+    private weak var subtitlePreferenceItem: AVPlayerItem?
+
+    /// 字幕偏好（改动14，字幕设置页写 UserDefaults）：
+    /// 开关默认开、字号倍率默认 1。系统内核：关 =
+    /// 取消 legible 选轨；字号经 textStyleRules 的
+    /// RelativeFontSize（默认字号百分比）生效，
+    /// 标准档不挂规则、保持系统默认渲染
+    private func applySubtitlePreference(_ item: AVPlayerItem) {
+        let defaults = UserDefaults.standard
+        let enabled = defaults.object(
+            forKey: "lvguo.subtitle.enabled"
+        ) as? Bool ?? true
+        let storedScale = defaults.double(
+            forKey: "lvguo.subtitle.fontScale"
+        )
+        let scale = storedScale > 0 ? storedScale : 1.0
+        if scale == 1.0 {
+            item.textStyleRules = nil
+        } else {
+            item.textStyleRules = [
+                AVTextStyleRule(textMarkupAttributes: [
+                    kCMTextMarkupAttribute_RelativeFontSize
+                        as String: scale * 100,
+                ]),
+            ].compactMap { $0 }
+        }
+        if !enabled,
+           let group = item.asset.mediaSelectionGroup(
+               forMediaCharacteristic: .legible
+           ) {
+            item.select(nil, in: group)
+        }
+    }
+
     private func refreshTracks(_ item: AVPlayerItem) {
+        if subtitlePreferenceItem !== item {
+            subtitlePreferenceItem = item
+            applySubtitlePreference(item)
+        }
         let asset = item.asset
         if let group = asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
             let current = item.currentMediaSelection.selectedMediaOption(in: group)

@@ -3701,9 +3701,28 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 无轨启用时选中；标题取 KSPlayer 的 name
         /// （元数据 title / 语言码 / 编解码名），空
         /// 时退回「音轨 N」「字幕 N」
+        /// 字幕偏好已应用的轨道签名（改动14）：轨道
+        /// 集合变化（新集/新层）才套用字幕开关，
+        /// 同集重复上报与播放器内手动选轨不被覆盖
+        private var subtitlePreferenceSignature = ""
+
         private func reportTracksToEngine(layer: KSPlayerLayer) {
             guard let engine, !tornDown, !deferredTeardown else { return }
             let player = layer.player
+            // 字幕设置开关（改动14）：关 = 新轨道集合
+            // 出现时禁用全部字幕轨；开 = 不动片源默认
+            let subtitleTracks = player.tracks(mediaType: .subtitle)
+            let signature = subtitleTracks
+                .map { String($0.trackID) }.joined(separator: ",")
+            if signature != subtitlePreferenceSignature {
+                subtitlePreferenceSignature = signature
+                let enabled = UserDefaults.standard.object(
+                    forKey: "lvguo.subtitle.enabled"
+                ) as? Bool ?? true
+                if !enabled {
+                    subtitleTracks.forEach { $0.isEnabled = false }
+                }
+            }
             let audio = player.tracks(mediaType: .audio).enumerated().map {
                 index, track in
                 PlaybackEngine.TrackOption(
@@ -3999,7 +4018,23 @@ final class SoftwarePlayerContainerView: UIView {
 
     /// 字幕内容更新（coordinator 轮询后调）：文本与
     /// 图只现其一；都空即隐藏
+    /// 字幕字号倍率（改动14，字幕设置页写
+    /// UserDefaults）：浮层基准 17pt × 倍率，
+    /// 每段字幕更新时现读，改完下段即生效
+    private var subtitleFontScale: CGFloat {
+        let stored = UserDefaults.standard.double(
+            forKey: "lvguo.subtitle.fontScale"
+        )
+        return stored > 0 ? CGFloat(stored) : 1
+    }
+
     func setSubtitle(text: NSAttributedString?, image: UIImage?) {
+        let fontSize = 17 * subtitleFontScale
+        if subtitleLabel.font.pointSize != fontSize {
+            subtitleLabel.font = .systemFont(
+                ofSize: fontSize, weight: .semibold
+            )
+        }
         if let image {
             subtitleImageView.image = image
             subtitleImageView.isHidden = false

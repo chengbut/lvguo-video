@@ -388,6 +388,15 @@ final class DiaryUploader {
     /// 上报节流用（每次启动都多一行「应用启动」，
     /// 旧版等于每次冷启动全量传一遍刷屏）
     private static let lastUploadAtKey = "diaryUploadLastAtV1"
+    /// 同类错误限频（改动15）：上次失败自动上报
+    /// 成功时的错误签名与时刻。6 小时内同签名再
+    /// 失败不重复自动上报（手动上报不受限）
+    private static let lastFailureSignatureKey =
+        "diaryUploadLastFailureSignatureV1"
+    private static let lastFailureUploadAtKey =
+        "diaryUploadLastFailureUploadAtV1"
+    private static let failureRateLimitSeconds: TimeInterval =
+        6 * 3600
     /// 连接检测记录（结果/时间/指纹）：指纹 = 令牌与
     /// 仓库的哈希，设置页据此判断「令牌已变更、待重检」
     private static let checkStateKey = "diaryUploadCheckStateV1"
@@ -749,15 +758,50 @@ final class DiaryUploader {
             logSkip(blockers: legs)
             return .skipped(reason: legs.joined(separator: "、"))
         }
+        // 同类错误限频（改动15）：失败自动上报前先
+        // 算错误签名（最近失败/错误行去数字归一），
+        // 与上次成功自动上报同签名且在 6 小时内就
+        // 不再重复发，清待发标记防回前台补发绕过；
+        // 手动/启动补发不受限，发送失败的退避重试
+        // 因签名只在成功后落存也不受影响
+        var failureSignature = ""
+        if source == .failure {
+            failureSignature = Self.failureSignature(
+                entries: DiaryStore.shared.entries
+            )
+            let defaults = UserDefaults.standard
+            let lastSignature = defaults.string(
+                forKey: Self.lastFailureSignatureKey
+            ) ?? ""
+            let lastAt = defaults.double(
+                forKey: Self.lastFailureUploadAtKey
+            )
+            if !failureSignature.isEmpty,
+               failureSignature == lastSignature,
+               Date().timeIntervalSince1970 - lastAt
+                   < Self.failureRateLimitSeconds {
+                clearPending()
+                DiaryStore.shared.add(
+                    "日记自动上报：同类错误 6 小时内已上报过，本次自动上报限频跳过（手动上报不受限）"
+                )
+                return .skipped(reason: "同类错误限频")
+            }
+        }
         isUploading = true
         defer { isUploading = false }
         let triggerSnapshot = triggerCount
         let snapshot = DiaryStore.shared.entries
         let lineCount = snapshot.count
-        // 拼串+分片挪出主线程：满环 500 行时在主线程
-        // 做是可感知的卡顿，且与播放无关、不该占帧
+        // 脱敏+拼串+分片挪出主线程：满环 500 行时在
+        // 主线程做是可感知的卡顿，且与播放无关、
+        // 不该占帧。上报内容先脱敏（改动15）：令牌/
+        // 密钥/会话/签名类值一律抹掉，诊断信息保留
         let chunks = await Task.detached(priority: .utility) {
-            DiaryUploader.chunkText(snapshot.joined(separator: "\n"))
+            DiaryUploader.chunkText(
+                DiaryUploader.sanitizeDiaryText(
+                    snapshot.joined(separator: "\n")
+                )
+            )
         }.value
         guard !chunks.isEmpty else {
             // 日记为空：没有待发内容，清标记收尾（旧实
@@ -786,6 +830,17 @@ final class DiaryUploader {
                 )
             }
             retryAttempt = 0
+            if source == .failure, !failureSignature.isEmpty {
+                let defaults = UserDefaults.standard
+                defaults.set(
+                    failureSignature,
+                    forKey: Self.lastFailureSignatureKey
+                )
+                defaults.set(
+                    Date().timeIntervalSince1970,
+                    forKey: Self.lastFailureUploadAtKey
+                )
+            }
             DiaryStore.shared.add("日记自动上报：已发送（\(lineCount) 行）")
             if triggerCount == triggerSnapshot {
                 clearPending()
@@ -897,6 +952,63 @@ final class DiaryUploader {
     /// 保证组装顺序与原文一致。线性实现：旧版每行都
     /// 拼 candidate 并数 count，满片 6 万字时是平方级
     /// 拷贝；现只累计长度、片内行数组最后一次 join
+    /// 上报前脱敏（改动15）：日记原文里可能混有
+    /// 取流签名、会话 cookie、令牌等敏感值，发到
+    /// 上报仓库前逐类抹掉，只留诊断信息。规则：
+    /// GitHub 令牌形态、Bearer、敏感键名赋值
+    /// （token/cookie/password/secret/session/sign/
+    /// auth/key 等，含 URL 查询参数）、32 位以上
+    /// 十六进制串（密钥/签名）。纯函数，脱敏不改
+    /// 本机日记原文
+    nonisolated static func sanitizeDiaryText(
+        _ text: String
+    ) -> String {
+        var result = text
+        let rules: [(String, String)] = [
+            // GitHub 令牌形态
+            ("(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "***"),
+            ("github_pat_[A-Za-z0-9_]{20,}", "***"),
+            // Bearer 凭证
+            ("(?i)Bearer\\s+\\S+", "Bearer ***"),
+            // 敏感键名赋值（含 URL 查询参数与请求头）
+            (
+                "(?i)(authorization|cookie|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|token|password|passwd|secret|session|signature|sign|auth|key)(\\s*[:=]\\s*)[^\\s,;\\]&]+",
+                "$1$2***"
+            ),
+            // 长十六进制串（解密密钥/签名摘要等）
+            ("\\b[0-9a-fA-F]{32,}\\b", "***"),
+        ]
+        for (pattern, template) in rules {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern
+            ) else { continue }
+            result = regex.stringByReplacingMatches(
+                in: result,
+                range: NSRange(
+                    result.startIndex..., in: result
+                ),
+                withTemplate: template
+            )
+        }
+        return result
+    }
+
+    /// 错误签名（改动15 同类错误限频）：取最近
+    /// 5 行含「失败/错误」的行，去数字与空白归一
+    /// 后哈希——同一类错误的时间/位置/状态码差异
+    /// 不算新错误。无失败行回空串（不限频）
+    nonisolated static func failureSignature(
+        entries: [String]
+    ) -> String {
+        let failureLines = entries.filter {
+            $0.contains("失败") || $0.contains("错误")
+        }.suffix(5)
+        guard !failureLines.isEmpty else { return "" }
+        let normalized = failureLines.joined(separator: "\n")
+            .filter { !$0.isNumber && !$0.isWhitespace }
+        return fnvHash(normalized)
+    }
+
     nonisolated static func chunkText(_ text: String) -> [String] {
         guard !text.isEmpty else { return [] }
         var chunks: [String] = []
