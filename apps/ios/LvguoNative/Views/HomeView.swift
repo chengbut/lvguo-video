@@ -298,8 +298,8 @@ struct HomeView: View {
                             scrollProxy: scrollProxy
                         )
                         .padding(.horizontal, 16)
-                        // 改动2：标题行上移贴近状态栏，去顶部留白
-                        .padding(.top, 0)
+                        // 改动2：标题行上移贴近状态栏，安全区内留2pt不重叠
+                        .padding(.top, 2)
                         .padding(.bottom, 4)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
