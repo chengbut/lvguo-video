@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.32",
+  "version": "4.0.33",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.32.zip",
-  "sha256": "cb955fc219ed34c2eb1e018cb8a76b85dd8b2673c74fc1c27786a71d768707cd",
-  "size": 305239,
-  "released_at": "2026-12-24T09:32:12.412222+00:00",
-  "note": "4.0.32匿名恢复原取流五档;多设备多匿名身份整套绑定持久化克制轮换,单身份冷却换下一个,多身份都空才全局冷却;账号隔离只保记录不取流。真机未验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.33.zip",
+  "sha256": "d4d66e5d5f491c947f04e20a13d7ed525f30cc74c2fa4cf221f63f2e6b0ff80c",
+  "size": 298937,
+  "released_at": "2026-12-24T09:44:46.243649+00:00",
+  "note": "4.0.33回归4.0.24正常播放版(老板2026-12-24下令回归):取流逻辑与4.0.24原样一致,仅版本号递增到4.0.33。真机未验。"
 }
