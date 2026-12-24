@@ -3007,6 +3007,12 @@ class AppState(context: Context) {
     // 不再排队占池堵新类别首条
     private var homeCatalogJob: Job? = null
     private var homeLoadMoreJob: Job? = null
+    // 第一页拉取在途代次戳：loadMore 防重入认它+续拉
+    // job，不认 homeLoading（只无内容时 true）也不认
+    // 整个 catalog job（冷门等待/类别刷新期 feed 续拉
+    // 不该被挡，旧口径只挡第一页真拉取期）。代次戳
+    // 防取消/切代后标志钉死：戳与当前代次不等即不挡
+    private var homeFirstPageGen = -1
     // 340 网格详情预取句柄（错峰 wrapper + 内层预取）与
     // 已发起预取的剧 id：切类别整批取消，in-flight 合并表
     // 里无人等的那几路一并摘表取消
@@ -3753,7 +3759,9 @@ class AppState(context: Context) {
         // import 再拉 catalog，防生成新 deviceId
         val currentId = moduleStore.currentSourceId
         if (splitMigrationPending(currentId)) {
-            homeLoading = true
+            // homeLoading 只无内容时 true：已有内容迁移
+            // 期间不盖骨架/转圈
+            homeLoading = homeItems.isEmpty()
             ensureSplitMigrated(currentId) {
                 refreshHome(coldStart, userRefresh)
             }
@@ -3866,9 +3874,27 @@ class AppState(context: Context) {
                 homeLoading = false
                 return@launch
             }
-            homeLoading = !restoredFromCache || homeItems.isEmpty()
+            // homeLoading 只无内容时 true（缓存/旧内容在屏
+            // 时后台刷新不盖骨架）
+            homeLoading = homeItems.isEmpty()
             try {
-                val cats = runInterruptible(Dispatchers.IO) { engine.categories() }
+                // 类别拉取 9s 超时：超时保留已上屏缓存分类/
+                // 内容，不无限等模块；无任何内容才报超时可重试
+                val cats = withTimeoutOrNull(9_000L) {
+                    runInterruptible(Dispatchers.IO) {
+                        engine.categories()
+                    }
+                }
+                if (cats == null) {
+                    if (generation != homeGeneration) return@launch
+                    DiaryStore.add(
+                        "首页类别拉取超时 9 秒，保留缓存内容",
+                    )
+                    if (homeItems.isEmpty()) {
+                        homeWarning = "首页加载超时，请重试"
+                    }
+                    return@launch
+                }
                 if (generation != homeGeneration) return@launch
                 val moduleCategories =
                     stripLegacyMixedCategory(cats.map {
@@ -4214,8 +4240,18 @@ class AppState(context: Context) {
                 categories.none {
                     it.group == "短剧类型" || it.group == "题材"
                 }
-            val fresh = runInterruptible(Dispatchers.IO) {
-                engine.categories(force = incomplete)
+            // 类别刷新 9s 超时：超时保留缓存分类继续拉
+            // 第一页，不让类别表堵住首页内容刷新
+            val fresh = withTimeoutOrNull(9_000L) {
+                runInterruptible(Dispatchers.IO) {
+                    engine.categories(force = incomplete)
+                }
+            }
+            if (fresh == null) {
+                DiaryStore.add(
+                    "首页分类刷新超时 9 秒，保留缓存分类",
+                )
+                return false
             }
             if (generation != homeGeneration ||
                 fresh.isEmpty()
@@ -4379,7 +4415,10 @@ class AppState(context: Context) {
             feedPageIndex = 0
             feedPageItemId = ""
         }
-        homeLoading = true
+        // homeLoading 只无内容时 true：缓存秒显后后台
+        // 刷新不盖骨架；落盘缓存命中在 loadFirstPage
+        // 入口按内容重判
+        homeLoading = homeItems.isEmpty()
         homeCatalogJob = scope.launch {
             // 439 内存无缓存时读落盘按分类存档秒显，
             // 再后台刷新；刷新失败保留该分类缓存不空白
@@ -4482,34 +4521,53 @@ class AppState(context: Context) {
             }
             return
         }
-        homeLoading = true
+        // homeLoading 只无内容时 true：已有缓存/旧内容
+        // 在屏时第一页后台刷新不盖骨架
+        homeLoading = homeItems.isEmpty()
+        homeFirstPageGen = generation
         try {
-            val page = runInterruptible(Dispatchers.IO) {
-                when {
-                    // 短视频官方推荐：refresh 在 cursor 里，
-                    // seen 第三参数组（源内去重不足补拉）
-                    doOfficialRefresh && categoryId == "shortVideo" ->
-                        engine.recommendations(
-                            "shortVideo",
+            // 第一页 9s 超时：超时保留已上屏缓存内容，
+            // 不无限等模块占池；无内容才报超时可重试
+            val page = withTimeoutOrNull(9_000L) {
+                runInterruptible(Dispatchers.IO) {
+                    when {
+                        // 短视频官方推荐：refresh 在 cursor 里，
+                        // seen 第三参数组（源内去重不足补拉）
+                        doOfficialRefresh && categoryId == "shortVideo" ->
+                            engine.recommendations(
+                                "shortVideo",
+                                JSONObject()
+                                    .put("offset", 0)
+                                    .put("refresh", true)
+                                    .put("seen", seen ?: JSONArray()),
+                                seen ?: JSONArray(),
+                            )
+                        // 短剧官方推荐：refresh/seen 在第 3 参
+                        // options，refresh 严格布尔 true、仅第 1 页；
+                        // seen 元素是 sourceId（aweme:<id>/剧 id），
+                        // 源按条目 sourceId/id 匹配纯过滤不补拉
+                        doOfficialRefresh -> engine.catalogPage(
+                            1, categoryId,
                             JSONObject()
-                                .put("offset", 0)
                                 .put("refresh", true)
                                 .put("seen", seen ?: JSONArray()),
-                            seen ?: JSONArray(),
                         )
-                    // 短剧官方推荐：refresh/seen 在第 3 参
-                    // options，refresh 严格布尔 true、仅第 1 页；
-                    // seen 元素是 sourceId（aweme:<id>/剧 id），
-                    // 源按条目 sourceId/id 匹配纯过滤不补拉
-                    doOfficialRefresh -> engine.catalogPage(
-                        1, categoryId,
-                        JSONObject()
-                            .put("refresh", true)
-                            .put("seen", seen ?: JSONArray()),
-                    )
-                    // 普通进入不带 refresh，走源缓存秒开
-                    else -> engine.catalogPage(1, categoryId)
+                        // 普通进入不带 refresh，走源缓存秒开
+                        else -> engine.catalogPage(1, categoryId)
+                    }
                 }
+            }
+            if (page == null) {
+                if (generation != homeGeneration) return
+                DiaryStore.add(
+                    "首页第一页拉取超时 9 秒，保留缓存内容" +
+                        " 类别=$categoryId",
+                )
+                if (homeItems.isEmpty()) {
+                    homeWarning = "首页加载超时，请重试"
+                    homeHasMore = false
+                }
+                return
             }
             if (doOfficialRefresh) {
                 DiaryStore.add(
@@ -4704,12 +4762,21 @@ class AppState(context: Context) {
                 homeHasMore = false
             }
         } finally {
+            if (homeFirstPageGen == generation) {
+                homeFirstPageGen = -1
+            }
             if (generation == homeGeneration) homeLoading = false
         }
     }
 
     fun loadMoreHome() {
-        if (homeLoading || !homeHasMore) return
+        // 防重入认在途标志不认 homeLoading：homeLoading
+        // 只无内容时 true，有内容后台刷新/续拉期间为
+        // false，靠它防重入会重复打模块
+        if (homeFirstPageGen == homeGeneration ||
+            homeLoadMoreJob?.isActive == true ||
+            !homeHasMore
+        ) return
         // 364 冷却期加载更多静默停（自动触发不反复打源）
         if (sourceCooldownRemainingMs() > 0) return
         // 340 失败退避：退避窗内不重触发（自动触发的
@@ -4730,7 +4797,9 @@ class AppState(context: Context) {
         // 冷却记账认发起时的源，不认迟到失败时的当前源
         val loadModuleId = moduleStore.currentSourceId
         val categoryId = effectiveHomeCategoryId()
-        homeLoading = true
+        // homeLoading 只无内容时 true：续拉有内容在屏，
+        // 不盖骨架（防重入靠上方 job 闸）
+        homeLoading = homeItems.isEmpty()
         homeLoadMoreJob = scope.launch {
             try {
                 val engine = moduleStore.currentEngine()
@@ -4754,24 +4823,34 @@ class AppState(context: Context) {
                 lateinit var page: DramaPage
                 while (true) {
                     try {
-                        page = runInterruptible(Dispatchers.IO) {
-                            if (shortOfficial) {
-                                engine.recommendations(
-                                    "shortVideo",
-                                    JSONObject()
-                                        .put("offset", homePage * 20)
-                                        .put(
-                                            "seen",
-                                            seenNow ?: JSONArray(),
-                                        ),
-                                    seenNow ?: JSONArray(),
-                                )
-                            } else {
-                                engine.catalogPage(
-                                    nextPage, categoryId,
-                                )
+                        // 续拉单次 9s 超时：超时按失败走下方
+                        // TV 重试一次/退避，已上屏内容保留
+                        page = withTimeoutOrNull(9_000L) {
+                            runInterruptible(Dispatchers.IO) {
+                                if (shortOfficial) {
+                                    engine.recommendations(
+                                        "shortVideo",
+                                        JSONObject()
+                                            .put(
+                                                "offset",
+                                                homePage * 20,
+                                            )
+                                            .put(
+                                                "seen",
+                                                seenNow
+                                                    ?: JSONArray(),
+                                            ),
+                                        seenNow ?: JSONArray(),
+                                    )
+                                } else {
+                                    engine.catalogPage(
+                                        nextPage, categoryId,
+                                    )
+                                }
                             }
-                        }
+                        } ?: throw ModuleException(
+                            "加载更多超时，请重试",
+                        )
                         break
                     } catch (e: CancellationException) {
                         throw e
@@ -7282,6 +7361,21 @@ class AppState(context: Context) {
     }
 
     fun beginPlay(drama: UiDrama, chapterIndex: Int) {
+        // TV 点开播放先取消首页目录/续拉任务让池：双
+        // 实例池下首页后台刷新占一路，取流排队就是
+        // 起播慢。代次递增防迟到结果盖首页，loading
+        // 清掉防返回首页骨架钉死（内容保留上屏）。
+        // 短视频 feed 续拉靠目录任务，不取消
+        if (tvDevice && !shortVideoMode &&
+            (homeCatalogJob?.isActive == true ||
+                homeLoadMoreJob?.isActive == true)
+        ) {
+            homeGeneration++
+            homeCatalogJob?.cancel()
+            homeLoadMoreJob?.cancel()
+            homeLoading = false
+            DiaryStore.add("TV 点开播放取消首页目录任务让池")
+        }
         // 439 beginPlay 清旧 webPlayRequest：切集/换剧
         // 后旧网页屏不残留盖住新集（新集若仍网页路线
         // 由 publishExternalOrWeb 重新发布）；截流池
@@ -8136,6 +8230,27 @@ class AppState(context: Context) {
         settingsStore.put("autoAdvance", next.autoAdvance)
         settingsStore.put("diaryUploadEnabled", next.diaryUploadEnabled)
         settingsStore.put("tvHomeGrid", next.tvHomeGrid)
+        // TV 外观四键：写前收口到合法档位，脏值不落盘
+        settingsStore.put(
+            "tvThemeMode",
+            if (next.tvThemeMode == "light") "light" else "dark",
+        )
+        settingsStore.put(
+            "tvFontScale",
+            when {
+                next.tvFontScale < 0.95f -> 0.9
+                next.tvFontScale < 1.075f -> 1.0
+                next.tvFontScale < 1.225f -> 1.15
+                else -> 1.3
+            },
+        )
+        settingsStore.put(
+            "tvGridDensity",
+            next.tvGridDensity.takeIf {
+                it in listOf("compact", "standard", "large")
+            } ?: "standard",
+        )
+        settingsStore.put("tvShowQualityBadge", next.tvShowQualityBadge)
         settingsStore.put("diaryUploadRepo", next.diaryUploadRepo)
         settingsStore.put("danmakuEnabled", next.danmakuEnabled)
         val danmaku = next.danmakuPrefs
@@ -8384,6 +8499,24 @@ class AppState(context: Context) {
             "diaryUploadEnabled", tvDevice,
         ),
         tvHomeGrid = settingsStore.getBoolean("tvHomeGrid", true),
+        tvThemeMode = settingsStore.getString("tvThemeMode", "dark")
+            .takeIf { it == "light" } ?: "dark",
+        // 字号读入吸附到四档，旧值/脏值不带出任意倍率
+        tvFontScale = settingsStore.getDouble("tvFontScale", 1.0)
+            .let { stored ->
+                when {
+                    stored < 0.95 -> 0.9f
+                    stored < 1.075 -> 1.0f
+                    stored < 1.225 -> 1.15f
+                    else -> 1.3f
+                }
+            },
+        tvGridDensity = settingsStore
+            .getString("tvGridDensity", "standard")
+            .takeIf { it in listOf("compact", "standard", "large") }
+            ?: "standard",
+        tvShowQualityBadge = settingsStore
+            .getBoolean("tvShowQualityBadge", false),
         diaryUploadRepo = settingsStore.getString("diaryUploadRepo", "")
             .trim().ifEmpty { "chengbut/lvguo-diary" },
         danmakuEnabled = settingsStore.getBoolean("danmakuEnabled", true),

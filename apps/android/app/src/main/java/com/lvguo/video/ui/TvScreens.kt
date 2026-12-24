@@ -207,13 +207,16 @@ fun TvDetailHeader(
                 Text(
                     drama.title.ifBlank { "短剧" },
                     fontSize = 34.sp, lineHeight = 40.sp,
-                    fontWeight = FontWeight.Bold, color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(12.dp))
-                TvRoundButton(LvIcon.CHEVRON_LEFT, onBack,
-                    tint = Color.White)
+                TvRoundButton(
+                    LvIcon.CHEVRON_LEFT, onBack,
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
             }
             val meta = listOf(
                 drama.score.takeIf { it.isNotBlank() }?.let { "评分 $it" } ?: "",
@@ -225,7 +228,7 @@ fun TvDetailHeader(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     meta, fontSize = 16.sp,
-                    color = Color.White.copy(alpha = 0.72f),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             if (drama.tags.isNotEmpty()) {
@@ -236,7 +239,8 @@ fun TvDetailHeader(
                 ) {
                     drama.tags.take(5).forEach { tag ->
                         Text(
-                            tag, fontSize = 13.sp, color = Color.White,
+                            tag, fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier
                                 .background(
                                     MaterialTheme.colorScheme.onSurface
@@ -253,7 +257,8 @@ fun TvDetailHeader(
                 Row(verticalAlignment = Alignment.Top) {
                     Text(
                         drama.desc, fontSize = 16.sp, lineHeight = 24.sp,
-                        color = Color.White.copy(alpha = 0.86f),
+                        color = MaterialTheme.colorScheme.onSurface
+                            .copy(alpha = 0.86f),
                         maxLines = if (descExpanded) Int.MAX_VALUE else 3,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -263,7 +268,7 @@ fun TvDetailHeader(
                         Text(
                             if (descExpanded) "收起" else "展开",
                             fontSize = 15.sp, fontWeight = FontWeight.Medium,
-                            color = Color.White,
+                            color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier
                                 .tvFocusHighlight(RoundedCornerShape(8.dp))
                                 .background(
@@ -297,13 +302,18 @@ fun TvDetailHeader(
                                 Modifier
                             }
                         )
-                        // 白底播放钮：白焦点框看不见，传黑框
+                        // 实心播放钮随深浅翻（深色白底黑字/
+                        // 浅色黑底白字）：焦点框传反色 background
                         .tvFocusHighlight(
                             RoundedCornerShape(50),
-                            focusedBorderColor =
-                                Color.Black.copy(alpha = 0.85f),
+                            focusedBorderColor = MaterialTheme
+                                .colorScheme.background
+                                .copy(alpha = 0.85f),
                         )
-                        .background(Color.White, RoundedCornerShape(50))
+                        .background(
+                            MaterialTheme.colorScheme.onSurface,
+                            RoundedCornerShape(50),
+                        )
                         .semantics {
                             role = Role.Button
                             contentDescription = playTitle
@@ -312,11 +322,15 @@ fun TvDetailHeader(
                         .padding(horizontal = 28.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    LvIconView(LvIcon.PLAY, size = 16.dp, tint = Color.Black)
+                    LvIconView(
+                        LvIcon.PLAY, size = 16.dp,
+                        tint = MaterialTheme.colorScheme.background,
+                    )
                     Spacer(Modifier.width(8.dp))
                     Text(
                         playTitle, fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold, color = Color.Black,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.background,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -343,18 +357,22 @@ private fun TvPillButton(
 ) {
     Box(
         Modifier.height(52.dp)
-            // 选中白底传黑框，未选半透底保持白框
+            // 选中实心底传反色框，未选半透底传 onSurface 框，
+            // 深浅两档都与底色拉开
             .tvFocusHighlight(
                 RoundedCornerShape(50),
                 focusedBorderColor = if (selected) {
-                    Color.Black.copy(alpha = 0.85f)
+                    MaterialTheme.colorScheme.background
+                        .copy(alpha = 0.85f)
                 } else {
-                    Color.White.copy(alpha = 0.95f)
+                    MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = 0.95f)
                 },
             )
             .background(
                 if (selected) {
-                    Color.White.copy(alpha = 0.92f)
+                    MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = 0.92f)
                 } else {
                     MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f)
                 },
@@ -371,7 +389,11 @@ private fun TvPillButton(
     ) {
         Text(
             label, fontSize = 16.sp, fontWeight = FontWeight.Medium,
-            color = if (selected) Color.Black else Color.White,
+            color = if (selected) {
+                MaterialTheme.colorScheme.background
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
         )
     }
 }

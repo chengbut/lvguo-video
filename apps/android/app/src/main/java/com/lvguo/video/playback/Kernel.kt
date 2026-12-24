@@ -153,20 +153,30 @@ object KernelPlayerFactory {
             pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
             !pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
         val lowEnd = LowEndTier.isLowEnd(appContext)
+        // 受限档 = 低端或 TV（LowEndTier 口径）
+        val constrained = LowEndTier.isConstrained(appContext)
         return DefaultTrackSelector(appContext).apply {
             parameters = buildUponParameters().apply {
                 // 420 画质默认最高：master 自适应不再从低档
                 // 爬坡，起播即选解码器支持的最高码率档。
-                // 低端档保留自适应保流畅；TV 仍受面板封顶。
-                if (!lowEnd) {
+                // TV/受限档不强制最高：电视 SoC/带宽扛不住
+                // 最高档就是整机卡+反复缓冲，保留自适应
+                // 爬坡并封顶码率（见下），流畅优先。
+                if (!lowEnd && !tvForm && !constrained) {
                     setForceHighestSupportedBitrate(true)
+                }
+                if (tvForm || constrained) {
+                    // TV/受限档码率封顶 12Mbps：1080P 高码率
+                    // 档够用，超高码率档只压解码/内存/带宽。
+                    setMaxVideoBitrate(12_000_000)
+                    // 无封顶内可选轨道时（如手动切高码率/
+                    // 4K 单变体）放行越顶轨道，手动切档
+                    // 不因封顶无轨报错黑屏
+                    setExceedRendererCapabilitiesIfNecessary(true)
                 }
                 if (tvForm || lowEnd) {
                     val longEdge = panelLongEdge(appContext)
                     setMaxVideoSize(longEdge, longEdge)
-                    // 无面板内可选轨道时（如手动切 4K 单变体）
-                    // 放行越顶轨道，不因封顶无轨报错黑屏
-                    setExceedRendererCapabilitiesIfNecessary(true)
                 }
             }.build()
         }

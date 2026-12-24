@@ -42,6 +42,7 @@ import com.lvguo.video.R
 import com.lvguo.video.data.MiniPlayerState
 import com.lvguo.video.data.CapturedNativeOutcome
 import com.lvguo.video.data.DiaryStore
+import com.lvguo.video.data.SettingsStore
 import com.lvguo.video.playback.KernelPlayerFactory
 import com.lvguo.video.playback.MpvEngine
 import com.lvguo.video.playback.PictureEqEffect
@@ -348,6 +349,16 @@ fun PlayerScreen(
     var interactionTick by remember { mutableIntStateOf(0) }
     fun pokeChrome() { chromeVisible = true; interactionTick++ }
     val isTv = LocalIsTv.current
+    // TV 左上角画质角标开关（settings 键 tvShowQualityBadge，
+    // 默认关=不显，473 撤角标口径不变；设置里打开才显）。
+    // 直读 settings 不走入参；showSettings 翻转时重读，
+    // 播放页内改完设置关面板即生效
+    val tvShowQualityBadge = remember(showSettings) {
+        runCatching {
+            SettingsStore(context)
+                .getBoolean("tvShowQualityBadge", false)
+        }.getOrDefault(false)
+    }
     val tvFocusRequester = remember { FocusRequester() }
     val tvControlFocusRequester = remember { FocusRequester() }
     // TV 面板触发钮焦点归还：各触发钮一个 requester
@@ -1891,28 +1902,101 @@ fun PlayerScreen(
         }
     }
 
-    // TV 准备态看门狗：首播取址最长 41.5s、恢复链最长 75s+，
-    // 模块超时只弹 toast 时播放页会长时间转圈无入口。TV 准备
-    // （取址/恢复/无变体）持续 30s 仍无首帧即停圈落失败页，
-    // 给重试（重新取流）/返回，焦点落重试。手机口径不变。
-    val tvPreparing = recovering ||
-        recoveryText.isNotBlank() || variant == null
-    LaunchedEffect(
-        isTv, chapterIndex, tvPreparing,
-        firstFrameSeen, failureText.isBlank(),
-    ) {
-        if (!isTv || !tvPreparing || firstFrameSeen ||
-            failureText.isNotBlank() || isLocalSource
-        ) {
-            return@LaunchedEffect
-        }
-        delay(30_000L)
-        if (!firstFrameSeen && failureText.isBlank()) {
-            DiaryStore.add("TV 准备超时 30 秒，停转圈落失败页供重试")
-            // 作废在跑的恢复协程，防它迟到 reloadWith 盖掉失败页
-            recoveryGeneration++
-            buffering = false
-            terminalFailure("open_exception", "模块响应超时，请重试")
+    // TV 准备态看门狗（进展感知）：首播取址最长 41.5s、
+    // 恢复链最长 75s，旧版准备态持续 30s 一刀切落失败页，
+    // 会杀掉正在推进的恢复链。改认进展：attempts 变化
+    // （恢复链进下一轮）、loadStartedAt 变化（新一轮装载）、
+    // 缓冲末端推进、变体到达，任一发生即重置 30s 计时；
+    // 只在准备态连续 30s 无任何进展时停圈落失败页，给
+    // 重试（重新取流）/返回，焦点落重试。失败文案如实：
+    // 有变体是线路无供给、无变体是取址无响应，不报模块
+    // 超时。手机口径不变（不跑此看门狗）。
+    LaunchedEffect(isTv, chapterIndex) {
+        if (!isTv || isLocalSource) return@LaunchedEffect
+        var lastProgressAt = System.currentTimeMillis()
+        var seenAttempts = attempts
+        // 单轮恢复链内两次 20s 取址靠 refreshes/
+        // reresolveUsed 变化分段认进展，防 46s 无信号误杀
+        var seenRefreshes = refreshes
+        var seenReresolveUsed = reresolveUsed
+        var seenLoadStartedAt = loadStartedAt
+        var seenVariantUrl = variantState.value?.url ?: ""
+        var seenBufferedMs = curBufferedMs()
+        // 字节供给也算进展（同首帧看门狗口径）：分片
+        // 未下完时缓冲末端不涨、字节在到，不误杀；
+        // 无限转由恢复链 75s/取址超时封顶兜底
+        var seenRxBytes = TrafficStats.getTotalRxBytes()
+        while (true) {
+            delay(1_000L)
+            val now = System.currentTimeMillis()
+            val preparing = recovering ||
+                recoveryText.isNotBlank() ||
+                variantState.value == null
+            if (!preparing || firstFrameSeen ||
+                failureText.isNotBlank() || !appForeground
+            ) {
+                // 非准备态/已出首帧/已落失败页/后台：不计时，
+                // 回到准备态从零计，不拿这段时间扣预算
+                lastProgressAt = now
+                seenAttempts = attempts
+                seenRefreshes = refreshes
+                seenReresolveUsed = reresolveUsed
+                seenLoadStartedAt = loadStartedAt
+                seenVariantUrl = variantState.value?.url ?: ""
+                seenBufferedMs = curBufferedMs()
+                seenRxBytes = TrafficStats.getTotalRxBytes()
+                continue
+            }
+            val bufferedMs = curBufferedMs()
+            val variantUrl = variantState.value?.url ?: ""
+            val rxBytes = TrafficStats.getTotalRxBytes()
+            val bytesProgress = rxBytes >= 0 &&
+                seenRxBytes >= 0 &&
+                rxBytes - seenRxBytes >= 256_000L
+            if (attempts != seenAttempts ||
+                refreshes != seenRefreshes ||
+                reresolveUsed != seenReresolveUsed ||
+                loadStartedAt != seenLoadStartedAt ||
+                variantUrl != seenVariantUrl ||
+                bufferedMs >= seenBufferedMs + 500L ||
+                bytesProgress
+            ) {
+                // 有进展：恢复链/装载/取址/缓冲/字节任一
+                // 在推进，重置计时，不杀 75s 恢复链
+                lastProgressAt = now
+                seenAttempts = attempts
+                seenRefreshes = refreshes
+                seenReresolveUsed = reresolveUsed
+                seenLoadStartedAt = loadStartedAt
+                seenVariantUrl = variantUrl
+                seenBufferedMs = bufferedMs
+                seenRxBytes = rxBytes
+                continue
+            }
+            if (bufferedMs < seenBufferedMs) {
+                // 换线/重装缓冲回退不算推进，但基准跟上，
+                // 防回退后小涨幅被误认大推进
+                seenBufferedMs = bufferedMs
+            }
+            if (now - lastProgressAt >= 30_000L) {
+                DiaryStore.add(
+                    "TV 准备态 30 秒无进展（attempts=$attempts " +
+                        "变体=${if (variantUrl.isEmpty()) "无" else "有"} " +
+                        "缓冲末端=${bufferedMs}ms），停转圈落失败页供重试",
+                )
+                // 作废在跑的恢复协程，防它迟到 reloadWith 盖掉失败页
+                recoveryGeneration++
+                buffering = false
+                terminalFailure(
+                    "open_exception",
+                    if (variantUrl.isEmpty()) {
+                        "取播放地址长时间无响应，请重试"
+                    } else {
+                        "线路长时间无供给，请重试"
+                    },
+                )
+                return@LaunchedEffect
+            }
         }
     }
 
@@ -2101,6 +2185,9 @@ fun PlayerScreen(
         var lastAdvancePos = 0L
         var lastAdvanceAt = System.currentTimeMillis()
         var lastBuffered = 0L
+        // 首帧看门狗字节供给基准：TrafficStats 总接收差值
+        // （-1=不支持，差值喂 0 只认缓冲涨幅）
+        var lastRxBytes = TrafficStats.getTotalRxBytes()
         var watchdogExtensions = 0
         var watchdogForLoad = 0L
         // 379 Exo 状态日记限频限量（对齐 mpv 5s/40条）：
@@ -2215,6 +2302,7 @@ fun PlayerScreen(
                 watchdogForLoad = loadStartedAt
                 watchdogExtensions = 0
                 lastBuffered = curBufferedMs()
+                lastRxBytes = TrafficStats.getTotalRxBytes()
                 lastAdvancePos = sampledPosMs
                 lastAdvanceAt = now
             }
@@ -2243,31 +2331,54 @@ fun PlayerScreen(
                 lastAdvancePos = sampledPosMs
                 lastAdvanceAt = now
             }
-            // 首帧看门狗 6s 起判（日记正常首帧 300-900ms）：
-            // 缓冲一轮内实涨 >=1.5s 才延长，最多 2 次，
-            // 最坏 18s 进恢复链换源。旧版 8s×4、缓冲涨
-            // 1ms 也延长，慢链能拖到 24-32s 才换（日记
-            // 系统内核首帧 24.3s）；涨速 <1.5s/6s 的链
+            // 首帧看门狗起判：手机 6s、TV 放宽 10s（电视
+            // SoC/网络慢启动常态，6s 误杀进恢复链反而
+            // 更慢）。延长判定走 StallPolicy.
+            // firstFrameShouldExtend：一轮内缓冲末端实涨
+            // >=1.5s 或在途字节（TrafficStats 差值）>=256KB
+            // 说明还在供数才延长，最多 3 次；涨速不够的链
             // 本就供不上实时播放，陪等不如换源。恢复链
             // 已派发重装（inFlight=false）但新源迟迟不出
             // 首帧也要再进链，不能被 recovering 挡住干等
+            val firstFrameBaseMs = if (isTv) 10_000L else 6_000L
             if (appForeground && loadStartedAt > 0 && !firstFrameSeen &&
                 !recoveryInFlight && failureText.isBlank() &&
-                now - loadStartedAt > 6000L * (watchdogExtensions + 1)
+                now - loadStartedAt >
+                firstFrameBaseMs * (watchdogExtensions + 1)
             ) {
                 val buffered = curBufferedMs()
-                if (buffered - lastBuffered >= 1500L &&
-                    watchdogExtensions < 2
+                val rxBytes = TrafficStats.getTotalRxBytes()
+                val bytesGrowth = if (rxBytes >= 0 &&
+                    lastRxBytes >= 0 && rxBytes >= lastRxBytes
+                ) {
+                    rxBytes - lastRxBytes
+                } else {
+                    0L
+                }
+                val bufferedGrowthMs = buffered - lastBuffered
+                if (firstFrameShouldExtend(
+                        bufferedGrowthMs = bufferedGrowthMs,
+                        bytesGrowth = bytesGrowth,
+                        extensionsUsed = watchdogExtensions,
+                    )
                 ) {
                     watchdogExtensions++
                     lastBuffered = buffered
+                    lastRxBytes = rxBytes
+                    DiaryStore.add(
+                        "起播首帧看门狗延长第 $watchdogExtensions 次" +
+                            "（缓冲涨 ${bufferedGrowthMs}ms " +
+                            "字节涨 ${bytesGrowth}B），继续等首帧",
+                    )
                 } else if (mpvEngine != null ||
                     player.playbackState != Player.STATE_ENDED
                 ) {
                     DiaryStore.add(
-                        "起播首帧超时 ${6 * (watchdogExtensions + 1)} 秒（" +
+                        "起播首帧超时 " +
+                            "${firstFrameBaseMs / 1000 * (watchdogExtensions + 1)} 秒（" +
                             (if (mpvEngine != null) "libmpv" else "ExoPlayer") +
-                            "），进入恢复链",
+                            " 缓冲涨 ${bufferedGrowthMs}ms" +
+                            " 字节涨 ${bytesGrowth}B），进入恢复链",
                     )
                     startRecovery("swap_no_start", "起播首帧超时", null)
                 }
@@ -3641,7 +3752,28 @@ fun PlayerScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
-            // 473 左上角画质角标已去掉（主人定），底排画质按钮保留可切
+            // 473 左上角画质角标已去掉（主人定），底排画质按钮保留可切；
+            // TV 设置开 tvShowQualityBadge 才在左上角显当前档角标，
+            // 默认关不显。只读展示不抢焦点、不挡手势
+            if (isTv && tvShowQualityBadge && variant != null) {
+                Text(
+                    qualityLabelOf(variant),
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1, softWrap = false,
+                    modifier = Modifier.align(Alignment.TopStart)
+                        .padding(
+                            start = sideStart + 28.dp,
+                            top = topPad + 52.dp,
+                        )
+                        .background(
+                            Color.Black.copy(alpha = 0.65f),
+                            RoundedCornerShape(50),
+                        )
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
             // 466 锁屏解锁钮进出动画（原硬出现/消失，chrome
             // 本身 300ms 淡出）：左滑入+淡入+微缩放 250ms，
             // 解锁时反向 200ms 收走；系统关动画时长归零直达

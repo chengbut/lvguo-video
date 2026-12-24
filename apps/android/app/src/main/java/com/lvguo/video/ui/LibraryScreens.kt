@@ -189,6 +189,15 @@ data class UiSettings(
     val diaryUploadEnabled: Boolean = false,
     /** TV 首页布局：true 网格 / false 行式（我的设置里调整） */
     val tvHomeGrid: Boolean = true,
+    /** TV 外观（我的设置里调整，遥控可达、即时生效）：
+     *  主题 dark 深色 / light 浅色，默认深色。 */
+    val tvThemeMode: String = "dark",
+    /** TV 字号倍率：0.9 / 1.0 / 1.15 / 1.3，默认 1.0。 */
+    val tvFontScale: Float = 1.0f,
+    /** TV 网格密度：compact 紧凑 / standard 标准 / large 大卡。 */
+    val tvGridDensity: String = "standard",
+    /** TV 画质角标开关（播放器渲染由播放线接，此处只存设置）。 */
+    val tvShowQualityBadge: Boolean = false,
     val diaryUploadRepo: String = "chengbut/lvguo-diary",
     val danmakuEnabled: Boolean = true,
     val danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
@@ -252,16 +261,15 @@ private fun iosCardColor(): Color =
         alpha = if (glassDark()) 0.10f else 0.055f,
     )
 
-/** TV 恒深底：标题/分组/卡片字显式浅色，不跟浅色主题走黑字。 */
+/** 标题/分组/卡片字收口 colorScheme：TV 深色 onSurface
+ *  为白、浅色为黑，随 tvThemeMode 自动翻，不再写死白字。 */
 @Composable
 private fun tvTitleColor(): Color =
-    if (LocalIsTv.current) Color.White
-    else MaterialTheme.colorScheme.onSurface
+    MaterialTheme.colorScheme.onSurface
 
 @Composable
 private fun tvSubColor(): Color =
-    if (LocalIsTv.current) Color.White.copy(alpha = 0.65f)
-    else MaterialTheme.colorScheme.onSurfaceVariant
+    MaterialTheme.colorScheme.onSurfaceVariant
 
 /**
  * 居中导航标题（对齐 iOS 截图：17 半粗居中，非大标题）；
@@ -824,7 +832,7 @@ fun HistoryScreen(
                 if (sourceName.isNotBlank()) {
                     Text(
                         "  ·  $sourceName", fontSize = 13.sp,
-                        color = Color.White.copy(alpha = 0.45f),
+                        color = tvSubColor(),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1983,7 +1991,9 @@ fun DownloadsScreen(
                                     if (segment == index) {
                                         Color.Black.copy(alpha = 0.85f)
                                     } else {
-                                        Color.White.copy(alpha = 0.95f)
+                                        MaterialTheme.colorScheme
+                                            .onSurface
+                                            .copy(alpha = 0.95f)
                                     },
                                 // 半条宽控件小放大防重叠邻段
                                 focusedScale = if (isTv) 1.03f else 1.09f,
@@ -3029,12 +3039,14 @@ private fun AccountCapsule(
     Box(
         modifier.tvFocusHighlight(
             RoundedCornerShape(50),
-            // dark 档白底（暗主题 onSurface）白框看不见，
-            // 传黑框；浅底/危险档仍白框
-            focusedBorderColor = if (dark && glassDark()) {
-                Color.Black.copy(alpha = 0.85f)
-            } else {
-                Color.White.copy(alpha = 0.95f)
+            // dark 档实心 onSurface 底传反色框（深色黑框/
+            // 浅色白框）；其余档传 onSurface 框随深浅翻
+            focusedBorderColor = when {
+                dark && glassDark() ->
+                    Color.Black.copy(alpha = 0.85f)
+                dark -> Color.White.copy(alpha = 0.95f)
+                else -> MaterialTheme.colorScheme.onSurface
+                    .copy(alpha = 0.95f)
             },
         )
             .then(
@@ -4593,11 +4605,27 @@ fun MineScreen(
             onToggle = onOpenResources,
             initialFocus = !isTv,
         ) {}
-        // TV 恒深色，但外观入口保留（首页布局等在此调整）
+        // TV 外观入口：主题/字号/密度/画质角标/首页布局在此调整
         MineEntryCard(
             kind = "appearance", title = "外观",
             subtitle = if (isTv) {
-                "深色 · 首页" + if (settings.tvHomeGrid) "网格" else "行式"
+                (if (settings.tvThemeMode == "light") "浅色" else "深色") +
+                    " · 首页" +
+                    (if (settings.tvHomeGrid) "网格" else "行式") +
+                    " · 字号" + when {
+                        settings.tvFontScale < 0.95f -> "小"
+                        settings.tvFontScale < 1.075f -> "标准"
+                        settings.tvFontScale < 1.225f -> "大"
+                        else -> "特大"
+                    } + " · " + when (settings.tvGridDensity) {
+                        "compact" -> "紧凑"
+                        "large" -> "大卡"
+                        else -> "标准"
+                    } + if (settings.tvShowQualityBadge) {
+                        " · 画质角标"
+                    } else {
+                        ""
+                    }
             } else settings.appearance + " · " + when (settings.themeColor) {
                 "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
                 "teal" -> "青绿"; "blue" -> "海蓝"; "violet" -> "蓝紫"
@@ -4637,6 +4665,52 @@ fun MineScreen(
             ) {
                 onSettingsChange(
                     settings.copy(tvHomeGrid = it == "grid"),
+                )
+            }
+            if (isTv) ChoiceRow(
+                "主题",
+                if (settings.tvThemeMode == "light") "浅色" else "深色",
+                listOf("dark" to "深色", "light" to "浅色"),
+            ) {
+                onSettingsChange(settings.copy(tvThemeMode = it))
+            }
+            if (isTv) ChoiceRow(
+                "字号", when {
+                    settings.tvFontScale < 0.95f -> "小"
+                    settings.tvFontScale < 1.075f -> "标准"
+                    settings.tvFontScale < 1.225f -> "大"
+                    else -> "特大"
+                },
+                listOf(
+                    "0.9" to "小", "1.0" to "标准",
+                    "1.15" to "大", "1.3" to "特大",
+                ),
+            ) {
+                onSettingsChange(
+                    settings.copy(
+                        tvFontScale = it.toFloatOrNull() ?: 1.0f,
+                    ),
+                )
+            }
+            if (isTv) ChoiceRow(
+                "网格密度", when (settings.tvGridDensity) {
+                    "compact" -> "紧凑"
+                    "large" -> "大卡"
+                    else -> "标准"
+                },
+                listOf(
+                    "compact" to "紧凑", "standard" to "标准",
+                    "large" to "大卡",
+                ),
+            ) {
+                onSettingsChange(settings.copy(tvGridDensity = it))
+            }
+            if (isTv) SwitchRow(
+                "画质角标", "开启后播放器显示当前画质标记",
+                settings.tvShowQualityBadge,
+            ) {
+                onSettingsChange(
+                    settings.copy(tvShowQualityBadge = it),
                 )
             }
             ChoiceRow("界面模式", when (settings.displayMode) {
@@ -5465,32 +5539,39 @@ private fun ModuleCapsuleButton(
     onClick: () -> Unit,
 ) {
     val isTvBtn = LocalIsTv.current
+    // 前景/底收口 onSurface：TV 深色白字浅底、浅色黑字
+    // 浅灰底，随 tvThemeMode 翻，不再写死白
     val fg = when {
-        !enabled -> if (isTvBtn) Color.White.copy(alpha = 0.45f)
-            else MaterialTheme.colorScheme.onSurfaceVariant
+        !enabled -> if (isTvBtn) {
+            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        }
         prominent -> MaterialTheme.colorScheme.background
         destructive -> MaterialTheme.colorScheme.error
-        isTvBtn -> Color.White
         else -> MaterialTheme.colorScheme.onSurface
     }
     val bg = when {
         prominent && enabled -> MaterialTheme.colorScheme.onSurface
         destructive -> MaterialTheme.colorScheme.error.copy(alpha = 0.10f)
-        isTvBtn -> Color.White.copy(alpha = 0.16f)
+        isTvBtn -> MaterialTheme.colorScheme.onSurface
+            .copy(alpha = 0.16f)
         else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
     }
     Row(
         modifier.height(if (isTvBtn) 46.dp else 32.dp)
             .tvFocusHighlight(
                 RoundedCornerShape(50),
-                // prominent 白底（暗主题 onSurface）白框
-                // 看不见，传黑框分开选中与焦点
-                focusedBorderColor =
-                    if (prominent && enabled && glassDark()) {
+                // prominent 实心底传反色框分开选中与焦点，
+                // 其余传 onSurface 框随深浅翻
+                focusedBorderColor = when {
+                    prominent && enabled && glassDark() ->
                         Color.Black.copy(alpha = 0.85f)
-                    } else {
+                    prominent && enabled ->
                         Color.White.copy(alpha = 0.95f)
-                    },
+                    else -> MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = 0.95f)
+                },
             )
             .then(
                 if (isTvBtn || (prominent && enabled)) {
@@ -5736,14 +5817,14 @@ private fun BigCapsuleRow(
     val fg = when {
         !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
         prominent -> MaterialTheme.colorScheme.background
-        LocalIsTv.current -> Color.White
         else -> MaterialTheme.colorScheme.onSurface
     }
     val bg = when {
         prominent && enabled -> MaterialTheme.colorScheme.onSurface
         prominent -> MaterialTheme.colorScheme.onSurface
             .copy(alpha = 0.25f)
-        LocalIsTv.current -> Color.White.copy(alpha = 0.16f)
+        LocalIsTv.current -> MaterialTheme.colorScheme.onSurface
+            .copy(alpha = 0.16f)
         else -> iosCardColor()
     }
     Row(
@@ -5756,13 +5837,16 @@ private fun BigCapsuleRow(
         ).height(if (LocalIsTv.current) 48.dp else 52.dp)
             .tvFocusHighlight(
                 RoundedCornerShape(50),
-                // prominent 白底传黑框（同小胶囊口径）
-                focusedBorderColor =
-                    if (prominent && enabled && glassDark()) {
+                // prominent 实心底传反色框（同小胶囊口径），
+                // 其余传 onSurface 框随深浅翻
+                focusedBorderColor = when {
+                    prominent && enabled && glassDark() ->
                         Color.Black.copy(alpha = 0.85f)
-                    } else {
+                    prominent && enabled ->
                         Color.White.copy(alpha = 0.95f)
-                    },
+                    else -> MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = 0.95f)
+                },
             )
             .then(
                 if (LocalIsTv.current || prominent) {

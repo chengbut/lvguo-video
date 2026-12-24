@@ -66,6 +66,11 @@ fun evaluateStall(
  * 首帧看门狗延长判定：缓冲末端实涨或在途字节持续到达
  * 说明慢启动还在供数，不按固定超时误杀；延长有上限，
  * 供数太慢（涨幅不够）或等太久仍进恢复链换线/换核。
+ * 调用方（PlayerScreen 轮询）：首判手机 6s / TV 10s，
+ * 每延长一轮按首判时长顺延；bytesGrowth 喂
+ * TrafficStats.getTotalRxBytes() 差值（不支持时喂 0，
+ * 只认缓冲涨幅），bufferedGrowthMs 喂缓冲末端涨幅，
+ * 两者都自上一判定点起算。
  */
 fun firstFrameShouldExtend(
     bufferedGrowthMs: Long,

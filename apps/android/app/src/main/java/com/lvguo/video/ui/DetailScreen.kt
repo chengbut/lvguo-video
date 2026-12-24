@@ -812,8 +812,8 @@ fun DetailScreen(
                             else -> "选集（${chapters.size}）"
                         },
                         fontSize = if (isTv) 19.sp else 17.sp, fontWeight = FontWeight.Bold,
-                        color = if (isTv) Color.White
-                            else MaterialTheme.colorScheme.onSurface,
+                        // 收口 onSurface：TV 深色白字/浅色黑字随主题翻
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(Modifier.weight(1f))
                     // 275 下载入口从底部胶囊挪到选集标题行，
@@ -852,13 +852,8 @@ fun DetailScreen(
                                     LvIcon.DOWNLOAD
                                 },
                                 size = 19.dp,
-                                tint = if (isTv) {
-                                    Color.White
-                                } else if (downloadMode) {
-                                    primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
+                                // primary 即 onSurface，深浅自动翻
+                                tint = primary,
                             )
                         }
                     }
@@ -895,7 +890,9 @@ fun DetailScreen(
                             .then(
                                 if (isTv) {
                                     Modifier.background(
-                                        Color.White.copy(alpha = 0.14f),
+                                        MaterialTheme.colorScheme
+                                            .onSurface
+                                            .copy(alpha = 0.14f),
                                         RoundedCornerShape(50),
                                     )
                                 } else {
@@ -916,7 +913,7 @@ fun DetailScreen(
                             if (descending) "倒序" else "正序",
                             fontSize = if (isTv) 15.sp else 13.sp,
                             fontWeight = FontWeight.Medium,
-                            color = if (isTv) Color.White else primary,
+                            color = primary,
                         )
                     }
                 }
@@ -983,12 +980,8 @@ fun DetailScreen(
                         Spacer(Modifier.height(10.dp))
                         Text(
                             "加载中…", fontSize = 13.sp,
-                            color = if (isTv) {
-                                Color.White.copy(alpha = 0.65f)
-                            } else {
-                                MaterialTheme.colorScheme
-                                    .onSurfaceVariant
-                            },
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
                         )
                     }
                 }
@@ -1007,15 +1000,15 @@ fun DetailScreen(
                             "暂无集数",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (isTv) Color.White
-                                else MaterialTheme.colorScheme
-                                    .onSurface,
+                            color = MaterialTheme.colorScheme
+                                .onSurface,
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
                             "官方未返回真实集数，不补假集，可重试加载",
                             fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.65f),
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
                         )
                         Spacer(Modifier.height(14.dp))
                         Text(
@@ -1067,13 +1060,16 @@ fun DetailScreen(
                                         groupName,
                                         fontSize = 17.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = Color.White,
+                                        color = MaterialTheme
+                                            .colorScheme.onSurface,
                                     )
                                     Spacer(Modifier.width(8.dp))
                                     Text(
                                         "${groupItems.size} 集",
                                         fontSize = 13.sp,
-                                        color = Color.White.copy(alpha = 0.55f),
+                                        color = MaterialTheme
+                                            .colorScheme
+                                            .onSurfaceVariant,
                                     )
                                 }
                             }
@@ -1216,7 +1212,7 @@ private fun chapterIsVip(chapter: UiChapter): Boolean {
 }
 
 /**
- * 选集一行格子。TV：当前集（续播集）白底黑字高亮、已看集
+ * 选集一行格子。TV：当前集（续播集）实心底反字高亮、已看集
  * 降透明度；源有集名时宽卡两行（第X集 + 集名省略），无集名
  * 只显数字。手机保持原玻璃格形态。
  */
@@ -1239,6 +1235,8 @@ private fun EpisodeCellRow(
     onEpisodeLongClick: (Int) -> Unit,
 ) {
     val primary = MaterialTheme.colorScheme.onSurface
+    // 当前集实心底的反色（深色近黑/浅色白）：字与焦点框用
+    val surface = MaterialTheme.colorScheme.surface
     Row(
         Modifier.fillMaxWidth()
             .padding(start = pagePad, end = pagePad, top = topPad),
@@ -1268,19 +1266,23 @@ private fun EpisodeCellRow(
                     )
                     .tvFocusHighlight(
                         shape,
+                        // 当前集实心底传反色框，其余传
+                        // onSurface 框，深浅两档都拉开
                         focusedBorderColor = if (isCurrent) {
-                            Color.Black.copy(alpha = 0.85f)
+                            surface.copy(alpha = 0.85f)
                         } else {
-                            Color.White.copy(alpha = 0.95f)
+                            primary.copy(alpha = 0.95f)
                         },
                         focusedScale = if (hasTitles) 1.04f else 1.06f,
                     )
                     .then(
                         when {
+                            // 当前集实心底随深浅翻：深色白底
+                            // 黑字、浅色黑底白字
                             isCurrent -> Modifier.clip(shape)
-                                .background(Color.White.copy(alpha = 0.92f))
+                                .background(primary.copy(alpha = 0.92f))
                             isTv -> Modifier.clip(shape)
-                                .background(Color.White.copy(alpha = 0.10f))
+                                .background(primary.copy(alpha = 0.10f))
                             isLast -> Modifier.clip(shape)
                                 .background(primary.copy(alpha = 0.12f))
                             else -> Modifier.glassSurface(shape, elevation = 2.dp)
@@ -1308,9 +1310,8 @@ private fun EpisodeCellRow(
                 },
             ) {
                 val mainColor = when {
-                    isCurrent -> Color.Black
-                    isTv && watched -> Color.White.copy(alpha = 0.45f)
-                    isTv -> Color.White
+                    isCurrent -> surface
+                    isTv && watched -> primary.copy(alpha = 0.45f)
                     else -> primary
                 }
                 if (hasTitles) {
@@ -1330,10 +1331,10 @@ private fun EpisodeCellRow(
                                     "继续",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White,
+                                    color = primary,
                                     modifier = Modifier
                                         .background(
-                                            Color.Black.copy(alpha = 0.75f),
+                                            surface.copy(alpha = 0.75f),
                                             RoundedCornerShape(50),
                                         )
                                         .padding(horizontal = 6.dp, vertical = 1.dp),
@@ -1342,7 +1343,7 @@ private fun EpisodeCellRow(
                                 Text(
                                     "已看",
                                     fontSize = 11.sp,
-                                    color = Color.White.copy(alpha = 0.45f),
+                                    color = primary.copy(alpha = 0.45f),
                                 )
                             }
                             if (downloadMode) {
@@ -1360,9 +1361,9 @@ private fun EpisodeCellRow(
                                 fontSize = 13.sp, maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 color = when {
-                                    isCurrent -> Color.Black.copy(alpha = 0.65f)
-                                    watched -> Color.White.copy(alpha = 0.40f)
-                                    else -> Color.White.copy(alpha = 0.72f)
+                                    isCurrent -> surface.copy(alpha = 0.65f)
+                                    watched -> primary.copy(alpha = 0.40f)
+                                    else -> primary.copy(alpha = 0.72f)
                                 },
                             )
                         }

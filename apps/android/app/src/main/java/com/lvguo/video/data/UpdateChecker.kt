@@ -1468,8 +1468,13 @@ object UpdateChecker {
             tagVersion(JSONObject(body).optString("tag_name"))
         }.getOrDefault("")
         val parsed = parseVersion(tag) ?: return ""
-        // 补零拼串使字典序=版本序
-        return parsed.joinToString(".") {
+        // 纪元位打头（四段新纪元=1、三段旧纪元=0，同
+        // compareVersions 口径）：不带纪元位时旧三段
+        // 2.9.83/1.0.97 字典序大于新四段 1.0.0.8，竞速
+        // 会把镜像旧缓存的桥接版当最新、压住新纪元版。
+        // 其后补零拼串使字典序=版本序。
+        val epoch = if (isNewEpoch(tag)) "1" else "0"
+        return epoch + "." + parsed.joinToString(".") {
             it.toString().padStart(8, '0')
         }
     }

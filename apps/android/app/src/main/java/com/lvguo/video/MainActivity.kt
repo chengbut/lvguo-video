@@ -98,6 +98,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -123,6 +124,7 @@ import com.lvguo.video.ui.HomeMode
 import com.lvguo.video.ui.HomeScreen
 import com.lvguo.video.ui.LocalIsPad
 import com.lvguo.video.ui.LocalIsTv
+import com.lvguo.video.ui.LocalTvGridDensity
 import com.lvguo.video.ui.LoginWebViewScreen
 import com.lvguo.video.ui.WebPlaybackScreen
 import com.lvguo.video.ui.SmsLoginDialog
@@ -801,14 +803,17 @@ fun LvguoApp(
     // 界面模式手动覆盖（9.3/11.2）：television/phone/pad 直接定型，
     // auto 才走设备判定（TV 特性/最小宽）
     val (isTv, isPad) = rememberDisplayMode(settings.displayMode)
-    // TV tvOS 式恒深色底（大屏深色 + 大字号），不跟浅色档
-    val dark = isTv || when (settings.appearance) {
+    // TV 主题读 tvThemeMode（默认深色，可切浅色）；
+    // 手机仍读外观档/系统。TV 不跟手机外观档走
+    val dark = if (isTv) {
+        settings.tvThemeMode != "light"
+    } else when (settings.appearance) {
         "深色" -> true; "浅色" -> false
         else -> LocalConfiguration.current.uiMode and
             Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     }
-    // TV 恒深色且忽略全部外观设置（外观档/主题色/动态
-    // 取色/纯黑）：选过浅色也不乱，配色固定深色中性
+    // TV 忽略手机外观设置（外观档/主题色/动态取色/纯黑），
+    // 配色固定中性，深浅只由 tvThemeMode 定
     val seed = if (isTv) Color.White
         else seedColor(settings.themeColor)
     val isWhiteTheme = isTv || settings.themeColor == "white"
@@ -857,8 +862,11 @@ fun LvguoApp(
             else -> seed
         },
         background = when {
-            dark && settings.pureBlack && !isTv -> Color.Black
-            isTv -> Color(0xFF111827)
+            // TV 背景随 tvThemeMode：深色深蓝灰、浅色浅灰
+            // （glassDark 按此亮度翻，玻璃/焦点框自动跟随）
+            isTv && dark -> Color(0xFF111827)
+            isTv -> Color(0xFFF2F2F7)
+            dark && settings.pureBlack -> Color.Black
             dark -> Color(0xFF0B0B0F) // 261: 纯黑开关旧版两分支同色无效
             else -> Color(0xFFF2F2F7)
         },
@@ -916,6 +924,18 @@ fun LvguoApp(
         }
     }
 
+    // TV 字号倍率经 LocalDensity 注入（仅 TV）：系统
+    // fontScale 再乘 tvFontScale，dp 密度不动只放大字；
+    // 手机原样透传系统密度
+    val baseDensity = LocalDensity.current
+    val effectiveDensity = if (isTv) {
+        Density(
+            baseDensity.density,
+            baseDensity.fontScale * settings.tvFontScale,
+        )
+    } else {
+        baseDensity
+    }
     MaterialTheme(colorScheme = scheme, typography = androidx.compose.material3.Typography(
         bodyLarge = androidx.compose.ui.text.TextStyle(fontSize = 17.sp, lineHeight = 22.sp),
         bodyMedium = androidx.compose.ui.text.TextStyle(fontSize = 15.sp, lineHeight = 20.sp),
@@ -929,6 +949,8 @@ fun LvguoApp(
     )) {
       CompositionLocalProvider(
         LocalIsTv provides isTv, LocalIsPad provides isPad,
+        LocalDensity provides effectiveDensity,
+        LocalTvGridDensity provides settings.tvGridDensity,
         // TV 全局关水波纹：遥控确认键 90 余处 clickable
         // 仍跑 ripple 动画抢帧，焦点框已够反馈
         androidx.compose.foundation.LocalIndication provides
@@ -1386,7 +1408,7 @@ fun LvguoApp(
                 TvNavFocusGate.clear()
             }
         }
-        Box(Modifier.fillMaxSize().then(if (isTv) Modifier.tvGradientBackground() else Modifier.background(scheme.background))) {
+        Box(Modifier.fillMaxSize().then(if (isTv) Modifier.tvGradientBackground(dark) else Modifier.background(scheme.background))) {
           Column(
             Modifier.fillMaxSize().padding(
                 // overscan 覆盖登录页（完成钮不贴边被裁），
@@ -1404,9 +1426,9 @@ fun LvguoApp(
           ) {
             // TV 顶部导航：与手机端同款悬浮胶囊液态玻璃
             // （整条胶囊容器 glassSurface dense 实体面 +
-            // 悬浮阴影，顶部居中），选中项白色胶囊保留；
-            // 焦点另走对比色框（选中白胶囊上黑框、未选中
-            // 白框）+ 放大，与选中态一眼分开。冷启动初始
+            // 悬浮阴影，顶部居中），选中项实心胶囊随深浅翻；
+            // 焦点另走对比色框（选中胶囊上反色框、未选中
+            // onSurface 框）+ 放大，与选中态一眼分开。冷启动初始
             // 焦点落选中项。子页（详情/资源/诊断/网页播放）
             // 藏顶部导航，焦点只在子页内，BACK 退子页。
             // 导航占布局高度（不悬浮压内容），overscan
@@ -1443,7 +1465,7 @@ fun LvguoApp(
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
-                                    color = Color.White,
+                                    color = scheme.onSurface,
                                 )
                             }
                         }
@@ -1463,9 +1485,11 @@ fun LvguoApp(
                             val selected = tab == t
                             // 选中白胶囊/字色 180ms 颜色过渡，
                             // 切 tab 不硬跳（只重组顶栏小子树）
+                            // 选中胶囊随深浅翻：深色白胶囊黑字、
+                            // 浅色黑胶囊白字（onSurface/background）
                             val pillColor by animateColorAsState(
                                 if (selected) {
-                                    Color.White.copy(alpha = 0.92f)
+                                    scheme.onSurface.copy(alpha = 0.92f)
                                 } else {
                                     Color.Transparent
                                 },
@@ -1473,8 +1497,8 @@ fun LvguoApp(
                                 label = "tvTabPill",
                             )
                             val tabContentColor by animateColorAsState(
-                                if (selected) Color.Black
-                                else Color.White,
+                                if (selected) scheme.background
+                                else scheme.onSurface,
                                 tween(180, easing = LvMotion.standard),
                                 label = "tvTabContent",
                             )
@@ -1496,9 +1520,9 @@ fun LvguoApp(
                                     .tvFocusHighlight(
                                         RoundedCornerShape(50),
                                         focusedBorderColor = if (selected) {
-                                            Color.Black
+                                            scheme.background
                                         } else {
-                                            Color.White
+                                            scheme.onSurface
                                         },
                                         // 冷启动落点强可见：
                                         // 4dp 粗框+放大 1.12，

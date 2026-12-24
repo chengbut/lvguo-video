@@ -46,20 +46,31 @@ import androidx.compose.ui.unit.dp
 import com.lvguo.video.BuildConfig
 
 
-/** TV 统一背景：深蓝灰到近黑静态渐变（液态玻璃氛围），不纯黑、不逐帧模糊。 */
+/** TV 统一背景：深色深蓝灰到近黑、浅色近白到浅灰，
+ *  静态渐变（液态玻璃氛围），不纯黑/纯白、不逐帧模糊。 */
 private val tvGradientBrush =
     androidx.compose.ui.graphics.Brush.verticalGradient(
         listOf(Color(0xFF1B2436), Color(0xFF111827), Color(0xFF0B0F16))
     )
 
-fun Modifier.tvGradientBackground(): Modifier =
-    background(tvGradientBrush)
+private val tvLightGradientBrush =
+    androidx.compose.ui.graphics.Brush.verticalGradient(
+        listOf(Color(0xFFF7F7FA), Color(0xFFF2F2F7), Color(0xFFE9E9EE))
+    )
+
+fun Modifier.tvGradientBackground(dark: Boolean): Modifier =
+    background(if (dark) tvGradientBrush else tvLightGradientBrush)
 
 /** TV 判定结果经 CompositionLocal 传给各屏（侧边栏/列数/overscan 共用一份）。 */
 val LocalIsTv = compositionLocalOf { false }
 
 /** 平板判定（界面模式 pad 或 auto 且最小宽 ≥600dp）；列数/布局密度用。 */
 val LocalIsPad = compositionLocalOf { false }
+
+/** TV 网格密度档（compact/standard/large，MainActivity
+ *  按 settings.tvGridDensity 注入）；gridColumns 偏移与
+ *  行式墙卡宽共用一份，手机/平板恒 standard 不受影响。 */
+val LocalTvGridDensity = compositionLocalOf { "standard" }
 
 /**
  * TV 判定与 UpdateChecker.isTvFormFactor / Kernel 同口径：
@@ -127,11 +138,21 @@ fun rememberDisplayMode(displayMode: String): Pair<Boolean, Boolean> {
 fun gridColumns(): Int {
     val widthDp = LocalConfiguration.current.screenWidthDp
     return when {
-        LocalIsTv.current -> when {
-            widthDp >= 1500 -> 8
-            widthDp >= 1100 -> 7
-            widthDp >= 800 -> 6
-            else -> 5
+        LocalIsTv.current -> {
+            val base = when {
+                widthDp >= 1500 -> 8
+                widthDp >= 1100 -> 7
+                widthDp >= 800 -> 6
+                else -> 5
+            }
+            // 密度档偏移：大卡少一列、紧凑多一列；
+            // 基准 5~8 列，偏移后外扩钳 4~9 列
+            val offset = when (LocalTvGridDensity.current) {
+                "large" -> -1
+                "compact" -> 1
+                else -> 0
+            }
+            (base + offset).coerceIn(4, 9)
         }
         LocalIsPad.current -> if (widthDp >= 900) 6 else 5
         else -> 3
@@ -261,6 +282,15 @@ fun Modifier.tvFocusHighlight(
     focusedBorderWidth: androidx.compose.ui.unit.Dp = 3.5.dp,
 ): Modifier = composed {
     val isTv = LocalIsTv.current
+    // 焦点框色随深浅：默认白框在浅色底（TV 浅色主题/
+    // 手机浅色）上看不见，翻近黑框；调用方显式传的
+    // 对比色（选中白胶囊传黑框等）原样保留
+    val effectiveBorderColor =
+        if (focusedBorderColor == Color.White && !glassDark()) {
+            Color.Black.copy(alpha = 0.85f)
+        } else {
+            focusedBorderColor
+        }
     // TV 统一封顶：默认 1.09/导航 1.15 都落 1.05，
     // 整宽行 1.02 等小放大原样保留；手机沿旧七折
     // 不回归（触摸本不产生焦点）
@@ -309,7 +339,7 @@ fun Modifier.tvFocusHighlight(
         // 光晕只挂获焦项：失焦零绘制成本
         .then(
             if (isTv && focused) {
-                Modifier.tvFocusGlow(shape, focusedBorderColor)
+                Modifier.tvFocusGlow(shape, effectiveBorderColor)
             } else {
                 Modifier
             },
@@ -319,7 +349,7 @@ fun Modifier.tvFocusHighlight(
             // 失焦同宽透明）；手机保持 0 不回归
             width = if (isTv) effectiveBorderWidth else 0.dp,
             color = if (focused) {
-                focusedBorderColor
+                effectiveBorderColor
             } else {
                 Color.Transparent
             },
@@ -344,6 +374,13 @@ fun Modifier.tvCoverFocus(
     // 界面模式运行时切回手机/新调用方漏门控时，手机
     // 触摸焦点不许冒白框/放大，整段原样返回
     val isTv = LocalIsTv.current
+    // 海报焦点框随深浅：深底白框、浅底近黑框，
+    // 光晕对比外环由 tvFocusGlow 按框色自动翻
+    val coverBorderColor = if (glassDark()) {
+        Color.White
+    } else {
+        Color.Black.copy(alpha = 0.85f)
+    }
     val focused = focusedState.value
     val scale = animateFloatAsState(
         // 与 tvFocusHighlight 同一封顶口径（旧 1.07）
@@ -376,16 +413,16 @@ fun Modifier.tvCoverFocus(
         )
         .then(
             if (focused) {
-                Modifier.tvFocusGlow(shape, Color.White)
+                Modifier.tvFocusGlow(shape, coverBorderColor)
             } else {
                 Modifier
             },
         )
         .border(
-            // 统一口径 3dp 白框 + 收档光晕：可见不夸张
+            // 统一口径 3dp 框 + 收档光晕：可见不夸张
             width = TV_FOCUS_BORDER_WIDTH,
             color = if (focused) {
-                Color.White
+                coverBorderColor
             } else {
                 Color.Transparent
             },

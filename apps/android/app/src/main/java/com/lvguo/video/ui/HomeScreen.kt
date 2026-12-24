@@ -534,15 +534,15 @@ fun DramaCard(
                 .background(MaterialTheme.colorScheme.primary))
         }
         Spacer(Modifier.height(if (isWide) 8.dp else 6.dp))
-        // TV 深底：片名显式白色（跟主题会黑字不可见）、
-        // 1 行省略保行高齐；手机保持原 2 行主题色
+        // 片名收口 onSurface：TV 深色为白、浅色为黑，
+        // 随 tvThemeMode 翻；TV/宽卡 1 行省略保行高齐，
+        // 手机保持原 2 行
         Text(drama.title.ifBlank { "短剧" },
             maxLines = if (isTv || isWide) 1 else 2,
             minLines = if (isTv || isWide) 1 else 2,
             fontSize = if (isWide) 16.sp else if (isTv) 15.sp else 13.sp,
             lineHeight = if (isWide) 21.sp else if (isTv) 19.sp else 18.sp,
-            color = if (isTv) Color.White
-            else MaterialTheme.colorScheme.onSurface,
+            color = MaterialTheme.colorScheme.onSurface,
             overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
         val sub = remember(drama.totalEpisodes, drama.score, drama.year, drama.desc, isWide) {
             if (isWide) {
@@ -561,8 +561,7 @@ fun DramaCard(
             sub, fontSize = if (isWide) 13.sp else if (isTv) 13.sp else 11.sp,
             lineHeight = if (isWide) 17.sp else if (isTv) 16.sp else 14.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
-            color = if (isTv) Color.White.copy(alpha = 0.65f)
-            else MaterialTheme.colorScheme.onSurfaceVariant)
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -1154,6 +1153,12 @@ fun HomeScreen(
     // 卡只剩约 90dp、标题字小难读，且一屏海报解码量大
     // 滚动更卡；分档后卡变大、字可读、一屏解码更少
     val columns = gridColumns()
+    // TV 行式墙卡宽随密度档：紧凑 112 / 标准 124 / 大卡 140
+    val tvRowCardWidth = when (LocalTvGridDensity.current) {
+        "compact" -> 112.dp
+        "large" -> 140.dp
+        else -> 124.dp
+    }
     // TV 短视频全屏：网格选片点开进全屏上下切条（用户拍板，
     // 不藏开关）；null = 网格态。切源/关短视频模式自动退出
     var tvShortIndex by remember { mutableStateOf<Int?>(null) }
@@ -2510,7 +2515,8 @@ fun HomeScreen(
                 contentPadding = PaddingValues(bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // 行式墙：一行一个 LazyRow，卡宽 124dp，聚焦放大浮起
+                // 行式墙：一行一个 LazyRow，卡宽随密度档
+                // （112/124/140dp），聚焦放大浮起
                 fun rowItems(
                     title: String,
                     dramas: List<UiDrama>,
@@ -2531,7 +2537,8 @@ fun HomeScreen(
                                 ) {
                                     Text(
                                         title, fontSize = 18.sp,
-                                        color = Color.White,
+                                        color = MaterialTheme
+                                            .colorScheme.onSurface,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier
                                             .padding(start = 8.dp),
@@ -2552,7 +2559,7 @@ fun HomeScreen(
                                                 drama,
                                                 blurCover = blurCovers,
                                                 modifier = Modifier
-                                                    .width(124.dp)
+                                                    .width(tvRowCardWidth)
                                                     .then(
                                                         when {
                                                             drama.id ==
@@ -3122,7 +3129,8 @@ fun HomeScreen(
             ) {
                 Text(
                     "加载更多失败，网络或源超时",
-                    fontSize = 14.sp, color = Color.White,
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
                 Spacer(Modifier.width(12.dp))
                 TextButton(
