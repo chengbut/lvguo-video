@@ -2873,7 +2873,7 @@ class AppState(context: Context) {
     private var resolveGateRunning = 0
     // 4.0.28配套:红果官方空响应限流,lvguo源取流并发限3
     private var resolveGateLvguoRunning = 0
-    private val LVGUO_RESOLVE_LIMIT = 3
+    private val LVGUO_RESOLVE_LIMIT = 1 // 486学官方:红果取流串行
     private var resolveGateSeq = 0L
     private val resolveGateQueue = ArrayList<ResolveGateWaiter>()
     private val resolveGateWaiterByKey =
@@ -2882,7 +2882,7 @@ class AppState(context: Context) {
     // 进池排队，排队时长吃掉模块 15s 调用预算报模块
     // 超时；闸 2 让超额链在可取消/可升优先的闸内等。
     // 手机不变
-    private val RESOLVE_GATE_LIMIT = if (tvDevice) 2 else 8
+    private val RESOLVE_GATE_LIMIT = 2 // 486学官方:取流并发封顶2
     /** inFlight 等待者计数：过期取消只取消独占等待的链，
      *  播放/下载同 key 在等时不误伤。 */
     private val inFlightWaiters =
@@ -2890,8 +2890,6 @@ class AppState(context: Context) {
     // 285 首开竞速：首条无落盘流时首条+下3候选 4 链并行
     // （池上限），先到先播换位到首位；首帧/换位/滑走即
     // 结束竞速并回收外圈候选，后续恢复正常窗口。
-    private var coldRaceActive = false
-    private var coldRaceHeadId = ""
     // 296 近期冷启动首条记忆（落盘12条）：池60带流常只有1条，
     // 旧版首条只在带流条里选=同一视频钉死首位（日记6次同首条）。
     // 首条改全池随机且避开近期首条，带流条只作竞速兜底候选。
@@ -2924,14 +2922,11 @@ class AppState(context: Context) {
     // 窗口当前+2 并取消外圈链，不常驻抢资源。
     private val feedChangeTimes = java.util.ArrayDeque<Long>()
     private var lastFeedIndex = -1
-    private var feedBurstUntil = 0L
-    private var feedBurstGeneration = 0
     // 285 快切集峰值：2s 内切集>=3 次（或 800ms 内连切
     // 2 次）进暴增，当前集最高优先 + 后续 4 集并行预取；
     // 正常切集只预取下一集（既有口径不变）。切过头/回退
     // 的预取链立即取消回收。
     private val episodeSwitchTimes = java.util.ArrayDeque<Long>()
-    private var episodeBurstUntil = 0L
     private var lastPlayChapterKey = ""
     private val neighborJobs = HashMap<String, Job>()
     private var playerResolveJob: Job? = null
@@ -3121,7 +3116,6 @@ class AppState(context: Context) {
         if (dramaId != feedCurrentId && dramaId != coldHeadId) return
         // 285 首帧到 = 竞速结束，外圈候选回收（正常窗口内
         // 的下两条保留预取）
-        endColdRace("首帧")
         releaseColdGate("当前首帧")
         logColdSegment("首帧")
     }
@@ -3471,7 +3465,6 @@ class AppState(context: Context) {
      * 另有同口径门控，登录期间新预载不入闸。
      */
     private fun pauseFeedPreloadForLogin() {
-        feedBurstUntil = 0L
         feedChangeTimes.clear()
         val stale = feedJobs.keys.filter {
             it != feedCurrentId && it != playDramaId
@@ -4007,7 +4000,7 @@ class AppState(context: Context) {
         prefetchGridDetails(homeItems)
         // 285 目录缓存无流：上屏瞬间起竞速，不等 pager
         // 组合后 onFeedPageChanged 才取流（打开就播）
-        startColdRaceIfNeeded()
+        startColdHeadResolve()
     }
 
     /**
@@ -4123,7 +4116,7 @@ class AppState(context: Context) {
         CoverLoader.prefetch(listOfNotNull(head?.coverUrl))
         // 285 首条无流：上屏瞬间 4 候选竞速（后台已被
         // 独占门挡住全让路），先到先播
-        startColdRaceIfNeeded()
+        startColdHeadResolve()
     }
 
     /**
@@ -4333,8 +4326,6 @@ class AppState(context: Context) {
         // 用户切分类是明确意图：放独占门 + pager 会话重建
         releaseColdGate("切分类")
         // 285 旧分类取流链立即回收，不占池堵新分类首条
-        coldRaceActive = false
-        feedBurstUntil = 0L
         feedChangeTimes.clear()
         lastFeedIndex = -1
         cancelAllFeedJobs()
@@ -4658,7 +4649,7 @@ class AppState(context: Context) {
                 coldCachePublishedAt = System.currentTimeMillis()
                 coldHeadId = homeItems.firstOrNull()?.id ?: ""
                 coldHeadHasStream = false
-                startColdRaceIfNeeded()
+                startColdHeadResolve()
             }
             // 332 残缺分类表不落盘:题材组缺失时存空表,
             // 下次冷启动走无缓存路重拉类别,残缺表不钉死
@@ -4969,8 +4960,6 @@ class AppState(context: Context) {
         ) {
             homeMode = HomeMode.GRID
             releaseColdGate("强制网格")
-            coldRaceActive = false
-            feedBurstUntil = 0L
             cancelAllFeedJobs()
             settingsStore.put("homeMode", "grid")
             publishModules()
@@ -4980,8 +4969,6 @@ class AppState(context: Context) {
         if (mode == HomeMode.GRID) {
             releaseColdGate("切网格")
             // 285 网格不预取 feed 流，竞速/暴增链全回收
-            coldRaceActive = false
-            feedBurstUntil = 0L
             cancelAllFeedJobs()
         }
         homeMode = mode
@@ -5016,8 +5003,6 @@ class AppState(context: Context) {
             }
             if (effectiveMode == "grid") {
                 releaseColdGate("切网格")
-                coldRaceActive = false
-                feedBurstUntil = 0L
                 cancelAllFeedJobs()
             }
             settingsStore.put("homeMode", effectiveMode)
@@ -5052,8 +5037,6 @@ class AppState(context: Context) {
             // 网格没有当前条独占，冷启动自动落 ncat 时
             // 一并放门，别让后台等满冷门超时
             releaseColdGate("强制网格")
-            coldRaceActive = false
-            feedBurstUntil = 0L
             cancelAllFeedJobs()
             HomeMode.GRID
         } else {
@@ -7341,7 +7324,7 @@ class AppState(context: Context) {
         } else if (cached != null) {
             playVariants = cached
             playVariantsChapter = chapterIndex
-            burstPrefetchAfterSwitch(drama, chapterIndex)
+            prefetchNextAfterSwitch(drama, chapterIndex)
         } else {
             playVariants = emptyList()
             playVariantsChapter = -1
@@ -7367,7 +7350,7 @@ class AppState(context: Context) {
             } else {
                 playVariants = cached
                 playVariantsChapter = chapterIndex
-                burstPrefetchAfterSwitch(drama, chapterIndex)
+                prefetchNextAfterSwitch(drama, chapterIndex)
             }
             return
         }
@@ -7377,7 +7360,7 @@ class AppState(context: Context) {
         if (playerResolveKey == key &&
             playerResolveJob?.isActive == true
         ) {
-            burstPrefetchAfterSwitch(drama, chapterIndex)
+            prefetchNextAfterSwitch(drama, chapterIndex)
             return
         }
         // 285 快切回收：上一集取流还没回来就切走，取消其
@@ -7420,62 +7403,27 @@ class AppState(context: Context) {
             }
         }
         // 当前集链已入闸，暴增后续集随后并行（峰时才有）
-        burstPrefetchAfterSwitch(drama, chapterIndex)
+        prefetchNextAfterSwitch(drama, chapterIndex)
     }
 
-    /**
-     * 285 切集峰值：正常切集零增线程（只既有下一集预取）；
-     * 2s 内切>=3 次或 800ms 内连切 2 次判定加载跟不上，
-     * 临时暴增后续 4 集并行预取（当前集闸优先0、后续集
-     * 1/2/3/3，池满时闸内排队），5s 无新快切自动过期，
-     * 下一次正常切集/ready 预取即回正常窗口。切过头与
-     * 换剧的旧预取链立即取消回收。
-     */
-    private fun noteEpisodeSwitch(
-        drama: UiDrama,
-        chapterIndex: Int,
-    ): Boolean {
+
+    /** 486学官方:切集只保留下一集预取,旧预取链取消。 */
+    private fun noteEpisodeSwitch(drama: UiDrama, chapterIndex: Int): Boolean {
         val key = "${drama.id}#$chapterIndex"
-        if (key == lastPlayChapterKey) {
-            return System.currentTimeMillis() < episodeBurstUntil
-        }
         lastPlayChapterKey = key
-        val now = System.currentTimeMillis()
-        episodeSwitchTimes.addLast(now)
-        while (episodeSwitchTimes.isNotEmpty() &&
-            now - episodeSwitchTimes.peekFirst() > 2_000L
-        ) {
-            episodeSwitchTimes.removeFirst()
-        }
-        val times = episodeSwitchTimes.toList()
-        val rapid = times.size >= 2 || // 289激进连切2集暴增
-            (times.size >= 2 &&
-                times[times.lastIndex] - times[times.lastIndex - 1] <= 800L)
-        if (rapid && now >= episodeBurstUntil) {
-            DiaryStore.add(
-                "切集峰值暴增：2s内切集${times.size}次，后续4集" +
-                    "并行预取（当前集最高优先，峰后回收）",
-            )
-        }
-        if (rapid) episodeBurstUntil = now + 5_000L
-        val burst = now < episodeBurstUntil
-        val window = (1..(if (burst) 6 else 2)) // 289正常预取下2集,暴增6集
-            .map { "${drama.id}#${chapterIndex + it}" }.toSet()
-        // 当前集自己的预取链不取消：切到它时 join 升优先
-        val stale = neighborJobs.keys.filter {
-            it !in window && it != key
-        }
+        val window = setOf("${drama.id}#${chapterIndex + 1}")
+        val stale = neighborJobs.keys.filter { it !in window && it != key }
         for (staleKey in stale) {
             neighborJobs.remove(staleKey)?.cancel()
             cancelInFlightIfSoleWaiter(staleKey)
         }
-        return burst
+        return false
     }
 
     /** 暴增预取必须在当前集链已入闸后启动，否则后续集
      *  先占满闸名额、当前集反而排队（优先级只管排队序，
      *  管不了已占名额）。 */
-    private fun burstPrefetchAfterSwitch(
+    private fun prefetchNextAfterSwitch(
         drama: UiDrama,
         chapterIndex: Int,
     ) {
@@ -7603,7 +7551,6 @@ class AppState(context: Context) {
         // 实例池与带宽（同 feed 只预载下一条口径）
         // 285 快切峰时临时扩到后续 4 集并行，峰后 ready
         // 回调自然回落到只预取下一集；外圈链切走即取消
-        val burst = System.currentTimeMillis() < episodeBurstUntil
         // 1.0.93 TV 只预取下一集（快切峰至多 2 集）：日记
         // #601/#599 TV 双实例池被 +1/+2 两路预取各占
         // 6~14s，前台切集/恢复链排队等池、首播链 15s
@@ -7659,37 +7606,6 @@ class AppState(context: Context) {
         val current = items[index]
         val next = items.getOrNull(index + 1)
         feedCurrentId = current.id
-        // 285 快滑峰值检测：真翻页才计数（items 尺寸变化
-        // 重触发同页不算）。2s 内翻>=3 页 = 加载跟不上，
-        // 临时暴增窗口当前+5 立即并行；正常滑动窗口
-        // 当前+2 不变、不增线程。停滑 4s 后回收外圈。
-        val now = System.currentTimeMillis()
-        // 登录进行中不进快滑暴增、不扩窗口（只保当前条）
-        if (index != lastFeedIndex && !isLoginInProgress()) {
-            lastFeedIndex = index
-            feedChangeTimes.addLast(now)
-            while (feedChangeTimes.isNotEmpty() &&
-                now - feedChangeTimes.peekFirst() > 2_000L
-            ) {
-                feedChangeTimes.removeFirst()
-            }
-            if (feedChangeTimes.size >= 2) { // 289激进:连滑2页即暴增
-                if (now >= feedBurstUntil) {
-                    DiaryStore.add(
-                        "快滑峰值暴增：2s内翻页${feedChangeTimes.size}次，" +
-                            "窗口扩到当前+5并行取流（当前最高优先，" +
-                            "停滑4s回收）",
-                    )
-                }
-                feedBurstUntil = now + 4_000L
-                scheduleFeedBurstRecycle()
-            }
-        }
-        // 滑离首位：竞速作废，过期逻辑按新窗口回收
-        if (index != 0 && coldRaceActive) coldRaceActive = false
-        val burst = !isLoginInProgress() && now < feedBurstUntil
-        // 窗口：登录中只当前条；竞速中首条+3候选（不许同页
-        // 重触发缩窗取消候选）；暴增当前+5；正常当前+2
         val windowSize = if (isLoginInProgress()) 1 else 2
         // 485学官方:只当前+下一条,不冷启动竞速、不快滑暴增
         val window = items.drop(index).take(windowSize)
@@ -7710,28 +7626,7 @@ class AppState(context: Context) {
         // 与实例池对齐，超额闸内排队、滑走即取消回收。
         // 封面只取当前+下一条，暴增不抢当前缓冲带宽。
         window.forEachIndexed { offset, item ->
-            val priority = when (offset) {
-                0 -> 0
-                1 -> 1
-                2 -> 2
-                else -> 3
-            }
-            if (offset == 2 && !burst && !coldRaceActive) {
-                scope.launch {
-                    delay(250L) // 289激进下下条不等
-                    if (item.id in feedWantedIds) {
-                        resolveFeed(
-                            item, highPriority = false,
-                            priority = priority,
-                        )
-                    }
-                }
-            } else {
-                resolveFeed(
-                    item, highPriority = offset == 0,
-                    priority = priority,
-                )
-            }
+            resolveFeed(item, highPriority = offset == 0, priority = offset)
         }
         if (coldGateReleased && !isLoginInProgress()) {
             revalidateFeedWindow()
@@ -7750,43 +7645,20 @@ class AppState(context: Context) {
         if (shortVideoMode && !isLoginInProgress()) {
             prefetchShortCommentsFor(current)
         }
-        if (index >= items.size - (if (burst) 10 else 4)) loadMoreHome()
+        if (index >= items.size - 4) loadMoreHome()
     }
 
-    /** 暴增回收定时：停滑 4s 后窗口回正常当前+2，外圈
-     *  未完成链取消；期间再快滑则代次作废旧定时。 */
-    private fun scheduleFeedBurstRecycle() {
-        val generation = ++feedBurstGeneration
-        scope.launch {
-            delay(4_100L)
-            if (generation != feedBurstGeneration) return@launch
-            // 登录中不把窗口扩回当前+2（登录结束统一恢复）
-            if (isLoginInProgress()) return@launch
-            if (System.currentTimeMillis() < feedBurstUntil) {
-                return@launch
-            }
-            val index = homeItems.indexOfFirst {
-                it.id == feedCurrentId
-            }
-            if (index < 0) return@launch
-            val window = homeItems.drop(index).take(2) // 485当前+下一条
-            feedWantedIds = window.map { it.id }.toSet()
-            val stale = feedJobs.keys.filter {
-                it !in feedWantedIds
-            }
-            for (id in stale) {
-                feedJobs.remove(id)?.first?.cancel()
-                if (id != playDramaId) {
-                    cancelInFlightIfSoleWaiter("$id#0")
-                }
-                feedLoadingIds = feedLoadingIds - id
-            }
-            if (stale.isNotEmpty()) {
-                DiaryStore.add(
-                    "快滑暴增回收：窗口回当前+2，取消外圈${stale.size}链",
-                )
-            }
-        }
+
+    /** 486学官方:冷启动只取首条,不竞速候选。 */
+    private fun startColdHeadResolve() {
+        if (isLoginInProgress() || !homeFeedCaliber) return
+        if (coldSegmentDiaryDone && coldGateReleased) return
+        if (feedPageIndex != 0) return
+        val head = homeItems.firstOrNull() ?: return
+        if (feedVariants[head.id]?.isNotEmpty() == true) return
+        feedCurrentId = head.id; feedPageItemId = head.id; lastFeedIndex = 0
+        feedWantedIds = setOf(head.id)
+        resolveFeed(head, highPriority = true, priority = 0)
     }
 
     /** 切分类/切源/切网格：feed 取流链全回收，不占池。 */
@@ -7800,146 +7672,8 @@ class AppState(context: Context) {
         feedLoadingIds = emptySet()
     }
 
-    /**
-     * 285 首开竞速启动：首条无落盘流（带密钥流不落盘，
-     * 284 日记池60带流0、首开现取1962ms+首帧921ms）时，
-     * 上屏瞬间首条+下3候选 4 链最大并行（=实例池上限，
-     * 再多也跑不起来只会堵池），后台已被独占门挡住全
-     * 让路。先到先播换位首位；首条先到/首帧/滑走即结束
-     * 并回收外圈，后续正常窗口不增线程。
-     */
-    private fun startColdRaceIfNeeded() {
-        // 登录中不开竞速外圈（首条当前链照常）
-        if (isLoginInProgress()) return
-        if (!homeFeedCaliber || coldRaceActive) return
-        if (coldSegmentDiaryDone && coldGateReleased) return
-        if (feedPageIndex != 0) return
-        val head = homeItems.firstOrNull() ?: return
-        if (feedVariants[head.id]?.isNotEmpty() == true) return
-        // TV 池 2 实例只竞速首条+1 候选，8 候选全是
-        // priority<=1 会挤爆闸/池报模块超时；手机 8 不变
-        val candidates = homeItems.take(1) // 485学官方:冷启动只取首条,不竞速
-        coldRaceActive = candidates.size > 1
-        coldRaceHeadId = head.id
-        feedCurrentId = head.id
-        feedPageItemId = head.id
-        lastFeedIndex = 0
-        feedWantedIds = candidates.map { it.id }.toSet()
-        candidates.forEachIndexed { offset, item ->
-            resolveFeed(
-                item, highPriority = offset == 0,
-                priority = if (offset == 0) 0 else 1,
-            )
-        }
-        DiaryStore.add(
-            "首开竞速：${candidates.size}候选并行取流" +
-                "（首条无落盘流，后台独占门让路，先到先播）",
-        )
-        // 候选已有现成流（旧分类残留命中）直接换位播
-        val ready = candidates.drop(1).firstOrNull {
-            feedVariants[it.id]?.isNotEmpty() == true
-        }
-        if (ready != null) maybeColdRaceSwap(ready.id)
-        // 296 宽限期后复查：首条800ms还没出流且候选已就绪则换位
-        scope.launch {
-            delay(850L)
-            if (!coldRaceActive || feedPageIndex != 0) return@launch
-            val h = homeItems.firstOrNull() ?: return@launch
-            if (feedVariants[h.id]?.isNotEmpty() == true) return@launch
-            val r = homeItems.drop(1).take(7).firstOrNull {
-                feedVariants[it.id]?.isNotEmpty() == true
-            }
-            if (r != null) maybeColdRaceSwap(r.id)
-        }
-    }
 
-    /** 竞速结束回收：窗口回正常当前+2，外圈候选链取消
-     *  （暴增中不缩窗，暴增回收定时统一处理）。 */
-    private fun endColdRace(reason: String) {
-        if (!coldRaceActive) return
-        coldRaceActive = false
-        if (System.currentTimeMillis() < feedBurstUntil) return
-        val index = homeItems.indexOfFirst {
-            it.id == feedCurrentId
-        }.takeIf { it >= 0 } ?: feedPageIndex
-        val window = homeItems.drop(index).take(2) // 485当前+下一条
-        if (window.isEmpty()) return
-        feedWantedIds = window.map { it.id }.toSet()
-        val stale = feedJobs.keys.filter { it !in feedWantedIds }
-        for (id in stale) {
-            feedJobs.remove(id)?.first?.cancel()
-            if (id != playDramaId) cancelInFlightIfSoleWaiter("$id#0")
-            feedLoadingIds = feedLoadingIds - id
-        }
-        DiaryStore.add(
-            "首开竞速结束：$reason，回收外圈${stale.size}链，" +
-                "回正常窗口",
-        )
-    }
 
-    /** 竞速候选先到：换位到首位立即播（用户还没滑、
-     *  首条还没出流才换；看过的候选不换，除非首条已
-     *  失败）。首条链转预取继续跑，不浪费。 */
-    private fun maybeColdRaceSwap(finishedId: String) {
-        if (!coldRaceActive || feedPageIndex != 0) return
-        // 362 抖音官方推荐首条是官方首条，竞速只并行预取
-        // 不换位（换位即打乱官方顺序）；首条失败靠页内重试
-        if (officialOrder()) {
-            if (finishedId == homeItems.firstOrNull()?.id) {
-                endColdRace("官方首条先到")
-            }
-            return
-        }
-        val head = homeItems.firstOrNull() ?: return
-        if (head.id != coldRaceHeadId) {
-            coldRaceActive = false
-            return
-        }
-        if (finishedId == head.id) {
-            endColdRace("首条先到")
-            return
-        }
-        if (feedVariants[head.id]?.isNotEmpty() == true) {
-            endColdRace("首条已出流")
-            return
-        }
-        val candidateIndex = homeItems.indexOfFirst {
-            it.id == finishedId
-        }
-        if (candidateIndex !in 1..7) return
-        val candidate = homeItems[candidateIndex]
-        val headFailed = feedErrors.containsKey(head.id)
-        if (candidate.watched && !headFailed) return
-        // 296 换位宽限：上屏800ms内不换（给随机首条出流机会，
-        // 否则带流兜底条秒换位又变回同一视频）；首条失败立即换。
-        // 近期首条不换位（除非首条已失败没得选）
-        if (!headFailed &&
-            System.currentTimeMillis() - coldCachePublishedAt < 800L
-        ) return
-        if (!headFailed && candidate.id in recentHeadIds()) return
-        val swapped = homeItems.toMutableList()
-        swapped[0] = candidate
-        swapped[candidateIndex] = head
-        homeItems = swapped
-        // 299 换位必须粘住赢家：pager 按条目 key 锚定滚动
-        // 位置，只换列表顺序 pager 会追着原首条滚到它的
-        // 新下标，赢家在屏外播、用户盯着原首条转圈（日记
-        // #245：赢家45.9已首帧，用户看到的首帧47.8）。
-        // 会话键递增重建 pager，按 feedPageItemId 对位
-        // 赢家首位；冷启动首位换位、用户未滑，无感
-        feedSessionKey++
-        feedCurrentId = candidate.id
-        feedPageItemId = candidate.id
-        coldHeadId = candidate.id
-        noteRecentHead(candidate.id)
-        coldResolveDoneAt = System.currentTimeMillis()
-        DiaryStore.add(
-            "首开竞速先到先播：《${candidate.title}》换位首条，" +
-                "原首条《${head.title}》退到第${candidateIndex + 1}位，上屏后" +
-                "${System.currentTimeMillis() - coldCachePublishedAt}ms出流",
-        )
-        endColdRace("候选先到换位")
-    }
 
     fun retryFeed(drama: UiDrama) {
         variantCache.remove("${drama.id}#0")
@@ -8035,7 +7769,6 @@ class AppState(context: Context) {
                 if (variants.any { it.isExternalOrWeb }) {
                     // 外部条不拖冷启动门/竞速窗口
                     releaseColdGate("外部播放条")
-                    if (!revalidate) endColdRace("外部播放条")
                     if (drama.id in feedWantedIds || force) {
                         feedErrors = feedErrors +
                             (drama.id to "官方网页播放：点开详情选集")
@@ -8059,7 +7792,6 @@ class AppState(context: Context) {
                 }
                 scheduleFeedPoolSave()
                 // 285 竞速先到先播（首条先到则结束竞速回收）
-                if (!revalidate) maybeColdRaceSwap(drama.id)
                 DiaryStore.add(
                     "feed取流${
                         when {
@@ -8086,31 +7818,6 @@ class AppState(context: Context) {
                 ) {
                     feedErrors =
                         feedErrors + (drama.id to (e.message ?: "取流失败"))
-                }
-                // 285 竞速首条失败但候选已出流：候选顶上播，
-                // 不放门不记失败段；候选全失败才终局
-                if (!revalidate && coldRaceActive &&
-                    drama.id == coldRaceHeadId
-                ) {
-                    val ready = homeItems.drop(1)
-                        .take(if (tvDevice) 1 else 7) // 对齐竞速候选数
-                        .firstOrNull {
-                            feedVariants[it.id]?.isNotEmpty() == true
-                        }
-                    if (ready != null) maybeColdRaceSwap(ready.id)
-                }
-                // 竞速候选全失败才终局（TV 候选 2、手机 8，
-                // 口径同 startColdRaceIfNeeded）
-                val raceCount = if (tvDevice) 2 else 8
-                if (!revalidate && coldRaceActive &&
-                    homeItems.take(raceCount).isNotEmpty() &&
-                    homeItems.take(raceCount).all {
-                        feedErrors.containsKey(it.id)
-                    }
-                ) {
-                    endColdRace("候选全失败")
-                    releaseColdGate("竞速全失败")
-                    logColdSegment("取流失败")
                 }
                 // 当前条取流终局失败：放独占门，后台别陪等；
                 // 分段日记记未出首帧（竞速未决时等候选）
@@ -13760,8 +13467,6 @@ class AppState(context: Context) {
     private fun clearHomeCaches() {
         // 切源：pager 会话重建，落盘流时刻表随旧源清掉
         // 285 旧源竞速/暴增/预取链全回收，不占池堵新源
-        coldRaceActive = false
-        feedBurstUntil = 0L
         feedChangeTimes.clear()
         lastFeedIndex = -1
         cancelAllFeedJobs()
