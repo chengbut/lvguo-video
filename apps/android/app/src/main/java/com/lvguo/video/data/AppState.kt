@@ -6874,6 +6874,10 @@ class AppState(context: Context) {
         // 285 准入闸优先级：0 当前/播放/恢复，1 下一条/
         // 竞速候选，2 正常预取/下载/窥探，3 暴增外圈/重验
         priority: Int = 2,
+        // 490 手机当前集封顶 15s（实测取流 4.8-13.8s）：
+        // 超了快速落失败/force，不假等 20s 再叠重试；
+        // TV/预取/feed 传默认 20s 口径不变
+        timeoutMs: Long = RESOLVE_TIMEOUT_MS,
     ): List<UiVariant> {
         val key = "${drama.id}#$chapterIndex"
         if (!force) variantCache[key]?.let { (cached, storedAt) ->
@@ -7004,13 +7008,13 @@ class AppState(context: Context) {
             }
             waiterCounter.incrementAndGet()
             try {
-                val variants = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
+                val variants = withTimeoutOrNull(timeoutMs) {
                     deferred.await()
                 } ?: run {
                     // 超时摘表：下一轮/下一次调用另起一路，
                     // 不再 join 这一路挂住的请求
                     inFlight.remove(key, deferred)
-                    throw ModuleException("取流超时（20秒）")
+                    throw ModuleException("取流超时（${timeoutMs / 1000}秒）")
                 }
                 variantCache[key] = variants to System.currentTimeMillis()
                 DiaryStore.add(
@@ -7474,9 +7478,20 @@ class AppState(context: Context) {
         playerResolveKey = key
         playerResolveJob = scope.launch {
             try {
+                // 490 手机首路成功即播：单链单次（重试只由
+                // PlayerScreen 首播链 force 一次，不再内层
+                // retryOnce 叠成 4 次假等）；同步探针转后台
+                // 异步（最坏堵首播 2s），死线恢复链顺位换。
+                // TV 口径不变（retryOnce+同步探针+20s）
                 val variants = resolveVariants(
                     drama, chapterIndex, force = false,
-                    retryOnce = true, priority = 0,
+                    probe = tvDevice,
+                    retryOnce = tvDevice, priority = 0,
+                    timeoutMs = if (tvDevice) {
+                        RESOLVE_TIMEOUT_MS
+                    } else {
+                        15_000L
+                    },
                 )
                 // 只发布仍是当前集的结果，快切迟到不串集
                 if (playDramaId == drama.id &&
@@ -7555,6 +7570,24 @@ class AppState(context: Context) {
         val cachedAt = variantCache[key]?.second ?: 0L
         if (System.currentTimeMillis() - cachedAt < VARIANT_TTL_MS) return
         neighborJobs[key] = scope.launch {
+            // 490 当前集优先：当前集取流链还在跑时预载不入
+            // 闸排队（红果闸串行 1，预载排在当前集后、当前
+            // 集成功后又占闸挡恢复 force）；等当前集发布/
+            // 链结束再错峰 1.2s 预载下一集。详情预热无当前
+            // 链时不等，口径不变
+            if (!tvDevice) {
+                var waitedMs = 0L
+                while (waitedMs < 16_000L &&
+                    playerResolveKey == "${drama.id}#${target - 1}" &&
+                    playerResolveJob?.isActive == true &&
+                    !(playDramaId == drama.id &&
+                        playVariantsChapter == target - 1 &&
+                        playVariants.isNotEmpty())
+                ) {
+                    delay(250L)
+                    waitedMs += 250L
+                }
+            }
             delay(1_200L) // 487当前集稳播后错峰预载下一集,不抢首播带宽
             try {
                 // 267 切集预取不堵同步探针（探针转后台异步），
@@ -7585,7 +7618,11 @@ class AppState(context: Context) {
         // 等 needVariants 链结果：成功直接用其发布变体，
         // 失败立即 force，超时先取消旧链再 force，任一
         // 时刻只有一条取流链。手机口径不变
-        if (tvDevice) {
+        // 490 手机同 TV 单链：首播 needVariants 链与本
+        // force 链旧版双跑，红果闸串行 1 时 force 纯排队
+        // 叠时、成功后僵尸链还占闸挡下一集。先等首路，
+        // 首路成功即播，失败/超时才 force 一次
+        run {
             val key = "${drama.id}#$chapterIndex"
             val pending = playerResolveJob?.takeIf { it.isActive }
             if (pending != null && playerResolveKey != key) {
@@ -7598,7 +7635,11 @@ class AppState(context: Context) {
                 // 撞 30s 准备超时落失败页；预取收窄后链
                 // 正常应 10s 内出，超了早切 force 更划算）；
                 // 链失败快返回则不等满
-                withTimeoutOrNull(10_000L) { pending.join() }
+                // TV 等待封顶 10s（原口径）；手机首路封顶
+                // 15s（实测取流上限 13.8s，不误杀将成链）
+                withTimeoutOrNull(
+                    if (tvDevice) 10_000L else 15_000L,
+                ) { pending.join() }
                 if (playDramaId == drama.id &&
                     playVariantsChapter == chapterIndex &&
                     playVariants.isNotEmpty()
@@ -7614,7 +7655,7 @@ class AppState(context: Context) {
                 if (pending.isActive) {
                     // 超时未出结果：取消旧链再 force，不双跑
                     DiaryStore.add(
-                        "TV 首播单链：needVariants 链 10s 未出" +
+                        "首播单链：needVariants 链超时未出" +
                             "结果，取消旧链改 force 取流",
                     )
                     cancelInFlightIfSoleWaiter(key)
@@ -7622,8 +7663,22 @@ class AppState(context: Context) {
                 }
             }
         }
+        if (!tvDevice) {
+            // 490 当前集优先于下一集预载：预载链占闸（红果
+            // 串行 1）时 force 会排在它后面叠时；独占等待
+            // 才取消，首帧后 onPrefetchNeighbors 会重预载
+            val neighborKey = "${drama.id}#${chapterIndex + 1}"
+            neighborJobs.remove(neighborKey)?.cancel()
+            cancelInFlightIfSoleWaiter(neighborKey)
+        }
         val variants = resolveVariants(
             drama, chapterIndex, force = true, priority = 0,
+            probe = tvDevice,
+            timeoutMs = if (tvDevice) {
+                RESOLVE_TIMEOUT_MS
+            } else {
+                15_000L
+            },
         )
         val external = variants.firstOrNull { it.isExternalOrWeb }
         if (external != null) {

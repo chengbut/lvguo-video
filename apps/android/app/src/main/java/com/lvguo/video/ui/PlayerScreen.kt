@@ -1867,7 +1867,11 @@ fun PlayerScreen(
         }
     }
 
-    // 首播取址：20s 硬超时，失败隔 1.5s 自动重试一次，两次不成落失败页
+    // 首播取址：TV 20s 硬超时失败隔 1.5s 重试一次；
+    // 490 手机单轮：onRecoverResolve 内已含首路等待
+    // (<=15s)+force 一次(<=15s)，外层再重试只叠假等，
+    // 失败快速落失败页给手动重试。外层封顶 32s 盖住
+    // 首路+force 全程，防中途取消丢发布
     LaunchedEffect(chapterIndex, variant == null, failureText) {
         if (isLocalSource || variant != null || failureText.isNotBlank()) {
             return@LaunchedEffect
@@ -1876,8 +1880,10 @@ fun PlayerScreen(
         onNeedVariants(chapterIndex)
         var ok = false
         var lastResolveError = ""
-        for (tryIndex in 0..1) {
-            val resolved = withTimeoutOrNull(20_000L) {
+        for (tryIndex in 0..(if (isTv) 1 else 0)) {
+            val resolved = withTimeoutOrNull(
+                if (isTv) 20_000L else 32_000L,
+            ) {
                 runCatching { onRecoverResolve(chapterIndex) }
                     .onFailure { lastResolveError = it.message ?: "" }
                     .getOrNull()
