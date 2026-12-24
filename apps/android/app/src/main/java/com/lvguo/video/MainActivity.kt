@@ -916,14 +916,17 @@ fun LvguoApp(
     }
     val visibleTabs = remember(settings.historyTab, isTv) {
         Tab.entries.filter {
-            if (isTv) it != Tab.FOLLOWS &&
-                (it != Tab.HISTORY || settings.historyTab)
+            // TV 历史恒显示：不受 historyTab 开关隐藏
+            // （开关只管手机收藏页历史切换）
+            if (isTv) it != Tab.FOLLOWS
             else it == Tab.HOME || it == Tab.FAVORITES ||
                 it == Tab.FOLLOWS || it == Tab.MINE
         }
     }
-    LaunchedEffect(settings.historyTab) {
-        if (!settings.historyTab && tab == Tab.HISTORY) tab = Tab.HOME
+    LaunchedEffect(settings.historyTab, isTv) {
+        if (!isTv && !settings.historyTab &&
+            tab == Tab.HISTORY
+        ) tab = Tab.HOME
     }
     val message = appState.message
     LaunchedEffect(message) {

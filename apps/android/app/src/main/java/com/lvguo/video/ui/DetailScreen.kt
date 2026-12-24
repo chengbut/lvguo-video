@@ -395,7 +395,6 @@ fun DetailScreen(
                         TvDetailHeader(
                             drama = drama,
                             isFavorite = isFavorite,
-                            isFollowing = isFollowing,
                             blurCover = blurCover,
                             playTitle = fullPlayTitle,
                             onPlay = {
@@ -408,7 +407,6 @@ fun DetailScreen(
                             },
                             onBack = onBack,
                             onToggleFavorite = onToggleFavorite,
-                            onToggleFollow = onToggleFollow,
                             playInitialFocus = !tvErrorVisible,
                             playFocusKey = drama.id to tvPlayReturnTick,
                         )

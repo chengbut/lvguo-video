@@ -812,6 +812,26 @@ fun HistoryScreen(
     }
     val firstHistoryKey = shown.firstOrNull()
         ?.let { historyKeyOf(it) }
+    // TV 历史/收藏列数降到 5~6 列：旧 7~9 列卡小字难读、
+    // 海报解码多滚动卡；大卡密度档 5 列、其余 6 列。
+    // 手机列数不变
+    val historyColumns =
+        if (isTv) gridColumns().coerceIn(5, 6)
+        else gridColumns()
+    // TV 下两行封面预取：焦点行往下两行先解码进缓存，
+    // 下键滚动时封面不白闪。CoverLoader 自带去重/封顶，
+    // 焦点每移一格重发也只补新行
+    LaunchedEffect(isTv, lastFocusedIndex, historyColumns, shown) {
+        if (isTv && shown.isNotEmpty()) {
+            val start = (lastFocusedIndex / historyColumns + 1) *
+                historyColumns
+            CoverLoader.prefetch(
+                shown.drop(start).take(historyColumns * 2)
+                    .map { it.drama.coverUrl },
+                maxPixelSize = 320, // 与网格格子解码档一致
+            )
+        }
+    }
     // 空列表焦点落点：同步优先，其次清空，都没有才
     // 落空态可聚焦钮（清空后清空钮消失，同此口径交接）
     val emptyFocusOnSync = shown.isEmpty() && onSyncHistory != null
@@ -1242,12 +1262,6 @@ fun HistoryScreen(
             return@Column
         }
         val groups = historyGroups
-        // 1.0.93 TV 历史列数通用分档 +2，钳 7~9 列：
-        // 旧 +4 在 960dp 屏 10 列卡太小字难读、海报
-        // 解码多滚动卡；+2 后卡与字放大、一屏更轻
-        val historyColumns =
-            if (isTv) (gridColumns() + 2).coerceIn(7, 9)
-            else gridColumns()
         LazyVerticalGrid(
             columns = GridCells.Fixed(historyColumns),
             state = historyGridState,
@@ -5628,36 +5642,8 @@ fun MineScreen(
                 UpdateChecker.setCheckEnabled(mineContext, it)
             }
         }
-        // 386 追剧已上手机底栏，我的页不再重复摆追剧卡；
-        // TV 保持原卡，下个正式版本再统一
-        if (isTv) MineEntryCard(
-            kind = "follow", title = "追剧",
-            subtitle = run {
-                val updated = follows.count {
-                    it.latestEpisodes > it.knownEpisodes
-                }
-                when {
-                    updated > 0 -> "$updated 部有新集更新"
-                    follows.isNotEmpty() -> "共 ${follows.size} 部，暂无更新"
-                    else -> "新集更新提醒"
-                }
-            },
-            expanded = expandedSection == "追剧",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "追剧") null else "追剧"
-            },
-        ) {
-            FollowListContent(
-                follows, onCheckFollows, onUnfollow,
-                onOpenFollow = { entry ->
-                // 先关二级弹窗再进详情，免详情被弹窗盖住
-                expandedSection = null
-                onOpenFollow(entry)
-                },
-                onUnfollowBatch = onUnfollowBatch,
-            )
-        }
+        // TV 追剧卡已去（与手机一致无追剧入口，
+        // 追剧数据/同步保留不动）
         if (settings.versionText.isNotBlank()) {
             Box(Modifier.fillMaxWidth()
                 .padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 16.dp),

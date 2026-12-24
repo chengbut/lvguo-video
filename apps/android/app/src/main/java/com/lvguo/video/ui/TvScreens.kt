@@ -179,13 +179,11 @@ fun TvNumericKeyboard(
 fun TvDetailHeader(
     drama: UiDrama,
     isFavorite: Boolean,
-    isFollowing: Boolean,
     blurCover: Boolean,
     playTitle: String,
     onPlay: () -> Unit,
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
-    onToggleFollow: () -> Unit,
     // 详情错误卡可见时播放钮不挂初始焦点（初始焦点只归
     // 错误卡重试，防双初始竞态）；错误卡移除后调用方以
     // playFocusKey 变化重新请求，焦点归还播放钮
@@ -288,7 +286,8 @@ fun TvDetailHeader(
                 }
             }
             Spacer(Modifier.height(20.dp))
-            // 按钮行：播放主按钮（初始焦点）+ 追剧 + 收藏
+            // 按钮行：播放主按钮（初始焦点）+ 收藏
+            // （TV 去追剧入口，追剧数据/同步不动）
             Row(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -334,11 +333,6 @@ fun TvDetailHeader(
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
-                TvPillButton(
-                    if (isFollowing) "已追剧" else "追剧",
-                    selected = isFollowing,
-                    onClick = onToggleFollow,
-                )
                 TvPillButton(
                     if (isFavorite) "已收藏" else "收藏",
                     selected = isFavorite,
