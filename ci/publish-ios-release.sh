@@ -3,7 +3,7 @@
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; RUN_ID="51634632695"; EXPECT_BUILD="247"
+REPO="${REPO:?}"; RUN_ID="51643524860"; EXPECT_BUILD="248"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 IDS=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="lvguo-native-ios-unsigned" and .expired==false) | .id')
 echo "artifact ids: $IDS"
@@ -36,7 +36,7 @@ entry={
  "buildVersion":str(expect),
  "date":datetime.date.today().isoformat(),
  "downloadURL":"https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
- "localizedDescription":f"1.0.0({expect})：改动1-10/14-20（站源入口/标题上移/悬浮玻璃/网格秒显/回顶部/去追剧换历史/收藏只显收藏/账号头像与手动同步/我的设备挪账号/我的列表/字幕弹幕流量下载/播放手势与日记上报/站源两列/18+密码面容门）。真机未验",
+ "localizedDescription":f"1.0.0({expect})：改动11-13合并+样图逐页重做(紧凑列表/榜单去字16:9/回顶部真滚紧贴搜索)+外观整合青少年护眼音量均衡隐私+播放方向+账号手动同步。真机未验",
  "size":size,"version":"1.0.0"}
 for fn,prefix in [('altstore-source.json',''),('altstore-source-cn.json','https://gh-proxy.com/')]:
     d=json.load(open(fn)); vs=d['apps'][0]['versions']
