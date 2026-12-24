@@ -10,7 +10,6 @@ final class TabSelectionStore: ObservableObject {
     static let home = 0
     static let history = 1
     static let favorites = 2
-    static let follow = 3
     static let downloads = 3
     static let mine = 4
     static let search = 5
@@ -26,16 +25,12 @@ final class TabSelectionStore: ObservableObject {
 /// 根视图：5 页 TabView。iOS 26 上 TabView 自带原生液态玻璃底栏，无需任何模拟。
 /// 外观设置在此全局生效：主题模式 → preferredColorScheme、
 /// 主题色板种子色 → 全局 tint、纯黑深色 → 窗口底色、
-/// 「在主页底栏显示历史」→ 历史页签的显隐、
 /// 「打开应用时显示收藏页」→ 启动初始页签（首页/收藏）。
 struct ContentView: View {
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var settingsStore: SettingsStore
     @StateObject private var tabSelection: TabSelectionStore
-    @ObservedObject private var followBadge = FollowBadgeStore.shared
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var badgeRefreshedAt: Date?
 
     /// initialTab 只在启动时由 App 传入一次（见
     /// TabSelectionStore.init 的注释）；运行中切页
@@ -86,13 +81,12 @@ struct ContentView: View {
             }
             Tab("收藏", systemImage: "star.fill",
                 value: TabSelectionStore.favorites) {
-                HistoryView(merged: true)
+                HistoryView(lockedFavoritesOnly: true)
             }
-            Tab("追剧", systemImage: "heart.fill",
-                value: TabSelectionStore.follow) {
-                FollowView()
+            Tab("历史", systemImage: "clock",
+                value: TabSelectionStore.history) {
+                HistoryView()
             }
-            .badge(followBadge.updateCount)
             Tab("我的", systemImage: "person.crop.circle.fill",
                 value: TabSelectionStore.mine) {
                 MineView()
@@ -118,7 +112,7 @@ struct ContentView: View {
                 // 恒不等，缩放/点按补发全失效
                 visibleTags: [TabSelectionStore.home,
                     TabSelectionStore.favorites,
-                    TabSelectionStore.follow,
+                    TabSelectionStore.history,
                     TabSelectionStore.mine,
                     TabSelectionStore.search],
                 selected: tabSelection.selected,
@@ -136,95 +130,15 @@ struct ContentView: View {
             applyWindowBackground()
             applyCompactTabBarAppearance()
         }
-        .task(id: "\(moduleStore.currentSourceId)|\(moduleStore.revision(for: moduleStore.currentSourceId))") {
-            await refreshFollowBadge()
-        }
-        // 回前台刷新角标（181：旧版只算当前源
-        // 且回前台不刷新，切源还清零抹掉其它
-        // 源更新数）。60 秒节流防频繁回前台
-        // 扇出打各源；force=false 走源内节流
-        .onChange(of: scenePhase) { _, phase in
-            guard phase == .active else { return }
-            if let badgeRefreshedAt,
-               Date().timeIntervalSince(badgeRefreshedAt)
-                   < 60 {
-                return
-            }
-            Task { await refreshFollowBadge() }
-        }
         .onChange(of: appearance.pureBlack) { _, _ in
             applyWindowBackground()
         }
         .onChange(of: appearance.themeMode) { _, _ in
             applyWindowBackground()
         }
-        // 状态一致：正停在历史页签时关掉历史页签，
-        // selection 不能指向已不存在的 tag（会留空白页）
-        .onChange(of: tabSelection.selected) { _, newValue in
+        .onChange(of: tabSelection.selected) { _, _ in
             Haptics.selection()
-            if newValue == TabSelectionStore.history {
-                tabSelection.selected = TabSelectionStore.favorites
-            }
         }
-    }
-
-    /// 追剧角标全源合并（181）：全部支持追剧
-    /// 的源一起拉，同剧跨源（mergeKey）只算
-    /// 一部；某源失败保留它上次的贡献不整批
-    /// 清零——全源失败才不动旧角标
-    @MainActor
-    private func refreshFollowBadge() async {
-        badgeRefreshedAt = Date()
-        // 共存防重复（193）：与追剧页同目标
-        // 构建，triple 已覆盖平台不双打官方
-        let providers = FollowTargets.build(
-            modules: moduleStore.modules,
-            currentSourceId: moduleStore.currentSourceId,
-            providerFor: { moduleStore.provider(for: $0) })
-        guard !providers.isEmpty else {
-            followBadge.updateCount = 0
-            return
-        }
-        let results = await withTaskGroup(
-            of: [FollowDramaItem]?.self
-        ) { group in
-            for target in providers {
-                group.addTask {
-                    let provider = target.provider
-                    guard let result = await provider
-                        .followList(
-                            force: false,
-                            accountId: target.accountId)
-                    else { return nil }
-                    return result.items.map { item in
-                        var item = item
-                        item.source = ModuleManifest
-                            .canonicalModuleId(
-                                source: provider.manifest.id,
-                                platform: item.platform)
-                        return item
-                    }
-                }
-            }
-            var collected: [[FollowDramaItem]?] = []
-            for await entry in group {
-                collected.append(entry)
-            }
-            return collected
-        }
-        let succeeded = results.compactMap { $0 }
-        guard !succeeded.isEmpty else { return }
-        // 部分源失败时角标只增不减到成功源的
-        // 合并数以下：失败源的更新数未知，宁可
-        // 保留旧角标下限，不误报已清
-        let mergedCount = Set(
-            succeeded.flatMap { $0 }
-                .filter(\.hasUpdate)
-                .map(\.mergeKey)).count
-        followBadge.updateCount =
-            succeeded.count < providers.count
-            ? max(followBadge.updateCount, mergedCount)
-            : mergedCount
     }
 
     /// 240 底栏缩小：系统液态玻璃胶囊外框尺寸由

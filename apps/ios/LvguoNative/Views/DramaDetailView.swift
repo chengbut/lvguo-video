@@ -61,8 +61,8 @@ struct DramaDetailView: View {
     let item: DramaItem
     /// 短视频详情（与短剧严格区分）：全屏呈现、
     /// 导航透明、无集数/选季/选集/下载选集/收藏
-    /// 星标/追剧，只留标题简介 + 播放；关注只在
-    /// 短视频右侧栏与作者页，不在这里混短剧追剧
+    /// 星标，只留标题简介 + 播放；关注只在
+    /// 短视频右侧栏与作者页
     var shortVideoDetail: Bool = false
     /// 全屏呈现时的关闭动作（短视频详情自带
     /// 关闭钮，导航栏透明隐藏）
@@ -138,18 +138,6 @@ struct DramaDetailView: View {
     /// 能力的模块）：异步取、取到才换，取不到/失败
     /// 一律回退条目内联 cover，不阻塞首屏
     @State private var resolvedCoverURL: String?
-    @State private var followState: Bool?
-    @State private var followBusy = false
-    /// 追剧状态查询在途守卫：重试连点不许并发
-    /// loadFollowState 重复 followSeen 多扣角标
-    @State private var followLoadBusy = false
-    /// 追剧状态加载失败的明确态：followState=nil
-    /// 分不清「没查/查失败」，失败单独标记，
-    /// 按钮呈现重试入口而不是按未追剧误导点按
-    @State private var followLoadFailed = false
-    /// 追剧操作代次：切季后旧操作收尾不许清掉
-    /// 新季的 busy、更不许把旧季结果写到新季
-    @State private var followToken = 0
     /// toast 序号：同文案连点也要重新触发呈现
     /// 与自动消失计时，靠序号变化驱动
     @State private var messageSeq = 0
@@ -271,245 +259,6 @@ struct DramaDetailView: View {
         let current = historyStore.entry(
             forDramaId: drama.id)?.favorite ?? false
         applyFavorite(drama: drama, target: !current)
-    }
-
-    private func loadFollowState() async {
-        // 短视频详情不查短剧追剧状态；查询在途
-        // 时重试连点直接返回，不并发多扣角标。
-        // busy 按 followToken 对号清：切季作废
-        // 旧查询后，旧收尾不许解锁新季查询
-        guard !shortVideoDetail, provider.supportsFollow,
-              !followLoadBusy else { return }
-        followLoadBusy = true
-        let loadToken = followToken
-        defer {
-            if loadToken == followToken {
-                followLoadBusy = false
-            }
-        }
-        // 捕获条目对号：切季后旧季查询回来不许
-        // 把旧季追剧态写到新季按钮上
-        let itemId = activeItem.id
-        let sourceId = displayDrama.sourceId
-        // 带 platform（181 合并核验）：多账号源
-        // 不带平台查的是默认槽，追剧态串平台
-        guard let result = await provider.isFollowing(
-            sourceId: sourceId,
-            accountId: displayDrama.platform
-        ) else {
-            // 失败落明确状态：按钮变重试入口，
-            // 不再静默停在「未追剧」假象上
-            if activeItem.id == itemId, !Task.isCancelled,
-               loadToken == followToken {
-                followState = nil
-                followLoadFailed = true
-            }
-            return
-        }
-        // 切季作废的旧查询（loadToken 已变）不写
-        // 状态、不 followSeen、不扣角标
-        guard activeItem.id == itemId, !Task.isCancelled,
-              loadToken == followToken else { return }
-        followLoadFailed = false
-        followState = result != nil
-        if let item = result, item.hasUpdate {
-            await provider.followSeen(
-                sourceId: item.sourceId,
-                accountId: item.platform.isEmpty
-                    ? displayDrama.platform : item.platform)
-            FollowBadgeStore.shared.updateCount = max(
-                0, FollowBadgeStore.shared.updateCount - 1
-            )
-        }
-    }
-
-    /// 本机合并记录里同剧的全部已知源条目
-    /// （主源 + alternates，alternates 存
-    /// "source:sourceId" 逗号分隔，sourceId
-    /// 本身可带平台冒号，只切第一个冒号）
-    private func knownFollowEntries(
-        title: String
-    ) -> [(source: String, sourceId: String)] {
-        let key = OwnAccountStore.followTitleKey(title)
-        guard !key.isEmpty,
-              let record = OwnAccountStore.shared
-                .syncedFollowRecords().first(where: {
-                    OwnAccountStore.followTitleKey(
-                        $0.title) == key
-                })
-        else { return [] }
-        var entries: [(String, String)] = []
-        if !record.source.isEmpty, !record.dramaId.isEmpty {
-            entries.append((record.source, record.dramaId))
-        }
-        for part in record.chapterId.split(separator: ",") {
-            let text = String(part)
-            guard let colon = text.firstIndex(of: ":")
-            else { continue }
-            let source = String(text[..<colon])
-            let sourceId = String(
-                text[text.index(after: colon)...])
-            if !source.isEmpty, !sourceId.isEmpty,
-               !entries.contains(where: {
-                   $0.0 == source && $0.1 == sourceId
-               }) {
-                entries.append((source, sourceId))
-            }
-        }
-        // 归属归一去重（193）：旧 triple 备选
-        // 与单源主条目同平台同剧只留一份，
-        // 取消追剧不向同一官方账号发两次
-        var seen = Set<String>()
-        return entries.compactMap { entry in
-            let platform = entry.1
-                .split(separator: ":").first
-                .map(String.init) ?? ""
-            let source = ModuleManifest
-                .canonicalModuleId(
-                    source: entry.0, platform: platform)
-            let key = source + ":" + entry.1
-            guard seen.insert(key).inserted
-            else { return nil }
-            return (source: source, sourceId: entry.1)
-        }
-    }
-
-    private func knownFollowAlternates(
-        title: String, excludingSource: String,
-        excludingSourceId: String
-    ) -> [String] {
-        knownFollowEntries(title: title)
-            .filter {
-                !($0.source == excludingSource
-                    && $0.sourceId == excludingSourceId)
-            }
-            .map { "\($0.source):\($0.sourceId)" }
-    }
-
-    private func toggleFollow() {
-        guard !followBusy, !followLoadBusy else { return }
-        Haptics.selection()
-        followBusy = true
-        followToken += 1
-        let token = followToken
-        // 追剧与收藏独立（取消追剧不删收藏）：状态
-        // 未知时不拿收藏态冒充追剧态——只收藏没
-        // 追剧的剧旧版会误发取消追剧
-        let target = !(followState ?? false)
-        let drama = displayDrama
-        let itemId = activeItem.id
-        let episode = historyEntry?.episodeNumber ?? 0
-        Task {
-            // 只清自己那次的 busy：切季后新季已
-            // 开始的操作不许被旧任务收尾解锁
-            defer { if token == followToken { followBusy = false } }
-            guard let followed = await provider.setFollow(
-                drama: drama, followed: target,
-                episode: episode
-            ) else {
-                if activeItem.id == itemId {
-                    showMessage("追剧操作失败，请重试")
-                }
-                return
-            }
-            // 角标不在此刷新：追剧不使用源隔离，
-            // 单源 followList 的计数覆盖会抹掉其它
-            // 源的更新数；合并计数由追剧页全源拉取
-            // 时重算（进追剧页即刷新）
-            // 追剧同时加入收藏，取消追剧不删收藏：
-            // 只在 followed=true 时落收藏。收藏按
-            // 源隔离、按当前源记：id/source 归一到
-            // 当前源，不串到剧目自带的其它源记录
-            var favoriteDrama = drama
-            favoriteDrama.source = provider.manifest.id
-            favoriteDrama.id =
-                "\(provider.manifest.id):\(drama.sourceId)"
-            guard activeItem.id == itemId else {
-                // 切季后按捕获的旧季剧目落收藏，
-                // 不碰当前季星标
-                if followed {
-                    applyFavorite(drama: favoriteDrama, target: true)
-                }
-                return
-            }
-            if followed {
-                followState = true
-                followLoadFailed = false
-                applyFavorite(drama: favoriteDrama, target: true)
-                // 保留已知备选源（181 合并核验）：旧版
-                // alternates 传空把合并记录里其它源
-                // 条目抹掉，取消时再也找不到全源
-                OwnAccountStore.shared.pushFollow(
-                    source: provider.manifest.id,
-                    sourceId: drama.sourceId,
-                    title: drama.title, cover: drama.coverURL,
-                    knownEpisodes: episode,
-                    latestEpisodes: drama.totalEpisodes,
-                    alternates: knownFollowAlternates(
-                        title: drama.title,
-                        excludingSource: provider.manifest.id,
-                        excludingSourceId: drama.sourceId))
-            } else {
-                // 取消追剧全源（181 合并核验）：追剧
-                // 不隔离，只取消当前源就发全局墓碑
-                // 会把其它源仍在追的剧藏掉且下次拉
-                // 取复活。已知合并记录的全部源逐个
-                // 取消，全成功才发墓碑；任一失败不
-                // 发墓碑、状态保持已追剧可重试
-                var allSucceeded = true
-                for entry in knownFollowEntries(
-                    title: drama.title)
-                where !(entry.source
-                            == provider.manifest.id
-                        && entry.sourceId == drama.sourceId) {
-                    guard let other = moduleStore
-                        .provider(for: entry.source),
-                          other.supportsFollow
-                    else {
-                        // 源不可用以总账本墓碑为准
-                        // （182），不挡取消追剧
-                        continue
-                    }
-                    var otherDrama = DramaItem()
-                    otherDrama.id =
-                        "\(entry.source):\(entry.sourceId)"
-                    otherDrama.source = entry.source
-                    otherDrama.sourceId = entry.sourceId
-                    otherDrama.title = drama.title
-                    // 平台从槽位声明认前缀，不硬编码
-                    for slot in other.manifest.accountSlots
-                    where entry.sourceId
-                        .hasPrefix(slot.id + ":") {
-                        otherDrama.platform = slot.id
-                        break
-                    }
-                    if await other.setFollow(
-                        drama: otherDrama, followed: false
-                    ) == nil {
-                        allSucceeded = false
-                    }
-                }
-                guard activeItem.id == itemId else {
-                    if allSucceeded {
-                        OwnAccountStore.shared
-                            .pushFollowTombstone(
-                                title: drama.title)
-                    }
-                    return
-                }
-                if allSucceeded {
-                    followState = false
-                    followLoadFailed = false
-                    OwnAccountStore.shared
-                        .pushFollowTombstone(
-                            title: drama.title)
-                } else {
-                    followState = true
-                    showMessage(
-                        "部分源取消追剧失败，请重试")
-                }
-            }
-        }
     }
 
     var body: some View {
@@ -650,23 +399,6 @@ struct DramaDetailView: View {
                                 systemImage: isFavorite
                                     ? "star.fill" : "star")
                         }
-                        if provider.supportsFollow {
-                            Button {
-                                if followLoadFailed,
-                                   followState == nil {
-                                    Task {
-                                        await loadFollowState()
-                                    }
-                                } else {
-                                    toggleFollow()
-                                }
-                            } label: {
-                                Label(
-                                    (followState ?? isFavorite)
-                                        ? "取消追剧" : "追剧",
-                                    systemImage: "heart")
-                            }
-                        }
                         Button {
                             downloadMode.toggle()
                             if downloadMode {
@@ -716,7 +448,6 @@ struct DramaDetailView: View {
                 historyStore: historyStore)
             await loadDetail()
         }
-        .task(id: activeItem.sourceId) { await loadFollowState() }
         // 封面分档（cover 能力）：进页异步问模块要封
         // 面地址（ai2048 走 image/proxy 解密图、taiav
         // 补全相对地址），显示框 100×150，加载器按
@@ -919,7 +650,7 @@ struct DramaDetailView: View {
 
     /// 沉浸大图头（161 参考布局）：封面整宽出血
     /// 压暗，标题/元信息胶囊/简介压图，播放大
-    /// 胶囊在图内底部；收藏/追剧/下载移操作行，
+    /// 胶囊在图内底部；收藏/下载移操作行，
     /// 作用与原按钮完全一致
     private func header(drama displayDrama: DramaItem) -> some View {
         let coverText = resolvedCoverURL ?? displayDrama.coverURL
@@ -1057,7 +788,7 @@ struct DramaDetailView: View {
         .clipped()
     }
 
-    /// 操作行（161 参考布局）：收藏/追剧/下载
+    /// 操作行（161 参考布局）：收藏/下载
     /// 选集玻璃圆钮+文字，动作与原头部按钮一致
     private func operationRow(drama: DramaItem) -> some View {
         GlassEffectContainer(spacing: 10) {
@@ -1078,41 +809,6 @@ struct DramaDetailView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                if provider.supportsFollow {
-                    Button {
-                        if followLoadFailed, followState == nil {
-                            Task { await loadFollowState() }
-                        } else {
-                            toggleFollow()
-                        }
-                    } label: {
-                        VStack(spacing: 4) {
-                            if followBusy || followLoadBusy {
-                                ProgressView()
-                                    .frame(width: 44, height: 44)
-                            } else {
-                                GlassCircleLabel(
-                                    systemImage:
-                                        (followState ?? isFavorite)
-                                        ? "heart.fill" : "heart",
-                                    tinted:
-                                        followState ?? isFavorite
-                                )
-                            }
-                            Text(followLoadFailed
-                                    && followState == nil
-                                ? "追剧重试"
-                                : ((followState ?? isFavorite)
-                                    ? "已追剧" : "追剧"))
-                                .font(.caption)
-                                .lineLimit(1)
-                        }
-                        .frame(minWidth: 64, minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(followBusy || followLoadBusy)
-                }
                 Button {
                     downloadMode.toggle()
                     if downloadMode {
@@ -1548,17 +1244,12 @@ struct DramaDetailView: View {
             message = nil
             resolvingIndex = nil
             resolvingSince = nil
-            // 在途任务代次作废：旧季取址/追剧收尾
+            // 在途任务代次作废：旧季取址收尾
             // 不许清新季标记或写新季状态
             resolvingToken += 1
-            followToken += 1
-            followBusy = false
-            followLoadBusy = false
-            // 下载模式与追剧态是上一季的：不清会
-            // 让新季点集直接下载、追剧钮串季
+            // 下载模式是上一季的：不清会让新季
+            // 点集直接下载
             downloadMode = false
-            followState = nil
-            followLoadFailed = false
         }
         Task { await loadDetail() }
     }

@@ -42,24 +42,19 @@ struct HistoryView: View {
     @State private var query = ""
     /// 收藏锁定模式（2.2.21）：true = 收藏页签，只显
     /// 示收藏；false = 历史页签，显示全部。默认 false，
-    /// 历史页签与「我的」里的观看记录入口都不用传参
+    /// 历史页签不用传参
     let lockedFavoritesOnly: Bool
-    /// 合并模式（底栏收藏位）：页内分段切收藏/历史，
-    /// 默认收藏
-    let merged: Bool
-    @State private var showFavorites = true
     /// 多选删除（182）：去掉一键清空，历史/
     /// 收藏只单个/多选逐条删除逐条墓碑
     @State private var selecting = false
     @State private var selectedIds: Set<String> = []
 
-    init(lockedFavoritesOnly: Bool = false, merged: Bool = false) {
+    init(lockedFavoritesOnly: Bool = false) {
         self.lockedFavoritesOnly = lockedFavoritesOnly
-        self.merged = merged
     }
 
     private var favoritesOnly: Bool {
-        merged ? showFavorites : lockedFavoritesOnly
+        lockedFavoritesOnly
     }
 
     var body: some View {
@@ -95,10 +90,6 @@ struct HistoryView: View {
                 selecting = false
                 selectedIds = []
             }
-            .onChange(of: showFavorites) { _, _ in
-                selecting = false
-                selectedIds = []
-            }
             .onChange(of: historyStore.entries.count) { _, _ in
                 selectedIds = selectedIds.intersection(
                     historyStore.entries.map(\.dramaId))
@@ -106,16 +97,6 @@ struct HistoryView: View {
             .navigationTitle(favoritesOnly ? "收藏" : "历史")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if merged {
-                    ToolbarItem(placement: .principal) {
-                        Picker("收藏历史", selection: $showFavorites) {
-                            Text("收藏").tag(true)
-                            Text("历史").tag(false)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 160)
-                    }
-                }
                 if selecting {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("取消") {

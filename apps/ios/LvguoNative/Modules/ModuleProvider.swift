@@ -845,16 +845,14 @@ struct ModuleProvider {
     /// 日记）。返回模块接受的条数（data.accepted），缺
     /// 该字段也按未实现处理。解包沿用 accountProfile
     /// 的方式（{ok,data} 信封或直接字典）
-    /// 官方库源（193）：声明 librarySync 且无
-    /// followSyncEntry 的源（三单源/triple）
-    /// 账号动作是 history/favorites/follow
-    /// 列表读 + setFavorite/setFollow/progress
-    /// 单条写回，与抖音 followList 口径不同；
+    /// 官方库源（193）：声明 librarySync 的源
+    /// （三单源/triple）账号动作是
+    /// history/favorites 列表读 +
+    /// setFavorite/progress 单条写回；
     /// 按能力判定不写死模块 id
     var usesOfficialLibrary: Bool {
-        manifest.followSyncEntry.isEmpty
-            && manifest.capabilities
-                .contains("librarySync")
+        manifest.capabilities
+            .contains("librarySync")
     }
 
     /// 官方库单条写回翻译（193）：源拒绝
@@ -1117,250 +1115,6 @@ struct ModuleProvider {
             }
         }
         return anyAccepted ? acceptedTotal : nil
-    }
-
-    var supportsFollow: Bool { manifest.hasFollowCapability }
-
-    /// 追剧列表（抖音 1.0.12）：accountEntry followList，
-    /// force/manual 才拉云端，自动调用模块内节流。
-    func followList(force: Bool, accountId: String = "") async
-        -> (items: [FollowDramaItem], updateCount: Int)? {
-        guard supportsFollow else { return nil }
-        // 官方库源列表读动作是 "follow"（193）：
-        // 宿主旧调 followList 源回未知动作，
-        // 追剧恒空。抖音 followSyncEntry 不变
-        let action = !manifest.followSyncEntry.isEmpty
-            ? manifest.followSyncEntry
-            : usesOfficialLibrary ? "follow" : "followList"
-        let effectiveId = accountId.isEmpty
-            ? (manifest.singleAccountSlot?.id ?? "")
-            : accountId
-        // 官方库追剧列表 60 秒缓存（防风控）：
-        // 详情页 isFollowing 派生/角标/追剧页
-        // 共用一轮，不连环打官方；force 绕过
-        let cacheKey = manifest.id + "|" + effectiveId
-        if usesOfficialLibrary, !force,
-           let cached = Self.followListCache
-               .get(cacheKey) {
-            return cached
-        }
-        guard let raw = await accountEntry(
-            action: action,
-            payload: {
-                var payload: [String: Any] = [
-                    "limit": effectiveId.isEmpty ? 300 : 100,
-                    "force": force, "manual": force]
-                if !effectiveId.isEmpty {
-                    payload["accountId"] = effectiveId
-                    payload["platform"] = effectiveId
-                }
-                return payload
-            }()
-        ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
-           data["message"] == nil else { return nil }
-        // 官方库 supported:false（如实不支持）
-        // 按失败回 nil，调用方保留旧列表/缓存
-        if usesOfficialLibrary,
-           data["supported"] != nil,
-           !JSON.dictBool(data["supported"]) {
-            return nil
-        }
-        let rows = (data["items"] as? [Any]) ?? (data["follows"] as? [Any]) ?? []
-        let slotIds = manifest.accountSlots.map(\.id)
-        let items = rows.prefix(200).compactMap {
-            ($0 as? [String: Any]).flatMap(FollowDramaItem.parse)
-        }.map { item in
-            // 平台区分认 manifest 槽位声明（181），
-            // 不靠宿主硬编码平台名前缀：sourceId
-            // 带槽位前缀且条目没给 platform 时
-            // 才派生；sourceId 前缀保留（详情/
-            // 历史口径都是 platform:rawId）
-            var item = item
-            if item.platform.isEmpty {
-                for slot in slotIds
-                where item.sourceId.hasPrefix(slot + ":") {
-                    item.platform = slot
-                    break
-                }
-            }
-            return item
-        }
-        let count = data["updateCount"] != nil
-            ? JSON.dictInt(data["updateCount"])
-            : items.filter(\.hasUpdate).count
-        if usesOfficialLibrary {
-            Self.followListCache.set(
-                cacheKey, (items, count))
-        }
-        return (items, count)
-    }
-
-    /// 官方库追剧列表缓存（60 秒，见 followList）
-    private final class FollowListCacheStore {
-        static let shared = FollowListCacheStore()
-        private let lock = NSLock()
-        private var entries: [String: (
-            at: Date,
-            value: (items: [FollowDramaItem],
-                    updateCount: Int)
-        )] = [:]
-        func get(
-            _ key: String
-        ) -> (items: [FollowDramaItem],
-              updateCount: Int)? {
-            lock.lock()
-            defer { lock.unlock() }
-            guard let entry = entries[key],
-                  Date().timeIntervalSince(entry.at)
-                      < 60 else { return nil }
-            return entry.value
-        }
-        func set(
-            _ key: String,
-            _ value: (items: [FollowDramaItem],
-                      updateCount: Int)
-        ) {
-            lock.lock()
-            defer { lock.unlock() }
-            entries[key] = (Date(), value)
-        }
-        func invalidate(moduleId: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            entries = entries.filter {
-                !$0.key.hasPrefix(moduleId + "|")
-            }
-        }
-    }
-    private static var followListCache:
-        FollowListCacheStore { .shared }
-
-    func isFollowing(sourceId: String, accountId: String = "") async -> FollowDramaItem?? {
-        guard supportsFollow else { return nil }
-        // 官方库源无 isFollowing 动作（193）：
-        // 由追剧列表派生（60 秒缓存不连环打
-        // 官方），列表拉不到回 nil 未知，
-        // 不误报未追剧
-        if usesOfficialLibrary {
-            let slotId = accountId.isEmpty
-                ? (manifest.singleAccountSlot?.id ?? "")
-                : accountId
-            guard let result = await followList(
-                force: false, accountId: slotId)
-            else { return nil }
-            if let item = result.items.first(where: {
-                $0.sourceId == sourceId
-                    || $0.sourceId.hasSuffix(
-                        ":" + sourceId)
-                    || sourceId.hasSuffix(
-                        ":" + $0.sourceId)
-            }) {
-                return .some(item)
-            }
-            return .some(nil)
-        }
-        guard let raw = await accountEntry(
-            action: "isFollowing", payload: {
-                var payload: [String: Any] = ["sourceId": sourceId]
-                if !accountId.isEmpty {
-                    payload["accountId"] = accountId
-                    payload["platform"] = accountId
-                }
-                return payload
-            }()
-        ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
-           data["message"] == nil else { return nil }
-        guard JSON.dictBool(data["followed"]),
-              let dict = data["item"] as? [String: Any] else {
-            return .some(nil)
-        }
-        return .some(FollowDramaItem.parse(dict))
-    }
-
-    /// 追剧/取消：本机先落盘，云端失败 pending 不报错。
-    @discardableResult
-    func setFollow(
-        drama: DramaItem, followed: Bool, episode: Int = 0
-    ) async -> Bool? {
-        guard supportsFollow else { return nil }
-        var payload: [String: Any] = [
-            "sourceId": drama.sourceId, "seriesId": drama.sourceId,
-            "title": drama.title, "name": drama.title,
-            "cover": drama.coverURL, "coverUrl": drama.coverURL,
-            "totalEpisodes": drama.totalEpisodes,
-            "latestEpisode": drama.totalEpisodes,
-            "follow": followed, "followed": followed,
-        ]
-        if episode > 0 { payload["episode"] = episode }
-        let slotId = !drama.platform.isEmpty
-            ? drama.platform
-            : (manifest.singleAccountSlot?.id ?? "")
-        if !slotId.isEmpty {
-            payload["accountId"] = slotId
-            payload["platform"] = slotId
-        }
-        // 官方库源（193）：写回动作 setFollow，
-        // 绝不调 "follow"——那是列表读，宿主读
-        // followed=false 会误入取消发墓碑，
-        // 点追剧反取消。取消带 follow:false
-        // 单条墓碑。回包 queued/ok 认成功，
-        // supported:false 认失败不假报
-        if usesOfficialLibrary {
-            let rawId = drama.sourceId.hasPrefix(
-                slotId + ":")
-                ? String(drama.sourceId.dropFirst(
-                    slotId.count + 1))
-                : drama.sourceId
-            if !rawId.isEmpty { payload["rawId"] = rawId }
-            guard let raw = await accountEntry(
-                action: "setFollow", payload: payload,
-                timeout: 20),
-                let data = Self.unwrapAccountEnvelope(raw)
-                    as? [String: Any],
-                data["message"] == nil else {
-                return nil
-            }
-            if data["supported"] != nil,
-               !JSON.dictBool(data["supported"]),
-               !JSON.dictBool(data["queued"]) {
-                return nil
-            }
-            Self.followListCache.invalidate(
-                moduleId: manifest.id)
-            if let followedValue = data["followed"]
-                as? Bool {
-                return followedValue
-            }
-            if let followValue = data["follow"]
-                as? Bool {
-                return followValue
-            }
-            return JSON.dictBool(data["ok"])
-                || JSON.dictBool(data["queued"])
-                ? followed : nil
-        }
-        guard let raw = await accountEntry(
-            action: followed ? "follow" : "unfollow", payload: payload
-        ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
-           data["message"] == nil else { return nil }
-        return JSON.dictBool(data["followed"])
-    }
-
-    func followSeen(sourceId: String, accountId: String = "") async {
-        guard supportsFollow else { return }
-        // 官方库源无 followSeen 动作（193）：
-        // 本地角标清零即可，不打未知动作
-        if usesOfficialLibrary { return }
-        _ = await accountEntry(
-            action: "followSeen", payload: {
-                var payload: [String: Any] = ["sourceId": sourceId]
-                if !accountId.isEmpty {
-                    payload["accountId"] = accountId
-                    payload["platform"] = accountId
-                }
-                return payload
-            }()
-        )
     }
 
     // MARK: - 短视频模式（抖音 1.0.13）
@@ -2734,8 +2488,8 @@ struct ModuleProvider {
         // 关注/粉丝数：status 顶层或嵌套
         // profile/raw/user 里多别名兜底（抖音源
         // profileOf 的 raw 带 following_count /
-        // follower_count）；followCount 是追剧数
-        // 不是关注人数，绝不认
+        // follower_count）；followCount 不是
+        // 关注人数，绝不认
         let socialDicts: [[String: Any]] = [
             data,
             (data["profile"] as? [String: Any]) ?? [:],

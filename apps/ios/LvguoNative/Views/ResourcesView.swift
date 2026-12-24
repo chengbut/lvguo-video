@@ -410,7 +410,7 @@ struct ResourcesView: View {
                 }
                 Button("取消", role: .cancel) { pendingDelete = nil }
             } message: {
-                Text("该站源的追剧、观看记录和已下载视频会保留，但在重新安装前不再显示，正在下载的集会暂停。")
+                Text("该站源的收藏、观看记录和已下载视频会保留，但在重新安装前不再显示，正在下载的集会暂停。")
             }
             .onChange(of: showModuleFilePicker) { _, shown in
                 if !shown { flushQueuedMessageDelayed() }

@@ -468,7 +468,7 @@ struct StationHistoryEntry: Identifiable {
     var sourceId: String = ""
     /// 多账号平台（爱优腾 tencent/iqiyi/youku）：
     /// 历史/收藏按源+平台区分，同剧不同平台
-    /// 各记各的；追剧仍按标题合并（不隔离）
+    /// 各记各的
     var platform: String = ""
     var title: String = ""
     var coverURL: String = ""

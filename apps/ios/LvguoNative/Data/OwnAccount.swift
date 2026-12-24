@@ -46,13 +46,6 @@ struct OwnAccountState {
     /// 拉取时回退一天重叠，防离线旧记录
     /// updatedAt 小于水位被增量拉永久漏掉
     var pullWatermarkMs: Int64 = 0
-    /// 自有账号追剧合并记录（kind=follow 原始行，
-    /// 含墓碑）：追剧不源隔离，跨端合并显示
-    var syncedFollows: [[String: Any]] = []
-    /// syncedFollows 归属账号（182 换号隔离）：
-    /// 空=本机离线追剧，登录时归入该账号；
-    /// 非空且与当前账号不同则不显示/不推送
-    var syncedFollowsOwner: String = ""
     /// 待推队列落盘（181）：username -> 记录行。
     /// 旧版只在内存，杀进程后收藏取消/删除墓碑
     /// 丢失、其他设备复活。按账号分开，换账号
@@ -82,11 +75,6 @@ struct OwnAccountState {
             dict["syncedFavoriteIds"])
         state.pullWatermarkMs =
             JSON.dictInt64(dict["pullWatermarkMs"])
-        state.syncedFollows =
-            (dict["syncedFollows"] as? [Any] ?? [])
-                .compactMap { $0 as? [String: Any] }
-        state.syncedFollowsOwner =
-            JSON.dictString(dict["syncedFollowsOwner"])
         if let raw = dict["pendingPushByUser"]
             as? [String: Any] {
             for (user, rows) in raw {
@@ -106,8 +94,6 @@ struct OwnAccountState {
             "sessionExpired": sessionExpired,
             "syncedFavoriteIds": syncedFavoriteIds,
             "pullWatermarkMs": pullWatermarkMs,
-            "syncedFollows": syncedFollows,
-            "syncedFollowsOwner": syncedFollowsOwner,
             "pendingPushByUser": pendingPushByUser,
         ]
         if let tokenIssuedAt {
@@ -267,7 +253,7 @@ struct OwnSyncRecord {
     /// 非法记录不发，免得无限重试还以为同步了
     var isSendable: Bool {
         guard kind == "history" || kind == "favorite"
-                || kind == "progress" || kind == "follow"
+                || kind == "progress"
         else { return false }
         guard !source.isEmpty, source.count <= 64,
               !dramaId.isEmpty, dramaId.count <= 256,
@@ -316,9 +302,7 @@ struct OwnSyncRecord {
 
     /// 旧多账号记录归一（193）：source=旧源、
     /// dramaId 以 platform: 开头且单源已装时
-    /// source 映射到单源；追剧 alternates
-    /// （chapterId 逗号分隔 source:sourceId）
-    /// 逐个同口径映射。拉取应用与推送前共用，
+    /// source 映射到单源。拉取应用与推送前共用，
     /// 只映射不删数据，共存不重复
     func normalized() -> OwnSyncRecord {
         var record = self
@@ -327,15 +311,6 @@ struct OwnSyncRecord {
             record.source = ModuleManifest
                 .canonicalModuleId(
                     source: source, platform: platform)
-        }
-        if kind == "follow", !chapterId.isEmpty {
-            record.chapterId = chapterId
-                .split(separator: ",")
-                .map {
-                    ModuleManifest.canonicalDramaId(
-                        String($0))
-                }
-                .joined(separator: ",")
         }
         return record
     }
@@ -527,19 +502,10 @@ final class OwnAccountStore: ObservableObject {
         // 换账号登录：上个账号的同步状态不带过来
         // （本机历史会并入新账号，属用户登录动作）
         if !state.username.isEmpty, state.username != username {
-            // 换账号残留全清（181）：追剧合并记录/
-            // 内存待推/水位不带到新账号防串号
+            // 换账号残留全清（181）：内存待推/水位
+            // 不带到新账号防串号
             // （落盘待推按账号分开保留）
             state.syncedFavoriteIds = []
-            // 追剧换号隔离（182）
-            if state.syncedFollowsOwner != username {
-                // owner 空但有上个账号名：182 前
-                // 残留/退出后离线记录归上个账号，
-                // 不串给新账号；从未登录时 username
-                // 为空走不到这里，离线追剧正常归入
-                state.syncedFollows = []
-                state.syncedFollowsOwner = ""
-            }
             state.lastSyncAt = nil
             state.pullWatermarkMs = 0
             pendingPush = [:]
@@ -547,19 +513,6 @@ final class OwnAccountStore: ObservableObject {
             lastPullAt = nil
             SessionSyncCoordinator.shared
                 .noteAccountChanged()
-        }
-        if state.username.isEmpty,
-           !state.syncedFollowsOwner.isEmpty,
-           state.syncedFollowsOwner != username {
-            // 备份恢复等残留（182）：本机无账号名
-            // 但追剧归属他人，清残留不串号
-            state.syncedFollows = []
-            state.syncedFollowsOwner = ""
-            state.syncedFavoriteIds = []
-            state.pullWatermarkMs = 0
-        }
-        if state.syncedFollowsOwner.isEmpty {
-            state.syncedFollowsOwner = username
         }
         syncError = nil
         hasToken = true
@@ -776,6 +729,7 @@ final class OwnAccountStore: ObservableObject {
                     newestProgress[key] = record
                 }
             case "follow":
+                // 旧版遗留行：忽略，不处理、不回推
                 continue
             case "favorite":
                 if let old = newestFavorite[key] {
@@ -941,24 +895,6 @@ final class OwnAccountStore: ObservableObject {
                 template: template)
             if changed { favoriteChanged += 1 }
         }
-        // 追剧合并记录落本机（按标题合并键最新胜，
-        // 墓碑 dramaId 即合并键）
-        var followByKey: [String: OwnSyncRecord] = [:]
-        for row in state.syncedFollows {
-            if let record = OwnSyncRecord.fromJSON(row) {
-                followByKey[Self.followMergeKey(record)] = record
-            }
-        }
-        for record in records where record.kind == "follow" {
-            let key = Self.followMergeKey(record)
-            if let old = followByKey[key],
-               old.updatedAtMs >= record.updatedAtMs {
-                continue
-            }
-            followByKey[key] = record
-        }
-        state.syncedFollows = followByKey.values
-            .map { $0.toJSON() }
         persist()
         return (merged + favoriteChanged, deleteIds.count)
     }
@@ -1047,16 +983,6 @@ final class OwnAccountStore: ObservableObject {
                 }
             }
         }
-        // 追剧合并记录全量推（活+墓碑，owner
-        // 不符不推防换号串号 182）
-        for row in state.syncedFollows
-        where state.syncedFollowsOwner.isEmpty
-            || state.syncedFollowsOwner == state.username {
-            if let record = OwnSyncRecord.fromJSON(row),
-               record.isSendable {
-                records.append(record)
-            }
-        }
         // 本机删除墓碑（历史页删除时记的）：双墓碑
         // 推送，chapterId 为空是三端约定的删除标记
         let syncState = OwnSyncState.load(
@@ -1086,129 +1012,6 @@ final class OwnAccountStore: ObservableObject {
             }
         }
         return (records, invalid)
-    }
-
-    /// 追剧标题合并键（与安卓 FollowStore.titleKey
-    /// 同口径：去空白标点小写、季数统一 #sN）
-    nonisolated static func followTitleKey(_ title: String) -> String {
-        var text = title.lowercased()
-        let cn: [Character: Int] = [
-            "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
-            "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
-        ]
-        var season = 0
-        let pattern = "第\\s*([0-9]+|[一二三四五六七八九十]+)\\s*[季部]"
-            + "|season\\s*([0-9]+)|\\bs([0-9]{1,2})\\b"
-        if let regex = try? NSRegularExpression(pattern: pattern),
-           let match = regex.firstMatch(
-               in: text,
-               range: NSRange(text.startIndex..., in: text)) {
-            for group in 1...3 where group < match.numberOfRanges {
-                let range = match.range(at: group)
-                guard range.location != NSNotFound,
-                      let swiftRange = Range(range, in: text)
-                else { continue }
-                let raw = String(text[swiftRange])
-                season = Int(raw)
-                    ?? raw.reduce(0) { $0 + (cn[$1] ?? 0) }
-                break
-            }
-            if let swiftRange = Range(match.range, in: text) {
-                text.removeSubrange(swiftRange)
-            }
-        }
-        let base = text.filter { $0.isLetter || $0.isNumber }
-        return season > 0 ? "\(base)#s\(season)" : base
-    }
-
-    static func followMergeKey(_ record: OwnSyncRecord) -> String {
-        record.deleted
-            ? record.dramaId
-            : followTitleKey(record.title)
-    }
-
-    /// 本机已知追剧合并记录（活记录）
-    /// 追剧记录是否归当前账号/本机离线（182）
-    private var followsVisible: Bool {
-        state.syncedFollowsOwner.isEmpty
-            || (isLoggedIn
-                && state.syncedFollowsOwner == state.username)
-    }
-
-    func syncedFollowRecords() -> [OwnSyncRecord] {
-        guard followsVisible else { return [] }
-        return state.syncedFollows.compactMap(OwnSyncRecord.fromJSON)
-            .filter { !$0.deleted }
-    }
-
-    func followTombstoneKeys() -> Set<String> {
-        guard followsVisible else { return [] }
-        return Set(state.syncedFollows
-            .compactMap(OwnSyncRecord.fromJSON)
-            .filter { $0.deleted }
-            .map { $0.dramaId })
-    }
-
-    /// 追剧立即推（合并记录：主源 source/dramaId，
-    /// 备选源 chapterId 逗号分隔，集数借
-    /// positionMs=已知/durationMs=最新）
-    func pushFollow(
-        source: String, sourceId: String, title: String,
-        cover: String, knownEpisodes: Int, latestEpisodes: Int,
-        alternates: [String]
-    ) {
-        // 未登录也落本机合并记录（181）：登录后
-        // 全量同步带上，不因当时没登录就丢
-        guard !source.isEmpty, !sourceId.isEmpty,
-              !title.isEmpty else { return }
-        let rawRecord = OwnSyncRecord(
-            kind: "follow", source: source, dramaId: sourceId,
-            chapterId: String(
-                alternates.joined(separator: ",").prefix(256)),
-            title: title, cover: cover,
-            positionMs: Int64(knownEpisodes),
-            durationMs: Int64(latestEpisodes),
-            deleted: false,
-            updatedAtMs: Int64(
-                Date().timeIntervalSince1970 * 1000))
-        let record = rawRecord.normalized()
-        upsertSyncedFollow(record)
-        enqueue(record)
-    }
-
-    func pushFollowTombstone(title: String) {
-        // 未登录删除也记墓碑（181）：旧版直接丢弃，
-        // 登录拉取后追剧在其他设备复活
-        let key = Self.followTitleKey(title)
-        guard !key.isEmpty else { return }
-        let record = OwnSyncRecord(
-            kind: "follow", source: "follow", dramaId: key,
-            chapterId: "", title: "", cover: "",
-            positionMs: 0, durationMs: 0, deleted: true,
-            updatedAtMs: Int64(
-                Date().timeIntervalSince1970 * 1000))
-        upsertSyncedFollow(record)
-        enqueue(record)
-    }
-
-    private func upsertSyncedFollow(_ record: OwnSyncRecord) {
-        // 上个账号的追剧残留不与本机新追剧混表
-        if !state.syncedFollowsOwner.isEmpty,
-           state.syncedFollowsOwner != state.username {
-            state.syncedFollows = []
-            state.syncedFollowsOwner = state.username
-        }
-        if isLoggedIn, state.syncedFollowsOwner.isEmpty {
-            state.syncedFollowsOwner = state.username
-        }
-        let key = Self.followMergeKey(record)
-        state.syncedFollows.removeAll {
-            guard let old = OwnSyncRecord.fromJSON($0)
-            else { return false }
-            return Self.followMergeKey(old) == key
-        }
-        state.syncedFollows.append(record.toJSON())
-        persist()
     }
 
     // MARK: 增量拉 / 单条推（159 定版触发）
@@ -1376,7 +1179,8 @@ final class OwnAccountStore: ObservableObject {
               pendingRestoredFor != username else { return }
         pendingRestoredFor = username
         for row in state.pendingPushByUser[username] ?? [] {
-            guard let record = OwnSyncRecord.fromJSON(row)
+            guard let record = OwnSyncRecord.fromJSON(row),
+                  record.isSendable
             else { continue }
             let key = "\(record.kind)|\(record.source)|"
                 + "\(record.dramaId)|\(record.chapterId)"

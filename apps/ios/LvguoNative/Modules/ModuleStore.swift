@@ -25,7 +25,7 @@ final class ModuleStore: ObservableObject {
     @Published private(set) var modules: [InstalledModule] = []
     @Published private(set) var currentSourceId: String = ""
     /// 模块安装/更新代次：更新当前源时 id 不变，
-    /// 首页/追剧角标/账号卡靠它感知「源换新代码
+    /// 首页/账号卡靠它感知「源换新代码
     /// 了」并重载，不拿旧分类旧状态顶着新源
     @Published private(set) var moduleRevision: [String: Int] = [:]
 

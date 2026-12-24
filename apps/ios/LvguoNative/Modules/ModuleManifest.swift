@@ -54,11 +54,6 @@ struct ModuleManifest: Equatable {
     /// 则在宿主侧（ModuleHistorySync），模块只负责按自
     /// 己的账号体系产出记录；宿主不读模块账号凭据
     var historySyncEntry: String = ""
-    /// 追剧同步命令（抖音 1.0.12 followSyncEntry）
-    var followSyncEntry: String = ""
-    var hasFollowCapability: Bool {
-        !followSyncEntry.isEmpty || capabilities.contains("follow")
-    }
     /// 短视频模式声明（抖音 1.0.13）：manifest.
     /// shortVideoMode {settingKey, default, homeFeed,
     /// entry, actions} + settings 开关项。宿主只呈现：
@@ -201,7 +196,7 @@ struct ModuleManifest: Equatable {
     var singleAccountSlot: ModuleAccountSlot? {
         hasSingleAccount ? accountSlots.first : nil
     }
-    /// 账号槽位登记（181 平台区分）：历史/追剧
+    /// 账号槽位登记（181 平台区分）：历史/收藏
     /// 条目只有 source+sourceId 时，平台只能从
     /// 该源 manifest 声明的槽位 id 认，宿主不再
     /// 硬编码平台名前缀（写死三家=平台专属
@@ -238,8 +233,8 @@ struct ModuleManifest: Equatable {
     /// 复合键归一（193）：dramaId=
     /// "旧源:platform:raw" 且 platform 单源
     /// 已装时映射为 "platform:platform:raw"，
-    /// 与新源同步条目同键去重；墓碑/收藏/
-    /// 追剧 alternates 共用此口径。单源没装
+    /// 与新源同步条目同键去重；墓碑/收藏
+    /// 共用此口径。单源没装
     /// 或形状不符原样返回，只映射不删数据
     static func canonicalDramaId(_ dramaId: String) -> String {
         let parts = dramaId.split(
@@ -499,7 +494,6 @@ struct ModuleManifest: Equatable {
                 accountDecl["loginEntry"])
         }
         manifest.historySyncEntry = JSON.dictString(dict["historySyncEntry"])
-        manifest.followSyncEntry = JSON.dictString(dict["followSyncEntry"])
         if let mode = dict["shortVideoMode"] as? [String: Any] {
             manifest.shortVideoSettingKey =
                 JSON.dictString(mode["settingKey"])

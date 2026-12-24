@@ -975,7 +975,7 @@ struct StorageSettingsView: View {
                 )
             case .deleteAll:
                 Text(
-                    "将删除所有用户、追剧、观看记录、设置、已安装模块、缓存和已下载的视频，无法恢复。已导出到相册的视频保留。"
+                    "将删除所有用户、观看记录、设置、已安装模块、缓存和已下载的视频，无法恢复。已导出到相册的视频保留。"
                 )
             case .message(let text):
                 Text(text)
