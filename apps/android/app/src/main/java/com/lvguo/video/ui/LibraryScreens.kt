@@ -2559,12 +2559,17 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
             Spacer(Modifier.width(12.dp))
             // 开关本身不抢焦：整行获焦、确认切换；触摸点
             // 开关仍由开关自己消费，不双触发
-            Switch(
-                checked, onChange,
-                modifier = Modifier.focusProperties {
-                    canFocus = false
-                },
-            )
+            if (isTv) {
+                Switch(
+                    checked, onChange,
+                    modifier = Modifier.focusProperties {
+                        canFocus = false
+                    },
+                )
+            } else {
+                // 492 手机玻璃开关:整行点按仍可切换,开关拖动跟手
+                LvGlassSwitch(checked, onChange)
+            }
         }
     }
 }
@@ -4969,7 +4974,8 @@ fun MineScreen(
                                 .onSurfaceVariant,
                         )
                     }
-                    androidx.compose.material3.Slider(
+                    // 492 手机玻璃滑杆(此块本就 !isTv)
+                    LvGlassSlider(
                         value = settings.hapticIntensity,
                         onValueChange = { value ->
                             onSettingsChange(
@@ -4983,8 +4989,7 @@ fun MineScreen(
                             com.lvguo.video.data.LvHaptics.tick()
                         },
                         valueRange = 0f..1f,
-                        modifier = Modifier.fillMaxWidth()
-                            .tvFocusHighlight(RoundedCornerShape(12.dp)),
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
@@ -6186,7 +6191,7 @@ private fun InstalledModuleCard(
                         onClick = { onToggleEnabled(m, !m.enabled) },
                     )
                 } else {
-                    Switch(m.enabled, { onToggleEnabled(m, it) })
+                    LvGlassSwitch(m.enabled, { onToggleEnabled(m, it) }) // 492 手机玻璃开关(TV 走胶囊钮)
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -6309,13 +6314,20 @@ private fun InstalledModuleCard(
                         color = tvSubColor(),
                         modifier = Modifier.weight(1f),
                     )
-                    Switch(
-                        checked = m.shortVideoMode,
-                        onCheckedChange = { onSetShortVideoMode(m, it) },
-                        modifier = Modifier.focusProperties {
-                            canFocus = false
-                        },
-                    )
+                    if (LocalIsTv.current) {
+                        Switch(
+                            checked = m.shortVideoMode,
+                            onCheckedChange = { onSetShortVideoMode(m, it) },
+                            modifier = Modifier.focusProperties {
+                                canFocus = false
+                            },
+                        )
+                    } else {
+                        LvGlassSwitch(
+                            m.shortVideoMode,
+                            { onSetShortVideoMode(m, it) },
+                        )
+                    }
                 }
             }
         }

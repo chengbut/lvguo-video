@@ -415,7 +415,11 @@ fun DanmakuSettingsForm(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Switch(prefs.bold, { onChange(prefs.copy(bold = it)) })
+            if (LocalIsTv.current) {
+                Switch(prefs.bold, { onChange(prefs.copy(bold = it)) })
+            } else {
+                LvGlassSwitch(prefs.bold, { onChange(prefs.copy(bold = it)) })
+            }
         }
         DanmakuSliderRow(
             "描边", if (prefs.stroke == 0f) "关闭" else "描边越粗字越突出",
@@ -510,7 +514,14 @@ private fun DanmakuSliderRow(
             subtitle, fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Slider(
+        if (!LocalIsTv.current) {
+            // 492 手机玻璃滑杆(soft):拖动实时预览,松手提交回调
+            LvGlassSlider(
+                value = value, onValueChange = onChange,
+                valueRange = range, steps = steps,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else Slider(
             value = value, onValueChange = onChange,
             valueRange = range, steps = steps,
             colors = SliderDefaults.colors(

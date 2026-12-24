@@ -4869,7 +4869,34 @@ fun WebPlaybackScreen(
                             color = Color.White,
                             fontSize = 12.sp,
                         )
-                        Slider(
+                        if (!isTv) {
+                            // 492 手机玻璃进度杆:deferred 拖动预览
+                            // (seekDrag 显时间),松手才 web seek
+                            LvGlassSlider(
+                                value = seekDrag ?: if (durSec > 0) {
+                                    posSec.toFloat() / durSec
+                                } else {
+                                    0f
+                                },
+                                onValueChange = { seekDrag = it },
+                                deferred = true,
+                                onPreview = { seekDrag = it },
+                                onFinished = {
+                                    val f = seekDrag
+                                    seekDrag = null
+                                    if (f != null && durSec > 0) {
+                                        webVideoJs(
+                                            webSeekToJs(
+                                                (f * durSec).toInt(),
+                                            ),
+                                        )
+                                    }
+                                },
+                                reflection = LvGlassReflection.CRYSTAL,
+                                onDark = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        } else Slider(
                             value = seekDrag ?: if (
                                 durSec > 0
                             ) {

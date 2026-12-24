@@ -200,11 +200,18 @@ private fun glassGradientColorsFor(dark: Boolean): List<Color> =
  * （绝不用无穷大，2.4.6 魅族 GPU 错乱教训）。
  */
 @Composable
-private fun Modifier.specularOverlay(dark: Boolean): Modifier {
+private fun Modifier.specularOverlay(
+    dark: Boolean,
+    // qyin 反光三档增益（CRYSTAL 1/SOFT .55/SUBTLE .29）；
+    // Governor LIGHT 档整层不叠（调用方门控），STANDARD 去折射环
+    reflection: LvGlassReflection = LvGlassReflection.SOFT,
+    tier: LvGlassTier = LvGlassTier.HIGH,
+): Modifier {
+    val gain = reflection.gain
     return this.drawWithCache {
         val sheenBrush = Brush.verticalGradient(
             listOf(
-                Color.White.copy(alpha = if (dark) 0.08f else 0.10f), // 307 高光减半不冲灰
+                Color.White.copy(alpha = (if (dark) 0.08f else 0.10f) * (0.45f + gain)), // 307 高光减半不冲灰;492 反光档增益
                 Color.Transparent,
             ),
             startY = 0f,
@@ -213,7 +220,7 @@ private fun Modifier.specularOverlay(dark: Boolean): Modifier {
         val topLineBrush = Brush.horizontalGradient(
             listOf(
                 Color.Transparent,
-                Color.White.copy(alpha = if (dark) 0.45f else 0.45f),
+                Color.White.copy(alpha = 0.45f * (0.45f + gain)),
                 Color.Transparent,
             ),
             startX = 0f,
@@ -245,6 +252,7 @@ private fun Modifier.specularOverlay(dark: Boolean): Modifier {
             )
             // 273 Kyant 折射边：内圈 2dp 横向渐变亮环，
             // 模拟边缘折射高光；静态绘制不逐帧采样，流畅优先
+            if (tier != LvGlassTier.HIGH) return@onDrawWithContent
             val ringPx = 2.dp.toPx()
             drawRoundRect(
                 brush = topLineBrush,
@@ -254,7 +262,7 @@ private fun Modifier.specularOverlay(dark: Boolean): Modifier {
                     size.height / 2f, size.height / 2f,
                 ),
                 style = Stroke(width = ringPx),
-                alpha = if (dark) 0.35f else 0.18f, // 307 折射环减淡
+                alpha = (if (dark) 0.35f else 0.18f) * (0.45f + gain), // 307 折射环减淡;492 反光档增益
             )
         }
     }
@@ -328,9 +336,13 @@ fun Modifier.glassSurface(
     // 弹窗例外走 .98 近实底（315，半透透字被用户否）
     solid: Boolean = false,
     dense: Boolean = false,
+    // 492 qyin 反光三档：底栏 soft/弹窗 subtle/播放器 crystal；
+    // 只调高光增益，面 alpha 不降（实心定规），TV 忽略走原路径
+    reflection: LvGlassReflection = LvGlassReflection.SOFT,
 ): Modifier {
     val dark = glassDark()
     val isTv = LocalIsTv.current
+    val tier = if (isTv) LvGlassTier.HIGH else LvGlassQuality.tier
     val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.14f) // 307 实体感交阴影
     val gradient = remember(dark) { glassGradientColorsFor(dark) }
     var m = this
@@ -342,7 +354,9 @@ fun Modifier.glassSurface(
                 Modifier
             } else {
                 Modifier.shadow(
-                    elevation, shape, clip = false,
+                    // Governor LIGHT:去阴影层少合成
+                    if (tier == LvGlassTier.LIGHT) 0.dp else elevation,
+                    shape, clip = false,
                     ambientColor = shadowColor,
                     spotColor = shadowColor,
                 )
@@ -379,6 +393,10 @@ fun Modifier.glassSurface(
                         isTv && solid -> 0.96f
                         isTv && dense -> 0.80f
                         isTv -> 0.76f
+                        // Governor LIGHT:面抬实少混合,实体感不降
+                        tier == LvGlassTier.LIGHT && solid -> 0.80f
+                        tier == LvGlassTier.LIGHT && dense -> 0.68f
+                        tier == LvGlassTier.LIGHT -> 0.60f
                         solid -> 0.68f
                         dense -> 0.52f
                         else -> 0.44f
@@ -415,7 +433,9 @@ fun Modifier.glassSurface(
             }
         }
     // TV 不叠 specular（4 层渐变绘制/面）
-    if (specular && !isTv) m = m.specularOverlay(dark)
+    if (specular && !isTv && tier != LvGlassTier.LIGHT) {
+        m = m.specularOverlay(dark, reflection, tier)
+    }
     return m
 }
 
@@ -476,10 +496,13 @@ fun GlassChip(
     val pressed by interaction.collectIsPressedAsState()
     val pressScaleState = animateFloatAsState(
         // TV 已有焦点放大，按压再叠一层缩放动画纯占帧
+        // 492 qyin press Spring(28,.78):按下缩、松手过冲回弹
         targetValue = if (pressed && !isTv) 0.97f else 1f,
-        animationSpec = tween(
-            lvMotionDuration(LvMotion.SHORT), easing = LvMotion.standard,
-        ),
+        animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
+            tween(0)
+        } else {
+            LvGlassPressSpring
+        },
         label = "chipPress",
     )
     Box(
@@ -597,7 +620,7 @@ fun GlassCard(
     val pressScaleState = animateFloatAsState(
         // TV 焦点放大已够，按压 spring 长尾逐帧重绘整卡
         if (pressed && !isTv) 0.98f else 1f,
-        LvMotion.springSnappy, label = "cardPress",
+        LvGlassPressSpring, label = "cardPress", // 492 qyin press 弹簧回弹
     )
     if (onClick != null) m = m.tvFocusHighlight(shape).clickable(
         interactionSource = interaction,
@@ -641,7 +664,7 @@ fun Modifier.lvPressScale(
         animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
             tween(0)
         } else {
-            LvMotion.springSnappy
+            LvGlassPressSpring // 492 qyin press Spring(28,.78) 回弹
         },
         label = "lvPressScale",
     )
@@ -689,13 +712,15 @@ fun GlassBottomBar(
         animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
             tween(0)
         } else {
-            spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMedium)
+            LvGlassPressSpring // 492 qyin press 回弹
         },
         label = "navPillScale",
     )
     val dark = glassDark()
     val bg = MaterialTheme.colorScheme.background
     val isTv = LocalIsTv.current
+    // 492 Governor:底栏绘制喂帧时间(闲置不喂),慢帧自动降光影档
+    val tier = if (isTv) LvGlassTier.HIGH else LvGlassQuality.tier
     // TV 禁 Haze backdrop 模糊：18dp 模糊压在滚动网格上
     // 每帧全屏采样，低端盒子卡顿主因；走实体玻璃面
     val realBlur = !isTv && Build.VERSION.SDK_INT >= 31
@@ -719,7 +744,7 @@ fun GlassBottomBar(
             },
         )
         .clip(shape)
-    val hazeStyle = remember(bg, dark, realBlur) {
+    val hazeStyle = remember(bg, dark, realBlur, tier) {
         HazeStyle(
             backgroundColor = bg,
             tint = HazeTint(
@@ -736,14 +761,19 @@ fun GlassBottomBar(
             // 273 Kyant 口径：真玻璃只给底栏/搜索等静态面，
             // blur 压到 8dp（2-8 档）保流畅；视频上走假玻璃
             // （glassSurface 渐变+折射边，不做 backdrop 采样）
-            blurRadius = 18.dp, // 307 磨砂靠模糊不靠刷白
+            blurRadius = when (tier) {
+                // Governor 降档:模糊半径降/关,跟手第一
+                LvGlassTier.HIGH -> 18.dp // 307 磨砂靠模糊不靠刷白
+                LvGlassTier.STANDARD -> 12.dp
+                LvGlassTier.LIGHT -> 0.dp
+            },
             noiseFactor = 0.02f,
         )
     }
     m = if (hazeState != null && !isTv) {
         m.hazeEffect(state = hazeState, style = hazeStyle)
     } else {
-        m.glassSurface(shape, elevation = 0.dp, specular = true, dense = true) // 307 首页底栏假玻璃半透灰白，同微信胶囊，不再 .94 全白
+        m.glassSurface(shape, elevation = 0.dp, specular = true, dense = true, reflection = LvGlassReflection.SOFT) // 492 底栏 soft 档;307 首页底栏假玻璃半透灰白，同微信胶囊，不再 .94 全白
     }
     if (hazeState != null && !isTv) {
         // 有限终点描边（旧 border 渐变 endY=∞，同 glassSurface）；
@@ -755,7 +785,16 @@ fun GlassBottomBar(
     }
     // Haze 路径没走 glassSurface，specular 层（含色散边+入场光扫）
     // 在此补上；非 Haze 路径已在 glassSurface 内叠过，不重复
-    if (hazeState != null && !isTv) m = m.specularOverlay(dark)
+    if (hazeState != null && !isTv && tier != LvGlassTier.LIGHT) {
+        m = m.specularOverlay(dark, LvGlassReflection.SOFT, tier)
+    }
+    // Governor 采样点:只在底栏真绘制时喂帧,无常驻帧回调
+    if (!isTv) {
+        m = m.drawWithContent {
+            LvGlassQuality.onFrame(System.nanoTime())
+            drawContent()
+        }
+    }
     BoxWithConstraints(m) {
         if (tabCount > 0) {
             val segment = maxWidth / tabCount
@@ -778,10 +817,8 @@ fun GlassBottomBar(
                 } else if (lvMotionDuration(LvMotion.INDICATOR) == 0) {
                     tween(0)
                 } else {
-                    spring(
-                        dampingRatio = 0.82f,
-                        stiffness = Spring.StiffnessMediumLow,
-                    )
+                    // 492 qyin tabs position Spring(39,.86)
+                    spring(dampingRatio = 0.86f, stiffness = 1521f)
                 },
                 label = "tabIndicatorX",
             )
@@ -1026,9 +1063,41 @@ fun GlassAlertDialog(
         modifier = modifier.hapticTouch()
             .border(
                 1.dp,
-                if (glassDark()) Color.White.copy(alpha = 0.28f)
-                else Color.Black.copy(alpha = 0.14f),
+                // 492 弹窗 subtle 档:细边弱一档,近实底不变(315)
+                if (glassDark()) Color.White.copy(alpha = 0.20f)
+                else Color.Black.copy(alpha = 0.10f),
                 RoundedCornerShape(28.dp),
+            )
+            .then(
+                if (LocalIsTv.current) {
+                    Modifier
+                } else {
+                    // subtle 顶柔光:分层光影不采样背景,实心不透字
+                    Modifier.clip(RoundedCornerShape(28.dp))
+                        .drawWithCache {
+                            val sheen = Brush.verticalGradient(
+                                listOf(
+                                    Color.White.copy(
+                                        alpha = 0.10f *
+                                            LvGlassReflection.SUBTLE.gain +
+                                            0.03f,
+                                    ),
+                                    Color.Transparent,
+                                ),
+                                startY = 0f,
+                                endY = size.height * 0.35f,
+                            )
+                            onDrawWithContent {
+                                drawContent()
+                                drawRect(
+                                    sheen,
+                                    size = Size(
+                                        size.width, size.height * 0.35f,
+                                    ),
+                                )
+                            }
+                        }
+                },
             ),
         shape = RoundedCornerShape(28.dp),
         containerColor = if (glassDark()) {
