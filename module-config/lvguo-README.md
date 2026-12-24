@@ -6,7 +6,7 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.33，sha256 `d4d66e5d5f491c947f04e20a13d7ed525f30cc74c2fa4cf221f63f2e6b0ff80c`，size 298937。
+当前版本 4.0.34，sha256 `da8f89f679fdb373686701fb83535044e19fa045f805b270c89e33a0f01c140d`，size 299528。
 
 4.0.28 空响应退避熔断(日记658《一昭成名》78集):官方间歇空正文时签名+App双路都空即全局冷却45秒,不再扇出官网/换身份/重映射,冷却期直接报暂时失败不发取流请求,同集并发单飞合并,成功清冷却。真下架判定不变。含4.0.27全部。离线单测+审计过,真机未验。
 
@@ -23,3 +23,5 @@
 4.0.32匿名恢复原取流五档(device_level=1,签名fallback+App tab/player 1004/1001+前5集官网兜底);多设备多匿名身份整套指纹绑定持久化克制轮换,单身份空返回只冷却该身份换下一套,多身份都空才全局冷却;账号彻底隔离只保收藏/历史/记录,账号凭证与账号设备不进取流/目录/搜索/详情/推荐、不与身份池关联。真机未验。
 
 4.0.33回归4.0.24正常播放版(老板2026-12-24下令回归):取流逻辑与4.0.24原样一致,仅版本号递增到4.0.33。真机未验。
+
+4.0.34以4.0.24为底升级官方接口(老板2026-12-24批准):74732画像统一、Medusa字段21 377→369、device envelope补齐36字段、video_model/v1平坦gzip主取流+preload/v1回退+video_tab空体摘要、账号隔离匿名取流全档五档齐全默认最高(缺档继续回退合并补档,全路仍缺如实报错)、空包不轮换身份不扇出不判下架不负缓存。不含4.0.28-4.0.32改法。离线单测过,真机未验。

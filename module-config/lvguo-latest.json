@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.33",
+  "version": "4.0.34",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.33.zip",
-  "sha256": "d4d66e5d5f491c947f04e20a13d7ed525f30cc74c2fa4cf221f63f2e6b0ff80c",
-  "size": 298937,
-  "released_at": "2026-12-24T09:44:46.243649+00:00",
-  "note": "4.0.33回归4.0.24正常播放版(老板2026-12-24下令回归):取流逻辑与4.0.24原样一致,仅版本号递增到4.0.33。真机未验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.34.zip",
+  "sha256": "da8f89f679fdb373686701fb83535044e19fa045f805b270c89e33a0f01c140d",
+  "size": 299528,
+  "released_at": "2026-12-24T09:54:32.490429+00:00",
+  "note": "4.0.34以4.0.24为底升级官方接口:74732画像统一、Medusa字段21=369、envelope补齐36字段、video_model/v1平坦gzip主取流+preload/v1回退、账号隔离匿名取流全档五档齐全默认最高、空包不轮换不判下架不负缓存。不含4.0.28-4.0.32退避熔断/多身份改法。离线单测过,真机未验。"
 }
