@@ -238,78 +238,7 @@ struct HomeView: View {
         // 分支各取一遍、每次重算都付
         let provider = store.currentProvider()
         return NavigationStack {
-            Group {
-                // 推荐流真全屏沉浸（修复轮 18）：流独占
-                // 整屏（含安全区），页头改悬浮胶囊叠在
-                // 画面顶部、不占布局高度；网格模式恢复
-                // 页头在流内布局
-                if showsFeed, let provider {
-                    ZStack(alignment: .top) {
-                        StationFeedView(
-                            provider: provider,
-                            categoryId: selectedCategory,
-                            initialItems: items,
-                            initialPage: page,
-                            initialHasMore: hasMore,
-                            navSuspended: navSuspended,
-                            shortVideoMode: shortVideoOn,
-                            refreshGeneration: feedRefreshGeneration,
-                            onPullRefresh: { seenIds in
-                                // 下拉换一批开关（改动11）：
-                                // 关时下拉不换批，网格同口径
-                                guard settings.homePullRefresh
-                                else { return }
-                                await refreshHomeManually(
-                                    seenIds: seenIds
-                                )
-                            },
-                            onFirstFrameLifted: {
-                                feedFirstFrameLifted = true
-                                // 闸放行后补全量封面预取
-                                prefetchCovers()
-                            }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        floatingHeader(provider: provider)
-                    }
-                } else if stationMode == .feed,
-                          store.currentModule != nil,
-                          items.isEmpty, loading, errorText == nil {
-                    // 无缓存冷启动：推荐流全屏骨架（深色
-                    // 渐变 + 底部信息胶囊占位），不转圈、
-                    // 不闪网格骨架/空态；条目到货即切流
-                    ZStack(alignment: .top) {
-                        FeedColdSkeleton()
-                        floatingHeader(provider: provider)
-                    }
-                } else if shortVideoOn {
-                    // 短视频空/错态也不落网格：不露分类
-                    // 胶囊/集数格子，只留骨架+重试
-                    ZStack(alignment: .top) {
-                        FeedColdSkeleton()
-                        floatingHeader(provider: provider)
-                        VStack(spacing: 12) {
-                            Spacer()
-                            Text(errorText ?? "暂无短视频")
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.9))
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 32)
-                            Button("重试") {
-                                Haptics.tap()
-                                Task { await refreshHomeManually() }
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                            Spacer()
-                        }
-                    }
-                } else {
-                    gridHome(provider: provider)
-                }
-            }
+            homeContent(provider: provider)
             .onAppear {
                 homeRootVisible = true
                 navSuspended = false
@@ -512,6 +441,86 @@ struct HomeView: View {
         guard !fixed.isEmpty, selectedCategory != fixed
         else { return }
         selectCategory(fixed)
+    }
+
+    /// 首页内容四态（build248 自 body 拆出解
+    /// 类型检查超时，逻辑不变）
+    @ViewBuilder
+    private func homeContent(
+        provider: ModuleProvider?
+    ) -> some View {
+            Group {
+                // 推荐流真全屏沉浸（修复轮 18）：流独占
+                // 整屏（含安全区），页头改悬浮胶囊叠在
+                // 画面顶部、不占布局高度；网格模式恢复
+                // 页头在流内布局
+                if showsFeed, let provider {
+                    ZStack(alignment: .top) {
+                        StationFeedView(
+                            provider: provider,
+                            categoryId: selectedCategory,
+                            initialItems: items,
+                            initialPage: page,
+                            initialHasMore: hasMore,
+                            navSuspended: navSuspended,
+                            shortVideoMode: shortVideoOn,
+                            refreshGeneration: feedRefreshGeneration,
+                            onPullRefresh: { seenIds in
+                                // 下拉换一批开关（改动11）：
+                                // 关时下拉不换批，网格同口径
+                                guard settings.homePullRefresh
+                                else { return }
+                                await refreshHomeManually(
+                                    seenIds: seenIds
+                                )
+                            },
+                            onFirstFrameLifted: {
+                                feedFirstFrameLifted = true
+                                // 闸放行后补全量封面预取
+                                prefetchCovers()
+                            }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        floatingHeader(provider: provider)
+                    }
+                } else if stationMode == .feed,
+                          store.currentModule != nil,
+                          items.isEmpty, loading, errorText == nil {
+                    // 无缓存冷启动：推荐流全屏骨架（深色
+                    // 渐变 + 底部信息胶囊占位），不转圈、
+                    // 不闪网格骨架/空态；条目到货即切流
+                    ZStack(alignment: .top) {
+                        FeedColdSkeleton()
+                        floatingHeader(provider: provider)
+                    }
+                } else if shortVideoOn {
+                    // 短视频空/错态也不落网格：不露分类
+                    // 胶囊/集数格子，只留骨架+重试
+                    ZStack(alignment: .top) {
+                        FeedColdSkeleton()
+                        floatingHeader(provider: provider)
+                        VStack(spacing: 12) {
+                            Spacer()
+                            Text(errorText ?? "暂无短视频")
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.9))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 32)
+                            Button("重试") {
+                                Haptics.tap()
+                                Task { await refreshHomeManually() }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                            Spacer()
+                        }
+                    }
+                } else {
+                    gridHome(provider: provider)
+                }
+            }
     }
 
     /// 网格首页（build248 自 body 拆出：body
