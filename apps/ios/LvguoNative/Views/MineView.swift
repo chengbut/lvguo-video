@@ -1,12 +1,10 @@
 import SwiftUI
 
-/// 我的：账号卡置顶，其下设置列表（改动10 七项 +
-/// 改动14 补四项）：首页推荐设置 / 播放设置 /
-/// 字幕设置 / 弹幕设置 / 流量播放提醒 / 缓存设置 /
-/// 下载设置 / 推送设置 / 定时关闭 / 深色设置 /
-/// 关于绿果视频。播放进 PlaybackHubView、缓存进
-/// StorageHubView、深色进 AppearanceSettingsView、
-/// 我的系统与日记上报收进关于页（改动15）。
+/// 我的：账号卡置顶，其下设置列表每项独立大卡
+/// （248 原比例）：首页推荐设置 / 播放设置 /
+/// 外观设置 / 缓存设置 / 推送设置 / 定时关闭 /
+/// 关于绿果视频。字幕/弹幕/下载已并入播放/缓存
+/// 页，不再单摆；日记上报收进关于页。
 struct MineView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var moduleStore: ModuleStore
@@ -110,12 +108,11 @@ struct MineView: View {
     /// 本次进页只自动开一次个人中心补回收，
     /// VIP 仍未知也不反复弹页打官方
     @State private var autoHarvestAttempted: Set<String> = []
-    @State private var showRestoreRestart = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(spacing: 10) { // 241 按安卓470定版：卡间距12*scale
+                LazyVStack(spacing: 12) { // 设置列表每项独立大卡，卡间距 12
                     // 绿果账号卡置顶（绿果头像/账号名，
                     // 永不回落源头像昵称），源登录块在
                     // 账号详情页内
@@ -250,10 +247,6 @@ struct MineView: View {
                 // 进页只读刷新源账号状态（改动8）：
                 // 源同步不自动触发，走手动按钮
                 Task { await refreshLoginProfile() }
-                if UserDefaults.standard.bool(
-                    forKey: BackupService.restartPendingKey) {
-                    showRestoreRestart = true
-                }
                 ownAccount.reload()
                 // 绿果账号同步改手动口径（与源同步
                 // 一致）：进页不自动 syncNow，只在
@@ -262,15 +255,6 @@ struct MineView: View {
             // 切源后账号卡跟随当前源刷新（只显示当前源登录）
             .onChange(of: sessionSync.importRevision) { _, _ in
                 Task { await refreshLoginProfile(force: true) }
-            }
-            .alert("备份已恢复", isPresented: $showRestoreRestart) {
-                Button("知道了", role: .cancel) {
-                    UserDefaults.standard.set(
-                        false,
-                        forKey: BackupService.restartPendingKey)
-                }
-            } message: {
-                Text("请从后台划掉绿果后重新打开，恢复的数据才完整生效。")
             }
             .onChange(of: moduleStore.moduleRevision) { old, new in
                 // 当前源刚更新：账号卡按新源 status 重刷
@@ -519,37 +503,39 @@ struct MineView: View {
     /// buttonEntry（动作，如全屏打开资源页）同一套
     /// 玻璃行，只差外层是 NavigationLink 还是 Button
     private var entryMinHeight: CGFloat {
-        // build248 样图紧凑列表：行高 52，
-        // 无障碍大字号时放宽
-        dynamicTypeSize.isAccessibilitySize ? 68 : 52
+        // 248 真机样原比例：每项独立大卡行高约
+        // 72-80pt（249 改小单行作废），无障碍
+        // 大字号时再放宽
+        dynamicTypeSize.isAccessibilitySize ? 92 : 76
     }
 
     private func entryLabel(
         icon: String, title: String, subtitle: String
     ) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             Image(systemName: icon)
-                .font(.system(size: 16))
+                .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 32, height: 32)
+                .frame(width: 46, height: 46)
                 .background(Color.primary.opacity(0.06),
                             in: Circle())
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
                 Text(subtitle)
-                    .font(.caption)
+                    .font(.system(size: 13.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 8)
             Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
         .frame(minHeight: entryMinHeight)
         .liquidGlassCard()
         .contentShape(
@@ -1862,7 +1848,9 @@ struct PlaybackSettingsView: View {
 }
 
 /// 播放设置全部行（build249 去二级菜单：一页展开，
-/// 播放页与聚合页共用同一组 Section，块比例不变）
+/// 播放页与聚合页共用同一组 Section）。选择项一律
+/// 收一行 .menu（倍速等占位不再多行展开），分组：
+/// 播放 / 后台与记录 / 手势与显示，说明精简一行
 struct PlaybackSettingsSections: View {
     @EnvironmentObject private var settings: SettingsStore
     private static let speeds: [Double] = [0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0]
@@ -1884,141 +1872,115 @@ struct PlaybackSettingsSections: View {
                     Text(speedLabel(speed)).tag(speed)
                 }
             }
-            .pickerStyle(.inline)
-            // 倍速记忆（改动15）：开则下次播放用上次在
-            // 播放器里选的倍速；关则每次按上方默认倍速，
-            // 播放器里临时改速不落盘
+            .pickerStyle(.menu)
+            // 倍速记忆：开则下次用上次在播放器里选的
+            // 倍速；关则每次按默认倍速，临时改速不落盘
             Toggle(isOn: $settings.speedMemoryEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("倍速记忆")
-                    Text("记住上次在播放器里选的倍速，下次播放自动使用；关闭后每次按默认倍速")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                settingLabel("倍速记忆", "下次播放用上次选的倍速")
             }
-            // 默认画质（改动15）：起播/切集优先选该档，
-            // 无该档选不高于它的最高档；播放器里手动
-            // 切画质不受覆盖。自动 = 源给什么播什么
+            // 默认画质：起播/切集优先该档，无该档选
+            // 不高于它的最高档；自动 = 源给什么播什么
             Picker("默认画质", selection: $settings.defaultQuality) {
                 Text("自动").tag(0)
                 Text("1080P").tag(1080)
                 Text("720P").tag(720)
                 Text("480P").tag(480)
             }
-            // 自动下一集（改动15 补开关）：字段与播放
-            // 逻辑早有（autoAdvance，播完/片尾阈值切
-            // 下一集），此前设置页没摆开关；关掉后播
-            // 完停在本集，不自动切集
+            .pickerStyle(.menu)
             Toggle(isOn: $settings.autoAdvance) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("自动下一集")
-                    Text("播完或到达片尾自动切到下一集，关闭后停在本集")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                settingLabel("自动下一集", "播完或到片尾自动切下一集")
             }
-            Toggle(isOn: $settings.startMuted) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("默认静音播放")
-                    Text("打开后每次进播放先静音，点音量按钮恢复声音")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            // 自动下一集开关见上方（改动15 补摆，字段
-            // autoAdvance 与播放逻辑不变、默认开）
             Picker("跳过片头", selection: $settings.skipIntroSeconds) {
                 ForEach(Self.introOptions, id: \.0) { option in
                     Text(option.1).tag(option.0)
                 }
             }
+            .pickerStyle(.menu)
             Picker("跳过片尾", selection: $settings.skipOutroSeconds) {
                 ForEach(Self.outroOptions, id: \.0) { option in
                     Text(option.1).tag(option.0)
                 }
             }
-            Toggle(isOn: $settings.keepScreenAwake) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("播放时保持屏幕常亮")
-                    Text("播放中禁止自动熄屏，退出播放后恢复")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            .pickerStyle(.menu)
+            Toggle(isOn: $settings.startMuted) {
+                settingLabel("默认静音播放", "进播放先静音，点音量恢复")
             }
-            Toggle(isOn: $settings.recordHistory) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("记录观看历史")
-                    Text("关闭后不再保存观看进度与历史")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            // 后台播放总开关（2.2.4，用户《后台播放标准》）：
-            // 默认开；关 = 退后台即暂停。自动小窗从下方
-            // 「手势与显示」组归位到此行下方——它只在
-            // 后台播放开时生效，本就是这一对（同一绑定
-            // $settings.autoPictureInPicture，存储不变）
+        }
+        Section("后台与记录") {
+            // 后台播放总开关（2.2.4）：默认开；关 =
+            // 退后台即暂停。自动小窗只在它开时生效，
+            // 摆在它下方成一对
             Toggle(isOn: $settings.backgroundPlaybackEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("后台播放")
-                    Text("切到其他应用或锁屏时继续播放，关闭后退到后台即暂停")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                settingLabel("后台播放", "切后台或锁屏继续播放")
             }
             Toggle("自动画中画", isOn: $settings.autoPictureInPicture)
-            // 播放方向（改动21）：进播放页按此请求
-            // 方向，自动=不干预跟随系统/全屏按钮
+            Toggle(isOn: $settings.keepScreenAwake) {
+                settingLabel("播放时保持屏幕常亮", "播放中不自动熄屏")
+            }
+            Toggle(isOn: $settings.recordHistory) {
+                settingLabel("记录观看历史", "关闭后不保存进度与历史")
+            }
+            // 播放方向：进播放页按此请求方向，
+            // 自动 = 跟随系统/全屏按钮
             Picker("播放方向", selection: $settings.playbackOrientation) {
                 Text("自动").tag("auto")
                 Text("横屏").tag("landscape")
                 Text("竖屏").tag("portrait")
             }
-            // 日记自动上报已挪到「关于绿果视频」页
-            // （改动15），本页不再摆上报入口
+            .pickerStyle(.menu)
         }
         Section("手势与显示") {
-                Toggle("双击快进 / 快退", isOn: $settings.doubleTapSeek)
-                Toggle("滑动调节亮度 / 音量", isOn: $settings.swipeLevels)
-                Toggle("滑动切换集数", isOn: $settings.swipeEpisodes)
-                Toggle("显示时钟", isOn: $settings.showClock)
-                Toggle("显示网速", isOn: $settings.showNetworkSpeed)
-                // 「自动画中画」开关已归位到上方「后台播放」
-                // 行下方（2.2.4），此处不再重复摆
-                // 长按倍速开关（修复轮 20）：默认开；关掉后
-                // 播放页长按不再触发临时倍速，倍率选择随之禁用
-                Toggle("长按倍速", isOn: $settings.longPressBoostEnabled)
-                Picker("长按倍速倍率", selection: $settings.boostSpeed) {
-                    ForEach(Self.boostSpeeds, id: \.self) { speed in
-                        Text(speedLabel(speed)).tag(speed)
-                    }
-                }
-                .disabled(!settings.longPressBoostEnabled)
-                // 长按倍速区域（修复轮 26 立、2026-12-16
-                // 重划）：模式二选一 + 宽度可调，横竖屏都
-                // 可触发；双击左/右 30% 快退/快进、中央
-                // 40% 播停，长按靠时长区分不冲突
-                Picker("长按倍速区域", selection: $settings.boostZone) {
-                    Text("中央区域").tag("center")
-                    Text("两侧中间条").tag("sides")
-                }
-                .disabled(!settings.longPressBoostEnabled)
-                HStack {
-                    Text("区域宽度")
-                    Slider(
-                        value: $settings.boostZoneWidth,
-                        in: 0.2...0.6, step: 0.02
-                    )
-                    Text("\(Int((settings.boostZoneWidth * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 38, alignment: .trailing)
-                }
-                .disabled(!settings.longPressBoostEnabled)
-                Picker("默认画面比例", selection: $settings.videoFit) {
-                    ForEach(VideoFitMode.allCases, id: \.self) { mode in
-                        Text(mode.label).tag(mode.rawValue)
-                    }
+            Toggle("双击快进 / 快退", isOn: $settings.doubleTapSeek)
+            Toggle("滑动调节亮度 / 音量", isOn: $settings.swipeLevels)
+            Toggle("滑动切换集数", isOn: $settings.swipeEpisodes)
+            Toggle("显示时钟", isOn: $settings.showClock)
+            Toggle("显示网速", isOn: $settings.showNetworkSpeed)
+            // 长按倍速：默认开；关掉后长按不再触发
+            // 临时倍速，倍率/区域/宽度随之禁用
+            Toggle("长按倍速", isOn: $settings.longPressBoostEnabled)
+            Picker("长按倍速倍率", selection: $settings.boostSpeed) {
+                ForEach(Self.boostSpeeds, id: \.self) { speed in
+                    Text(speedLabel(speed)).tag(speed)
                 }
             }
+            .pickerStyle(.menu)
+            .disabled(!settings.longPressBoostEnabled)
+            Picker("长按倍速区域", selection: $settings.boostZone) {
+                Text("中央区域").tag("center")
+                Text("两侧中间条").tag("sides")
+            }
+            .pickerStyle(.menu)
+            .disabled(!settings.longPressBoostEnabled)
+            HStack {
+                Text("区域宽度")
+                Slider(
+                    value: $settings.boostZoneWidth,
+                    in: 0.2...0.6, step: 0.02
+                )
+                Text("\(Int((settings.boostZoneWidth * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 38, alignment: .trailing)
+            }
+            .disabled(!settings.longPressBoostEnabled)
+            Picker("默认画面比例", selection: $settings.videoFit) {
+                ForEach(VideoFitMode.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode.rawValue)
+                }
+            }
+            .pickerStyle(.menu)
+        }
+    }
+
+    /// 开关行标题 + 一行精简说明
+    private func settingLabel(
+        _ title: String, _ subtitle: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
     }
 }

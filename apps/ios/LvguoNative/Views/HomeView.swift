@@ -14,12 +14,15 @@ struct HomeView: View {
     @Environment(\.horizontalSizeClass)
     private var horizontalSizeClass
 
-    /// 网格列宽：界面模式 pad/电视或 iPad 横屏
-    /// 用宽列，大字体再放宽一档，手机紧凑 104
+    /// 网格列宽：首页网格封面统一 16:9 横版大卡
+    /// （老板定版；短剧竖屏在网格无原有例外逻辑，
+    /// 短视频模式走推荐流不进网格），pad/电视或
+    /// iPad 横屏最小列宽放宽到横卡尺寸，大字体
+    /// 再放宽一档；手机走横版大卡列数设置
     private var gridMinimumWidth: CGFloat {
         if appearance.prefersLargeLayout
             || horizontalSizeClass == .regular {
-            return dynamicTypeSize >= .accessibility1 ? 168 : 140
+            return dynamicTypeSize >= .accessibility1 ? 280 : 232
         }
         return dynamicTypeSize >= .accessibility1 ? 128 : 104
     }
@@ -34,7 +37,9 @@ struct HomeView: View {
 
     /// 236 首页横版大块（主人参考图，与安卓 459 统一）：
     /// 手机全宽 16:9 海报 + 两列横版卡；pad/电视大
-    /// 布局保持原竖卡网格与横滚海报不变
+    /// 布局海报保持横滚小卡。网格封面另行统一
+    /// 16:9（见 gridMinimumWidth 与 DramaCell 调用），
+    /// 不再随大布局回落 2:3 竖卡
     private var isWideHome: Bool {
         !appearance.prefersLargeLayout
             && horizontalSizeClass != .regular
@@ -53,9 +58,7 @@ struct HomeView: View {
             .adaptive(minimum: gridMinimumWidth), spacing: 12)]
     }
 
-    private var homeGridRowSpacing: CGFloat {
-        isWideHome ? 18 : 14
-    }
+    private var homeGridRowSpacing: CGFloat { 18 }
     /// 首页页头呈现的当前模块名字
     private var currentSourceName: String {
         store.currentModule?.name ?? "站源"
@@ -575,27 +578,41 @@ struct HomeView: View {
                             }
                         }
                     }
-                    // 改动5：回顶部悬浮玻璃圆钮，搜索圆钮上方，顶部隐藏
+                    // 回到最顶部（老板定版）：与底栏搜索
+                    // 圆钮同尺寸（56 视觉圆=命中圆，不再
+                    // 48 视觉缩在 56 框里偏轴）、同列右
+                    // 对齐（trailing 16 与搜索圆钮右缘
+                    // 齐）、间距一致（bottom 12 为与底栏
+                    // 顶缘的固定间隔）；顶部隐藏
                     if showBackToTop {
                         Button {
                             Haptics.selection()
-                            withAnimation(GlassAnim.select) {
-                                scrollProxy.scrollTo("homeTop", anchor: .top)
+                            showBackToTop = false
+                            // 真滚回顶部：锚点在滚动内容
+                            // 首项，动画滚到 .top
+                            withAnimation(
+                                .easeInOut(duration: 0.35)
+                            ) {
+                                scrollProxy.scrollTo(
+                                    "homeTop", anchor: .top)
                             }
                         } label: {
                             Image(systemName: "arrow.up")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 48, height: 48)
-                                .glassEffect(.regular.interactive(), in: Circle())
-                                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+                                .font(.system(
+                                    size: 20, weight: .semibold))
                                 .frame(width: 56, height: 56)
+                                .glassEffect(
+                                    .regular.interactive(),
+                                    in: Circle())
+                                .shadow(
+                                    color: .black.opacity(0.18),
+                                    radius: 12, y: 4)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("回到最上方")
-                        // 紧贴底栏搜索圆钮上方同列对齐
                         .padding(.trailing, 16)
-                        .padding(.bottom, 10)
+                        .padding(.bottom, 12)
                         .transition(.opacity.combined(with: .scale(scale: 0.8)))
                     }
                     }
@@ -746,12 +763,16 @@ struct HomeView: View {
                     }
                     .font(.subheadline)
                     .padding(.horizontal, 12)
+                    // 视觉高 38 与榜单图标圆同高同排，
+                    // 玻璃实底（.regular）收进 label；
+                    // 外层 44 命中框不撑高标题行
+                    .frame(height: 38)
+                    .glassEffect(
+                        .regular.interactive(), in: Capsule())
                     .frame(minHeight: 44)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                // 改动3：与底栏同款悬浮玻璃胶囊
-                .glassEffect(.regular.interactive(), in: Capsule())
                 .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
                 .accessibilityLabel("站源")
             } else {
@@ -802,14 +823,15 @@ struct HomeView: View {
         provider: ModuleProvider?,
         scrollProxy: ScrollViewProxy
     ) -> some View {
-        // 间距 5：右侧圆钮命中框 44（视觉圆 38
-        // 居中），与旧版视觉间距对齐
-        // 改动2：标题在上、站源按钮下移错开，标题不叠状态栏
-        HStack(alignment: .top, spacing: 5) {
+        // 老板定版：榜单（纯图标）/站源与源名标题
+        // 同一排靠右，玻璃实底；不再压轮播图、不
+        // 单独占行、不下移错开。标题优先保宽，分类
+        // 名次之截断，右侧按钮固定尺寸不被挤
+        HStack(alignment: .center, spacing: 5) {
             Text(currentSourceName)
                 .font(.headline)
                 .lineLimit(1)
-                .padding(.top, 2)
+                .layoutPriority(1)
             if let categoryName = categories.first(where: {
                 $0.id == selectedCategory
             })?.name, categoryName != currentSourceName {
@@ -817,18 +839,14 @@ struct HomeView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .padding(.top, 4)
+                    .truncationMode(.tail)
             }
-            Spacer()
-            // 榜单/站源悬浮压轮播图右上角（老板定），
-            // 不占标题行；无轮播时才回标题行右侧
-            if !(settings.homeHeroCarousel && items.count >= 2) {
-                stationHeaderActions(
-                    floating: false, provider: provider,
-                    viewAllAction: { showResources = true }
-                )
-                .padding(.top, 14)
-            }
+            Spacer(minLength: 8)
+            stationHeaderActions(
+                floating: false, provider: provider,
+                viewAllAction: { showResources = true }
+            )
+            .fixedSize()
         }
     }
 
@@ -861,15 +879,8 @@ struct HomeView: View {
                         .frame(height: heroHeight)
                 }
             }
-            // 榜单/站源玻璃实底悬浮压轮播图右上角，
-            // 不占一行、标题不动
-            .overlay(alignment: .topTrailing) {
-                stationHeaderActions(
-                    floating: false, provider: provider,
-                    viewAllAction: { showResources = true }
-                )
-                .padding(10)
-            }
+            // 榜单/站源已回标题行右侧（老板定版），
+            // 不再悬浮压轮播图
         }
     }
 
@@ -1164,8 +1175,11 @@ struct HomeView: View {
                 // 显示格子骨架，不再整屏只有一个转圈
                 HomeSkeletonGrid(
                         minimumWidth: gridMinimumWidth,
-                        wide: isWideHome,
-                        wideColumns: settings.homeWideCardColumns)
+                        wide: true,
+                        // 手机固定列数与真实网格同设置；
+                        // 大布局传 0 走自适应横卡列宽
+                        wideColumns: isWideHome
+                            ? settings.homeWideCardColumns : 0)
                     .transition(.opacity)
             } else if items.isEmpty && errorText == nil && !loading {
                 ContentUnavailableView(
@@ -1218,9 +1232,11 @@ struct HomeView: View {
                                 blurMode: blurState.mode,
                                 blurButton: appearance.blurCoversButton,
                                 blurAll: appearance.blurAllCovers,
-                                // 改动4：网格封面384降采样秒显（原540解码慢）
-                                coverPixelSize: 384,
-                                wide: isWideHome
+                                // 改动4：网格封面384降采样秒显（原540解码慢）；
+                                // 大布局横卡更宽，升 540 保清晰
+                                coverPixelSize: isWideHome ? 384 : 540,
+                                // 封面统一 16:9 横版大卡
+                                wide: true
                             )
                             .equatable()
                             .matchedTransitionSource(
@@ -1292,10 +1308,10 @@ struct HomeView: View {
                             spacing: homeGridRowSpacing
                         ) {
                             ForEach(
-                                0..<(isWideHome ? 4 : 3),
+                                0..<4,
                                 id: \.self
                             ) { _ in
-                                HomeSkeletonCell(wide: isWideHome)
+                                HomeSkeletonCell(wide: true)
                             }
                         }
                         .opacity(0.6)
@@ -2449,6 +2465,8 @@ private struct DramaCell: View, Equatable {
             .font(wide ? .system(size: 13) : .caption2)
             .foregroundStyle(.secondary)
             .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .opacity(subtitle.isEmpty ? 0 : 1)
     }
 }
@@ -2508,11 +2526,13 @@ struct HomeSkeletonGrid: View {
     @State private var pulsing = false
 
     private var columns: [GridItem] {
-        if wide {
+        if wide, wideColumns > 0 {
             return Array(
                 repeating: GridItem(.flexible(), spacing: 12),
                 count: wideColumns)
         }
+        // wideColumns=0：大布局自适应横卡列宽，
+        // 与真实网格 homeGridColumns 同口径
         return [GridItem(
             .adaptive(minimum: minimumWidth), spacing: 12)]
     }

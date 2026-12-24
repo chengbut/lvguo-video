@@ -3,69 +3,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
 
-/// 胶囊按钮流式布局：固有宽度排不下就换行。
-/// 资源行最多四胶囊（设为当前/模块登录/同步历史/
-/// 卸载），fixedSize 总宽超行宽时旧 HStack 把整行
-/// 撑宽、左右被 List 裁掉（真机截图绿果行）
-private struct CapsuleFlowLayout: Layout {
-    var spacing: CGFloat = 8
-    var lineSpacing: CGFloat = 6
-
-    func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var widest: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > maxWidth {
-                widest = max(widest, x - spacing)
-                x = 0
-                y += rowHeight + lineSpacing
-                rowHeight = 0
-            }
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-        }
-        widest = max(widest, x > 0 ? x - spacing : 0)
-        return CGSize(
-            width: min(widest, maxWidth),
-            height: y + rowHeight
-        )
-    }
-
-    func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX,
-               x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + lineSpacing
-                rowHeight = 0
-            }
-            subview.place(
-                at: CGPoint(x: x, y: y),
-                proposal: ProposedViewSize(size)
-            )
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-        }
-    }
-}
-
 /// 登录命令返回值共享解读（181 合并核验收敛）：
 /// 资源页/我的页共用同一口径——已登录防互踢、
 /// 登录 URL 只许 https+清单域名、qrHints 通用
@@ -553,38 +490,40 @@ struct ResourcesView: View {
             && !adultUnlocked
     }
 
-    /// 网格里的源：按 18+ 分组、组内保持原有
-    /// 顺序，顶部大卡已占的当前源不在网格重复
+    /// 网格里的源（老板定版紧凑两列）：当前源
+    /// 不再单独占整宽大卡，一并进两列块并排在
+    /// 组内第一块；按 18+ 分组、其余保持原顺序。
+    /// 当前源为未解锁 18+ 时仍整组隐藏（adult
+    /// 组未解锁不渲染），名字不露
     private func gridModules(
         adult: Bool
     ) -> [InstalledModule] {
-        store.modules.filter { module in
-            (module.manifest?.adult == true) == adult
-                && module.id != visibleCurrentModule?.id
+        let group = store.modules.filter {
+            ($0.manifest?.adult == true) == adult
         }
+        guard let currentId = visibleCurrentModule?.id,
+              let index = group.firstIndex(
+                where: { $0.id == currentId })
+        else { return group }
+        var sorted = group
+        sorted.insert(sorted.remove(at: index), at: 0)
+        return sorted
     }
 
-    /// 顶部当前源大卡（改动16）：当前源整宽大
-    /// 卡，动作与网格块一致（右上角菜单卸载、
-    /// 登录/同步/首页展示/源开关都不丢）
+    /// 当前源提示（老板定版）：当前源已进下方
+    /// 两列紧凑块（第一块、带「当前」徽标），
+    /// 这里只留两种无块可显的说明——当前源是
+    /// 未解锁 18+（默认隐藏、连名字都不露），
+    /// 或还没有当前源
     @ViewBuilder
     private var currentSourceSection: some View {
-        if let current = visibleCurrentModule {
-            Section("当前源") {
-                moduleCard(current, prominent: true)
-                    .listRowInsets(EdgeInsets(
-                        top: 8, leading: 14,
-                        bottom: 8, trailing: 14
-                    ))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-            }
-        } else if currentIsHiddenAdult {
+        if currentIsHiddenAdult {
             Section("当前源") {
                 Text("当前源为 18+ 源，已按默认隐藏。开启下方「显示 18+ 站源」并输入密码后显示。")
                     .foregroundStyle(.secondary)
             }
-        } else if !store.modules.isEmpty {
+        } else if visibleCurrentModule == nil,
+                  !store.modules.isEmpty {
             Section("当前源") {
                 Text("还没有当前源，从下方选择一个源设为当前。")
                     .foregroundStyle(.secondary)
@@ -592,9 +531,11 @@ struct ResourcesView: View {
         }
     }
 
-    /// 已安装模块两列块状网格（改动16）：一块
-    /// 一个源，设为当前浅绿胶囊、卸载进右上角
-    /// 菜单（改动17 样图）；空组整段不渲染
+    /// 已安装模块紧凑两列块（老板定版）：一块
+    /// 一个源，只留名称/版本/启用开关/设为当前
+    /// 浅绿胶囊/右上角菜单（卸载二次确认）与源
+    /// 声明开关紧凑一行；块内不再摆模块登录、
+    /// 同步历史（账号那边已有）；空组整段不渲染
     @ViewBuilder
     private func installedGridSection(
         title: String, modules: [InstalledModule]
@@ -603,18 +544,18 @@ struct ResourcesView: View {
             Section(title) {
                 LazyVGrid(
                     columns: [
-                        GridItem(.flexible(), spacing: 12),
-                        GridItem(.flexible(), spacing: 12),
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10),
                     ],
-                    spacing: 12
+                    spacing: 10
                 ) {
                     ForEach(modules) { module in
-                        moduleCard(module, prominent: false)
+                        moduleCard(module)
                     }
                 }
                 .listRowInsets(EdgeInsets(
-                    top: 8, leading: 14,
-                    bottom: 8, trailing: 14
+                    top: 6, leading: 14,
+                    bottom: 6, trailing: 14
                 ))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -816,77 +757,50 @@ struct ResourcesView: View {
         .contentShape(Rectangle())
     }
 
-    /// 一个源的块（改动16/17）：顶部大卡
-    /// prominent=true 整宽大字，网格块两列小
-    /// 卡。设为当前是浅绿胶囊，卸载进右上角菜
-    /// 单并走既有二次确认弹窗；启用开关、模块
-    /// 登录、同步历史、首页展示、源设置开关与
-    /// 旧行式一致，一项不丢
+    /// 一个源的紧凑块（老板定版）：只留名称/
+    /// 版本/启用开关/设为当前浅绿胶囊/右上角
+    /// 菜单（卸载走既有二次确认弹窗）；模块
+    /// 登录、同步历史已从块内删掉（账号那边
+    /// 已有，不重复摆）。源声明开关（含短视频
+    /// 模式）保留、压成紧凑一行（只标签+开关，
+    /// 不摆说明文字撑高）。清单加载失败给一行
+    /// 红字原因，否则设为当前禁用无从解释
     private func moduleCard(
-        _ module: InstalledModule, prominent: Bool
+        _ module: InstalledModule
     ) -> some View {
         // 「当前」徽标只认 currentSourceId + enabled：
-        // 优化轮 ⑨：叠一层 module.enabled——存储层
-        // currentModule 本就要求启用中才算当前（首页取
-        // 的也是它），徽标若不跟这个口径，盘上 current
-        // 指向已停用模块时就会出现「开关是关的、徽标
-        // 却亮着」的状态矛盾；当前源必然是启用态
+        // 存储层 currentModule 本就要求启用中才算
+        // 当前，徽标跟同一口径，不出现「开关关着、
+        // 徽标亮着」的状态矛盾
         let isCurrent = module.id == store.currentSourceId
             && module.enabled
         let canSetCurrent = !isCurrent && module.enabled
             && module.isUsable && !accountBusy && !installBusy
-        return VStack(
-            alignment: .leading, spacing: prominent ? 8 : 6
-        ) {
-            HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(module.name)
-                            .font(
-                                prominent
-                                    ? .title3.weight(.semibold)
-                                    : .subheadline
-                                        .weight(.semibold)
-                            )
-                            .lineLimit(prominent ? 1 : 2)
-                            .truncationMode(.tail)
-                        if module.manifest?.adult == true {
-                            adultBadge
-                                .fixedSize()
-                        }
-                        if isCurrent {
-                            Text("当前")
-                                .font(
-                                    .caption2.weight(.semibold)
-                                )
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                // 内容层徽标不用玻璃（批次 B）
-                                .background(
-                                    Color.green.opacity(0.16),
-                                    in: Capsule()
-                                )
-                                .fixedSize()
-                        }
-                    }
-                    Text(
-                        "\(module.id) · v\(module.manifest?.version ?? "-")"
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
+                Text(module.name)
+                    .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    if !module.loadError.isEmpty {
-                        Text(module.loadError)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                            .lineLimit(2)
-                    }
+                if module.manifest?.adult == true {
+                    adultBadge.fixedSize()
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                // 卸载进右上角菜单（改动17 样图）：
-                // 点卸载只挂 pendingDelete，二次确
-                // 认弹窗与旧版同一套
+                if isCurrent {
+                    Text("当前")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        // 内容层徽标不用玻璃（批次 B）
+                        .background(
+                            Color.green.opacity(0.16),
+                            in: Capsule()
+                        )
+                        .fixedSize()
+                }
+                Spacer(minLength: 0)
+                // 卸载进右上角菜单：点卸载只挂
+                // pendingDelete，二次确认弹窗与
+                // 旧版同一套
                 Menu {
                     Button(role: .destructive) {
                         pendingDelete = module
@@ -895,19 +809,23 @@ struct ResourcesView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
-                        .font(.title3)
+                        .font(.body)
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 32, height: 28)
                         .contentShape(Rectangle())
                 }
                 .disabled(accountBusy || installBusy)
                 .accessibilityLabel("更多操作")
             }
-            HStack(spacing: 8) {
-                Text(module.enabled ? "已启用" : "已停用")
+            HStack(spacing: 6) {
+                Text("v\(module.manifest?.version ?? "-")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Text("启用")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle(
                     "",
                     isOn: Binding(
@@ -916,20 +834,28 @@ struct ResourcesView: View {
                     )
                 )
                 .labelsHidden()
+                .controlSize(.small)
                 .fixedSize()
                 // 账号/安装在途时不许启停：停用摘池
                 // 会打断正在跑的登录/同步/安装收尾
                 .disabled(accountBusy || installBusy)
+                .accessibilityLabel(
+                    "\(module.name)启用开关")
             }
-            // 设为当前浅绿胶囊（改动17 样图）：每块
-            // 都配，停用/不可用时禁用并在下方给原
-            // 因，不藏起来让用户猜；当前源显状态胶囊
+            if !module.loadError.isEmpty {
+                Text(module.loadError)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            // 设为当前浅绿胶囊：每块都配，停用/不可
+            // 用时禁用变淡（原因看启用开关/上方红
+            // 字），不藏起来；当前源显状态胶囊
             if isCurrent {
-                capsuleLabel(
+                compactCapsule(
                     "当前使用中",
-                    systemImage: "checkmark.circle.fill",
-                    green: true
-                )
+                    systemImage: "checkmark.circle.fill")
             } else {
                 Button {
                     DiaryStore.shared.add(
@@ -937,109 +863,27 @@ struct ResourcesView: View {
                     )
                     store.setCurrent(module.id)
                 } label: {
-                    capsuleLabel(
+                    compactCapsule(
                         "设为当前",
-                        systemImage: "checkmark.circle",
-                        green: true
-                    )
+                        systemImage: "checkmark.circle")
                     .opacity(canSetCurrent ? 1 : 0.45)
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSetCurrent)
             }
-            CapsuleFlowLayout(spacing: 8, lineSpacing: 6) {
-                // 模块登录入口（修复轮 20 条目 8）：仅当
-                // 模块在清单里声明了 loginEntry 才出现；
-                // 点按只是把命令交给模块自己的登录流程，
-                // 宿主不提供凭据输入、不收集任何账号信息
-                // 多账号源不在资源页给单登录入口：源
-                // loginPage 必须带 accountId，不带必抛
-                // 「请选择平台」，入口是死的；逐平台登
-                // 录在「我的」页槽位行
-                if module.enabled,
-                   module.manifest?.hasLoginEntry == true,
-                   module.manifest?.hasMultiAccount != true {
-                    Button {
-                        Task { await invokeModuleLogin(module) }
-                    } label: {
-                        if invokingLoginId == module.id {
-                            capsuleLabel("打开中…", busy: true)
-                        } else {
-                            capsuleLabel(
-                                "模块登录",
-                                systemImage: "person.circle"
-                            )
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(accountBusy || installBusy)
-                }
-                // 同步历史只认 history 能力（用户定：只
-                // 有绿果/抖音带账号同步，其他源不显示
-                // 同步按钮）；抖音补声明 history 后显示
-                // 多账号源不在资源页摆整源同步行，
-                // 逐平台刷新同步在「我的」页槽位行
-                if module.enabled,
-                   module.manifest?.hasHistoryCapability == true,
-                   module.manifest?.hasMultiAccount != true {
-                    Button {
-                        Task { await invokeSyncHistory(module) }
-                    } label: {
-                        if syncingHistoryId == module.id {
-                            capsuleLabel("同步中…", busy: true)
-                        } else {
-                            capsuleLabel(
-                                "同步历史",
-                                systemImage:
-                                    "arrow.triangle.2.circlepath"
-                            )
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(accountBusy || installBusy)
-                }
-            }
-            // 禁用/隐藏都给原因，不让用户猜
-            if !isCurrent, module.enabled, !module.isUsable {
-                Text("模块不可用（清单加载失败），修复后才能设为当前。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            if !isCurrent, !module.enabled {
-                Text("已停用，启用后可设为当前。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            if !module.enabled,
-               module.manifest?.hasLoginEntry == true
-                || module.manifest?.hasHistoryCapability == true {
-                Text("已停用，启用后可登录 / 同步历史。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            // 改动12：推荐流/网格「首页展示」设置已
-            // 从站源页撤掉，统一在「首页推荐设置」
-            // 按当前源改，不两处重复；底层
-            // moduleHomeModes 存储保留兼容
-            // 源设置开关（抖音 1.0.13 manifest.settings）：
-            // 清单声明什么呈现什么，如短视频模式开关
+            // 源声明开关（清单声明什么呈现什么，
+            // 如短视频模式开关）：紧凑一行
             ForEach(
                 (module.manifest?.settingItems ?? [])
                     .filter { $0.type == "switch" }
             ) { item in
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.label)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if !item.detail.isEmpty {
-                            Text(item.detail)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(2)
-                        }
-                    }
-                    Spacer()
+                HStack(spacing: 6) {
+                    Text(item.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
                     Toggle(
                         item.label,
                         isOn: Binding(
@@ -1057,31 +901,56 @@ struct ResourcesView: View {
                         )
                     )
                     .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
                 }
             }
         }
-        .padding(prominent ? 16 : 12)
+        .padding(10)
         .frame(
             maxWidth: .infinity,
-            // 网格块同排等高填满，大卡按内容高
-            maxHeight: prominent ? nil : .infinity,
+            // 网格块同排等高填满
+            maxHeight: .infinity,
             alignment: .topLeading
         )
         .background(
-            prominent
+            isCurrent
                 ? Color.green.opacity(0.10)
                 : Color(.secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 16)
+            in: RoundedRectangle(cornerRadius: 14)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 16)
+            RoundedRectangle(cornerRadius: 14)
                 .stroke(
-                    prominent
+                    isCurrent
                         ? Color.green.opacity(0.35)
                         : Color.primary.opacity(0.06),
                     lineWidth: 1
                 )
         )
+    }
+
+    /// 紧凑浅绿胶囊（设为当前/当前使用中）：
+    /// 视觉高 28、命中高 36，不再用 44 高的
+    /// capsuleLabel 撑块
+    private func compactCapsule(
+        _ title: String, systemImage: String
+    ) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.footnote.weight(.semibold))
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .foregroundStyle(
+            Color(red: 0.05, green: 0.55, blue: 0.25))
+        .background(Color.green.opacity(0.16), in: Capsule())
+        .frame(minHeight: 36)
+        .contentShape(Rectangle())
     }
 
     /// 首页展示分段控件（大卡/网格块共用）：

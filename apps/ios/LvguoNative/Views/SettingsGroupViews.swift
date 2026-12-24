@@ -263,7 +263,7 @@ struct PlaybackHubView: View {
                 Toggle(isOn: $subtitleEnabled) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("显示字幕")
-                        Text("关闭后新播放默认不显示字幕，播放器里仍可手动选字幕轨")
+                        Text("关闭后默认不显示，播放器里仍可手动选")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -280,6 +280,7 @@ struct PlaybackHubView: View {
                         Text(option.1).tag(option.0)
                     }
                 }
+                .pickerStyle(.menu)
                 .disabled(!subtitleEnabled)
             }
             Section("弹幕设置") {
@@ -297,7 +298,7 @@ struct PlaybackHubView: View {
                 Toggle(isOn: $cellularPlayReminder) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("蜂窝网络播放前提醒")
-                        Text("使用移动网络播放前先确认，避免误耗流量；Wi-Fi 与本地文件不提醒")
+                        Text("移动网络播放前先确认，Wi-Fi 不提醒")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -322,7 +323,7 @@ struct StorageHubView: View {
     }
 }
 
-/// 我的系统一页展开（build249 去二级：代理+诊断备份全展开，
+/// 我的系统一页展开（build249 去二级：代理+模块状态，
 /// 关于页直接内嵌本组内容）
 struct SystemHubView: View {
     var body: some View {
@@ -806,30 +807,23 @@ struct SleepTimerSettingsView: View {
     }
 }
 
-/// 关于绿果视频（改动10）：版本号 + 简介。原「我的
-/// 系统」入口收进本页，代理/诊断/备份/更新不丢。
-/// 改动15：日记自动上报整组从播放设置挪到本页——
-/// 令牌内置时不展示令牌/仓库，只显状态与手动按钮；
-/// 未内置的包才显示手填配置（与旧播放设置页同口径）。
+/// 关于绿果视频：顶部绿果视频块（图标+名称+版本，
+/// 块内下部并入检查更新与更新日志两行，不再单独
+/// 大块）；其下模块状态一行、代理、日记自动上报
+/// （只留开关+手动上报，令牌内置不展示配置）、
+/// 意见反馈（写入日记随上报通道发送）
 struct AboutLvguoView: View {
     @EnvironmentObject private var settings: SettingsStore
-    /// 日记上报令牌草稿（未内置包的手填入口）：真值
-    /// 只存 Keychain，本 State 仅作安全输入框缓冲
-    @State private var diaryTokenDraft = ""
-    @State private var diaryTokenLoaded = false
-    @State private var diaryTokenSaveFailed = false
-    @State private var diaryConnState: DiaryConnectionState?
-    @State private var diaryConnCheckedAt: Date?
-    @State private var diaryConnCurrent = false
-    @State private var diaryConnChecking = false
+    @EnvironmentObject private var appearance: AppearanceStore
     @State private var diaryUploadStatusText: String?
     @State private var diaryUploadBusy = false
+    @State private var showFeedback = false
+    @State private var feedbackDraft = ""
+    @State private var feedbackBusy = false
+    @State private var feedbackStatusText: String?
 
     var body: some View {
         SettingsGroupPage(title: "关于绿果视频") {
-            // 新样图：图标+版本置顶，其后检查更新/更新日志
-            // （诊断组内，只留一份）、代理、日记自动上报、
-            // 意见反馈，一页展开无二级
             GlassSettingsCard {
                 HStack(spacing: 14) {
                     Image(systemName: "play.rectangle.fill")
@@ -850,219 +844,95 @@ struct AboutLvguoView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
+                SettingsRowDivider()
+                // 检查更新并入本块下部（逻辑见
+                // AppUpdateRows，原诊断组更新卡）
+                AppUpdateRows()
+                SettingsRowDivider()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("更新日志")
+                        .font(.subheadline)
+                    Text("1.0.0 (250)：我的块恢复原比例，删内核记忆/调试日记/本地备份/上报信息行，倍速等收一行选择，检查更新与更新日志并入顶部块，反馈接入日记，站源紧凑，榜单站源与标题一排")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
             }
+            // 模块状态保留一行
             DiagnosticsContent()
             ProxySettingsContent()
             diaryCard
             GlassSettingsCard {
-                Link(destination: URL(
-                    string: "https://github.com/chengbut/lvguo-video/issues"
-                )!) {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("意见反馈")
-                                .foregroundStyle(.primary)
-                            Text("在 GitHub 提交问题与建议")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-            }
-        }
-        .onAppear {
-            guard !DiaryUploadToken.isBuiltInMode else { return }
-            if !diaryTokenLoaded {
-                diaryTokenDraft = DiaryUploadKeychain.readToken()
-                diaryTokenLoaded = true
-            }
-            refreshDiaryConnDisplay()
-            if diaryShouldAutoValidate {
-                runDiaryValidation()
-            }
-        }
-        .onChange(of: diaryTokenDraft) { _, newValue in
-            if !DiaryUploadToken.isBuiltInMode, diaryTokenLoaded {
-                let result = DiaryUploadKeychain.writeToken(newValue)
-                let readBack = DiaryUploadKeychain.readToken()
-                let expected = newValue.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                )
-                if !result.ok {
-                    if !diaryTokenSaveFailed {
-                        DiaryStore.shared.add("日记自动上报：令牌写入钥匙串失败（OSStatus \(result.status)）")
-                    }
-                    diaryTokenSaveFailed = true
-                } else if readBack != expected {
-                    if !diaryTokenSaveFailed {
-                        DiaryStore.shared.add("日记自动上报：令牌保存后回读不一致")
-                    }
-                    diaryTokenSaveFailed = true
-                } else {
-                    diaryTokenSaveFailed = false
-                }
-                refreshDiaryConnDisplay()
-            }
-        }
-        .onChange(of: settings.diaryUploadRepo) { _, _ in
-            if !DiaryUploadToken.isBuiltInMode {
-                refreshDiaryConnDisplay()
-            }
-        }
-    }
-
-    /// 日记自动上报卡：失败自动上报（脱敏后发送、
-    /// 同类错误限频，见 DiaryUploader）+ 手动按钮。
-    /// 内置令牌模式不展示令牌与仓库，也不摆假开关
-    /// （上报器强制启用），只显已开启状态
-    @ViewBuilder
-    private var diaryCard: some View {
-        GlassSettingsCard {
-            if DiaryUploadToken.isBuiltInMode {
                 ValueSettingsRow(
-                    title: "日记自动上报",
-                    subtitle: "播放失败后自动上报调试日记（已脱敏，同类错误限频），省去手动截图导出",
-                    value: "已开启"
+                    title: "意见反馈",
+                    subtitle: feedbackStatusText
+                        ?? "写下问题或建议，随日记一起上报",
+                    action: { showFeedback = true }
                 )
-            } else {
-                SwitchSettingsRow(
-                    title: "日记自动上报",
-                    subtitle: "播放失败后自动上报调试日记（已脱敏，同类错误限频），也可手动上报",
-                    isOn: $settings.diaryUploadEnabled
-                )
-                if settings.diaryUploadEnabled {
-                    SettingsRowDivider()
-                    HStack {
-                        Text("上报仓库")
-                        TextField(
-                            "owner/repo",
-                            text: $settings.diaryUploadRepo
-                        )
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .frame(minHeight: 44)
-                    SettingsRowDivider()
-                    HStack {
-                        Text("上报令牌")
-                        SecureField("GitHub 令牌", text: $diaryTokenDraft)
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .frame(minHeight: 44)
-                    if diaryTokenSaveFailed {
-                        Text("令牌保存失败，请重新粘贴")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .padding(.horizontal, 16)
-                    }
-                    SettingsRowDivider()
-                    ValueSettingsRow(
-                        title: "连接状态",
-                        value: diaryConnStatusText
-                    )
-                }
-            }
-            if DiaryUploadToken.isBuiltInMode
-                || settings.diaryUploadEnabled {
-                SettingsRowDivider()
-                HStack(spacing: 12) {
-                    if !DiaryUploadToken.isBuiltInMode {
-                        Button(
-                            diaryConnChecking ? "检测中…" : "检测连接"
-                        ) { runDiaryValidation() }
-                        .disabled(diaryConnChecking)
-                    }
-                    Spacer()
-                    Button(
-                        diaryUploadBusy
-                            ? "上报中…" : "立即上报全部日记"
-                    ) { runDiaryManualUpload() }
-                    .disabled(diaryUploadBusy)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .frame(minHeight: 44)
-                if let diaryUploadStatusText {
-                    Text(diaryUploadStatusText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                }
             }
         }
-        if !DiaryUploadToken.isBuiltInMode,
-           settings.diaryUploadEnabled {
-            SettingsNote(text: DiaryUploader.deviceReportDisclosure)
+        .sheet(isPresented: $showFeedback) {
+            feedbackSheet
         }
     }
 
-    private static let diaryTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
-
-    private var diaryConnStatusText: String {
-        if diaryConnChecking { return "检测中…" }
-        guard let state = diaryConnState,
-              let at = diaryConnCheckedAt else {
-            return "尚未检测"
-        }
-        if !diaryConnCurrent {
-            return "令牌或仓库已变更，待重新检测"
-        }
-        return "\(state.label) · \(Self.diaryTimeFormatter.string(from: at))"
-    }
-
-    private var diaryShouldAutoValidate: Bool {
-        guard !DiaryUploadToken.isBuiltInMode,
-              settings.diaryUploadEnabled else { return false }
-        let token = DiaryUploadToken.effectiveToken()
-        guard !token.isEmpty else { return false }
-        if DiaryUploader.lastConnectionCheck == nil { return true }
-        return !DiaryUploader.connectionCheckMatches(
-            token: token, repo: settings.diaryUploadRepo
+    /// 日记自动上报卡：只留开关 + 手动上报。
+    /// 内置令牌模式下上报器强制启用、存储开关不
+    /// 作数，真正能停上报的是隐私保护（见
+    /// DiaryUploadToken.effectiveEnabled），故开关
+    /// 在内置模式绑隐私保护的反值，与外观页
+    /// 「隐私保护」同源同步，不摆假开关；未内置
+    /// 的包绑原存储开关，手动上报走内置/手填令牌
+    /// 的现有通道
+    private var diaryAutoBinding: Binding<Bool> {
+        Binding(
+            get: {
+                DiaryUploadToken.isBuiltInMode
+                    ? !appearance.privacyMode
+                    : settings.diaryUploadEnabled
+            },
+            set: { value in
+                if DiaryUploadToken.isBuiltInMode {
+                    appearance.privacyMode = !value
+                } else {
+                    settings.diaryUploadEnabled = value
+                }
+            }
         )
     }
 
-    private func refreshDiaryConnDisplay() {
-        if let record = DiaryUploader.lastConnectionCheck {
-            diaryConnState = record.state
-            diaryConnCheckedAt = record.at
-            diaryConnCurrent = DiaryUploader.connectionCheckMatches(
-                token: DiaryUploadToken.effectiveToken(),
-                repo: settings.diaryUploadRepo
+    @ViewBuilder
+    private var diaryCard: some View {
+        GlassSettingsCard {
+            SwitchSettingsRow(
+                title: "日记自动上报",
+                subtitle: "播放失败时自动上报（已脱敏）",
+                isOn: diaryAutoBinding
             )
-        } else {
-            diaryConnState = nil
-            diaryConnCheckedAt = nil
-            diaryConnCurrent = false
-        }
-    }
-
-    private func runDiaryValidation() {
-        diaryConnChecking = true
-        Task { @MainActor in
-            _ = await DiaryUploader.shared.validateConnection()
-            refreshDiaryConnDisplay()
-            diaryConnChecking = false
+            SettingsRowDivider()
+            HStack(spacing: 12) {
+                Text("手动上报")
+                    .font(.subheadline)
+                Spacer()
+                Button(
+                    diaryUploadBusy
+                        ? "上报中…" : "立即上报全部日记"
+                ) { runDiaryManualUpload() }
+                .font(.subheadline)
+                .disabled(diaryUploadBusy)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(minHeight: 44)
+            if let diaryUploadStatusText {
+                Text(diaryUploadStatusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
         }
     }
 
@@ -1072,6 +942,68 @@ struct AboutLvguoView: View {
             let outcome = await DiaryUploader.shared.manualUpload()
             diaryUploadStatusText = outcome.label
             diaryUploadBusy = false
+        }
+    }
+
+    /// 意见反馈输入框：提交写入日记系统
+    /// （DiaryStore.add），再走现有上报通道
+    /// manualUpload 立即发送，不跳外部页面；
+    /// 上报被开关/隐私拦下时反馈仍留在日记里，
+    /// 下次上报一并带上，状态行如实显示
+    private var feedbackSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("问题或建议会写入日记并随上报发送，附带最近的运行记录方便定位。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $feedbackDraft)
+                    .frame(minHeight: 160)
+                    .padding(8)
+                    .background(
+                        Color.primary.opacity(0.05),
+                        in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(
+                                Color.primary.opacity(0.12),
+                                lineWidth: 1))
+                Spacer()
+            }
+            .padding(16)
+            .navigationTitle("意见反馈")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showFeedback = false }
+                        .disabled(feedbackBusy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(feedbackBusy ? "提交中…" : "提交") {
+                        submitFeedback()
+                    }
+                    .disabled(
+                        feedbackBusy
+                            || feedbackDraft.trimmingCharacters(
+                                in: .whitespacesAndNewlines
+                            ).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func submitFeedback() {
+        let text = feedbackDraft.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !feedbackBusy else { return }
+        feedbackBusy = true
+        DiaryStore.shared.add("意见反馈：\(text)")
+        Task { @MainActor in
+            let outcome = await DiaryUploader.shared.manualUpload()
+            feedbackStatusText = "反馈已记录，\(outcome.label)"
+            feedbackBusy = false
+            feedbackDraft = ""
+            showFeedback = false
         }
     }
 }
@@ -1190,7 +1122,7 @@ struct DownloadSettingsContent: View {
             GlassSettingsCard {
                 MenuSettingsRow(
                     title: "默认画质",
-                    subtitle: "指定画质不可用时，使用源站可用画质",
+                    subtitle: "指定画质不可用时用源站可用画质",
                     options: DownloadPreferencesStore.qualities
                         .map {
                             (String($0), $0 == 0 ? "自动（优先高清）" : "\($0)P")
@@ -1203,7 +1135,7 @@ struct DownloadSettingsContent: View {
                 SettingsRowDivider()
                 SwitchSettingsRow(
                     title: "默认包含 VIP 集",
-                    subtitle: "VIP 集可能仅提供试看内容，下载前仍可调整选择",
+                    subtitle: "VIP 集可能只有试看，下载前可再调整",
                     isOn: $downloadPreferences.includeVip
                 )
             }
@@ -1222,18 +1154,18 @@ struct DownloadSettingsContent: View {
                 SettingsRowDivider()
                 SwitchSettingsRow(
                     title: "按站源分类保存",
-                    subtitle: "新任务放入各站源的子目录，已有下载继续使用原位置",
+                    subtitle: "新下载按站源分子目录存放",
                     isOn: $resourceSettings.downloadBySource
                 )
                 SettingsRowDivider()
                 SwitchSettingsRow(
                     title: "仅 Wi-Fi 下载",
-                    subtitle: "蜂窝网络下不启动新下载，单个请求也不走蜂窝",
+                    subtitle: "蜂窝网络下不启动新下载",
                     isOn: $resourceSettings.wifiOnlyDownloads
                 )
             }
             SettingsNote(
-                text: "iOS 下载和媒体处理需要保持应用在前台；切到后台会暂停，回到前台后可继续。"
+                text: "下载需保持应用在前台，切后台暂停、回前台继续。"
             )
         }
         .onChange(of: resourceSettings.downloadConcurrency) { _, _ in
@@ -1446,6 +1378,12 @@ struct StorageSettingsContent: View {
                 SettingsRowDivider()
                 usageRow("其他数据", usage?.otherBytes)
                 SettingsRowDivider()
+                ValueSettingsRow(title: "刷新用量") {
+                    Task { await measure() }
+                }
+            }
+            // 下载位置独立成卡：目录/位置/自定义
+            GlassSettingsCard {
                 ValueSettingsRow(
                     title: "当前下载目录",
                     subtitle: downloadManager.downloadsDirectory.path,
@@ -1510,10 +1448,6 @@ struct StorageSettingsContent: View {
                             .padding(.vertical, 8)
                     }
                 }
-                SettingsRowDivider()
-                ValueSettingsRow(title: "刷新用量") {
-                    Task { await measure() }
-                }
             }
             GlassSettingsCard {
                 ValueSettingsRow(
@@ -1542,7 +1476,7 @@ struct StorageSettingsContent: View {
                 SettingsRowDivider()
                 ValueSettingsRow(
                     title: "删除全部数据",
-                    subtitle: "删除用户、记录、设置、站源模块、缓存和已下载的视频，完成后退出应用",
+                    subtitle: "删全部本机数据，完成后退出应用",
                     destructive: true,
                     action: { storageAlert = .deleteAll }
                 )
@@ -2076,287 +2010,85 @@ private struct ProxyAddressEditor: View {
 
 // MARK: - 诊断
 
-/// 系统分享面板（生成文件后自动弹出，免连点两次：
-/// 先点生成、再点一次才分享的旧流程已废）
-private struct ActivityShareSheet: UIViewControllerRepresentable {
-    let url: URL
-
-    func makeUIViewController(
-        context: Context
-    ) -> UIActivityViewController {
-        UIActivityViewController(
-            activityItems: [url], applicationActivities: nil)
-    }
-
-    func updateUIViewController(
-        _ controller: UIActivityViewController, context: Context
-    ) {}
-}
-
+/// 模块状态一行（关于页/我的系统共用）
 struct DiagnosticsContent: View {
     @EnvironmentObject private var moduleStore: ModuleStore
-    @EnvironmentObject private var downloadManager: DownloadManager
-    @ObservedObject private var kernelMemory = KernelMemoryStore.shared
 
-    @State private var exportURL: URL?
-    /// 备份生成后自动弹分享（不再要连点两次）
-    @State private var showExportShare = false
-    @State private var showImporter = false
-    /// 结果提示统一 alert（不再挂列表底部屏外）
-    @State private var diagMessage: String?
+    var body: some View {
+        GlassSettingsCard {
+            ValueSettingsRow(
+                title: "模块状态",
+                value: "已安装 \(moduleStore.modules.count) 个"
+                    + (moduleStore.currentModule.map {
+                        " · 当前：\($0.name)"
+                    } ?? "")
+            )
+        }
+    }
+}
+
+/// 检查更新行组：并入关于页顶部绿果视频块下部，
+/// 状态/增量/全量/发送安装都在块内完成
+struct AppUpdateRows: View {
     @State private var updateInfo: AppUpdateInfo?
     @State private var updateStatus: String?
     @State private var updateBusy = false
     @State private var updateTask: Task<Void, Never>?
     @State private var mergedIPAURL: URL?
 
-    private var versionText: String {
-        let version = Bundle.main.object(
-            forInfoDictionaryKey: "CFBundleShortVersionString"
-        ) as? String ?? ""
-        return version.isEmpty ? "版本未知" : "版本 \(version)"
-    }
-
     var body: some View {
-        // 一次算清（批次 B）：displayEntries 是排序计算
-        // 属性、jobs 过滤旧版都在 body 里反复跑
-        let kernelEntries = kernelMemory.displayEntries
-        let activeJobs = downloadManager.jobs.filter {
-            $0.state == "downloading" || $0.state == "converting"
-        }.count
-        return Group {
-            GlassSettingsCard {
-                ValueSettingsRow(
-                    title: "模块状态",
-                    value: "已安装 \(moduleStore.modules.count) 个"
-                        + (moduleStore.currentModule.map {
-                            " · 当前：\($0.name)"
-                        } ?? "")
-                )
-                SettingsRowDivider()
-                ValueSettingsRow(
-                    title: "下载任务",
-                    value: "共 \(downloadManager.jobs.count) 个 · 进行中 "
-                        + "\(activeJobs) 个"
-                )
-            }
-
-            GlassSettingsCard {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("检查更新")
-                        Spacer()
-                        Button(updateBusy ? "取消" : "检查更新") {
-                            if updateBusy {
-                                updateTask?.cancel()
-                            } else {
-                                Haptics.tap()
-                                checkAppUpdate()
-                            }
-                        }
-                        .font(.subheadline)
-                    }
-                    if let updateStatus {
-                        Text(updateStatus)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let info = updateInfo,
-                       AppUpdate.isNewer(info)
-                           || info.isRollback {
-                        HStack(spacing: 10) {
-                            if info.hasDelta,
-                               info.deltaFromBuild
-                                   == AppUpdate.currentBuild {
-                                Button("增量更新") {
-                                    Haptics.tap()
-                                    downloadDelta(info)
-                                }
-                                .disabled(updateBusy)
-                            }
-                            Button("全量下载") {
-                                Haptics.tap()
-                                downloadFull(info)
-                            }
-                            .disabled(updateBusy)
-                        }
-                        .font(.subheadline)
-                    }
-                    if let mergedIPAURL {
-                        ShareLink(item: mergedIPAURL) {
-                            Text("发送到 SideStore 安装")
-                                .font(.subheadline)
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-            }
-            GlassSettingsCard {
-                ValueSettingsRow(
-                    title: "更新日志",
-                    subtitle: "1.0.0 (249)：所有设置一页展开去二级，字幕/弹幕/流量并入播放，下载并入缓存，关于页按新样图去重，首页榜单/站源胶囊实心玻璃"
-                )
-            }
-            GlassSettingsCard {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("内核记忆")
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        if !kernelMemory.entries.isEmpty {
-                            Button("清除") {
-                                Haptics.tap()
-                                kernelMemory.clearAll()
-                            }
-                            .font(.subheadline)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                    }
-                    Text("每个来源上次播成功用的内核，下次播放优先用它；播不起来会自动换另一个并更新记忆")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if kernelEntries.isEmpty {
-                        Text("暂无记录")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("检查更新")
+                    .font(.subheadline)
+                Spacer()
+                Button(updateBusy ? "取消" : "检查更新") {
+                    if updateBusy {
+                        updateTask?.cancel()
                     } else {
-                        ForEach(kernelEntries, id: \.key) { entry in
-                            HStack {
-                                Text(entry.source)
-                                    .font(.subheadline)
-                                Spacer()
-                                Text(entry.kernel.displayName)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        Haptics.tap()
+                        checkAppUpdate()
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .font(.subheadline)
             }
-            GlassSettingsCard {
-                NavigationLink {
-                    PlaybackDiaryView()
-                } label: {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("播放调试日记")
-                                .foregroundStyle(.primary)
-                            Text("查看并复制应用运行与播放器的详细事件日志")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            if let updateStatus {
+                Text(updateStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let info = updateInfo,
+               AppUpdate.isNewer(info)
+                   || info.isRollback {
+                HStack(spacing: 10) {
+                    if info.hasDelta,
+                       info.deltaFromBuild
+                           == AppUpdate.currentBuild {
+                        Button("增量更新") {
+                            Haptics.tap()
+                            downloadDelta(info)
                         }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        .disabled(updateBusy)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            // 「小窗对照实验」入口已删（修复轮 32 清理）：
-            // 实验使命达成——2026-12-03 真机日记两次给出
-            // possible=true，合成帧路径与全部前提已证通；
-            // 实验文件 PiPControlExperiment.swift 一并移
-            // 除，git 历史里可随时找回
-            GlassSettingsCard {
-                if let exportURL {
-                    ShareLink(item: exportURL) {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("导出备份")
-                                    .foregroundStyle(.primary)
-                                Text("备份已生成，点此再次分享。包含设置、外观、观看记录、下载记录和站源开关；不含已安装模块、源账号会话、绿果账号和视频文件，模块需从商店重装")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "square.and.arrow.up")
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                    Button("全量下载") {
+                        Haptics.tap()
+                        downloadFull(info)
                     }
-                    .buttonStyle(.plain)
-                } else {
-                    ValueSettingsRow(
-                        title: "导出备份",
-                        subtitle: "包含设置、外观、观看记录、下载记录和站源开关；不含已安装模块、源账号会话、绿果账号和视频文件，模块需从商店重装",
-                        action: {
-                            do {
-                                exportURL = try BackupService.exportArchive(
-                                    dataDirectory: AppData.directory
-                                )
-                                Haptics.success()
-                                // 生成即自动弹分享，不连点两次
-                                showExportShare = true
-                            } catch {
-                                Haptics.error()
-                                diagMessage = error.localizedDescription
-                            }
-                        }
-                    )
+                    .disabled(updateBusy)
                 }
-                SettingsRowDivider()
-                ValueSettingsRow(
-                    title: "恢复备份",
-                    subtitle: "替换本机的设置、外观、观看记录、下载记录和站源开关；不恢复模块与账号会话，已下载视频保留，完成后重启应用生效",
-                    action: { showImporter = true }
-                )
+                .font(.subheadline)
             }
-        }
-        .sheet(isPresented: $showExportShare) {
-            if let exportURL {
-                ActivityShareSheet(url: exportURL)
-            }
-        }
-        .alert(
-            "诊断",
-            isPresented: Binding(
-                get: { diagMessage != nil },
-                set: { if !$0 { diagMessage = nil } }
-            )
-        ) {
-            Button("好", role: .cancel) { diagMessage = nil }
-        } message: {
-            Text(diagMessage ?? "")
-        }
-        .fileImporter(
-            isPresented: $showImporter,
-            allowedContentTypes: [.zip]
-        ) { result in
-            // 结果等 importer 关闭后再弹 alert，
-            // 立刻呈现会被 importer 的关闭吞掉
-            let text: String
-            switch result {
-            case .success(let url):
-                do {
-                    let count = try BackupService.restore(
-                        archiveURL: url, dataDirectory: AppData.directory
-                    )
-                    text = "已恢复 \(count) 个文件，请从后台划掉应用后重新打开"
-                } catch {
-                    text = error.localizedDescription
+            if let mergedIPAURL {
+                ShareLink(item: mergedIPAURL) {
+                    Text("发送到 SideStore 安装")
+                        .font(.subheadline)
                 }
-            case .failure(let error):
-                text = error.localizedDescription
-            }
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.6
-            ) {
-                diagMessage = text
             }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
+
     private func checkAppUpdate() {
         updateBusy = true
         updateStatus = "检查中…"
@@ -2453,120 +2185,4 @@ struct DiagnosticsContent: View {
             updateTask = nil
         }
     }
-
-}
-
-/// 播放调试日记页，对齐 Flutter DiaryView：失败行标红，
-/// 可复制全部、导出文本、清空。
-struct PlaybackDiaryView: View {
-    @ObservedObject private var diary = DiaryStore.shared
-    @State private var exportURL: URL?
-    /// 导出生成后自动弹分享（不再连点两次）
-    @State private var showDiaryShare = false
-    /// 「复制全部」反馈：按钮短暂变「已复制」
-    @State private var copiedAll = false
-
-    private static let failurePattern = try? NSRegularExpression(
-        pattern: "err|fail|exception|异常|失败", options: [.caseInsensitive]
-    )
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                // 日记条目可达数千行（批次 B）：懒加载，
-                // 不再一次把全部 Text 建出来
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    Text(AppVersion.display)
-                        .font(.system(.footnote, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    if diary.entries.isEmpty {
-                        Text("暂无记录")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(
-                        Array(diary.entries.enumerated()), id: \.offset
-                    ) { index, entry in
-                        Text(entry)
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundStyle(
-                                isFailure(entry) ? .red : .primary
-                            )
-                            .textSelection(.enabled)
-                            .id(index)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-            }
-            .onAppear {
-                if let last = diary.entries.indices.last {
-                    proxy.scrollTo(last, anchor: .bottom)
-                }
-            }
-        }
-        .navigationTitle("播放调试日记")
-        .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showDiaryShare) {
-            if let exportURL {
-                ActivityShareSheet(url: exportURL)
-            }
-        }
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    UIPasteboard.general.string = diary.fullText
-                    Haptics.success()
-                    copiedAll = true
-                    Task {
-                        try? await Task.sleep(
-                            nanoseconds: 2_000_000_000)
-                        copiedAll = false
-                    }
-                } label: {
-                    Label(
-                        copiedAll ? "已复制" : "复制全部",
-                        systemImage: copiedAll
-                            ? "checkmark" : "doc.on.doc")
-                }
-                if let exportURL {
-                    ShareLink(item: exportURL) {
-                        Label("导出", systemImage: "square.and.arrow.up")
-                    }
-                } else {
-                    Button {
-                        let url = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("lvguo-diary.txt")
-                        do {
-                            try diary.fullText.write(
-                                to: url, atomically: true,
-                                encoding: .utf8
-                            )
-                            exportURL = url
-                            Haptics.success()
-                            // 生成即自动弹分享，不连点两次
-                            showDiaryShare = true
-                        } catch {
-                            Haptics.error()
-                        }
-                    } label: {
-                        Label("导出", systemImage: "square.and.arrow.up")
-                    }
-                }
-                Button(role: .destructive) {
-                    Haptics.tap()
-                    diary.clear()
-                    exportURL = nil
-                } label: {
-                    Label("清空", systemImage: "trash")
-                }
-            }
-        }
-    }
-
-    private func isFailure(_ entry: String) -> Bool {
-        let range = NSRange(entry.startIndex..., in: entry)
-        return Self.failurePattern?.firstMatch(in: entry, range: range)
-            != nil
-    }
-
 }
