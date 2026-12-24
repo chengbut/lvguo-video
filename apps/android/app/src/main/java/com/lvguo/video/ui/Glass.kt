@@ -334,11 +334,19 @@ fun Modifier.glassSurface(
     val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.14f) // 307 实体感交阴影
     val gradient = remember(dark) { glassGradientColorsFor(dark) }
     var m = this
-        // TV：无阴影（每胶囊/浮层一层软阴影，滚动时整屏
-        // 重绘）；实体半透明面+描边定边，手机阴影不变
-        .shadow(
-            if (isTv) 0.dp else elevation, shape, clip = false,
-            ambientColor = shadowColor, spotColor = shadowColor,
+        // TV：跳过 shadow modifier 本身（shadow(0.dp) 仍建
+        // 离屏层，每胶囊/浮层一层，滚动时整屏合成）；实体
+        // 半透明面+描边定边，手机阴影不变
+        .then(
+            if (isTv) {
+                Modifier
+            } else {
+                Modifier.shadow(
+                    elevation, shape, clip = false,
+                    ambientColor = shadowColor,
+                    spotColor = shadowColor,
+                )
+            },
         )
         .clip(shape)
         .drawWithCache {
@@ -569,10 +577,20 @@ fun GlassCard(
         indication = if (isTv) null else LocalIndication.current,
         role = Role.Button,
     ) { onClick() }
-    Box(m.graphicsLayer {
-        scaleX = pressScaleState.value
-        scaleY = pressScaleState.value
-    }) { content() }
+    // TV 按压缩放恒 1：不挂 graphicsLayer 空层（网格/列表
+    // 每卡一层常驻离屏合成），手机按压回弹不变
+    Box(
+        m.then(
+            if (isTv) {
+                Modifier
+            } else {
+                Modifier.graphicsLayer {
+                    scaleX = pressScaleState.value
+                    scaleY = pressScaleState.value
+                }
+            },
+        ),
+    ) { content() }
 }
 
 /**
@@ -586,10 +604,13 @@ fun GlassCard(
 fun Modifier.lvPressScale(
     interaction: MutableInteractionSource,
 ): Modifier {
+    // TV 焦点放大已够：整段不挂（旧版恒挂 graphicsLayer
+    // 空层，一屏 18-27 张海报卡每卡白占一层离屏合成，
+    // 焦点连移合成跟不上手）；手机按压回弹不变
+    if (LocalIsTv.current) return this
     val pressed by interaction.collectIsPressedAsState()
-    val isTv = LocalIsTv.current
     val scaleState = animateFloatAsState(
-        targetValue = if (pressed && !isTv) 0.98f else 1f,
+        targetValue = if (pressed) 0.98f else 1f,
         animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
             tween(0)
         } else {
@@ -653,10 +674,22 @@ fun GlassBottomBar(
     val realBlur = !isTv && Build.VERSION.SDK_INT >= 31
     // 462 边距/安全区由调用方 Row 统一给（胶囊+搜索圆钮同排）
     var m = modifier
-        .shadow(
-            if (isTv) 0.dp else 8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
-            ambientColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
-            spotColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
+        // TV 跳过 shadow modifier 本身（shadow(0.dp) 仍建层，
+        // 同 glassSurface 口径）；手机 8dp 阴影不变
+        .then(
+            if (isTv) {
+                Modifier
+            } else {
+                Modifier.shadow(
+                    8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
+                    ambientColor = Color.Black.copy(
+                        alpha = if (dark) 0.25f else 0.12f,
+                    ),
+                    spotColor = Color.Black.copy(
+                        alpha = if (dark) 0.25f else 0.12f,
+                    ),
+                )
+            },
         )
         .clip(shape)
     val hazeStyle = remember(bg, dark, realBlur) {

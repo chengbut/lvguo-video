@@ -4,8 +4,12 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -19,7 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -197,58 +201,34 @@ fun Modifier.tvContentExitUpToTab(
     }
 
 /**
- * TV 焦点光晕：三层静态描边模拟发光 + 一圈对比色外环，
- * 只在获焦项绘制（失焦不挂此 modifier），无阴影/模糊
- * 离屏成本，动画只走 graphicsLayer 缩放不逐帧重绘光晕
- * 几何。白框配黑外环、黑框配白外环，亮海报/白胶囊/
- * 深蓝底上都一眼可见（三米外强可见，用户真机反馈）。
+ * TV 焦点定版设计（参考 Leanback/Compose TV 默认与奇异果
+ * 云视听白框共性）：3dp 白框瞬时出现（0ms，border 换色
+ * 不动画）+ 海报放大 1.07（小控件封顶 1.10、整宽行小
+ * 放大原样）/ 100ms FastOutSlowIn；无阴影无发光——旧四
+ * 圈光晕每 draw 建 4 次 outline，焦点连移逐帧分配，
+ * 删光晕只留 1 圈静态对比外环（白框配黑环/黑框配白
+ * 环，亮海报/白胶囊/深蓝底上都可见）；非焦点海报盖
+ * 黑 18% overlay 只盖图不整卡 alpha（DramaCard 实现），
+ * 标题常显。对比环 outline 经 drawWithCache 按尺寸缓存，
+ * draw 阶段零分配；只挂获焦项，失焦零绘制成本。
  */
-// (外扩 dp, 描边 dp, alpha)：由外向内渐强。静态数组，
-// draw 阶段零分配（旧版每帧建 list/Triple 并算 luminance）
-// 焦点强调收一档（用户：别太夸张）：光晕外扩/描边/
-// alpha 全降，仍三米可见但不抢画面
-private val tvGlowRings = arrayOf(
-    floatArrayOf(5f, 5f, 0.10f),
-    floatArrayOf(3.5f, 4f, 0.20f),
-    floatArrayOf(1.5f, 2.5f, 0.38f),
-)
-
-/**
- * TV 焦点强调统一口径（收一档不夸张）：三套旧口径
- * （tvFocusHighlight 默认 1.09/3.5dp、tvCoverFocus
- * 1.07/3.5dp、调用方显式传参最高导航 1.15/5dp）
- * 在此收口封顶——放大最高 1.05、框最宽 3dp、光晕
- * 共用 tvGlowRings。调用方传更小放大（整宽行 1.02
- * 防溢出被裁）原样保留，不再乘系数缩到看不见。
- */
-private const val TV_FOCUS_MAX_SCALE = 1.05f
+private const val TV_FOCUS_MAX_SCALE = 1.07f
+private const val TV_FOCUS_CONTROL_MAX_SCALE = 1.10f
 private val TV_FOCUS_BORDER_WIDTH = 3.dp
+private const val TV_FOCUS_ANIM_MS = 100
 
-private fun Modifier.tvFocusGlow(shape: Shape, color: Color): Modifier {
+private fun Modifier.tvFocusContrastRing(
+    shape: Shape,
+    color: Color,
+): Modifier {
     val contrast = if (color.luminance() > 0.5f) {
         Color.Black.copy(alpha = 0.55f)
     } else {
         Color.White.copy(alpha = 0.55f)
     }
-    return drawBehind {
-        for (ring in tvGlowRings) {
-            val expandDp = ring[0]
-            val strokeDp = ring[1]
-            val ringColor = color.copy(alpha = ring[2])
-            val expand = expandDp.dp.toPx()
-            val outline = shape.createOutline(
-                Size(size.width + expand * 2, size.height + expand * 2),
-                layoutDirection,
-                this,
-            )
-            val stroke = Stroke(width = strokeDp.dp.toPx())
-            when (outline) {
-                is Outline.Rectangle -> drawRect(ringColor, Offset(-expand, -expand), outline.rect.size, style = stroke)
-                is Outline.Rounded -> drawRoundRect(ringColor, Offset(-expand, -expand), outline.roundRect.run { Size(width, height) }, CornerRadius(outline.roundRect.topLeftCornerRadius.x, outline.roundRect.topLeftCornerRadius.y), style = stroke)
-                is Outline.Generic -> translate(-expand, -expand) { drawPath(outline.path, ringColor, style = stroke) }
-            }
-        }
-        // 对比外环（0.5dp 外扩/2dp 描边）
+    return drawWithCache {
+        // 对比外环：0.5dp 外扩 / 2dp 描边（旧光晕最外圈
+        // 对比环原值）；outline 按尺寸缓存，不逐帧重建
         val expand = 0.5f.dp.toPx()
         val outline = shape.createOutline(
             Size(size.width + expand * 2, size.height + expand * 2),
@@ -256,11 +236,61 @@ private fun Modifier.tvFocusGlow(shape: Shape, color: Color): Modifier {
             this,
         )
         val stroke = Stroke(width = 2f.dp.toPx())
-        when (outline) {
-            is Outline.Rectangle -> drawRect(contrast, Offset(-expand, -expand), outline.rect.size, style = stroke)
-            is Outline.Rounded -> drawRoundRect(contrast, Offset(-expand, -expand), outline.roundRect.run { Size(width, height) }, CornerRadius(outline.roundRect.topLeftCornerRadius.x, outline.roundRect.topLeftCornerRadius.y), style = stroke)
-            is Outline.Generic -> translate(-expand, -expand) { drawPath(outline.path, contrast, style = stroke) }
+        onDrawBehind {
+            when (outline) {
+                is Outline.Rectangle -> drawRect(
+                    contrast, Offset(-expand, -expand),
+                    outline.rect.size, style = stroke,
+                )
+                is Outline.Rounded -> drawRoundRect(
+                    contrast, Offset(-expand, -expand),
+                    outline.roundRect.run { Size(width, height) },
+                    CornerRadius(
+                        outline.roundRect.topLeftCornerRadius.x,
+                        outline.roundRect.topLeftCornerRadius.y,
+                    ),
+                    style = stroke,
+                )
+                is Outline.Generic -> translate(-expand, -expand) {
+                    drawPath(outline.path, contrast, style = stroke)
+                }
+            }
         }
+    }
+}
+
+/**
+ * TV 焦点滚动入视提速：默认 BringIntoViewSpec 动画是
+ * spring 长尾（焦点下移一格网格滑 300ms+ 还没停，
+ * 遥控连按跟不上手），改 180ms FastOutSlowIn 定长
+ * tween。滚动落点保持 TV 默认 pivot 口径（焦点项
+ * 30% 处对齐容器 30%，下方留上下文行；非 leanback
+ * 盒子旧默认是最小滚动、焦点贴底边，一并统一到
+ * pivot）。MainActivity 仅 TV 注入，手机滚动不变。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+object TvBringIntoViewSpec : BringIntoViewSpec {
+    override val scrollAnimationSpec: AnimationSpec<Float> =
+        tween(180, easing = FastOutSlowInEasing)
+
+    override fun calculateScrollDistance(
+        offset: Float,
+        size: Float,
+        containerSize: Float,
+    ): Float {
+        // 官方 pivot 示例口径（中心 pivot 改 30%）：
+        // 目标前缘 = 容器 30% - 项长 30%；项比剩余
+        // 空间长时贴容器尾缘全显，超大项不 pivot
+        val initialTarget = containerSize * 0.3f - size * 0.3f
+        val spaceAvailable = containerSize - initialTarget
+        val target = if (size <= containerSize &&
+            spaceAvailable < size
+        ) {
+            containerSize - size
+        } else {
+            initialTarget
+        }
+        return offset - target
     }
 }
 
@@ -278,7 +308,7 @@ fun Modifier.tvFocusHighlight(
     focusedBorderColor: Color = Color.White,
     focusedScale: Float = 1.09f,
     // 默认/显式传参只作上限意愿，TV 实际值在下方
-    // 按统一口径封顶（放大 ≤1.05、框 ≤3dp）
+    // 按定版口径封顶（小控件放大 ≤1.10、框 ≤3dp）
     focusedBorderWidth: androidx.compose.ui.unit.Dp = 3.5.dp,
 ): Modifier = composed {
     val isTv = LocalIsTv.current
@@ -291,12 +321,13 @@ fun Modifier.tvFocusHighlight(
         } else {
             focusedBorderColor
         }
-    // TV 统一封顶：默认 1.09/导航 1.15 都落 1.05，
-    // 整宽行 1.02 等小放大原样保留；手机沿旧七折
-    // 不回归（触摸本不产生焦点）
+    // TV 定版封顶：小控件默认 1.09 原样、导航 1.15
+    // 落 1.10，整宽行 1.02 等小放大原样保留（海报
+    // 1.07 走 tvCoverFocus）；手机沿旧七折不回归
+    // （触摸本不产生焦点）
     val effectiveScale = if (isTv) {
         1f + (focusedScale - 1f)
-            .coerceIn(0f, TV_FOCUS_MAX_SCALE - 1f)
+            .coerceIn(0f, TV_FOCUS_CONTROL_MAX_SCALE - 1f)
     } else {
         1f + (focusedScale - 1f) * 0.7f
     }
@@ -304,16 +335,16 @@ fun Modifier.tvFocusHighlight(
         minOf(focusedBorderWidth, TV_FOCUS_BORDER_WIDTH)
     var focused by remember { mutableStateOf(false) }
     // TV 低端 GPU：焦点只做 graphicsLayer 缩放（动画值在
-    // layer 块读，不逐帧重组/重排）+ 常驻 2dp 描边换色。
-    // 删 18dp 动画阴影——阴影逐帧重绘是网格焦点移动卡顿
-    // 主因；浮起感靠放大+zIndex+亮描边。120ms 跟手。
+    // layer 块读，不逐帧重组/重排）+ 3dp 框瞬时换色
+    // （0ms，获焦同帧显框，不等缩放动画）。无阴影无
+    // 发光，浮起感靠放大+白框+对比外环。100ms
+    // FastOutSlowIn 跟手（旧 120ms 双卡 layer 挂摘拖尾）。
     // 手机触摸不产生焦点，表现与原来一致
     val scale = animateFloatAsState(
         targetValue = if (focused) effectiveScale else 1f,
-        // 130ms 明显放大动画（用户要求看得清放大过程）；
-        // 只走 graphicsLayer 不重组/重排，连按时新动画
-        // 直接接管当前值，不叠帧
-        animationSpec = tween(120),
+        animationSpec = tween(
+            TV_FOCUS_ANIM_MS, easing = FastOutSlowInEasing,
+        ),
         label = "tvFocusScale",
     )
     // 只在获焦/动画中挂 graphicsLayer：一屏几十个常驻
@@ -336,10 +367,12 @@ fun Modifier.tvFocusHighlight(
                 Modifier
             },
         )
-        // 光晕只挂获焦项：失焦零绘制成本
+        // 对比外环只挂获焦项：失焦零绘制成本
         .then(
             if (isTv && focused) {
-                Modifier.tvFocusGlow(shape, effectiveBorderColor)
+                Modifier.tvFocusContrastRing(
+                    shape, effectiveBorderColor,
+                )
             } else {
                 Modifier
             },
@@ -358,7 +391,7 @@ fun Modifier.tvFocusHighlight(
 }
 
 /**
- * TV 海报卡焦点框（Apple TV 式）：白框/放大/阴影只作用于海报图，
+ * TV 海报卡焦点框（定版）：3dp 白框瞬时+放大 1.07 只作用于海报图，
  * 片名与状态文字在框外下方完整显示，不被框切。焦点状态由整卡
  * clickable 的 onFocusChanged 传入，这里只绘制。
  */
@@ -375,7 +408,7 @@ fun Modifier.tvCoverFocus(
     // 触摸焦点不许冒白框/放大，整段原样返回
     val isTv = LocalIsTv.current
     // 海报焦点框随深浅：深底白框、浅底近黑框，
-    // 光晕对比外环由 tvFocusGlow 按框色自动翻
+    // 对比外环按框色自动翻
     val coverBorderColor = if (glassDark()) {
         Color.White
     } else {
@@ -383,13 +416,16 @@ fun Modifier.tvCoverFocus(
     }
     val focused = focusedState.value
     val scale = animateFloatAsState(
-        // 与 tvFocusHighlight 同一封顶口径（旧 1.07）
+        // 定版海报放大 1.07 / 100ms FastOutSlowIn；
+        // 白框下方 border 瞬时换色（0ms）不等缩放
         targetValue = if (isTv && focused) {
             TV_FOCUS_MAX_SCALE
         } else {
             1f
         },
-        animationSpec = tween(120),
+        animationSpec = tween(
+            TV_FOCUS_ANIM_MS, easing = FastOutSlowInEasing,
+        ),
         label = "tvCoverScale",
     )
     if (!isTv) {
@@ -413,13 +449,15 @@ fun Modifier.tvCoverFocus(
         )
         .then(
             if (focused) {
-                Modifier.tvFocusGlow(shape, coverBorderColor)
+                Modifier.tvFocusContrastRing(
+                    shape, coverBorderColor,
+                )
             } else {
                 Modifier
             },
         )
         .border(
-            // 统一口径 3dp 框 + 收档光晕：可见不夸张
+            // 定版 3dp 白框瞬时出现 + 单圈对比外环
             width = TV_FOCUS_BORDER_WIDTH,
             color = if (focused) {
                 coverBorderColor

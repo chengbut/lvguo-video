@@ -71,6 +71,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -139,6 +140,7 @@ import com.lvguo.video.ui.tvBlockFocus
 import com.lvguo.video.ui.tvContentExitUpToTab
 import com.lvguo.video.ui.tvGradientBackground
 import com.lvguo.video.ui.TvNavFocusGate
+import com.lvguo.video.ui.TvBringIntoViewSpec
 import com.lvguo.video.ui.tvFocusHighlight
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
@@ -539,15 +541,28 @@ private fun LvPageTransition(
             }
         }
     }
+    // 进度到 1 摘 graphicsLayer：旧版全屏 layer 常驻，
+    // TV 整页一层离屏合成压在网格/焦点动画上。derived
+    // 布尔只在 1 翻转时通知，动画中不逐帧重组；退出
+    // 动画进度离 1 时 layer 自动挂回
+    val layerActive by remember {
+        derivedStateOf { progress.value != 1f }
+    }
     Box(
-        Modifier.fillMaxSize().graphicsLayer {
-            val p = progress.value
-            alpha = if (isTv) 1f else p.coerceIn(0f, 1f)
-            translationY = (1f - p) * risePx
-            val scale = scaleStart + (1f - scaleStart) * p
-            scaleX = scale
-            scaleY = scale
-        },
+        Modifier.fillMaxSize().then(
+            if (layerActive) {
+                Modifier.graphicsLayer {
+                    val p = progress.value
+                    alpha = if (isTv) 1f else p.coerceIn(0f, 1f)
+                    translationY = (1f - p) * risePx
+                    val scale = scaleStart + (1f - scaleStart) * p
+                    scaleX = scale
+                    scaleY = scale
+                }
+            } else {
+                Modifier
+            },
+        ),
     ) { content() }
 }
 
@@ -568,6 +583,7 @@ private fun TvPageEnter(
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun LvguoApp(
     appState: AppState,
@@ -956,6 +972,13 @@ fun LvguoApp(
         androidx.compose.foundation.LocalIndication provides
             if (isTv) TvNoIndication
             else androidx.compose.foundation.LocalIndication.current,
+        // TV 焦点滚动入视 180ms 定长 tween（默认 spring
+        // 长尾连按跟不上）；手机透传默认不变
+        androidx.compose.foundation.gestures
+            .LocalBringIntoViewSpec provides
+            if (isTv) TvBringIntoViewSpec
+            else androidx.compose.foundation.gestures
+                .LocalBringIntoViewSpec.current,
       ) {
         fun clearSubPages() {
             showResources = false
@@ -1483,25 +1506,22 @@ fun LvguoApp(
                     ) {
                         visibleTabs.forEach { t ->
                             val selected = tab == t
-                            // 选中白胶囊/字色 180ms 颜色过渡，
-                            // 切 tab 不硬跳（只重组顶栏小子树）
-                            // 选中胶囊随深浅翻：深色白胶囊黑字、
-                            // 浅色黑胶囊白字（onSurface/background）
-                            val pillColor by animateColorAsState(
-                                if (selected) {
-                                    scheme.onSurface.copy(alpha = 0.92f)
-                                } else {
-                                    Color.Transparent
-                                },
-                                tween(180, easing = LvMotion.standard),
-                                label = "tvTabPill",
-                            )
-                            val tabContentColor by animateColorAsState(
-                                if (selected) scheme.background
-                                else scheme.onSurface,
-                                tween(180, easing = LvMotion.standard),
-                                label = "tvTabContent",
-                            )
+                            // TV 顶栏颜色硬切（定版 0ms）：旧版
+                            // 180ms animateColorAsState 在大作用
+                            // 域逐帧重组，获焦切页与焦点缩放/
+                            // 网格滚动同帧抢预算。选中胶囊随
+                            // 深浅翻：深色白胶囊黑字、浅色黑
+                            // 胶囊白字（onSurface/background）
+                            val pillColor = if (selected) {
+                                scheme.onSurface.copy(alpha = 0.92f)
+                            } else {
+                                Color.Transparent
+                            }
+                            val tabContentColor = if (selected) {
+                                scheme.background
+                            } else {
+                                scheme.onSurface
+                            }
                             Row(
                                 Modifier
                                     // 带形 background 代替 clip：
@@ -1538,7 +1558,7 @@ fun LvguoApp(
                                             // 获焦即切页：先关抢
                                             // 焦闸（新页初始焦点
                                             // 不许抢走导航栏焦
-                                            // 点），100ms 防抖后
+                                            // 点），80ms 防抖后
                                             // 焦点还停在这个 tab
                                             // 且无子页才真切；
                                             // 快速扫过只切最后
@@ -1553,9 +1573,11 @@ fun LvguoApp(
                                                 tvNavFocusHolder
                                                     .switchJob =
                                                     tvNavScope.launch {
-                                                        // 160ms 防抖：连按扫过
-                                                        // 中间 tab 不逐页挂载
-                                                        delay(160)
+                                                        // 80ms 防抖（旧 160
+                                                        // 切页迟钝）：连按扫
+                                                        // 过中间 tab 不逐页
+                                                        // 挂载，停住即切
+                                                        delay(80)
                                                         if (tvNavFocusHolder
                                                                 .focusedTab == t &&
                                                             tab != t &&

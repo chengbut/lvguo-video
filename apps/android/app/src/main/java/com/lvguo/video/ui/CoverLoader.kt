@@ -131,9 +131,22 @@ object CoverLoader {
     private fun cacheKey(url: String, maxPixelSize: Int): String =
         if (maxPixelSize > 512) "$url#big" else url
 
-    fun cached(url: String): Bitmap? =
-        if (url.isBlank()) null
-        else memory.get("$url#big") ?: memory.get(url)
+    /**
+     * 分档取缓存：大图请求（>512，feed/详情/hero）大图
+     * 优先、小图兜底；小图请求（网格 320/512）只取小图
+     * 档——旧版无条件优先 #big，详情看过的大图进网格，
+     * 每格采样大纹理，焦点连移 GPU 跟不上。网格只有大图
+     * 时返回 null，load 会从磁盘原图降采样出小图档入缓存
+     * （一次性解码，之后网格恒小图）。
+     */
+    fun cached(url: String, maxPixelSize: Int = 512): Bitmap? =
+        if (url.isBlank()) {
+            null
+        } else if (maxPixelSize > 512) {
+            memory.get("$url#big") ?: memory.get(url)
+        } else {
+            memory.get(url)
+        }
 
     /**
      * 取图：内存 → 自建磁盘层 → 网络（回填两层）。
@@ -257,7 +270,7 @@ object CoverLoader {
      * 已缓存、在途（含大图档）、负缓存冷却中的一律跳过；
      * 并发全局封顶 6 路（低端 3）。
      */
-    fun prefetch(urls: List<String>) {
+    fun prefetch(urls: List<String>, maxPixelSize: Int = 384) {
         val admitted = synchronized(prefetchLock) {
             val room = (prefetchLimit * 2 - prefetchQueued.size)
                 .coerceAtLeast(0)
@@ -267,7 +280,7 @@ object CoverLoader {
                 urls.asSequence()
                     .filter { it.isNotBlank() }
                     .distinct()
-                    .filter { cached(it) == null }
+                    .filter { cached(it, maxPixelSize) == null }
                     .filter {
                         !inFlight.containsKey(it) &&
                             !inFlight.containsKey("$it#big")
@@ -285,12 +298,12 @@ object CoverLoader {
                     prefetchSemaphore.withPermit {
                         // 排队期间可能已被可见加载缓存/在途/判坏，
                         // 执行前复查，不重复占下载与解码名额
-                        if (cached(url) == null &&
+                        if (cached(url, maxPixelSize) == null &&
                             !inFlight.containsKey(url) &&
                             !inFlight.containsKey("$url#big") &&
                             !isNegativelyCached(url)
                         ) {
-                            load(url, 384)
+                            load(url, maxPixelSize)
                         }
                     }
                 } finally {

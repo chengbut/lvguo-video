@@ -102,6 +102,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -317,9 +318,22 @@ fun CoverImage(
     val renderEffectBlur = blur && !isTvCover &&
         android.os.Build.VERSION.SDK_INT >= 31
     val downsampleBlur = blur && !renderEffectBlur
-    var bitmap by remember(url) { mutableStateOf(CoverLoader.cached(url)) }
+    // 分档取缓存（只 TV）：网格 320 只取小图档，不把
+    // 详情大图塞进网格采样；TV 大图请求（hero/详情）
+    // 大图优先。手机保持旧口径大图优先，不回归
+    // （详情返回网格不闪占位）
+    val cachedSize = if (isTvCover) {
+        maxPixelSize
+    } else {
+        maxOf(maxPixelSize, 720)
+    }
+    var bitmap by remember(url) {
+        mutableStateOf(CoverLoader.cached(url, cachedSize))
+    }
     var fadedIn by remember(url) {
-        mutableStateOf(CoverLoader.cached(url) != null)
+        mutableStateOf(
+            CoverLoader.cached(url, cachedSize) != null,
+        )
     }
     // 已按哪个尺寸请求过：格子复用到更大尺寸（网格 512→feed 720）
     // 时缓存里的小图不够清晰要补拉大图，但源图本身小于目标时
@@ -517,6 +531,21 @@ fun DramaCard(
                 maxPixelSize = if (isTv) 320 else 512,
                 fade = !isTv,
                 onBitmapRatio = ratioCallback)
+            // TV 定版：非焦点海报盖黑 18%（只盖图，标题
+            // 常显不压暗，焦点项靠白框+放大+去压暗一眼
+            // 跳出）。focusedState 在 drawBehind 绘制层读，
+            // 焦点翻转只失效本层绘制，不重组整卡
+            if (isTv) Box(
+                Modifier.matchParentSize()
+                    .clip(RoundedCornerShape(coverRadius))
+                    .drawBehind {
+                        if (!tvFocusedState.value) {
+                            drawRect(
+                                Color.Black, alpha = 0.18f,
+                            )
+                        }
+                    },
+            )
             if (isWide && drama.totalEpisodes > 0) Text(
                 "共${drama.totalEpisodes}集", fontSize = 12.sp,
                 color = Color.White,
@@ -2293,13 +2322,33 @@ fun HomeScreen(
         // loading/items.size 翻转几十格 effect 全重跑，且
         // 首屏页小于提前量时自链式连拉多页抢首屏。
         // snapshotFlow 只看末位可见 index，TV 提前 2 行，
-        // 条数不超过提前量不触发（防冷启动连拉）
+        // 条数不超过提前量不触发（防冷启动连拉）。
+        // TV 同一收集器顺带预取下 2 行封面（320 与网格
+        // 解码同档）：旧版新行现组合现解码，焦点下移一格
+        // 新行白格+解码抢帧；预取走 CoverLoader 全局去重/
+        // 并发封顶，连按时重复调用只剩已缓存过滤。items
+        // 经 UpdatedState 取最新表（分页回填不重启收集器）
+        val itemsState = rememberUpdatedState(items)
         LaunchedEffect(items.size, hasMore, loading, warning, isTv, columns) {
             val prefetchAhead = if (isTv) columns * 2 else 6
             snapshotFlow {
                 homeGridState.layoutInfo.visibleItemsInfo
                     .lastOrNull()?.index ?: -1
             }.collect { lastVisible ->
+                if (isTv && lastVisible >= 0) {
+                    val itemsNow = itemsState.value
+                    val from = lastVisible + 1
+                    val to = minOf(
+                        itemsNow.size, from + columns * 2,
+                    )
+                    if (from < to) {
+                        CoverLoader.prefetch(
+                            itemsNow.subList(from, to)
+                                .map { it.coverUrl },
+                            maxPixelSize = 320,
+                        )
+                    }
+                }
                 if (hasMore && !loading &&
                     !warning.startsWith("加载更多失败") &&
                     items.size > prefetchAhead &&
