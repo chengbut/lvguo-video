@@ -402,7 +402,7 @@ struct MineView: View {
             .padding(.horizontal, 18 * mineScale)
             .padding(.vertical, 12 * mineScale)
             Divider().padding(.horizontal, 16) // 241 同安卓470分隔行
-            // 下载入口紧凑小行（底栏下载位已换追剧）
+            // 下载入口紧凑小行（底栏下载位已换历史）
             NavigationLink { DownloadsView() } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "arrow.down.circle")
