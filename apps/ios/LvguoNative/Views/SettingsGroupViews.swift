@@ -868,19 +868,56 @@ struct AboutLvguoView: View {
 
     var body: some View {
         SettingsGroupPage(title: "关于绿果视频") {
+            // 新样图：图标+版本置顶，其后检查更新/更新日志
+            // （诊断组内，只留一份）、代理、日记自动上报、
+            // 意见反馈，一页展开无二级
             GlassSettingsCard {
-                ValueSettingsRow(
-                    title: "绿果视频",
-                    subtitle: "聚合站源浏览、收藏、观看历史与播放",
-                    value: AppVersion.display
-                )
+                HStack(spacing: 14) {
+                    Image(systemName: "play.rectangle.fill")
+                        .font(.system(size: 34))
+                        .foregroundStyle(.white)
+                        .frame(width: 60, height: 60)
+                        .background(
+                            Color.green,
+                            in: RoundedRectangle(cornerRadius: 14))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("绿果视频")
+                            .font(.headline)
+                        Text(AppVersion.display)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
-            SettingsNote(
-                text: "绿果视频把各站源的剧集、收藏与观看进度收在一起，方便接着上次的位置继续看。"
-            )
-            diaryCard
-            ProxySettingsContent()
             DiagnosticsContent()
+            ProxySettingsContent()
+            diaryCard
+            GlassSettingsCard {
+                Link(destination: URL(
+                    string: "https://github.com/chengbut/lvguo-video/issues"
+                )!) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("意见反馈")
+                                .foregroundStyle(.primary)
+                            Text("在 GitHub 提交问题与建议")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+            }
         }
         .onAppear {
             guard !DiaryUploadToken.isBuiltInMode else { return }
@@ -2152,7 +2189,7 @@ struct DiagnosticsContent: View {
             GlassSettingsCard {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("应用更新")
+                        Text("检查更新")
                         Spacer()
                         Button(updateBusy ? "取消" : "检查更新") {
                             if updateBusy {
@@ -2199,6 +2236,12 @@ struct DiagnosticsContent: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
+            }
+            GlassSettingsCard {
+                ValueSettingsRow(
+                    title: "更新日志",
+                    subtitle: "1.0.0 (249)：所有设置一页展开去二级，字幕/弹幕/流量并入播放，下载并入缓存，关于页按新样图去重，首页榜单/站源胶囊实心玻璃"
+                )
             }
             GlassSettingsCard {
                 VStack(alignment: .leading, spacing: 6) {

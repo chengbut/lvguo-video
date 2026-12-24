@@ -626,7 +626,7 @@ struct HomeView: View {
                     .lineLimit(1)
                     .padding(.horizontal, 12)
                     .frame(height: 36)
-                    .glassEffect(.clear, in: Capsule())
+                    .glassEffect(.regular, in: Capsule())
             }
             Spacer()
             stationHeaderActions(floating: true, provider: provider)
@@ -669,7 +669,7 @@ struct HomeView: View {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
                             .frame(width: 36, height: 36)
-                            .glassEffect(.clear.interactive(), in: Circle())
+                            .glassEffect(.regular.interactive(), in: Circle())
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else {
@@ -705,7 +705,7 @@ struct HomeView: View {
                     } else if floating {
                         Image(systemName: "chart.bar")
                             .frame(width: 36, height: 36)
-                            .glassEffect(.clear.interactive(), in: Circle())
+                            .glassEffect(.regular.interactive(), in: Circle())
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else {
@@ -765,7 +765,7 @@ struct HomeView: View {
                 } else if floating {
                     Image(systemName: "magnifyingglass")
                         .frame(width: 36, height: 36)
-                        .glassEffect(.clear.interactive(), in: Circle())
+                        .glassEffect(.regular.interactive(), in: Circle())
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 } else {
