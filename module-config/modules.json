@@ -5,10 +5,10 @@
       "description": "v4.0.27 下架误判修复（日记640《一昭成名》第49集）：空响应/限流不再误判官方下架，明确下架才负缓存60秒（旧10分钟），重试真重试；取流预算重分配给换身份/分集id重映射留恢复时间，第6集起跳过无权益网页路，重映射按集号标题匹配。含4.0.26全部。仿真分类/搜索/详情/取流通，真机未验。",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "88c1b45ccf7a737a63d54fd2db3469bc221cd8acb59fb42760f0db73395cb376",
-      "size": 301993,
+      "sha256": "347ebb80dbfdb67ad6e2fafabdc7d8960f1d6b3ce3e6154123672fdce6704f07",
+      "size": 302961,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.27"
+      "version": "4.0.28"
     },
     {
       "adult": true,
