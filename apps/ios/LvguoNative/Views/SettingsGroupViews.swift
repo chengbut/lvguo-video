@@ -281,57 +281,95 @@ struct SettingsNavRow<Destination: View>: View {
     }
 }
 
-/// 播放聚合：播放设置 + 弹幕（弹幕挪进播放）
+/// 播放设置一页展开（build249 老板定：去掉二级菜单，
+/// 字幕/弹幕/流量提醒全部并入本页，我的列表不再单摆）
 struct PlaybackHubView: View {
+    @EnvironmentObject private var danmaku: DanmakuPreferencesStore
+    @AppStorage("lvguo.subtitle.enabled")
+    private var subtitleEnabled = true
+    @AppStorage("lvguo.subtitle.fontScale")
+    private var subtitleFontScale = 1.0
+    @AppStorage("lvguo.cellularPlayReminder")
+    private var cellularPlayReminder = true
+
+    private static let fontScales: [(String, String)] = [
+        ("0.8", "小"), ("1.0", "标准"),
+        ("1.2", "大"), ("1.5", "特大"),
+    ]
+
     var body: some View {
-        SettingsGroupPage(title: "播放设置") {
-            SettingsNavRow(
-                icon: "play.circle", title: "播放设置",
-                subtitle: "内核、倍速、静音、跳过片头片尾、手势与显示"
-            ) { PlaybackSettingsView() }
-            SettingsNavRow(
-                icon: "text.bubble", title: "弹幕设置",
-                subtitle: "字号、颜色、显示区域与屏蔽词"
-            ) { DanmakuSettingsView() }
-            // 流量播放提醒并入播放设置（老板定），
-            // 我的列表不再单独摆
-            SettingsNavRow(
-                icon: "antenna.radiowaves.left.and.right",
-                title: "流量播放提醒",
-                subtitle: "蜂窝网络播放前先提醒确认"
-            ) { CellularPlayReminderSettingsView() }
+        List {
+            PlaybackSettingsSections()
+            Section("字幕设置") {
+                Toggle(isOn: $subtitleEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("显示字幕")
+                        Text("关闭后新播放默认不显示字幕，播放器里仍可手动选字幕轨")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Picker("字幕字号", selection: Binding(
+                    get: {
+                        Self.fontScales.first {
+                            Double($0.0) == subtitleFontScale
+                        }?.0 ?? "1.0"
+                    },
+                    set: { subtitleFontScale = Double($0) ?? 1.0 }
+                )) {
+                    ForEach(Self.fontScales, id: \.0) { option in
+                        Text(option.1).tag(option.0)
+                    }
+                }
+                .disabled(!subtitleEnabled)
+            }
+            Section("弹幕设置") {
+                Toggle(isOn: $danmaku.enabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("显示弹幕")
+                        Text("与播放页的弹幕开关同步")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                DanmakuSettingsForm()
+            }
+            Section("流量播放提醒") {
+                Toggle(isOn: $cellularPlayReminder) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("蜂窝网络播放前提醒")
+                        Text("使用移动网络播放前先确认，避免误耗流量；Wi-Fi 与本地文件不提醒")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
         }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .neutralPageBackground()
+        .navigationTitle("播放设置")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-/// 缓存设置聚合：储存 + 下载设置（下载设置挪进储存）
+/// 缓存设置一页展开（build249 去二级：储存+下载全展开）
 struct StorageHubView: View {
     var body: some View {
         SettingsGroupPage(title: "缓存设置") {
-            SettingsNavRow(
-                icon: "folder", title: "储存空间",
-                subtitle: "下载目录、清理缓存、删除全部数据"
-            ) { StorageSettingsView() }
-            SettingsNavRow(
-                icon: "arrow.down.circle", title: "下载设置",
-                subtitle: "默认画质、VIP 集、同时下载数量"
-            ) { DownloadSettingsView() }
+            StorageSettingsContent()
+            DownloadSettingsContent()
         }
     }
 }
 
-/// 我的系统聚合：诊断改名 + 代理/备份挪进（改动10 起入口收进关于绿果视频页）
+/// 我的系统一页展开（build249 去二级：代理+诊断备份全展开，
+/// 关于页直接内嵌本组内容）
 struct SystemHubView: View {
     var body: some View {
         SettingsGroupPage(title: "我的系统") {
-            SettingsNavRow(
-                icon: "globe", title: "代理",
-                subtitle: "连接方式、代理地址"
-            ) { ProxySettingsView() }
-            SettingsNavRow(
-                icon: "list.bullet.clipboard", title: "诊断与备份",
-                subtitle: "播放调试日记、备份与恢复、应用更新"
-            ) { DiagnosticsView() }
+            ProxySettingsContent()
+            DiagnosticsContent()
         }
     }
 }
@@ -841,10 +879,8 @@ struct AboutLvguoView: View {
                 text: "绿果视频把各站源的剧集、收藏与观看进度收在一起，方便接着上次的位置继续看。"
             )
             diaryCard
-            SettingsNavRow(
-                icon: "gearshape", title: "我的系统",
-                subtitle: "代理、诊断、备份与更新"
-            ) { SystemHubView() }
+            ProxySettingsContent()
+            DiagnosticsContent()
         }
         .onAppear {
             guard !DiaryUploadToken.isBuiltInMode else { return }
@@ -1145,7 +1181,7 @@ struct DanmakuSettingsView: View {
 
 // MARK: - 下载
 
-struct DownloadSettingsView: View {
+struct DownloadSettingsContent: View {
     private static let concurrencyOptions: [(String, String)] =
         (1...6).map { ("\($0)", "\($0)") }
     @EnvironmentObject private var downloadPreferences:
@@ -1154,7 +1190,7 @@ struct DownloadSettingsView: View {
     @EnvironmentObject private var downloadManager: DownloadManager
 
     var body: some View {
-        SettingsGroupPage(title: "下载设置") {
+        Group {
             GlassSettingsCard {
                 MenuSettingsRow(
                     title: "默认画质",
@@ -1367,7 +1403,7 @@ private enum StorageAlert: Identifiable {
     }
 }
 
-struct StorageSettingsView: View {
+struct StorageSettingsContent: View {
     @EnvironmentObject private var downloadManager: DownloadManager
     @EnvironmentObject private var resourceSettings: ResourceSettingsStore
 
@@ -1391,7 +1427,7 @@ struct StorageSettingsView: View {
     private var dataDirectory: URL { AppData.directory }
 
     var body: some View {
-        SettingsGroupPage(title: "我的储存") {
+        Group {
             GlassSettingsCard {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("已使用 \(storageSizeText(usage?.totalBytes ?? 0))")
@@ -1755,7 +1791,7 @@ private struct ProxyEditorTarget: Identifiable {
     var id: String { moduleId ?? "__global__" }
 }
 
-struct ProxySettingsView: View {
+struct ProxySettingsContent: View {
     @EnvironmentObject private var resourceSettings: ResourceSettingsStore
     @EnvironmentObject private var moduleStore: ModuleStore
 
@@ -1776,7 +1812,7 @@ struct ProxySettingsView: View {
     var body: some View {
         // 一次过滤（批次 B）：旧版 body 里 filter 两遍
         let usableModules = moduleStore.modules.filter(\.isUsable)
-        return SettingsGroupPage(title: "代理") {
+        return Group {
             if let proxyNotice {
                 SettingsNote(text: proxyNotice)
             }
@@ -2061,7 +2097,7 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
     ) {}
 }
 
-struct DiagnosticsView: View {
+struct DiagnosticsContent: View {
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var downloadManager: DownloadManager
     @ObservedObject private var kernelMemory = KernelMemoryStore.shared
@@ -2092,7 +2128,7 @@ struct DiagnosticsView: View {
         let activeJobs = downloadManager.jobs.filter {
             $0.state == "downloading" || $0.state == "converting"
         }.count
-        return SettingsGroupPage(title: "我的系统") {
+        return Group {
             GlassSettingsCard {
                 ValueSettingsRow(
                     title: "绿果视频（原生版）", value: versionText

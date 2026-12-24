@@ -137,21 +137,9 @@ struct MineView: View {
                         subtitle: appearanceSummary
                     ) { AppearanceSettingsView() }
                     entry(
-                        icon: "captions.bubble", title: "字幕设置",
-                        subtitle: "字幕开关与字号，播放时生效"
-                    ) { SubtitleSettingsView() }
-                    entry(
-                        icon: "text.bubble", title: "弹幕设置",
-                        subtitle: "字号、颜色、显示区域与屏蔽词"
-                    ) { DanmakuSettingsView() }
-                    entry(
                         icon: "internaldrive", title: "缓存设置",
                         subtitle: "储存空间、清理缓存"
                     ) { StorageHubView() }
-                    entry(
-                        icon: "arrow.down.circle", title: "下载设置",
-                        subtitle: "默认画质、VIP 集、同时下载数量"
-                    ) { DownloadSettingsView() }
                     entry(
                         icon: "bell.badge", title: "推送设置",
                         subtitle: "本地通知权限与系统通知"
@@ -1863,6 +1851,31 @@ struct PlaybackSettingsView: View {
 
     var body: some View {
         List {
+            PlaybackSettingsSections()
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .neutralPageBackground()
+        .navigationTitle("播放设置")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// 播放设置全部行（build249 去二级菜单：一页展开，
+/// 播放页与聚合页共用同一组 Section，块比例不变）
+struct PlaybackSettingsSections: View {
+    @EnvironmentObject private var settings: SettingsStore
+    private static let speeds: [Double] = [0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0]
+    private static let introOptions: [(Int, String)] = [
+        (0, "关闭"), (5, "5 秒"), (10, "10 秒"), (15, "15 秒"), (30, "30 秒"),
+    ]
+    private static let outroOptions: [(Int, String)] = [
+        (0, "关闭"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒"), (90, "90 秒"),
+    ]
+    private static let boostSpeeds: [Double] = [1.5, 2.0, 2.5, 3.0, 4.0]
+
+    var body: some View {
+        Section("播放") {
             // 播放内核不设手动选项（178 定版）：一律
             // 自动，优先系统内核、播不了自动换内置
             // 软件内核，谁播成功记谁
@@ -1963,7 +1976,8 @@ struct PlaybackSettingsView: View {
             }
             // 日记自动上报已挪到「关于绿果视频」页
             // （改动15），本页不再摆上报入口
-            Section("手势与显示") {
+        }
+        Section("手势与显示") {
                 Toggle("双击快进 / 快退", isOn: $settings.doubleTapSeek)
                 Toggle("滑动调节亮度 / 音量", isOn: $settings.swipeLevels)
                 Toggle("滑动切换集数", isOn: $settings.swipeEpisodes)
@@ -2006,11 +2020,5 @@ struct PlaybackSettingsView: View {
                     }
                 }
             }
-        }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .neutralPageBackground()
-        .navigationTitle("播放设置")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
