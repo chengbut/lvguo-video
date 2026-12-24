@@ -128,15 +128,7 @@ struct MineView: View {
                                 + ownAccount.state.username
                             : "登录绿果账号后查看同账号设备"
                     ) { MyDevicesView() }
-                    buttonEntry(
-                        icon: "square.stack.3d.up.fill",
-                        title: "我的资源",
-                        subtitle: accountBusy
-                            ? "账号处理中，稍候再打开"
-                            : "站源模块管理"
-                    ) { showResources = true }
-                    .disabled(accountBusy)
-                    .opacity(accountBusy ? 0.5 : 1)
+                    // 改动1：「我的资源」站源入口去掉，站源改走首页网格页头
                     entry(
                         icon: "paintpalette", title: "外观",
                         subtitle: appearanceSummary

@@ -134,6 +134,8 @@ struct HomeView: View {
     /// （搜索）时置位、流暂停；回到首页（根视图重新
     /// 出现）时复位恢复。只传给推荐流，网格不播不受影响
     @State private var navSuspended = false
+    /// 站源入口（改动1）：网格页头「站源」按钮全屏打开资源页切源
+    @State private var showResources = false
     /// 首页根视图是否可见（navSuspended 兜底自愈
     /// 判定用）：推入子页/切标签时 onDisappear 置
     /// 假，回到根视图 onAppear 置真
@@ -296,8 +298,9 @@ struct HomeView: View {
                             scrollProxy: scrollProxy
                         )
                         .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 8)
+                        // 改动2：标题行上移贴近状态栏，去顶部留白
+                        .padding(.top, 0)
+                        .padding(.bottom, 4)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
                                 stationContent(provider: provider)
@@ -353,6 +356,10 @@ struct HomeView: View {
             // 到安全区下沿。其余
             // 四个 Tab 根页改 .inline 小标题统一口径
             .toolbar(.hidden, for: .navigationBar)
+            // 站源页全屏呈现（改动1）：与原「我的-我的资源」同口径
+            .fullScreenCover(isPresented: $showResources) {
+                ResourcesView(onDismiss: { showResources = false })
+            }
             // 短视频导航透明：底栏不带不透明底，
             // 画面出血到底栏下（短剧/网格恢复系统底）
             .toolbarBackground(
@@ -626,15 +633,14 @@ struct HomeView: View {
                 )
             }
             if let viewAllAction {
-                // 网格页头（176）：搜索位换查看全部，
-                // 点按滚到下方完整网格（原第二排功能）；
-                // 搜索走底栏独立搜索圆钮，不丢入口
+                // 网格页头（改动1）：原「查看全部」换「站源」，
+                // 点按打开站源页切源；搜索走底栏独立圆钮
                 Button {
                     Haptics.selection()
                     viewAllAction()
                 } label: {
                     HStack(spacing: 2) {
-                        Text("查看全部")
+                        Text("站源")
                         Image(systemName: "chevron.right")
                     }
                     .font(.subheadline)
@@ -644,7 +650,7 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular, in: Capsule())
-                .accessibilityLabel("查看全部")
+                .accessibilityLabel("站源")
             } else {
             NavigationLink {
                 SearchView()
@@ -712,14 +718,8 @@ struct HomeView: View {
             Spacer()
             stationHeaderActions(
                 floating: false, provider: provider,
-                // 有分类才有查看全部（滚到完整网格）；
-                // 无分类回落搜索，不摆死按钮
-                viewAllAction: categories.isEmpty ? nil : {
-                    withAnimation(GlassAnim.select) {
-                        scrollProxy.scrollTo(
-                            "homeGrid", anchor: .top)
-                    }
-                }
+                // 改动1：站源入口常驻（无分类也能切源）
+                viewAllAction: { showResources = true }
             )
         }
     }
