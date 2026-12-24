@@ -6878,6 +6878,9 @@ class AppState(context: Context) {
         // 超了快速落失败/force，不假等 20s 再叠重试；
         // TV/预取/feed 传默认 20s 口径不变
         timeoutMs: Long = RESOLVE_TIMEOUT_MS,
+        // 491 恢复链专用：透传模块清自身取流缓存重取，
+        // feed force/revalidate 不带（不烧官方请求）
+        forceModuleRefresh: Boolean = false,
     ): List<UiVariant> {
         val key = "${drama.id}#$chapterIndex"
         if (!force) variantCache[key]?.let { (cached, storedAt) ->
@@ -6955,6 +6958,7 @@ class AppState(context: Context) {
                             runInterruptible(Dispatchers.IO) {
                                 resolveVariantsBlocking(
                                     drama, chapterIndex, chapters, probe,
+                                    forceModuleRefresh = forceModuleRefresh,
                                     totalOverride = if (seed != null &&
                                         chaptersRaw[drama.id] == null
                                     ) drama.totalEpisodes else 0,
@@ -6991,6 +6995,7 @@ class AppState(context: Context) {
                                 resolveVariantsBlocking(
                                     drama, chapterIndex,
                                     detailChapters, probe,
+                                    forceModuleRefresh = forceModuleRefresh,
                                 )
                             }
                         }
@@ -7105,6 +7110,7 @@ class AppState(context: Context) {
         chapters: List<ChapterItem>,
         probe: Boolean = true,
         totalOverride: Int = 0,
+        forceModuleRefresh: Boolean = false,
     ): List<UiVariant> {
         val chapter = chapters.getOrNull(chapterIndex)
             ?: throw ModuleException("这一集不存在")
@@ -7115,7 +7121,7 @@ class AppState(context: Context) {
             title = drama.title, desc = drama.desc, coverURL = drama.coverUrl,
             totalEpisodes = drama.totalEpisodes,
         )
-        val plan = engine.resolveMedia(raw, chapter, chapterIndex, totalOverride.takeIf { it > 0 } ?: chapters.size)
+        val plan = engine.resolveMedia(raw, chapter, chapterIndex, totalOverride.takeIf { it > 0 } ?: chapters.size, forceRefresh = forceModuleRefresh)
         // 376 网页播放优先（用户改口径）：绿果内官方
         // 网页无感播放，不拉起官方 App；external 只兜底
         plan.web?.let { web ->
@@ -7695,6 +7701,7 @@ class AppState(context: Context) {
         }
         val variants = resolveVariants(
             drama, chapterIndex, force = true, priority = 0,
+            forceModuleRefresh = true,
             // TV force 链同样不烧同步探针（对齐手机）
             probe = false,
             timeoutMs = if (tvDevice) {
@@ -8329,9 +8336,6 @@ class AppState(context: Context) {
             } ?: "standard",
         )
         settingsStore.put("tvShowQualityBadge", next.tvShowQualityBadge)
-        settingsStore.put(
-            "tvImmersiveBackdrop", next.tvImmersiveBackdrop,
-        )
         settingsStore.put("diaryUploadRepo", next.diaryUploadRepo)
         settingsStore.put("danmakuEnabled", next.danmakuEnabled)
         val danmaku = next.danmakuPrefs
@@ -8598,8 +8602,6 @@ class AppState(context: Context) {
             ?: "standard",
         tvShowQualityBadge = settingsStore
             .getBoolean("tvShowQualityBadge", false),
-        tvImmersiveBackdrop = settingsStore
-            .getBoolean("tvImmersiveBackdrop", true),
         diaryUploadRepo = settingsStore.getString("diaryUploadRepo", "")
             .trim().ifEmpty { "chengbut/lvguo-diary" },
         danmakuEnabled = settingsStore.getBoolean("danmakuEnabled", true),

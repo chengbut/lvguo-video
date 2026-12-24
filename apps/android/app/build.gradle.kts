@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 490 // 490手机取流首路即播单链去叠加 // 485学官方降请求密度防红果限流 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
-        versionName = "1.0.0.9"
+        versionCode = 491 // 491手机恢复重取址带forceRefresh清模块缓存换死主机+死主机不空等(日记694) // 490手机取流首路即播单链去叠加 // 485学官方降请求密度防红果限流 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
+        versionName = "1.0.1.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10110 // TV界面层重制一段:沉浸式背景(焦点海报防抖交叉淡入)+静态玻璃顶栏/弹窗+外观开关+诊断界面自测(焦点移动+自动截图);播放/源/同步底座不动,手机不动
-            versionName = "1.0.0.11"
+            versionCode = 10109 // TV网飞猫容器声明判HLS+同步探针关+缓冲垫子对齐手机20/60/5s+96MiB+解码器日记+未起播不自动跳集+历史焦点自愈/定版白框1.07(手机不动;10108为焦点UI未提交残留跳过)
+            versionName = "1.0.0.10"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

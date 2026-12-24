@@ -1765,6 +1765,19 @@ fun PlayerScreen(
                     continue
                 }
                 DiaryStore.add("恢复链换变体：无剩余变体可换")
+                // 491 当前主机已判死（TLS 握手失败类，日记
+                // #694）：同地址等待重试只会同错空转约 70 秒
+                // 才落失败页；重取址已带 forceRefresh 清模块
+                // 缓存仍无异主机路线时快速落失败页，用户重试
+                // 即新取址。主机未判死的瞬时故障保留等待口径
+                if (hostOf(currentUrl) in deadHosts) {
+                    DiaryStore.add(
+                        "恢复链：当前主机已判死且无异主机路线，" +
+                            "不再同地址空等，落失败页"
+                    )
+                    terminalFailure(lastReason, currentRaw, current403)
+                    break
+                }
                 // 死路等待再重装同计划（封顶剩余预算）
                 val remainingSec = (75 - elapsedSec).coerceAtLeast(0)
                 val waitSec = if (resolved.size <= 1) {

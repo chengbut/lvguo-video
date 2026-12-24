@@ -293,6 +293,11 @@ class ModuleEngine(
         chapter: ChapterItem,
         index: Int,
         total: Int,
+        // 491 恢复链重取址：带 forceRefresh/playbackFailed
+        // 让模块清自身取流缓存（红果 4.0.38 起备好入口，
+        // 宿主此前从未传，force 只绕宿主缓存、模块 10 分钟
+        // 缓存原样返回死主机计划，日记 #694）
+        forceRefresh: Boolean = false,
     ): MediaPlan {
         // 376 task 顶层补齐标识：爱优腾 parseTask 只读
         // 顶层 videoUrl/sourceId/platform/pageUrl，旧版
@@ -310,6 +315,12 @@ class ModuleEngine(
             .put("total", total)
             .put("outPath", "")
             .put("releaseStatus", "")
+            .apply {
+                if (forceRefresh) {
+                    put("forceRefresh", true)
+                    put("playbackFailed", true)
+                }
+            }
         val result = call(
             "resolveMedia", JSONArray().put(task),
             timeoutMs = if (tvDevice) 18_000L else 15_000L,
