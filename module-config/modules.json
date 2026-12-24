@@ -5,10 +5,10 @@
       "description": "绿果视频 4.0.36 缺档能播全档补齐",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "ae52b8349996d0fd1b00fbf1349049c592f5b7449bd5157c967bb2566bd7ae0b",
-      "size": 301350,
+      "sha256": "432bdd1973bfbcec13f499e4c72d6984553aa9be82b5aef4258853fb90e1579a",
+      "size": 301634,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.36"
+      "version": "4.0.37"
     },
     {
       "adult": true,
