@@ -1876,7 +1876,7 @@ fun PlayerScreen(
                 break
             }
             // 下架/官方空返回冷却期重试只会放大限流，直接落失败页透传原因
-            if (Regex("下架|返回为空|冷却中").containsMatchIn(lastResolveError)) break
+            if (Regex("下架|返回为空|冷却中|限流|稍后重试|请求频繁|操作频繁|访问频繁").containsMatchIn(lastResolveError)) break
             if (tryIndex == 0) delay(1500L)
         }
         // 266 取址成功即撤「正在准备播放」：旧版只在首帧+

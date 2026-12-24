@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.30",
+  "version": "4.0.31",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.30.zip",
-  "sha256": "6092d4f41be0f85259b29c93e61773276828ca17b1bce1c23815aeea1a8f77b8",
-  "size": 302992,
-  "released_at": "2026-12-24T07:54:56.726457+00:00",
-  "note": "4.0.30学官方降密度:签名路成功即返回不补档多打一路;签名路空响应立即熔断冷却不打第二路。含4.0.29全部。真机未验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.31.zip",
+  "sha256": "687509a789be547cfbd542160d29cd799be0b47e8930319e74d4fa9cb42bcf77",
+  "size": 301894,
+  "released_at": "2026-12-24T09:16:59.068467+00:00",
+  "note": "4.0.31空返回全局冷却5分钟起指数退避至30分钟封顶,冷却期零官方请求;单次取流只走一路登录态优先,空返回不换身份不扇出。真机未验。"
 }

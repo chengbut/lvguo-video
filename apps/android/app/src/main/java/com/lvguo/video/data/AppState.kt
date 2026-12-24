@@ -3634,6 +3634,8 @@ class AppState(context: Context) {
             // 宿主只能从 warning 文案解析冷却立闸到期重试
             "冷却中", "请求频繁", "操作频繁", "访问频繁",
             "稍后再试", "请稍后重试", "请稍后再试",
+            // 489 红果空返回限流文案立闸(旧版漏"限流/返回为空/稍后重试",冷却闸没立,预载刷新照打)
+            "限流", "返回为空", "稍后重试",
         ).any { msg.contains(it) }
         if (!structured && !textual) return false
         // 364 搜索作用域冷却（文案带「搜索」）只挡搜索，
@@ -3650,13 +3652,13 @@ class AppState(context: Context) {
             ?: Regex("(\\d+)\\s*秒").find(msg)
                 ?.groupValues?.get(1)?.toLongOrNull()
                 ?.times(1000)
-        // 364 时长钳制 5s..10min：防极大值溢出/钉死、
+        // 489 时长钳制 5s..30min(红果源指数退避封顶30分钟)：防极大值溢出/钉死、
         // 极小值到期探活紧循环
         val durationMs = when {
             me != null && me.retryAfterMs > 0 -> me.retryAfterMs
             parsedMs != null && parsedMs > 0 -> parsedMs
             else -> 300_000L
-        }.coerceIn(5_000L, 600_000L)
+        }.coerceIn(5_000L, 1_800_000L)
         val now = System.currentTimeMillis()
         val until = now + durationMs
         val existingUntil = cooldownUntilByModule[moduleId] ?: 0L
@@ -5711,6 +5713,9 @@ class AppState(context: Context) {
      *  260 走 detail in-flight 合并表，与 resolve 顺带 detail
      *  同剧只打一次，不再重复抢实例池。 */
     fun prefetchDetail(drama: UiDrama): Job? {
+        // 489 冷却期停详情预取
+        if (sourceCooldownRemainingMs(
+                drama.source.ifEmpty { moduleStore.currentSourceId }) > 0) return null
         if (chaptersRaw[drama.id]?.isNotEmpty() == true) return null
         if (detailInFlight.size >= 3) return null
         // 340 记预取剧 id，切类别时合并表里这路可摘表取消
@@ -6942,7 +6947,7 @@ class AppState(context: Context) {
             } catch (e: Exception) {
                 lastError = e
                 // 下架/官方空返回不自动重试：600ms 后同结果且放大限流
-                val noRetry = Regex("下架|返回为空|冷却中")
+                val noRetry = Regex("下架|返回为空|冷却中|限流|稍后重试|请求频繁|操作频繁|访问频繁")
                     .containsMatchIn(e.message ?: "")
                 if (attempt + 1 < attempts && !noRetry) {
                     DiaryStore.add(
@@ -7545,6 +7550,9 @@ class AppState(context: Context) {
      * 只写缓存不写播放状态，失败静默，新鲜命中不重复）。
      */
     fun prefetchNeighbors(drama: UiDrama, chapterIndex: Int, total: Int) {
+        // 489 红果冷却期停一切邻集预载(零请求等标记消退)
+        if ((drama.source == "lvguo" || drama.id.startsWith("lvguo:")) &&
+            sourceCooldownRemainingMs("lvguo") > 0) return
         // 376 网页/外部源无流预取：邻集 resolve 只拼
         // 官方页链接，预取纯浪费池且可能刷源请求
         if (isExternalOrWebSource(drama)) return

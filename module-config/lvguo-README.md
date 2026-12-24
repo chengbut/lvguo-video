@@ -6,7 +6,7 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.30，sha256 `6092d4f41be0f85259b29c93e61773276828ca17b1bce1c23815aeea1a8f77b8`，size 302992。
+当前版本 4.0.31，sha256 `687509a789be547cfbd542160d29cd799be0b47e8930319e74d4fa9cb42bcf77`，size 301894。
 
 4.0.28 空响应退避熔断(日记658《一昭成名》78集):官方间歇空正文时签名+App双路都空即全局冷却45秒,不再扇出官网/换身份/重映射,冷却期直接报暂时失败不发取流请求,同集并发单飞合并,成功清冷却。真下架判定不变。含4.0.27全部。离线单测+审计过,真机未验。
 
@@ -17,3 +17,5 @@
 4.0.29 日记640-662:空返回/下架只报一句真实原因供失败页透传;同集锁等待2.5s、取流总预算11s压进宿主超时。含4.0.28空响应熔断+4.0.27下架误判修复。真机未验。
 
 4.0.30学官方降密度:签名路成功即返回不补档多打一路;签名路空响应立即熔断冷却不打第二路。含4.0.29全部。真机未验。
+
+4.0.31空返回全局冷却5分钟起指数退避至30分钟封顶,冷却期零官方请求;单次取流只走一路登录态优先,空返回不换身份不扇出。真机未验。
