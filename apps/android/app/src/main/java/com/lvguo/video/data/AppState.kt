@@ -5752,7 +5752,7 @@ class AppState(context: Context) {
         gridDetailPrefetchJobs.removeAll { it.isCompleted }
         // TV 每页 9 路详情预取占模块池，分页请求排队等
         // 池位显慢：TV 降到 4 路、错峰拉长，分页优先
-        items.take(if (tvDevice) 1 else 9) // TV双池:预取只1路,留池给用户详情/取流
+        items.take(if (tvDevice) 1 else 3) // 485学官方:网格详情预取降到3路 // TV双池:预取只1路,留池给用户详情/取流
             .forEachIndexed { index, drama ->
             if (chaptersRaw[drama.id]?.isNotEmpty() == true) {
                 return@forEachIndexed
@@ -5760,7 +5760,7 @@ class AppState(context: Context) {
             // 340 错峰 wrapper 与内层预取 job 都存句柄，
             // 切类别整批取消（见 cancelGridDetailPrefetch）
             gridDetailPrefetchJobs += scope.launch {
-                delay(index * if (tvDevice) 1200L else 120L)
+                delay(index * if (tvDevice) 1200L else 900L) // 485错峰900ms
                 prefetchDetail(drama)?.let {
                     gridDetailPrefetchJobs += it
                 }
@@ -7608,12 +7608,7 @@ class AppState(context: Context) {
         // #601/#599 TV 双实例池被 +1/+2 两路预取各占
         // 6~14s，前台切集/恢复链排队等池、首播链 15s
         // 未出再 force，30s 落失败页。手机口径不变
-        val count = when {
-            tvDevice && burst -> 2
-            tvDevice -> 1
-            burst -> 6
-            else -> 2 // 289激进
-        }
+        val count = 1 // 485学官方:只预解析下一集,不暴增
         for (offset in 1..count) {
             val target = chapterIndex + offset
             if (target !in 0 until total) continue
@@ -7695,15 +7690,8 @@ class AppState(context: Context) {
         val burst = !isLoginInProgress() && now < feedBurstUntil
         // 窗口：登录中只当前条；竞速中首条+3候选（不许同页
         // 重触发缩窗取消候选）；暴增当前+5；正常当前+2
-        val windowSize = when {
-            isLoginInProgress() -> 1
-            // TV 池 2 实例：竞速/暴增窗口封顶当前+2，
-            // 8 路只会排队吃模块超时预算（见闸口径）
-            tvDevice -> 3
-            coldRaceActive && index == 0 -> 8 // 299竞速8候选
-            burst -> 8
-            else -> 3
-        }
+        val windowSize = if (isLoginInProgress()) 1 else 2
+        // 485学官方:只当前+下一条,不冷启动竞速、不快滑暴增
         val window = items.drop(index).take(windowSize)
         feedWantedIds = window.map { it.id }.toSet()
         // 过期取消：已滑走的取流任务取消等待 + 独占链本体
@@ -7781,7 +7769,7 @@ class AppState(context: Context) {
                 it.id == feedCurrentId
             }
             if (index < 0) return@launch
-            val window = homeItems.drop(index).take(3)
+            val window = homeItems.drop(index).take(2) // 485当前+下一条
             feedWantedIds = window.map { it.id }.toSet()
             val stale = feedJobs.keys.filter {
                 it !in feedWantedIds
@@ -7830,7 +7818,7 @@ class AppState(context: Context) {
         if (feedVariants[head.id]?.isNotEmpty() == true) return
         // TV 池 2 实例只竞速首条+1 候选，8 候选全是
         // priority<=1 会挤爆闸/池报模块超时；手机 8 不变
-        val candidates = homeItems.take(if (tvDevice) 2 else 8)
+        val candidates = homeItems.take(1) // 485学官方:冷启动只取首条,不竞速
         coldRaceActive = candidates.size > 1
         coldRaceHeadId = head.id
         feedCurrentId = head.id
@@ -7874,7 +7862,7 @@ class AppState(context: Context) {
         val index = homeItems.indexOfFirst {
             it.id == feedCurrentId
         }.takeIf { it >= 0 } ?: feedPageIndex
-        val window = homeItems.drop(index).take(3)
+        val window = homeItems.drop(index).take(2) // 485当前+下一条
         if (window.isEmpty()) return
         feedWantedIds = window.map { it.id }.toSet()
         val stale = feedJobs.keys.filter { it !in feedWantedIds }

@@ -2312,7 +2312,7 @@ struct StationFeedView: View {
         // 给取址留出两条的观看时长；引擎预热（影子
         // 预开）2.2.14 起同为 +1/+2 两条（根因 3，
         // 见 body 里的下标判定）
-        for offset in [1, 2] {
+        for offset in [1] // 485学官方:只预取下一条 {
             if items.indices.contains(index + offset) {
                 let ahead = items[index + offset]
                 detailCache.prefetch(ahead, provider: provider)

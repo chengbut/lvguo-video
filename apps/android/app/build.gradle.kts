@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 484 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
-        versionName = "1.0.0.3"
+        versionCode = 485 // 485学官方降请求密度防红果限流 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
+        versionName = "1.0.0.4"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10101 // 1.0.95 TV 通用转圈停滞(随安卓477共享判定)+TV大字等待/失败提示与冻帧提示可见
-            versionName = "1.0.0.2"
+            versionCode = 10102 // 485学官方降请求密度 // 1.0.95 TV 通用转圈停滞(随安卓477共享判定)+TV大字等待/失败提示与冻帧提示可见
+            versionName = "1.0.0.3"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

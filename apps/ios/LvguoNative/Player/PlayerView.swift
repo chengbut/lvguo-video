@@ -3549,7 +3549,7 @@ struct PlayerPage: View {
             }
             guard !Task.isCancelled,
                   session.index == index else { return }
-            if canPrevious { await onPrefetch(session, index - 1) }
+            // 485学官方:不预取上一集,只下一集
         }
     }
 
