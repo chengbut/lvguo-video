@@ -5751,8 +5751,6 @@ fun PlayerScreen(
     }
 }
 
-/** 286 设置面板胶囊（深色实体玻璃上）：选中白底黑字，未选白 8% 底。 */
-@Composable
 /**
  * 493 播放器控件按钮：手机走 qyin 上游 GlassButton（crystal、
  * 不传 backdrop 分层光影），TV 走原 Box+焦点环路径，观感与
@@ -5784,6 +5782,8 @@ private fun PlayerControlButton(
     }
 }
 
+/** 286 设置面板胶囊（深色实体玻璃上）：选中白底黑字，未选白 8% 底。 */
+@Composable
 private fun PlayerSettingsChip(
     text: String,
     selected: Boolean = false,
