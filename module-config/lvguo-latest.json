@@ -5,8 +5,8 @@
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.31.zip",
-  "sha256": "687509a789be547cfbd542160d29cd799be0b47e8930319e74d4fa9cb42bcf77",
-  "size": 301894,
+  "sha256": "6b55e822fc11773313089e07b49c3878464a850651649eabae94187332087d2f",
+  "size": 302051,
   "released_at": "2026-12-24T09:16:59.068467+00:00",
   "note": "4.0.31空返回全局冷却5分钟起指数退避至30分钟封顶,冷却期零官方请求;单次取流只走一路登录态优先,空返回不换身份不扇出。真机未验。"
 }
