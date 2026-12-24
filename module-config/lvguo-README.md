@@ -6,7 +6,7 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.36，sha256 `ae52b8349996d0fd1b00fbf1349049c592f5b7449bd5157c967bb2566bd7ae0b`，size 301350。
+当前版本 4.0.37，sha256 `432bdd1973bfbcec13f499e4c72d6984553aa9be82b5aef4258853fb90e1579a`，size 301634。
 
 4.0.28 空响应退避熔断(日记658《一昭成名》78集):官方间歇空正文时签名+App双路都空即全局冷却45秒,不再扇出官网/换身份/重映射,冷却期直接报暂时失败不发取流请求,同集并发单飞合并,成功清冷却。真下架判定不变。含4.0.27全部。离线单测+审计过,真机未验。
 
@@ -29,3 +29,5 @@
 4.0.35修日记677/678:video_model JSON字符串先直解析(旧base64先解致iOS四路格式异常),兼容对象/base64/双层JSON/多层嵌套/dynamic_video;清4.0.32旧空冷却残留,冷却只认本版实测;失败日志带HTTP状态/正文字节/脱敏前200字。离线单测过,真机未验。
 
 4.0.36缺档能播(老板2026-12-24改定,日记681安卓1080/720缺低档被拦):任意档即播默认最高,缺档只记录不拦截,多路合并尽量补齐全档,零档才报错;现行路device_level 4→1防裁档,player路优先,档位映射补quality_type/gear_des_key。离线单测过,真机未验。
+
+4.0.37全档门控彻底取消(日记680/681有1080/720缺540/480/360被拦):任意可用档含非标准档即播默认最高,缺标准档只记missingTiers不拦截,多路合并尽量补齐,零档才报错;登录设备不一致日志每进程只报一次。离线单测过,真机未验。

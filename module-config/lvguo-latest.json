@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.36",
+  "version": "4.0.37",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.36.zip",
-  "sha256": "ae52b8349996d0fd1b00fbf1349049c592f5b7449bd5157c967bb2566bd7ae0b",
-  "size": 301350,
-  "released_at": "2026-12-24T10:14:54.914678+00:00",
-  "note": "4.0.36老板改定缺档能播:任意档即播默认最高,缺档记录missingTiers不拦截,多路合并尽量补齐,零档才报错;现行路device_level4->1(日记681安卓只剩720根因),player优先,档位映射补quality_type/gear。账号隔离匿名不变。离线单测过,真机未验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.37.zip",
+  "sha256": "432bdd1973bfbcec13f499e4c72d6984553aa9be82b5aef4258853fb90e1579a",
+  "size": 301634,
+  "released_at": "2026-12-24T10:32:31.389209+00:00",
+  "note": "4.0.37全档门控彻底取消:任意可用档(含非标准档)即播默认最高,缺标准档只记missingTiers不拦截,多路合并尽量补齐,零档才报错;登录设备不一致日志每进程只报一次,账号隔离匿名不变。离线单测过,真机未验。"
 }
