@@ -3,10 +3,19 @@
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; RUN_ID="51643524860"; EXPECT_BUILD="248"
+REPO="${REPO:?}"; HEAD_SHA="f0693d01013535bef7d3edac6419130156bc53bb"; EXPECT_BUILD="249"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
-IDS=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="lvguo-native-ios-unsigned" and .expired==false) | .id')
-echo "artifact ids: $IDS"
+# build249: auto-discover build run by head sha, poll for artifact
+IDS=""
+for i in $(seq 1 36); do
+  RUN_IDS=$(gh api "repos/$REPO/actions/workflows/build-ios.yml/runs?head_sha=$HEAD_SHA&per_page=5" --jq '.workflow_runs[].id' || true)
+  echo "try $i runs: $RUN_IDS"
+  for rid in $RUN_IDS; do
+    IDS=$(gh api "repos/$REPO/actions/runs/$rid/artifacts" --jq '.artifacts[] | select(.name=="lvguo-native-ios-unsigned" and .expired==false) | .id' || true)
+    if [ -n "$IDS" ]; then echo "run $rid artifacts: $IDS"; break 2; fi
+  done
+  sleep 20
+done
 test -n "$IDS"
 ID=$(echo "$IDS" | head -1)
 gh api "repos/$REPO/actions/artifacts/$ID/zip" > "$WORK/ios.zip"
@@ -36,7 +45,7 @@ entry={
  "buildVersion":str(expect),
  "date":datetime.date.today().isoformat(),
  "downloadURL":"https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
- "localizedDescription":f"1.0.0({expect})：改动11-13合并+样图逐页重做(紧凑列表/榜单去字16:9/回顶部真滚紧贴搜索)+外观整合青少年护眼音量均衡隐私+播放方向+账号手动同步。真机未验",
+ "localizedDescription":f"1.0.0({expect})：所有设置一页展开去二级(播放含字幕弹幕流量/缓存含下载/关于新样图去重)+首页榜单站源胶囊实心玻璃。真机未验",
  "size":size,"version":"1.0.0"}
 for fn,prefix in [('altstore-source.json',''),('altstore-source-cn.json','https://gh-proxy.com/')]:
     d=json.load(open(fn)); vs=d['apps'][0]['versions']
