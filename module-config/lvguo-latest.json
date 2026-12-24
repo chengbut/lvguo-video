@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.28",
+  "version": "4.0.29",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.28.zip",
-  "sha256": "347ebb80dbfdb67ad6e2fafabdc7d8960f1d6b3ce3e6154123672fdce6704f07",
-  "size": 302961,
-  "released_at": "2026-12-24T07:17:51.965277+00:00",
-  "note": "4.0.28 空响应退避熔断(日记658《一昭成名》78集):官方间歇空正文时签名+App双路都空即全局冷却45秒,不再扇出官网/换身份/重映射,冷却期直接报暂时失败不发取流请求,同集并发单飞合并,成功清冷却。真下架判定不变。含4.0.27全部。离线单测+审计过,真机未验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.29.zip",
+  "sha256": "72869c92ce46cc51ce93b055814a4e5f95094ea2f9d79c0749dac8c89fcc6f74",
+  "size": 302939,
+  "released_at": "2026-12-24T07:36:55.974831+00:00",
+  "note": "4.0.29 日记640-662:空返回/下架只报一句真实原因供失败页透传;同集锁等待2.5s、取流总预算11s压进宿主超时。含4.0.28空响应熔断+4.0.27下架误判修复。真机未验。"
 }
