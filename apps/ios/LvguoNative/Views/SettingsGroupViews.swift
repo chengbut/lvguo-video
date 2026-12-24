@@ -2168,10 +2168,6 @@ struct DiagnosticsContent: View {
         return Group {
             GlassSettingsCard {
                 ValueSettingsRow(
-                    title: "绿果视频（原生版）", value: versionText
-                )
-                SettingsRowDivider()
-                ValueSettingsRow(
                     title: "模块状态",
                     value: "已安装 \(moduleStore.modules.count) 个"
                         + (moduleStore.currentModule.map {
