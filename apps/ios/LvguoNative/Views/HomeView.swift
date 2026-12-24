@@ -701,12 +701,12 @@ struct HomeView: View {
     ) -> some View {
         // 间距 5：右侧圆钮命中框 44（视觉圆 38
         // 居中），与旧版视觉间距对齐
-        HStack(spacing: 5) {
-            // 源名 + 当前分类名一行（176：原第二排
-            // 分类名并入第一排，不再单独占一行）
+        // 改动2：标题在上、站源按钮下移错开，标题不叠状态栏
+        HStack(alignment: .top, spacing: 5) {
             Text(currentSourceName)
                 .font(.headline)
                 .lineLimit(1)
+                .padding(.top, 2)
             if let categoryName = categories.first(where: {
                 $0.id == selectedCategory
             })?.name, categoryName != currentSourceName {
@@ -714,6 +714,7 @@ struct HomeView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .padding(.top, 4)
             }
             Spacer()
             stationHeaderActions(
@@ -721,6 +722,7 @@ struct HomeView: View {
                 // 改动1：站源入口常驻（无分类也能切源）
                 viewAllAction: { showResources = true }
             )
+            .padding(.top, 14)
         }
     }
 
