@@ -7456,6 +7456,7 @@ class AppState(context: Context) {
         val cachedAt = variantCache[key]?.second ?: 0L
         if (System.currentTimeMillis() - cachedAt < VARIANT_TTL_MS) return
         neighborJobs[key] = scope.launch {
+            delay(1_200L) // 487当前集稳播后错峰预载下一集,不抢首播带宽
             try {
                 // 267 切集预取不堵同步探针（探针转后台异步），
                 // 下一集取址更快，切集不等探针
