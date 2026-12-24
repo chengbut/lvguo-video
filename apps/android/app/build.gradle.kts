@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 481 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
-        versionName = "2.9.83"
+        versionCode = 482 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
+        versionName = "1.0.0.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10099 // 1.0.95 TV 通用转圈停滞(随安卓477共享判定)+TV大字等待/失败提示与冻帧提示可见
-            versionName = "1.0.97"
+            versionCode = 10100 // 1.0.95 TV 通用转圈停滞(随安卓477共享判定)+TV大字等待/失败提示与冻帧提示可见
+            versionName = "1.0.0.1"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }
@@ -68,7 +68,7 @@ android {
     }
     // 精简（2026-12-11）：native 库四 ABI 对真机无用的是
     // x86/x86_64（仅模拟器），只留 arm64-v8a + armeabi-v7a
-    // （TV 多为 32 位，不能砍 v7a）。现状（TV 版核对）：
+    // （TV 多为  32位，不能砍 v7a）。现状（TV 版核对）：
     // 没有 ABI splits 配置，phone 包只含 arm64、tv 包双 ABI
     // 合一，发布资产名不带 ABI token（phone:
     // lvguo-<手机版本>-android-phone.apk，tv:
