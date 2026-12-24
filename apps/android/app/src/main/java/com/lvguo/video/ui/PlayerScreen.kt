@@ -1855,6 +1855,30 @@ fun PlayerScreen(
                 // 会误进恢复链重播本集、永不自动下一集。
                 // 系统内核 STATE_ENDED 无此分类，保留提前结束
                 // 判定（截断流位置停在截断点）
+                // 未出首帧/刚起播就 STATE_ENDED 不是播完：
+                // 截断清单时长小、位置贴尾时旧判定
+                // （duration-pos<=30s）直接自动下一集，
+                // 坏集被跳过丢集且掩盖线路问题（网飞猫
+                // 19/20 集进不去自动跳 21 即此）。先走
+                // 恢复链重试/换线/换核，穷尽落失败页
+                // 明示，绝不自动跳集；真播完（出过首帧
+                // 且位置已推进）才走下方 autoAdvance
+                mpvEngine == null && !isLocalSource &&
+                    ((!firstFrameSeen &&
+                        (durationMs <= 0 ||
+                            durationMs -
+                            maxOf(curPosMs(), positionMs) >
+                            10_000L)) ||
+                        (maxOf(curPosMs(), positionMs) <
+                            loadStartPosMs + 5_000L &&
+                            durationMs -
+                            maxOf(curPosMs(), positionMs) >
+                            30_000L)) ->
+                    startRecovery(
+                        "early_completion",
+                        "视频未开始播放就结束",
+                        null,
+                    )
                 mpvEngine == null && durationMs > 0 &&
                     durationMs - maxOf(curPosMs(), positionMs) >
                     30_000L && !isLocalSource ->
@@ -2408,6 +2432,7 @@ fun PlayerScreen(
                 positionMs = abA
                 sampledPosMs = abA
             } else if (autoAdvance && skipOutroSec > 0 &&
+                firstFrameSeen &&
                 sampledDurationMs > skipOutroSec * 1000L &&
                 sampledPosMs >=
                 sampledDurationMs - skipOutroSec * 1000L &&

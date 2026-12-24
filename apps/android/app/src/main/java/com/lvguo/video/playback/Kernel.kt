@@ -15,6 +15,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import com.lvguo.video.BuildConfig
 import com.lvguo.video.data.DiaryStore
 import com.lvguo.video.data.LowEndTier
@@ -30,6 +31,10 @@ import com.lvguo.video.data.LowEndTier
  */
 @UnstableApi
 object KernelPlayerFactory {
+    private val decoderLogLock = Any()
+    private var lastDecoderName = ""
+    private var lastDecoderLogAt = 0L
+
     /**
      * 缓冲口径（feed 当前页/影子页/详情/影子预开共用）：
      * Media3 默认起播门槛 2.5s、重缓冲门槛 5s，feed 短剧
@@ -49,10 +54,12 @@ object KernelPlayerFactory {
         // 不降（375 教训：2s 是放2秒卡2秒的放大器）。
         // feed/影子口径不变，只加字节上限兜底。
         val lowEnd = LowEndTier.isLowEnd(context)
-        // TV 受限档（2GB 主流电视，非真低端）：旧版走手机
-        // 正常档 20/60s 无字节上限，1080P 高码率囤上百 MB
-        // 压内存/GC，整机卡+转圈。给 TV 档 15/30s+64MiB
-        // 上限、重缓冲 5->4s（不低于 3.5s 防放-卡循环）。
+        // TV 受限档（2GB 主流电视，非真低端）：曾收紧到
+        // 15/30s+64MiB+重缓冲 4s，晚高峰网飞猫垫子太薄
+        // 反复欠载卡顿；垫子对齐手机 20/60s+重缓冲 5s，
+        // 字节上限放宽 64->96MiB 兜内存（60s×12Mbps
+        // 封顶约 90MB，96MiB 不先于时长截断正常档，
+        // 超高码率仍封顶防 32 位进程 OOM/GC）。
         val constrained = !lowEnd &&
             LowEndTier.isConstrained(context)
         return DefaultLoadControl.Builder()
@@ -77,14 +84,14 @@ object KernelPlayerFactory {
                     shadow -> 12_000
                     feed -> 6_000
                     lowEnd -> 12_000
-                    constrained -> 15_000
+                    constrained -> 20_000
                     else -> 20_000
                 },
                 when {
                     shadow -> 24_000
                     feed -> 12_000
                     lowEnd -> 24_000
-                    constrained -> 30_000
+                    constrained -> 60_000
                     else -> 60_000
                 },
                 1_000,
@@ -95,7 +102,7 @@ object KernelPlayerFactory {
                     shadow -> 3_500
                     feed -> 2_000
                     lowEnd -> 3_500
-                    constrained -> 4_000
+                    constrained -> 5_000
                     else -> 5_000
                 },
             )
@@ -105,7 +112,7 @@ object KernelPlayerFactory {
                     feed && lowEnd -> 16
                     feed -> 0
                     lowEnd -> 32
-                    constrained -> 64
+                    constrained -> 96
                     else -> 0
                 }
                 if (capMiB > 0) {
@@ -243,6 +250,40 @@ object KernelPlayerFactory {
             .setTrackSelector(trackSelector(appContext))
             .build()
             .apply {
+                // 解码器日记：TV 盒子软解是卡顿/掉帧主嫌，
+                // 日记记解码器名+硬/软判读，下轮卡顿可直接
+                // 对号（OMX.google/c2.android 为系统软解，
+                // 厂商 OMX/c2.*.hw 等为硬件）。同名 30s 内
+                // 只记一次，防切轨/恢复重装刷屏
+                addAnalyticsListener(object : AnalyticsListener {
+                    override fun onVideoDecoderInitialized(
+                        eventTime: AnalyticsListener.EventTime,
+                        decoderName: String,
+                        initializedTimestampMs: Long,
+                        initializationDurationMs: Long,
+                    ) {
+                        val now = SystemClock.elapsedRealtime()
+                        synchronized(decoderLogLock) {
+                            if (decoderName == lastDecoderName &&
+                                now - lastDecoderLogAt < 30_000L
+                            ) {
+                                return
+                            }
+                            lastDecoderName = decoderName
+                            lastDecoderLogAt = now
+                        }
+                        val software = decoderName.startsWith(
+                            "OMX.google.",
+                        ) || decoderName.startsWith("c2.android.") ||
+                            "ffmpeg" in decoderName.lowercase() ||
+                            "dav1d" in decoderName.lowercase() ||
+                            "libvpx" in decoderName.lowercase()
+                        DiaryStore.add(
+                            "视频解码器：$decoderName " +
+                                if (software) "软件解码" else "硬件解码",
+                        )
+                    }
+                })
                 if (logFirstFrame) {
                     // 首帧日记：feed 黑屏时日记有「播放器创建/
                     // 媒体源创建」无「首帧」= 卡在拉流/解码；

@@ -324,8 +324,10 @@ private fun usablePlaylistText(text: String): Boolean =
             text.contains("#EXT-X-STREAM-INF"))
 
 /**
- * 变体容器判定：VariantGate 探针结论优先（字节头/Content-Type
- * 实测），未探到才按 URL 路径扩展名。返回
+ * 变体容器判定：探针实测/模块声明容器优先（声明经
+ * probeContainer 槽位传入，网飞猫 type:"hls" 无 .m3u8
+ * 靠它设 APPLICATION_M3U8），未探到才按 URL 路径
+ * 扩展名/档位段。返回
  * HLS/DASH/MP4/TS/UNKNOWN，与探针容器名同口径。
  */
 private fun containerOf(variant: UiVariant): String {
@@ -357,6 +359,12 @@ private fun containerOf(variant: UiVariant): String {
     // 真 keyed HLS 靠探针/扩展名判定。
     if (variant.decryptionKeyHex.isNotBlank()) return "UNKNOWN"
     if ("/m3u8/" in path) return "HLS"
+    // 路径段兜底：/hls/1920/…、/dash/… 等档位段形态
+    // （网飞猫线 URL 路径带 1920/1280 档位段且无扩展名，
+    // 集间形态不一，声明缺失时靠段名认容器）
+    val segments = path.split('/')
+    if ("hls" in segments || "m3u8" in segments) return "HLS"
+    if ("dash" in segments || "mpd" in segments) return "DASH"
     val query = variant.url.substringAfter('?', "")
         .substringBefore('#')
     if (query.isNotBlank()) {

@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10108 // TV焦点跟手:白框瞬时+海报1.07/100ms+删光晕留对比环+非焦点压暗18%+摘空layer/shadow+封面预取下2行+入视180ms+顶栏硬切防抖80ms(手机不动)
-            versionName = "1.0.0.9"
+            versionCode = 10109 // TV网飞猫容器声明判HLS+同步探针关+缓冲垫子对齐手机20/60/5s+96MiB+解码器日记+未起播不自动跳集+历史焦点自愈/定版白框1.07(手机不动;10108为焦点UI未提交残留跳过)
+            versionName = "1.0.0.10"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

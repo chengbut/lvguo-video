@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -442,6 +443,10 @@ private fun PosterGridCell(
     selected: Boolean = false,
     onToggleSelect: () -> Unit = {},
     onLongPress: () -> Unit = {},
+    // TV 格子菜单弹窗显隐上报：弹窗期间页面丢焦是
+    // 正常交接，历史页丢焦自愈必须等弹窗关了再拉回，
+    // 否则自愈会把焦点从弹窗底下抢走
+    onMenuVisibilityChanged: (Boolean) -> Unit = {},
 ) {
     val isTv = LocalIsTv.current
     // 整卡焦点 State 传给海报 tvCoverFocus 只绘制（同首页
@@ -452,6 +457,14 @@ private fun PosterGridCell(
     // 466 历史/收藏卡点击按压缩放（原只有水波纹，同首页卡）
     val cellInteraction = remember { MutableInteractionSource() }
     var showTvMenu by remember { mutableStateOf(false) }
+    LaunchedEffect(showTvMenu) {
+        onMenuVisibilityChanged(showTvMenu)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (showTvMenu) onMenuVisibilityChanged(false)
+        }
+    }
     if (showTvMenu && !selectionMode) {
         // TV 格子菜单：收藏/继续播放/删除收进弹窗，格子本身
         // 只打开详情，遥控焦点不钻 28dp 角标
@@ -738,11 +751,32 @@ fun HistoryScreen(
     var pageHasFocus by remember { mutableStateOf(false) }
     var pageEverHadFocus by remember { mutableStateOf(false) }
     var pageFocusLostAtMs by remember { mutableStateOf(0L) }
+    // 上次焦点格（key+下标）：导航栏下移/丢焦自愈
+    // 回上次位置而非跳顶首卡；格被删则按下标钳到
+    // 最近邻格。mounted/requesters 用普通集合不走
+    // snapshot state，滚动挂载/回收不连带整页重组
+    var lastFocusedKey by remember { mutableStateOf<String?>(null) }
+    var lastFocusedIndex by remember { mutableStateOf(0) }
+    val mountedCellKeys = remember { mutableSetOf<String>() }
+    val cellFocusRequesters =
+        remember { mutableMapOf<String, FocusRequester>() }
+    val historyGridState = rememberLazyGridState()
+    var openMenuCount by remember { mutableStateOf(0) }
+    var dialogClosedAtMs by remember { mutableStateOf(0L) }
+    fun historyKeyOf(item: UiHistoryItem): String =
+        item.source + "-" + item.drama.id + "-" +
+            item.chapterIndex
     val title = if (favoritesOnly) "收藏" else "历史"
     // shown 前移：标题行同步/清空的初始焦点与下键映射
     // 要按空/非空决定，不能等网格段才算
     val keyword = query.trim().lowercase()
-    val shown = items.filter { item ->
+    // shown 记忆化：旧版每次重组（焦点进出/目标格
+    // 变化都触发）全量 filter+sort+distinct，历史
+    // 多时主线程掉帧、焦点移动发涩；输入不变不重算
+    val shown = remember(
+        items, currentSourceId, favoritesOnly, keyword,
+    ) {
+        items.filter { item ->
         (currentSourceId.isEmpty() || item.source == currentSourceId) &&
             (!favoritesOnly || item.favorite) &&
             (keyword.isEmpty() ||
@@ -752,37 +786,115 @@ fun HistoryScreen(
     }.sortedByDescending { it.updatedAt }
         // 418 同源同剧同集去重留最新：同步汇合后重复条目
         // 会让懒网格key重复崩组合，收藏页全黑只剩底栏
-        .distinctBy {
-            it.source + "|" + it.drama.id + "|" + it.chapterIndex
-        }
+            .distinctBy {
+                it.source + "|" + it.drama.id + "|" +
+                    it.chapterIndex
+            }
+    }
+    // 分组同理记忆化（今天/更早），首卡 key 提前算
+    // 一次，不在每格 items lambda 里重复拼
+    val historyGroups = remember(shown) {
+        val todayStart = startOfDayOffset(0)
+        listOf(
+            "今天" to shown.filter { it.updatedAt >= todayStart },
+            "更早" to shown.filter { it.updatedAt < todayStart },
+        ).filter { it.second.isNotEmpty() }
+    }
+    val firstHistoryKey = shown.firstOrNull()
+        ?.let { historyKeyOf(it) }
     // 空列表焦点落点：同步优先，其次清空，都没有才
     // 落空态可聚焦钮（清空后清空钮消失，同此口径交接）
     val emptyFocusOnSync = shown.isEmpty() && onSyncHistory != null
-    // 丢焦自愈：获焦格被删/清空/过滤掉后焦点落空，
-    // shown 变化触发；只在丢焦发生在最近 1.5s 内才
-    // 拉回（用户已移去顶栏久坐时同步刷新不抢焦），
-    // 顶栏抢焦闸抑制期（焦点在导航栏）也不拉
-    val shownKeys = shown.joinToString(",") {
-        it.source + "|" + it.drama.id + "|" + it.chapterIndex
+    // 丢焦自愈（焦点永不消失）：旧版只在 shown 变化
+    // 且丢焦 1.5s 内才拉回根组 enter（跳顶首卡），
+    // 长按菜单/批量删除确认弹窗停留超 1.5s、关弹窗
+    // 后 shown 不变或丢焦已过期，焦点就此消失；同步
+    // 刷新同 key、选择模式切换同样无触发。现触发面
+    // 覆盖丢焦本身、shown 变化、弹窗关闭三路，落点
+    // 按 删除邻格 > 上次格 > 下标钳位邻格 > 首卡，
+    // 先滚入视野再请求焦点（目标格被懒网格回收时
+    // tvInitialFocus 无组合可挂，必须先 scrollToItem）。
+    // 守卫：焦点在导航栏（抢焦闸抑制）不拉、弹窗开
+    // 着不拉、丢焦/关弹窗已超 2.5s（用户久坐导航栏
+    // 时同步刷新）不抢
+    val shownKeys = remember(shown) {
+        shown.joinToString(",") { historyKeyOf(it) }
     }
-    LaunchedEffect(isTv, shownKeys) {
-        if (!isTv || !pageEverHadFocus) return@LaunchedEffect
-        kotlinx.coroutines.delay(300)
-        if (pageHasFocus || TvNavFocusGate.isSuppressed()) {
-            return@LaunchedEffect
-        }
-        if (System.currentTimeMillis() - pageFocusLostAtMs > 1500L) {
-            return@LaunchedEffect
-        }
-        val target = rootFocusRequester
-        var attempt = 0
-        while (attempt < 5 && !pageHasFocus &&
-            !TvNavFocusGate.isSuppressed()
+    LaunchedEffect(
+        isTv, pageHasFocus, shownKeys,
+        openMenuCount, showBatchConfirm,
+    ) {
+        if (!isTv || pageHasFocus || !pageEverHadFocus ||
+            openMenuCount > 0 || showBatchConfirm
         ) {
-            runCatching { target.requestFocus() }
-            attempt++
-            if (!pageHasFocus && attempt < 5) {
-                kotlinx.coroutines.delay(120)
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(400)
+        if (pageHasFocus || TvNavFocusGate.isSuppressed() ||
+            openMenuCount > 0 || showBatchConfirm
+        ) {
+            return@LaunchedEffect
+        }
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - pageFocusLostAtMs > 2500L &&
+            nowMs - dialogClosedAtMs > 2500L
+        ) {
+            return@LaunchedEffect
+        }
+        if (shown.isEmpty()) {
+            var attempt = 0
+            while (attempt < 5 && !pageHasFocus &&
+                !TvNavFocusGate.isSuppressed()
+            ) {
+                runCatching {
+                    rootFocusRequester.requestFocus()
+                }
+                attempt++
+                if (!pageHasFocus && attempt < 5) {
+                    kotlinx.coroutines.delay(120)
+                }
+            }
+            return@LaunchedEffect
+        }
+        val targetItem = shown.firstOrNull {
+            historyKeyOf(it) == focusTargetKey
+        } ?: shown.firstOrNull {
+            historyKeyOf(it) == lastFocusedKey
+        } ?: shown.getOrNull(
+            lastFocusedIndex.coerceIn(0, shown.lastIndex),
+        ) ?: shown.first()
+        val targetKey = historyKeyOf(targetItem)
+        // 网格下标含分组标题行（每组 1 行 span）
+        var gridIndex = 0
+        var foundIndex = -1
+        for ((_, groupItems) in historyGroups) {
+            gridIndex++
+            val pos = groupItems.indexOfFirst {
+                historyKeyOf(it) == targetKey
+            }
+            if (pos >= 0) {
+                foundIndex = gridIndex + pos
+                break
+            }
+            gridIndex += groupItems.size
+        }
+        if (foundIndex >= 0 &&
+            targetKey !in mountedCellKeys
+        ) {
+            runCatching {
+                historyGridState.scrollToItem(foundIndex)
+            }
+        }
+        focusTargetKey = targetKey
+        focusTick++
+        // tvInitialFocus 重试窗外再直请一次 requester，
+        // 双保险（格刚滚入组合时序不齐）
+        kotlinx.coroutines.delay(300)
+        if (!pageHasFocus && !TvNavFocusGate.isSuppressed() &&
+            openMenuCount == 0 && !showBatchConfirm
+        ) {
+            runCatching {
+                cellFocusRequesters[targetKey]?.requestFocus()
             }
         }
     }
@@ -793,9 +905,20 @@ fun HistoryScreen(
                     .focusRequester(rootFocusRequester)
                     .focusProperties {
                         enter = {
+                            // 导航栏下移必落点：上次格（仍
+                            // 挂载）> 首卡 > 空态入口；都未
+                            // 挂载才 Default 空间搜索落可见
+                            // 格，不指向未挂载 requester
+                            // （指向未挂载是死键、焦点消失）
+                            val lastReq = lastFocusedKey
+                                ?.takeIf {
+                                    it in mountedCellKeys
+                                }
+                                ?.let { cellFocusRequesters[it] }
                             when {
                                 shown.isEmpty() ->
                                     emptyEntryFocusRequester
+                                lastReq != null -> lastReq
                                 firstCardMounted ->
                                     firstCardFocusRequester
                                 else -> FocusRequester.Default
@@ -1007,6 +1130,8 @@ fun HistoryScreen(
                 confirmButton = {
                     TextButton(onClick = {
                         showBatchConfirm = false
+                        dialogClosedAtMs =
+                            System.currentTimeMillis()
                         val picked = shown.filter {
                             (it.source + "|" + it.drama.id) in
                                 selectedKeys
@@ -1024,7 +1149,11 @@ fun HistoryScreen(
                 },
                 dismissButton = {
                     TextButton(
-                        onClick = { showBatchConfirm = false },
+                        onClick = {
+                            showBatchConfirm = false
+                            dialogClosedAtMs =
+                                System.currentTimeMillis()
+                        },
                     ) { Text("取消") }
                 },
             )
@@ -1102,11 +1231,7 @@ fun HistoryScreen(
             }
             return@Column
         }
-        val todayStart = startOfDayOffset(0)
-        val groups = listOf(
-            "今天" to shown.filter { it.updatedAt >= todayStart },
-            "更早" to shown.filter { it.updatedAt < todayStart },
-        ).filter { it.second.isNotEmpty() }
+        val groups = historyGroups
         // 1.0.93 TV 历史列数通用分档 +2，钳 7~9 列：
         // 旧 +4 在 960dp 屏 10 列卡太小字难读、海报
         // 解码多滚动卡；+2 后卡与字放大、一屏更轻
@@ -1115,6 +1240,7 @@ fun HistoryScreen(
             else gridColumns()
         LazyVerticalGrid(
             columns = GridCells.Fixed(historyColumns),
+            state = historyGridState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 // 外层已有 overscan 48，内层只留 16 对齐标题行
@@ -1172,28 +1298,39 @@ fun HistoryScreen(
                     } else {
                         baseStatus
                     }
-                    val cellKey = item.source + "-" +
-                        item.drama.id + "-" + item.chapterIndex
-                    val firstKey = groups.first().second.first().let {
-                        it.source + "-" + it.drama.id +
-                            "-" + it.chapterIndex
-                    }
+                    val cellKey = historyKeyOf(item)
+                    val firstKey = firstHistoryKey
                     fun focusNeighborAfterRemoval() {
                         val flat = shown
                         val idx = flat.indexOf(item)
                         val neighbor = flat.getOrNull(idx + 1)
                             ?: flat.getOrNull(idx - 1)
                         focusTargetKey = neighbor?.let {
-                            it.source + "-" + it.drama.id +
-                                "-" + it.chapterIndex
+                            historyKeyOf(it)
                         }
                         focusTick++
                     }
-                    if (cellKey == firstKey) {
+                    val cellFocusRequester =
+                        remember(cellKey) { FocusRequester() }
+                    if (isTv) {
                         DisposableEffect(cellKey) {
-                            firstCardMounted = true
+                            mountedCellKeys += cellKey
+                            cellFocusRequesters[cellKey] =
+                                cellFocusRequester
+                            if (cellKey == firstKey) {
+                                firstCardMounted = true
+                            }
                             onDispose {
-                                firstCardMounted = false
+                                mountedCellKeys -= cellKey
+                                if (cellFocusRequesters[cellKey] ==
+                                    cellFocusRequester
+                                ) {
+                                    cellFocusRequesters
+                                        .remove(cellKey)
+                                }
+                                if (cellKey == firstKey) {
+                                    firstCardMounted = false
+                                }
                             }
                         }
                     }
@@ -1214,19 +1351,45 @@ fun HistoryScreen(
                         // 本页 tab），走空间搜索/内容区
                         // exit 回 tab，右侧卡上键仍可
                         // 落同步/清空
+                        // 每格常驻 requester：enter/自愈
+                        // 直达上次格；首卡另挂 firstCard
+                        // 供标题行下键映射（双 requester
+                        // 同链各自委托子级 focusable）
                         focusModifier = if (cellKey == firstKey) {
-                            Modifier.focusRequester(
-                                firstCardFocusRequester,
-                            )
-                        } else {
                             Modifier
+                                .focusRequester(
+                                    cellFocusRequester,
+                                )
+                                .focusRequester(
+                                    firstCardFocusRequester,
+                                )
+                        } else {
+                            Modifier.focusRequester(
+                                cellFocusRequester,
+                            )
                         },
                         onFocusGained = {
+                            lastFocusedKey = cellKey
+                            lastFocusedIndex =
+                                shown.indexOf(item)
+                                    .coerceAtLeast(0)
                             if (cellKey == focusTargetKey) {
                                 focusTargetKey = null
                             }
-                            if (cellKey == firstKey) {
-                                firstFocusConsumed = true
+                            // 任一格获焦即消费初始焦点，
+                            // 防首卡 tvInitialFocus 迟到抢焦
+                            firstFocusConsumed = true
+                        },
+                        onMenuVisibilityChanged = { open ->
+                            openMenuCount = if (open) {
+                                openMenuCount + 1
+                            } else {
+                                (openMenuCount - 1)
+                                    .coerceAtLeast(0)
+                            }
+                            if (!open) {
+                                dialogClosedAtMs =
+                                    System.currentTimeMillis()
                             }
                         },
                         title = item.drama.title,

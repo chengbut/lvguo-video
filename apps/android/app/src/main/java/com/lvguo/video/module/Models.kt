@@ -357,6 +357,15 @@ data class MediaVariant(
      * 绝不落盘、绝不进日志，日志只记「有/无」。
      */
     val decryptionKeyHex: String = "",
+    /**
+     * 模块声明的容器（variant type/container/format 归一：
+     * HLS/DASH/MP4/TS，空=未声明）。网飞猫每线 type:"hls"
+     * 但 URL 常无 .m3u8（路径档位段/token 形态，集间不一），
+     * 旧版丢弃声明、宿主按扩展名判 UNKNOWN，Exo 无 MIME
+     * 按 progressive 嗅探 HLS 文本首帧超时/容器不支持。
+     * 声明随变体走，containerOf 在探针结论后优先认它。
+     */
+    val declaredContainer: String = "",
 ) {
     val isPlayable: Boolean get() = url.isNotEmpty() || playlistText.isNotEmpty()
 }
@@ -1506,6 +1515,34 @@ data class MediaPlan(
                     if (label.isNotEmpty()) break
                 }
             }
+            // 容器声明：变体自身 type/container/format/mimeType
+            // 优先，同址变体缺失才回落外层（异址不套外层声明，
+            // 外层 type 还可能是 external/web 等非容器值，
+            // 归一认不出的一律空，不误判）
+            fun declaredOf(source: JSONObject?): String {
+                if (source == null) return ""
+                for (key in listOf(
+                    "type", "container", "format", "mimeType",
+                )) {
+                    val raw = ModuleJson.str(source.opt(key))
+                        .trim().lowercase()
+                    val normalized = when (raw) {
+                        "hls", "m3u8", "application/x-mpegurl",
+                        "application/vnd.apple.mpegurl",
+                        "application/mpegurl" -> "HLS"
+                        "dash", "mpd", "application/dash+xml" ->
+                            "DASH"
+                        "mp4", "m4v", "mov", "video/mp4" -> "MP4"
+                        "ts", "mpegts", "video/mp2t" -> "TS"
+                        else -> ""
+                    }
+                    if (normalized.isNotEmpty()) return normalized
+                }
+                return ""
+            }
+            val declaredContainer = declaredOf(dict).ifEmpty {
+                if (sameAsOuter) declaredOf(fallback) else ""
+            }
             val tlsInsecure = ModuleJson.bool(field("tlsInsecure")) ||
                 ModuleJson.bool(field("insecureTls")) ||
                 ModuleJson.bool(field("allowInsecureTls")) ||
@@ -1521,6 +1558,7 @@ data class MediaPlan(
                 label = label,
                 tlsInsecure = tlsInsecure,
                 decryptionKeyHex = keyHex,
+                declaredContainer = declaredContainer,
             )
         }
 

@@ -7061,6 +7061,16 @@ class AppState(context: Context) {
         if (variants.size <= 1 &&
             variants.firstOrNull()?.decryptionKeyHex.isNullOrBlank()
         ) return
+        // 声明容器全已知且无密钥（网飞猫 type:hls 多线）：
+        // 探针只剩可达排序，源已按线路优先级排好，晚高峰
+        // 后台探针抢带宽/模块池还可能把默认线探成不可达
+        // 误排；跳过，死线恢复链顺位换。带密钥/容器不明
+        // 照旧异步探（判加密与容器结论进缓存）
+        if (variants.all {
+                it.probeContainer.isNotBlank() &&
+                    it.decryptionKeyHex.isBlank()
+            }
+        ) return
         val key = "${drama.id}#$chapterIndex"
         if (!asyncProbing.add(key)) return
         scope.launch(Dispatchers.IO) {
@@ -7246,6 +7256,10 @@ class AppState(context: Context) {
                 decryptionKeyHex = variant.decryptionKeyHex,
                 quality = variant.quality,
                 tlsInsecure = variant.tlsInsecure,
+                // 声明容器借 probeContainer 槽位传递：
+                // containerOf 认它定 MIME；真探针跑过时
+                // VariantGate 以实测结论覆盖此槽位
+                probeContainer = variant.declaredContainer,
                 // 列表文本随变体走（此前在此丢弃，播放器只能
                 // 重拉列表）；同址无文本时回落计划主文本，
                 // 异址降档不套主列表
@@ -7283,6 +7297,11 @@ class AppState(context: Context) {
                     defaultFirst(list)
                 } else {
                     fun known(v: UiVariant): Int {
+                        // 声明容器已知即已知（网飞猫 type:hls
+                        // 无 .m3u8 不再被当 UNKNOWN 降序换线）
+                        if (v.probeContainer.isNotBlank()) {
+                            return 0
+                        }
                         val u = v.url.lowercase()
                             .substringBefore('?')
                         return when {
@@ -7321,11 +7340,12 @@ class AppState(context: Context) {
                 val chosen = list.firstOrNull { it.isDefault }
                 val plainHls = chosen != null &&
                     chosen.decryptionKeyHex.isBlank() &&
-                    chosen.url.substringBefore('?')
+                    (chosen.probeContainer == "HLS" ||
+                        chosen.url.substringBefore('?')
                         .lowercase().let {
                             it.endsWith(".m3u8") ||
                                 ".m3u8" in it || "/m3u8/" in it
-                        }
+                        })
                 if (plainHls) {
                     list
                 } else {
@@ -7482,10 +7502,12 @@ class AppState(context: Context) {
                 // PlayerScreen 首播链 force 一次，不再内层
                 // retryOnce 叠成 4 次假等）；同步探针转后台
                 // 异步（最坏堵首播 2s），死线恢复链顺位换。
-                // TV 口径不变（retryOnce+同步探针+20s）
+                // TV 同步探针一并关（对齐手机）：晚高峰探针
+                // 2s 封顶无结论只烧首帧，容器靠源声明判，
+                // 死线恢复链顺位换线；TV 保留 retryOnce+20s
                 val variants = resolveVariants(
                     drama, chapterIndex, force = false,
-                    probe = tvDevice,
+                    probe = false,
                     retryOnce = tvDevice, priority = 0,
                     timeoutMs = if (tvDevice) {
                         RESOLVE_TIMEOUT_MS
@@ -7673,7 +7695,8 @@ class AppState(context: Context) {
         }
         val variants = resolveVariants(
             drama, chapterIndex, force = true, priority = 0,
-            probe = tvDevice,
+            // TV force 链同样不烧同步探针（对齐手机）
+            probe = false,
             timeoutMs = if (tvDevice) {
                 RESOLVE_TIMEOUT_MS
             } else {
