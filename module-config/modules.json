@@ -5,10 +5,10 @@
       "description": "绿果视频 4.0.30 学官方降密度单路退避",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "6b55e822fc11773313089e07b49c3878464a850651649eabae94187332087d2f",
-      "size": 302051,
+      "sha256": "cb955fc219ed34c2eb1e018cb8a76b85dd8b2673c74fc1c27786a71d768707cd",
+      "size": 305239,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.31"
+      "version": "4.0.32"
     },
     {
       "adult": true,
