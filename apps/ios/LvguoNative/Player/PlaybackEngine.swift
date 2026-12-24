@@ -5550,6 +5550,8 @@ protocol SoftwareKernelControlling: AnyObject {
     func kernelSeek(to seconds: Double)
     func kernelSetRate(_ rate: Float, realign: Bool)
     func kernelSetMuted(_ muted: Bool)
+    /// 音量均衡：软件内核音量上限（0-1）
+    func kernelSetVolume(_ volume: Float)
     /// 画面调节（2.3.5，Q1）：把引擎存的 EQ 值下
     /// 发给软件渲染层。实现侧走 KSPlayer 滤镜面
     /// （videoFilters 的 eq 串，逐帧懒重建滤镜图、
@@ -6370,7 +6372,24 @@ final class PlaybackEngine: ObservableObject {
     /// 已确认播成功并写过内核记忆，都在这里记账
     @Published private(set) var activeKernel: PlaybackKernel = .avplayer
     @Published private(set) var softwareRequest: PlaybackRequest?
-    weak var softwareControl: SoftwareKernelControlling?
+    weak var softwareControl: SoftwareKernelControlling? {
+        didSet {
+            // 软件内核晚挂载/切内核时补应用音量均衡
+            softwareControl?.kernelSetVolume(
+                volumeNormalizeEnabled ? 0.8 : 1.0)
+        }
+    }
+    /// 音量均衡开关镜像（播放页入页下发）
+    private(set) var volumeNormalizeEnabled = false
+
+    /// 音量均衡全内核生效：系统内核 AVPlayer 与
+    /// 软件内核同设上限，关时恢复满音量
+    func applyVolumeNormalize(_ enabled: Bool) {
+        volumeNormalizeEnabled = enabled
+        player.volume = enabled ? 0.8 : 1.0
+        softwareControl?.kernelSetVolume(
+            enabled ? 0.8 : 1.0)
+    }
     private var triedSoftwareThisChain = false
     private var triedAVPlayerThisChain = false
     private var chainSuccessRecorded = false

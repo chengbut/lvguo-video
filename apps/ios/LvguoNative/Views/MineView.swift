@@ -272,19 +272,9 @@ struct MineView: View {
                     showRestoreRestart = true
                 }
                 ownAccount.reload()
-                // 绿果账号自身同步口径不动（改动8）：
-                // 已登录且距上次同步超半小时后台同步
-                // 一次（单飞+失败只记日记，不弹窗）
-                if ownAccount.isLoggedIn,
-                   ownAccount.busyAction == nil,
-                   ownAccount.state.lastSyncAt.map({
-                       Date().timeIntervalSince($0) > 1800
-                   }) ?? true {
-                    Task {
-                        _ = try? await ownAccount.syncNow(
-                            historyStore: historyStore)
-                    }
-                }
+                // 绿果账号同步改手动口径（与源同步
+                // 一致）：进页不自动 syncNow，只在
+                // 账号页点「立即同步」时同步
             }
             // 切源后账号卡跟随当前源刷新（只显示当前源登录）
             .onChange(of: sessionSync.importRevision) { _, _ in
@@ -1969,6 +1959,13 @@ struct PlaybackSettingsView: View {
                 }
             }
             Toggle("自动画中画", isOn: $settings.autoPictureInPicture)
+            // 播放方向（改动21）：进播放页按此请求
+            // 方向，自动=不干预跟随系统/全屏按钮
+            Picker("播放方向", selection: $settings.playbackOrientation) {
+                Text("自动").tag("auto")
+                Text("横屏").tag("landscape")
+                Text("竖屏").tag("portrait")
+            }
             // 日记自动上报已挪到「关于绿果视频」页
             // （改动15），本页不再摆上报入口
             Section("手势与显示") {

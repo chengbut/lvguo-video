@@ -243,6 +243,11 @@ final class SettingsStore: ObservableObject {
     /// 长按倍速区域模式（修复轮 26，用户定）：center
     /// 中央区域 / sides 两侧中间条，二选一
     @Published var boostZone: String { didSet { save() } }
+    /// 播放方向（改动21）：auto/landscape/portrait，
+    /// 播放页 onAppear 消费请求窗口方向
+    @Published var playbackOrientation: String {
+        didSet { save() }
+    }
     /// 长按倍速区域宽度占比（修复轮 26）：0.2–0.6；
     /// 中央模式 = 中央带宽占比，两侧模式 = 每侧条宽
     /// 占比；横屏中间切集区域同用此宽度
@@ -483,6 +488,11 @@ final class SettingsStore: ObservableObject {
             ? true : JSON.dictBool(dict["longPressBoostEnabled"])
         let storedZone = JSON.dictString(dict["boostZone"])
         boostZone = storedZone == "sides" ? "sides" : "center"
+        let storedOrientation =
+            JSON.dictString(dict["playbackOrientation"])
+        playbackOrientation =
+            ["landscape", "portrait"].contains(storedOrientation)
+            ? storedOrientation : "auto"
         let storedZoneWidth = (dict["boostZoneWidth"] as? NSNumber)?.doubleValue ?? 0.34
         boostZoneWidth = min(max(storedZoneWidth, 0.2), 0.6)
         let storedFit = JSON.dictString(dict["videoFit"])
@@ -542,6 +552,7 @@ final class SettingsStore: ObservableObject {
             "boostSpeed": boostSpeed,
             "longPressBoostEnabled": longPressBoostEnabled,
             "boostZone": boostZone,
+            "playbackOrientation": playbackOrientation,
             "boostZoneWidth": boostZoneWidth,
             "videoFit": videoFit,
             "defaultQuality": defaultQuality,

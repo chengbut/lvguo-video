@@ -2172,9 +2172,11 @@ struct PlayerPage: View {
             // 页面在场标记（2.2.13，缺陷 2）：与
             // onDisappear 的 notePlayerPageExited 成对，
             // failNow 据此拦页面已退出后的后台落页
-            // 音量均衡：播放音量上限收至 80%
-            engine.player.volume =
-                appearance.volumeNormalize ? 0.8 : 1.0
+            // 音量均衡全内核：系统+软件内核同上限
+            engine.applyVolumeNormalize(
+                appearance.volumeNormalize)
+            // 播放方向设置消费点（改动21）
+            applyPlaybackOrientation()
             engine.notePlayerPageEntered()
             isOnScreen = true
             if !countedOnScreen {
@@ -5626,6 +5628,34 @@ struct PlayerPage: View {
     /// requestGeometryUpdate 请求方向——竖屏请求横
     /// 屏铺满、横屏请求回竖屏。系统拒绝（系统方向
     /// 锁定等）时把原因记进日记，不静默
+    /// 播放方向设置消费（改动21）：横屏/竖屏时
+    /// 入页请求对应方向，自动不干预；系统拒绝
+    /// 只记日记不弹窗打扰起播
+    private func applyPlaybackOrientation() {
+        let mask: UIInterfaceOrientationMask
+        switch settings.playbackOrientation {
+        case "landscape": mask = .landscape
+        case "portrait": mask = .portrait
+        default: return
+        }
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: {
+                $0.activationState == .foregroundActive
+            })
+            ?? UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene }).first
+        else { return }
+        scene.requestGeometryUpdate(
+            UIWindowScene.GeometryPreferences.iOS(
+                interfaceOrientations: mask)
+        ) { error in
+            DiaryStore.shared.add(
+                "播放方向请求未生效："
+                    + error.localizedDescription)
+        }
+    }
+
     private func toggleFullscreen() {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })

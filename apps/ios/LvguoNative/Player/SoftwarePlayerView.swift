@@ -3570,6 +3570,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             layer?.player.isMuted = muted
         }
 
+        func kernelSetVolume(_ volume: Float) {
+            layer?.player.volume = volume
+        }
+
         /// 画面调节（2.3.5，Q1）：KSPlayer 滤镜面。
         /// MEFilter 每帧拿同一份 KSOptions 调
         /// filter(options:)——滤镜串变了就地重建滤
