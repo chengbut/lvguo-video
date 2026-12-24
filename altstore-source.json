@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "248",
+          "date": "2026-12-24",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.0(248)：改动11-13合并+样图逐页重做(紧凑列表/榜单去字16:9/回顶部真滚紧贴搜索)+外观整合青少年护眼音量均衡隐私+播放方向+账号手动同步。真机未验",
+          "size": 16441366,
+          "version": "1.0.0"
+        },
+        {
           "buildVersion": "247",
           "date": "2026-12-24",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
