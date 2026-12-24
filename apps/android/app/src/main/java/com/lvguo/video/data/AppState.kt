@@ -8280,6 +8280,12 @@ class AppState(context: Context) {
     // MARK: - 设置持久化
 
     fun updateSettings(next: UiSettings) {
+        // 整包批量落盘：约 70 个键只序列化写一次，
+        // 未变键跳过（SettingsStore 增量+防抖）
+        settingsStore.batch { updateSettingsNow(next) }
+    }
+
+    private fun updateSettingsNow(next: UiSettings) {
         settings = next.copy(versionText = APP_VERSION)
         settingsStore.backgroundPlay = next.backgroundPlay
         settingsStore.autoPip = next.autoPip

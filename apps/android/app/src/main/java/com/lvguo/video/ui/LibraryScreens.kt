@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -85,9 +86,16 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -105,6 +113,7 @@ import com.lvguo.video.data.StorageBreakdown
 import com.lvguo.video.data.StorageKit
 import com.lvguo.video.data.UpdateChecker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -3012,6 +3021,7 @@ private fun MineEntryIcon(kind: String, sizeDp: Float = 38f) {
  */
 @Composable
 private fun MineEntryCard(
+    modifier: Modifier = Modifier,
     kind: String,
     title: String,
     subtitle: String,
@@ -3054,7 +3064,7 @@ private fun MineEntryCard(
         label = "mineChevron",
     )
     Column(
-        Modifier.fillMaxWidth()
+        modifier.fillMaxWidth()
             .padding(
                 // TV 横 24/竖 7：焦点行放大+光晕外扩约
                 // 19/11dp，留白够才不被滚动视口和邻卡裁边
@@ -3834,19 +3844,121 @@ fun MineScreen(
         mutableStateOf(UpdateChecker.checkEnabled(mineContext))
     }
     UpdateFlowDialog(updateFlow)
+    // TV 设置双栏：左类别栏聚焦即选中，右栏展开对应卡
+    // 并滚动定位；手机保持单栏原样。类别与卡片一一对应
+    // （账号=绿果账号卡+源账号，诊断=我的系统卡，资源
+    // 为动作项点按进资源页、聚焦不触发）
+    val mineScrollState = rememberScrollState()
+    var tvMineCategory by remember { mutableStateOf("账号") }
+    val tvCardOffsets = remember { mutableMapOf<String, Int>() }
+    var tvScrollJob by remember { mutableStateOf<Job?>(null) }
+    fun selectTvCategory(category: String) {
+        tvMineCategory = category
+        expandedSection = when (category) {
+            "账号" -> "绿果账号"
+            "诊断" -> "我的系统"
+            else -> category
+        }
+        val target = if (category == "账号") {
+            0
+        } else {
+            tvCardOffsets[category] ?: return
+        }
+        tvScrollJob?.cancel()
+        tvScrollJob = mineScope.launch {
+            mineScrollState.animateScrollTo(target)
+        }
+    }
+    fun tvCardOffsetModifier(category: String): Modifier =
+        if (isTv) {
+            Modifier.onGloballyPositioned {
+                tvCardOffsets[category] =
+                    it.positionInParent().y.toInt() +
+                        mineScrollState.value
+            }
+        } else {
+            Modifier
+        }
     // TV 限宽居中不拉满；顶部视口留边，滚动行不贴顶栏被切
     Box(
         Modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
     ) {
+    Row(Modifier.fillMaxSize()) {
+    if (isTv) {
+        Column(
+            Modifier.width(196.dp).fillMaxHeight()
+                .padding(start = 24.dp, top = 18.dp, end = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "设置", fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = tvTitleColor(),
+                modifier = Modifier.padding(
+                    start = 14.dp, bottom = 8.dp,
+                ),
+            )
+            listOf(
+                "账号", "资源", "外观", "播放", "存储", "诊断",
+            ).forEach { category ->
+                val selected = category == tvMineCategory
+                Box(
+                    Modifier.fillMaxWidth().height(52.dp)
+                        .tvFocusHighlight(RoundedCornerShape(14.dp))
+                        .background(
+                            if (selected) {
+                                MaterialTheme.colorScheme.onSurface
+                                    .copy(alpha = 0.14f)
+                            } else {
+                                Color.Transparent
+                            },
+                            RoundedCornerShape(14.dp),
+                        )
+                        .onFocusChanged {
+                            if (it.isFocused &&
+                                category != "资源"
+                            ) {
+                                selectTvCategory(category)
+                            }
+                        }
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = category
+                            this.selected = selected
+                        }
+                        .clickable {
+                            if (category == "资源") {
+                                onOpenResources()
+                            } else {
+                                selectTvCategory(category)
+                            }
+                        }
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        category, fontSize = 16.sp,
+                        fontWeight = if (selected) {
+                            FontWeight.SemiBold
+                        } else {
+                            FontWeight.Normal
+                        },
+                        color = tvTitleColor(),
+                    )
+                }
+            }
+        }
+    }
     Column(
-        Modifier.widthIn(max = if (isTv) 900.dp else 10000.dp)
+        Modifier.weight(1f)
+            .widthIn(max = if (isTv) 900.dp else 10000.dp)
             .fillMaxWidth()
             .padding(
                 top = if (isTv) 14.dp else 0.dp,
                 bottom = if (isTv) 8.dp else 0.dp,
             )
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(mineScrollState),
     ) {
         // 360 顶部紧凑：不再留54dp标题行，账号卡直接顶上
         Spacer(Modifier.height(if (isTv) 4.dp else 10.dp)) // 470 顶部留白
@@ -4805,6 +4917,7 @@ fun MineScreen(
         ) {}
         // TV 外观入口：主题/字号/密度/画质角标/首页布局在此调整
         MineEntryCard(
+            modifier = tvCardOffsetModifier("外观"),
             kind = "appearance", title = "外观",
             subtitle = if (isTv) {
                 (if (settings.tvThemeMode == "light") "浅色" else "深色") +
@@ -5072,6 +5185,7 @@ fun MineScreen(
             }
         }
         MineEntryCard(
+            modifier = tvCardOffsetModifier("播放"),
             kind = "playback", title = "播放",
             subtitle = "播放设置、弹幕、倍速与手势",
             expanded = expandedSection == "播放",
@@ -5320,6 +5434,7 @@ fun MineScreen(
             }
         }
         MineEntryCard(
+            modifier = tvCardOffsetModifier("存储"),
             kind = "storage",
             title = if (isTv) "存储" else "我的储存",
             subtitle = "储存空间、下载设置、清理缓存",
@@ -5454,6 +5569,7 @@ fun MineScreen(
         // 386 诊断改名我的系统，代理和备份挪进来，
         // 排第五我的储存之后（第六），我的页不单独摆
         MineEntryCard(
+            modifier = tvCardOffsetModifier("诊断"),
             kind = "diagnostics",
             title = if (isTv) "诊断" else "我的系统",
             subtitle = "代理、诊断、备份与更新",
@@ -5660,6 +5776,7 @@ fun MineScreen(
             }
         }
         Spacer(Modifier.height(if (isTv) 24.dp else 96.dp))
+    }
     }
     }
 }

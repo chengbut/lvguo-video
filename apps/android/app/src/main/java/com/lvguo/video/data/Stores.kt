@@ -1,6 +1,8 @@
 package com.lvguo.video.data
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import com.lvguo.video.module.DramaItem
 import com.lvguo.video.module.ModuleJson
 import org.json.JSONArray
@@ -482,6 +484,36 @@ class SettingsStore(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val dict: JSONObject = load()
+    // 写盘防抖增量：batch 内多次 put 只在收尾写一次；
+    // 值未变的 put 直接跳过（增量）；落盘再防抖 300ms
+    // 合并滑杆连发。读走内存 dict，防抖不影响读一致性。
+    // 旧版每次 put 全量序列化整包 JSON，updateSettings
+    // 一次约 70 次全量序列化+apply，TV 上改设置发涩
+    private var batchDepth = 0
+    private var batchDirty = false
+    private val saveHandler = Handler(Looper.getMainLooper())
+    private val saveRunnable = Runnable { writeNow() }
+
+    /** 批量写：块内 put 只记脏，退出最外层才落盘一次。 */
+    fun <T> batch(block: () -> T): T {
+        synchronized(this) { batchDepth++ }
+        try {
+            return block()
+        } finally {
+            val flush = synchronized(this) {
+                batchDepth--
+                batchDepth == 0 && batchDirty
+            }
+            if (flush) save()
+        }
+    }
+
+    @Synchronized
+    private fun putValue(key: String, value: Any) {
+        if (dict.opt(key) == value) return
+        dict.put(key, value)
+        save()
+    }
 
     @Synchronized
     fun getString(key: String, default: String = ""): String =
@@ -495,14 +527,11 @@ class SettingsStore(context: Context) {
     fun getInt(key: String, default: Int = 0): Int =
         if (dict.has(key)) ModuleJson.int(dict.opt(key)) else default
 
-    @Synchronized
-    fun put(key: String, value: String) { dict.put(key, value); save() }
+    fun put(key: String, value: String) = putValue(key, value)
 
-    @Synchronized
-    fun put(key: String, value: Boolean) { dict.put(key, value); save() }
+    fun put(key: String, value: Boolean) = putValue(key, value)
 
-    @Synchronized
-    fun put(key: String, value: Int) { dict.put(key, value); save() }
+    fun put(key: String, value: Int) = putValue(key, value)
 
     @Synchronized
     fun getDouble(key: String, default: Double = 0.0): Double {
@@ -511,8 +540,9 @@ class SettingsStore(context: Context) {
         return if (v != null && v.isFinite()) v else default
     }
 
-    @Synchronized
-    fun put(key: String, value: Double) { if (value.isFinite()) { dict.put(key, value); save() } }
+    fun put(key: String, value: Double) {
+        if (value.isFinite()) putValue(key, value)
+    }
 
     // 外观（对齐 iOS AppearanceStore）
     var themeMode: String
@@ -584,6 +614,9 @@ class SettingsStore(context: Context) {
     private fun putStringMap(key: String, value: Map<String, String>) {
         val obj = JSONObject()
         value.forEach { (k, v) -> obj.put(k, v) }
+        if (dict.optJSONObject(key)?.toString() ==
+            obj.toString()
+        ) return
         dict.put(key, obj)
         save()
     }
@@ -607,7 +640,21 @@ class SettingsStore(context: Context) {
     }
 
     private fun save() {
-        prefs.edit().putString(KEY_SETTINGS, dict.toString()).apply()
+        synchronized(this) {
+            if (batchDepth > 0) {
+                batchDirty = true
+                return
+            }
+            batchDirty = false
+        }
+        // 防抖：300ms 内连发只写最后一版
+        saveHandler.removeCallbacks(saveRunnable)
+        saveHandler.postDelayed(saveRunnable, 300L)
+    }
+
+    private fun writeNow() {
+        val text = synchronized(this) { dict.toString() }
+        prefs.edit().putString(KEY_SETTINGS, text).apply()
     }
 
     companion object {
