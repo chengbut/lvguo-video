@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10111 // TV界面层重制二段:去追剧入口(我的页卡+详情钮)+历史恒显示不受historyTab隐藏+历史/收藏降5~6列+下两行封面预取;手机不动
-            versionName = "1.0.0.12"
+            versionCode = 10112 // TV界面层重制三段:详情集JSON解析挪后台预计算(season/group/vip/集名一次算完,主线程只读);手机不动
+            versionName = "1.0.0.13"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

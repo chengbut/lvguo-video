@@ -35,6 +35,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +55,8 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import com.lvguo.video.data.DetailText
 import com.lvguo.video.data.UiSeasonEntry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
@@ -121,10 +124,32 @@ fun DetailScreen(
     onToggleFollow: () -> Unit = {},
 ) {
     val isTv = LocalIsTv.current
+    // TV 详情集 JSON 解析挪后台预计算：每集 rawJson 的
+    // season/group/vip + 集名正则一次在 Default 线程算完，
+    // 主线程组合只读结果。旧版 remember 里逐集 JSONObject
+    // 解析，百集剧进详情/切倒序主线程卡帧。预计算未到时
+    // 先用已映射字段（season 字段/平铺分组）渲染，到了
+    // 再重组补齐；手机保持同步原路不动
+    val chapterMeta by produceState<List<ChapterMeta>?>(
+        null, chapters, drama.title, isTv,
+    ) {
+        value = if (isTv) {
+            withContext(Dispatchers.Default) {
+                chapters.map { chapterMetaOf(it, drama.title) }
+            }
+        } else {
+            null
+        }
+    }
     // 章节 season 字段分组（3.4）：UiChapter.season 未被映射层填充时
     // 从 rawJson 兜底读模块原始 season 字段
-    val chapterSeasons = remember(chapters) {
-        chapters.map { chapterSeasonOf(it) }.filter { it.isNotBlank() }.distinct()
+    val chapterSeasons = remember(chapters, chapterMeta) {
+        val meta = chapterMeta
+        when {
+            meta != null -> meta.map { it.season }
+            isTv -> chapters.map { it.season }
+            else -> chapters.map { chapterSeasonOf(it) }
+        }.filter { it.isNotBlank() }.distinct()
     }
     var chapterSeason by remember(chapterSeasons) {
         mutableStateOf(chapterSeasons.firstOrNull() ?: "")
@@ -269,8 +294,11 @@ fun DetailScreen(
     }
     fun enqueueDownload(index: Int) {
         val chapter = chapters.getOrNull(index) ?: return
-        // VIP 集与「默认包含 VIP 集」偏好（iOS enqueueDownload 同语义）
-        if (chapterIsVip(chapter) && !includeVipDownloads) {
+        // VIP 集与「默认包含 VIP 集」偏好（iOS enqueueDownload 同语义）；
+        // TV 读预计算 vip，预计算未到才现场解析这一集
+        val isVip = chapterMeta?.getOrNull(index)?.vip
+            ?: chapterIsVip(chapter)
+        if (isVip && !includeVipDownloads) {
             localNotice = "第 ${chapter.episodeLabel} 集是 VIP 集，未加入下载"
             return
         }
@@ -278,12 +306,22 @@ fun DetailScreen(
         onDownloadChapter(index)
     }
     // chapterSeasonOf 会解析每集 rawJson，必须缓存：旧版每次
-    // 重组全量过滤+解析，集数多时展开简介/切倒序都卡一帧
-    val visible = remember(chapters, chapterSeason, descending) {
+    // 重组全量过滤+解析，集数多时展开简介/切倒序都卡一帧。
+    // TV 读后台预计算的 season，不在主线程解析
+    val visible = remember(
+        chapters, chapterSeason, descending, chapterMeta,
+    ) {
+        val meta = chapterMeta
         chapters.withIndex()
             .filter {
-                chapterSeason.isBlank() ||
-                    chapterSeasonOf(it.value) == chapterSeason
+                chapterSeason.isBlank() || when {
+                    meta != null ->
+                        meta.getOrNull(it.index)?.season ==
+                            chapterSeason
+                    isTv -> it.value.season == chapterSeason
+                    else ->
+                        chapterSeasonOf(it.value) == chapterSeason
+                }
             }
             .let { if (descending) it.reversed() else it }
     }
@@ -321,11 +359,32 @@ fun DetailScreen(
         // iOS 截图：手机 4 列；按设备宽自适应（窄屏 3、平板 6、宽屏/TV 8）
         // TV 集名/分组：源有集名时宽卡两行（集数+集名），
         // 有正片/花絮/加更等分组时分段带组标题；都没有才数字平铺
-        val hasEpisodeTitles = remember(chapters, drama.title) {
-            chapters.any { episodeTitleOf(it, drama.title).isNotBlank() }
+        val hasEpisodeTitles = remember(
+            chapters, drama.title, chapterMeta,
+        ) {
+            val meta = chapterMeta
+            if (meta != null) {
+                meta.any { it.episodeTitle.isNotBlank() }
+            } else {
+                chapters.any {
+                    episodeTitleOf(it, drama.title).isNotBlank()
+                }
+            }
         }
         val tvHasEpisodeTitles = isTv && hasEpisodeTitles
-        val episodeGroups = remember(visible) { episodeGroupsOf(visible) }
+        val episodeGroups = remember(visible, chapterMeta) {
+            val meta = chapterMeta
+            if (meta != null) {
+                episodeGroupsOf(visible) {
+                    meta.getOrNull(it.index)?.group ?: "正片"
+                }
+            } else if (isTv) {
+                // 预计算未到先平铺，到了再分组，不在主线程解析
+                listOf("" to visible)
+            } else {
+                episodeGroupsOf(visible)
+            }
+        }
         val tvEpisodeGroups = if (isTv) episodeGroups else emptyList()
         val tvGrouped = tvEpisodeGroups.size > 1
         val episodeColumns = when {
@@ -1429,8 +1488,23 @@ private fun episodeTitleOf(chapter: UiChapter, dramaTitle: String): String {
  */
 private fun episodeGroupsOf(
     visible: List<IndexedValue<UiChapter>>,
+    precomputedGroup: ((IndexedValue<UiChapter>) -> String)? = null,
 ): List<Pair<String, List<IndexedValue<UiChapter>>>> {
     if (visible.isEmpty()) return emptyList()
+    if (precomputedGroup != null) {
+        val grouped = LinkedHashMap<
+            String, MutableList<IndexedValue<UiChapter>>>()
+        for (item in visible) {
+            grouped.getOrPut(precomputedGroup(item)) {
+                mutableListOf()
+            }.add(item)
+        }
+        if (grouped.size <= 1) return listOf("" to visible)
+        val ordered = grouped.entries.sortedBy {
+            if (it.key == "正片") 0 else 1
+        }
+        return ordered.map { it.key to it.value.toList() }
+    }
     val markers = listOf(
         "花絮", "加更", "预告", "特辑", "幕后", "采访",
         "纯享", "衍生", "番外", "彩蛋", "直播",
@@ -1470,4 +1544,74 @@ private fun episodeGroupsOf(
     if (grouped.size <= 1) return listOf("" to visible)
     val ordered = grouped.entries.sortedBy { if (it.key == "正片") 0 else 1 }
     return ordered.map { it.key to it.value.toList() }
+}
+
+/** 详情集预计算元数据（TV 后台线程一次算完，主线程只读）。 */
+private data class ChapterMeta(
+    val season: String,
+    val group: String,
+    val vip: Boolean,
+    val episodeTitle: String,
+)
+
+/**
+ * 单集元数据：rawJson 只解析一次，season/group/vip 同读
+ * （旧版三处各解析一遍）。分组口径与 episodeGroupsOf
+ * 现场解析一致：描述性分组字段优先，其次集名标记。
+ */
+private fun chapterMetaOf(
+    chapter: UiChapter,
+    dramaTitle: String,
+): ChapterMeta {
+    val raw = if (chapter.rawJson.isBlank()) {
+        null
+    } else {
+        runCatching { JSONObject(chapter.rawJson) }.getOrNull()
+    }
+    val season = if (chapter.season.isNotBlank()) {
+        chapter.season
+    } else {
+        when (val value = raw?.opt("season")) {
+            is String -> value.trim()
+            is Number -> if (value.toDouble() % 1.0 == 0.0) {
+                value.toLong().toString()
+            } else {
+                value.toString()
+            }
+            else -> ""
+        }
+    }
+    var group = ""
+    if (raw != null) {
+        for (key in listOf(
+            "group", "groupName", "section", "tab",
+            "category", "episodeType", "videoType",
+            "contentType", "kind", "type",
+        )) {
+            val value = raw.opt(key)
+            if (value is String) {
+                val text = value.trim()
+                if (text.isNotBlank() &&
+                    text.any { it.code > 127 }
+                ) {
+                    group = text
+                    break
+                }
+            }
+        }
+    }
+    if (group.isBlank()) {
+        val markers = listOf(
+            "花絮", "加更", "预告", "特辑", "幕后", "采访",
+            "纯享", "衍生", "番外", "彩蛋", "直播",
+        )
+        group = markers.firstOrNull { chapter.title.contains(it) }
+            ?: "正片"
+    }
+    return ChapterMeta(
+        season = season,
+        group = group,
+        vip = raw?.opt("vip") == true,
+        episodeTitle = episodeTitleOf(chapter, dramaTitle),
+    )
 }
