@@ -133,6 +133,10 @@ struct MineView: View {
                         subtitle: "倍速、画质、手势与显示"
                     ) { PlaybackHubView() }
                     entry(
+                        icon: "circle.lefthalf.filled", title: "外观设置",
+                        subtitle: appearanceSummary
+                    ) { AppearanceSettingsView() }
+                    entry(
                         icon: "captions.bubble", title: "字幕设置",
                         subtitle: "字幕开关与字号，播放时生效"
                     ) { SubtitleSettingsView() }
@@ -140,11 +144,6 @@ struct MineView: View {
                         icon: "text.bubble", title: "弹幕设置",
                         subtitle: "字号、颜色、显示区域与屏蔽词"
                     ) { DanmakuSettingsView() }
-                    entry(
-                        icon: "antenna.radiowaves.left.and.right",
-                        title: "流量播放提醒",
-                        subtitle: "蜂窝网络播放前先提醒确认"
-                    ) { CellularPlayReminderSettingsView() }
                     entry(
                         icon: "internaldrive", title: "缓存设置",
                         subtitle: "储存空间、清理缓存"
@@ -161,10 +160,6 @@ struct MineView: View {
                         icon: "moon.zzz", title: "定时关闭",
                         subtitle: "默认定时时长，进播放器自动生效"
                     ) { SleepTimerSettingsView() }
-                    entry(
-                        icon: "circle.lefthalf.filled", title: "外观设置",
-                        subtitle: appearanceSummary
-                    ) { AppearanceSettingsView() }
                     entry(
                         icon: "info.circle", title: "关于绿果视频",
                         subtitle: AppVersion.display

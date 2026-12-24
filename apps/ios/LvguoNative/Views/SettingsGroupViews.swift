@@ -293,6 +293,13 @@ struct PlaybackHubView: View {
                 icon: "text.bubble", title: "弹幕设置",
                 subtitle: "字号、颜色、显示区域与屏蔽词"
             ) { DanmakuSettingsView() }
+            // 流量播放提醒并入播放设置（老板定），
+            // 我的列表不再单独摆
+            SettingsNavRow(
+                icon: "antenna.radiowaves.left.and.right",
+                title: "流量播放提醒",
+                subtitle: "蜂窝网络播放前先提醒确认"
+            ) { CellularPlayReminderSettingsView() }
         }
     }
 }
