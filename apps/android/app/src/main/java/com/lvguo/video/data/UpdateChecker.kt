@@ -556,6 +556,8 @@ object UpdateChecker {
         conn.connectTimeout = 5_000
         conn.readTimeout = 6_000
         conn.setRequestProperty("User-Agent", "LvguoVideo Android")
+        conn.setRequestProperty("X-Lvguo-Version", currentVersion(context))
+        conn.setRequestProperty("X-Lvguo-Code", currentVersionCode(context).toString())
         conn.setRequestProperty("Cache-Control", "no-cache")
         val body = try {
             if (conn.responseCode != HttpURLConnection.HTTP_OK) {
