@@ -870,6 +870,7 @@ struct HomeView: View {
                 )
                 .padding(10)
             }
+        }
     }
 
     private func heroScroll(
