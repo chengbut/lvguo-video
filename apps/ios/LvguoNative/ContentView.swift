@@ -86,7 +86,7 @@ struct ContentView: View {
                 value: TabSelectionStore.favorites) {
                 HistoryView(lockedFavoritesOnly: true)
             }
-            Tab("历史", systemImage: "clock",
+            Tab("历史", systemImage: "clock.fill",
                 value: TabSelectionStore.history) {
                 HistoryView()
             }

@@ -240,47 +240,6 @@ func storageSizeText(_ bytes: Int64) -> String {
 // MARK: - 外观
 
 
-/// 聚合页导航行（二级全液态玻璃）：整行可点
-struct SettingsNavRow<Destination: View>: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-    @ViewBuilder var destination: () -> Destination
-    var body: some View {
-        NavigationLink { destination() } label: {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 17))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                    Text(subtitle).font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .multilineTextAlignment(.leading)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .frame(minHeight: 52)
-            .contentShape(
-                RoundedRectangle(
-                    cornerRadius: SampleStyle.cardRadius))
-        }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            TapGesture().onEnded { Haptics.tap() })
-        .liquidGlassCard()
-    }
-}
-
 /// 播放设置一页展开（build249 老板定：去掉二级菜单，
 /// 字幕/弹幕/流量提醒全部并入本页，我的列表不再单摆）
 struct PlaybackHubView: View {

@@ -696,14 +696,16 @@ struct HomeView: View {
                     RankingsView(provider: provider)
                 } label: {
                     if floating, shortVideoOn {
-                        Image(systemName: "chart.bar")
+                        Image(systemName: "chart.bar.fill")
+                            .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(.white)
                             .shadow(radius: 4)
                             .frame(width: 36, height: 36)
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else if floating {
-                        Image(systemName: "chart.bar")
+                        Image(systemName: "chart.bar.fill")
+                            .font(.system(size: 17, weight: .semibold))
                             .frame(width: 36, height: 36)
                             .glassEffect(.regular.interactive(), in: Circle())
                             .frame(width: 44, height: 44)
@@ -711,7 +713,8 @@ struct HomeView: View {
                     } else {
                         // build248 榜单去字：纯图标玻璃圆钮，
                         // 与搜索圆钮同形（无障碍标签保留）
-                        Image(systemName: "chart.bar")
+                        Image(systemName: "chart.bar.fill")
+                            .font(.system(size: 17, weight: .semibold))
                             .frame(width: 38, height: 38)
                             .glassEffect(
                                 .regular.interactive(), in: Circle())
@@ -817,12 +820,15 @@ struct HomeView: View {
                     .padding(.top, 4)
             }
             Spacer()
-            stationHeaderActions(
-                floating: false, provider: provider,
-                // 改动1：站源入口常驻（无分类也能切源）
-                viewAllAction: { showResources = true }
-            )
-            .padding(.top, 14)
+            // 榜单/站源悬浮压轮播图右上角（老板定），
+            // 不占标题行；无轮播时才回标题行右侧
+            if !(settings.homeHeroCarousel && items.count >= 2) {
+                stationHeaderActions(
+                    floating: false, provider: provider,
+                    viewAllAction: { showResources = true }
+                )
+                .padding(.top, 14)
+            }
         }
     }
 
@@ -846,14 +852,24 @@ struct HomeView: View {
         // 轮播大卡开关（改动11，默认开）：关时整块
         // 不出，网格改从第一条全量展示（见网格 ForEach）
         if settings.homeHeroCarousel, heroItems.count >= 2 {
-            if isWideHome {
-                heroScroll(provider: provider, heroItems: heroItems)
-                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
-            } else {
-                heroScroll(provider: provider, heroItems: heroItems)
-                    .frame(height: heroHeight)
+            Group {
+                if isWideHome {
+                    heroScroll(provider: provider, heroItems: heroItems)
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                } else {
+                    heroScroll(provider: provider, heroItems: heroItems)
+                        .frame(height: heroHeight)
+                }
             }
-        }
+            // 榜单/站源玻璃实底悬浮压轮播图右上角，
+            // 不占一行、标题不动
+            .overlay(alignment: .topTrailing) {
+                stationHeaderActions(
+                    floating: false, provider: provider,
+                    viewAllAction: { showResources = true }
+                )
+                .padding(10)
+            }
     }
 
     private func heroScroll(
