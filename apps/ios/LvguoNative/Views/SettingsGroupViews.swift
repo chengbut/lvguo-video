@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 // MARK: - 玻璃设置页通用件
 
@@ -61,24 +62,28 @@ struct SwitchSettingsRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(title)
+                    .font(.subheadline)
                 if let subtitle {
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
             Spacer()
             // Toggle 纯展示：整行 onTap 统一切换，
-            // 点开关本体也不会双触发切两次
+            // 点开关本体也不会双触发切两次。
+            // 样图：右侧绿色开关
             Toggle("", isOn: $isOn)
                 .labelsHidden()
+                .tint(.green)
                 .allowsHitTesting(false)
                 .onChange(of: isOn) { _, _ in Haptics.selection() }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .frame(minHeight: 44)
         .contentShape(Rectangle())
         .onTapGesture {
@@ -112,33 +117,31 @@ struct MenuSettingsRow: View {
             }
         } label: {
             HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text(title)
+                        .font(.subheadline)
                         .foregroundStyle(.primary)
                     if let subtitle {
                         Text(subtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                             .multilineTextAlignment(.leading)
                     }
                 }
                 Spacer()
+                // 样图：左标题、右灰值，无胶囊底
                 HStack(spacing: 4) {
                     Text(currentLabel)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.tertiary)
                 }
-                .padding(.horizontal, 10)
-                .frame(minHeight: 44)
-                // 卡内胶囊不用玻璃（批次 B，防玻璃叠玻璃）
-                .background(
-                    Color.primary.opacity(0.06), in: Capsule()
-                )
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -179,13 +182,15 @@ struct ValueSettingsRow: View {
 
     private var rowContent: some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(title)
+                    .font(.subheadline)
                     .foregroundStyle(destructive ? .red : .primary)
                 if let subtitle {
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                         .multilineTextAlignment(.leading)
                 }
             }
@@ -193,7 +198,7 @@ struct ValueSettingsRow: View {
             if let value {
                 Text(value)
                     .foregroundStyle(.secondary)
-                    .font(.callout)
+                    .font(.subheadline)
             }
             if action != nil {
                 Image(systemName: "chevron.right")
@@ -202,7 +207,7 @@ struct ValueSettingsRow: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 6)
         .frame(minHeight: 44)
         .contentShape(Rectangle())
     }
@@ -214,7 +219,7 @@ struct SettingsNote: View {
 
     var body: some View {
         Text(text)
-            .font(.footnote)
+            .font(.caption)
             .foregroundStyle(color)
             .padding(.horizontal, 16)
     }
@@ -243,26 +248,31 @@ struct SettingsNavRow<Destination: View>: View {
     @ViewBuilder var destination: () -> Destination
     var body: some View {
         NavigationLink { destination() } label: {
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.title3).foregroundStyle(.secondary)
-                    .frame(width: 24)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body.weight(.medium))
+                    .font(.system(size: 17))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
-                    Text(subtitle).font(.subheadline)
+                    Text(subtitle).font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(1)
                         .multilineTextAlignment(.leading)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .foregroundStyle(.secondary)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .frame(minHeight: 64)
-            .contentShape(RoundedRectangle(cornerRadius: 20))
+            .padding(.vertical, 8)
+            .frame(minHeight: 52)
+            .contentShape(
+                RoundedRectangle(
+                    cornerRadius: SampleStyle.cardRadius))
         }
         .buttonStyle(.plain)
         .simultaneousGesture(
@@ -326,7 +336,7 @@ struct AppearanceSettingsView: View {
     @State private var hapticsPreviewStep = -1
 
     var body: some View {
-        SettingsGroupPage(title: "深色设置") {
+        SettingsGroupPage(title: "外观设置") {
             GlassSettingsCard {
                 MenuSettingsRow(
                     title: "主题模式",
@@ -342,17 +352,32 @@ struct AppearanceSettingsView: View {
                     isOn: $appearance.pureBlack
                 )
                 SettingsRowDivider()
-                // iOS 没有系统取色 API（Flutter 在 iOS 上同样
-                // systemColorAvailable=false）：开关禁用，
-                // 副标题用 Flutter 的原版文案
+                swatches
+            }
+            GlassSettingsCard {
                 SwitchSettingsRow(
-                    title: "跟随系统取色",
-                    subtitle: "本机不支持系统取色，使用预设色板",
-                    isOn: .constant(false),
-                    disabled: true
+                    title: "青少年模式",
+                    subtitle: "封面全部模糊显示",
+                    isOn: $appearance.youthMode
                 )
                 SettingsRowDivider()
-                swatches
+                SwitchSettingsRow(
+                    title: "护眼模式",
+                    subtitle: "画面叠加暖色滤镜",
+                    isOn: $appearance.eyeCareMode
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
+                    title: "音量均衡",
+                    subtitle: "播放音量上限收至 80%",
+                    isOn: $appearance.volumeNormalize
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
+                    title: "隐私保护",
+                    subtitle: "开启后停止日记自动上报",
+                    isOn: $appearance.privacyMode
+                )
             }
             GlassSettingsCard {
                 MenuSettingsRow(
@@ -430,7 +455,7 @@ struct AppearanceSettingsView: View {
                                         option == .white
                                             ? Color.white : option.seed
                                     )
-                                    .frame(width: 50, height: 50)
+                                    .frame(width: 40, height: 40)
                                     .overlay(
                                         Circle().stroke(
                                             .secondary.opacity(
@@ -474,15 +499,115 @@ struct AppearanceSettingsView: View {
 
 // MARK: - 改动10 新增设置页
 
-/// 首页推荐设置（改动10）：收原外观页首页段——打开
-/// 显示收藏页 / 模糊封面按钮 / 模糊所有界面 / 开屏
-/// 自动模糊，绑定仍是 AppearanceStore 原字段，
-/// 存储不变、行为不变，只是入口归到本页。
+/// 首页推荐设置（改动10 入口、改动11 落实）：
+/// 当前源呈现模式（推荐流/网格，接既有
+/// moduleHomeModes，HomeView stationMode 立即
+/// 跟随）+ 推荐配置（真随机/轮播大卡/自动
+/// 轮播/横版大卡列数/下拉换一批/不感兴趣
+/// 名单，默认按推荐值）+ 原外观页首页段
+/// （打开显示收藏/模糊封面）。每项都有
+/// HomeView 实际消费点，不摆假开关。
 struct HomeRecommendSettingsView: View {
     @EnvironmentObject private var appearance: AppearanceStore
+    @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var moduleStore: ModuleStore
+
+    /// 当前源是否被源声明/短视频模式钉死呈现：
+    /// 只网格源与网页播放源恒网格，短视频模式
+    /// 开恒推荐流——此时模式选择禁用并说明，
+    /// 不让用户改了没反应还以为坏了
+    private var forcedModeNote: String? {
+        guard let module = moduleStore.currentModule else {
+            return "还没有当前站源，先到首页站源里选一个源。"
+        }
+        if module.manifest?.gridOnlyHome == true
+            || module.manifest?.hasOffHostPlayback == true {
+            return "当前源「\(module.name)」声明只用网格，首页固定网格。"
+        }
+        if let manifest = module.manifest,
+           manifest.hasShortVideoMode,
+           settings.moduleSwitch(
+               manifest.id, key: manifest.shortVideoSettingKey,
+               default: manifest.shortVideoDefault) {
+            return "当前源短视频模式已开启，首页固定推荐流。"
+        }
+        return nil
+    }
 
     var body: some View {
         SettingsGroupPage(title: "首页推荐设置") {
+            GlassSettingsCard {
+                MenuSettingsRow(
+                    title: "首页呈现",
+                    subtitle: forcedModeNote
+                        ?? "当前源「\(moduleStore.currentModule?.name ?? "")」在首页的呈现方式，改完回首页立即生效",
+                    options: [
+                        ("feed", "推荐流"), ("grid", "网格"),
+                    ],
+                    selection: Binding(
+                        get: {
+                            settings.moduleHomeMode(
+                                moduleStore.currentSourceId)
+                        },
+                        set: {
+                            settings.moduleHomeModes[
+                                moduleStore.currentSourceId] = $0
+                        }
+                    ),
+                    disabled: forcedModeNote != nil
+                )
+            }
+            GlassSettingsCard {
+                SwitchSettingsRow(
+                    title: "真随机推荐",
+                    subtitle: "网格首页每轮刷新整批真洗牌，不固定源顺序；推荐流保持源顺序并靠下拉换批",
+                    isOn: $settings.homeTrueRandom
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
+                    title: "轮播大卡",
+                    subtitle: "网格首页顶部横版大海报轮播，关闭后网格从第一条全量展示",
+                    isOn: $settings.homeHeroCarousel
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
+                    title: "自动轮播",
+                    subtitle: settings.homeHeroCarousel
+                        ? "轮播大卡每 4 秒自动进下一张，手动横滑后顺延"
+                        : "需先打开轮播大卡",
+                    isOn: $settings.homeHeroAutoplay,
+                    disabled: !settings.homeHeroCarousel
+                )
+                SettingsRowDivider()
+                MenuSettingsRow(
+                    title: "横版大卡列数",
+                    subtitle: "手机网格首页横版大卡的列数，推荐两列",
+                    options: [("2", "两列"), ("3", "三列")],
+                    selection: Binding(
+                        get: { String(settings.homeWideCardColumns) },
+                        set: {
+                            settings.homeWideCardColumns =
+                                Int($0) ?? 2
+                        }
+                    )
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
+                    title: "下拉换一批",
+                    subtitle: "首页下拉时带已看记录向源换一批新内容，关闭后下拉不换批",
+                    isOn: $settings.homePullRefresh
+                )
+                SettingsRowDivider()
+                ValueSettingsRow(
+                    title: "不感兴趣名单",
+                    subtitle: "长按首页卡片选「不感兴趣」后本机过滤该剧；清空后刷新首页可恢复",
+                    value: "\(settings.homeNotInterested[moduleStore.currentSourceId]?.count ?? 0) 部",
+                    action: {
+                        settings.clearNotInterested(
+                            moduleId: moduleStore.currentSourceId)
+                    }
+                )
+            }
             GlassSettingsCard {
                 SwitchSettingsRow(
                     title: "打开应用时显示收藏页",
@@ -519,67 +644,134 @@ struct HomeRecommendSettingsView: View {
                 )
             }
             SettingsNote(
-                text: "这些偏好保存在本机，改完立即生效；打开应用时显示收藏页在下次启动时生效。"
+                text: "这些偏好保存在本机，改完立即生效；打开应用时显示收藏页在下次启动时生效。首页呈现按当前源分别保存，切源后各源记各自的选择。"
             )
         }
     }
 }
 
-/// 推送设置（改动10）：本地开关，UserDefaults
-/// 持久化。明说本机偏好：当前不据此发送推送，
-/// 以后接入推送时按此偏好。
+/// 推送设置（改动10 入口、改动13 落实）：
+/// 主开关接本地通知权限请求与系统授权状态，
+/// 系统通知开关接更新检查的本地通知投递
+/// （AppUpdateChecker 发现新版时按此偏好发
+/// 本地通知）。无远程推送服务器，新剧/收藏
+/// 更新提醒没有后台能力，按规矩不摆假开关。
 struct PushSettingsView: View {
     @AppStorage("lvguo.push.enabled")
     private var pushEnabled = false
-    @AppStorage("lvguo.push.newEpisode")
-    private var newEpisode = true
-    @AppStorage("lvguo.push.favoriteUpdate")
-    private var favoriteUpdate = true
     @AppStorage("lvguo.push.announcement")
     private var announcement = true
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var authStatus: UNAuthorizationStatus =
+        .notDetermined
+    @State private var requesting = false
+
+    private var authorized: Bool {
+        authStatus == .authorized
+            || authStatus == .provisional
+            || authStatus == .ephemeral
+    }
+
+    private var statusText: String {
+        switch authStatus {
+        case .authorized, .provisional, .ephemeral:
+            return pushEnabled
+                ? "系统通知权限已允许，本地通知可投递"
+                : "系统通知权限已允许，本应用开关已关，不投递"
+        case .denied:
+            return "系统通知权限已被拒绝，点下方去系统设置打开"
+        case .notDetermined:
+            return "尚未请求系统通知权限，打开开关时请求"
+        @unknown default:
+            return "系统通知权限状态未知"
+        }
+    }
 
     var body: some View {
         SettingsGroupPage(title: "推送设置") {
             GlassSettingsCard {
                 SwitchSettingsRow(
                     title: "接收推送通知",
-                    subtitle: "本机偏好，仅保存在本机",
-                    isOn: $pushEnabled
+                    subtitle: statusText,
+                    isOn: Binding(
+                        get: { pushEnabled && authorized },
+                        set: { setPushEnabled($0) }
+                    ),
+                    disabled: requesting
                 )
+                if authStatus == .denied {
+                    SettingsRowDivider()
+                    ValueSettingsRow(
+                        title: "去系统设置打开通知",
+                        subtitle: "在系统设置里允许绿果视频发送通知后，回来打开上方开关",
+                        action: {
+                            if let url = URL(
+                                string: UIApplication
+                                    .openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                    )
+                }
             }
             GlassSettingsCard {
                 SwitchSettingsRow(
-                    title: "新剧更新提醒",
-                    subtitle: "关注的剧集更新时提醒",
-                    isOn: $newEpisode,
-                    disabled: !pushEnabled
-                )
-                SettingsRowDivider()
-                SwitchSettingsRow(
-                    title: "收藏更新提醒",
-                    subtitle: "收藏的内容更新时提醒",
-                    isOn: $favoriteUpdate,
-                    disabled: !pushEnabled
-                )
-                SettingsRowDivider()
-                SwitchSettingsRow(
                     title: "系统通知",
-                    subtitle: "版本与服务相关的通知",
+                    subtitle: "检查到新版本时发一条本地通知提醒",
                     isOn: $announcement,
-                    disabled: !pushEnabled
+                    disabled: !(pushEnabled && authorized)
                 )
             }
             SettingsNote(
-                text: "这里保存的是本机偏好，仅保存在本机。绿果当前不会据此向你发送推送；以后接入推送时，会按这里的偏好发送。"
+                text: "绿果没有远程推送服务器，这里接的是本机本地通知：打开开关会请求系统通知权限，系统通知在检查到新版本时投递。关掉开关后本应用不再投递，系统权限本身可在系统设置里撤销。"
             )
+        }
+        .task { await refreshAuthStatus() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Task { await refreshAuthStatus() }
+            }
+        }
+    }
+
+    private func refreshAuthStatus() async {
+        let settings = await UNUserNotificationCenter
+            .current().notificationSettings()
+        authStatus = settings.authorizationStatus
+    }
+
+    private func setPushEnabled(_ on: Bool) {
+        guard on else {
+            pushEnabled = false
+            return
+        }
+        requesting = true
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            let current = await center.notificationSettings()
+            if current.authorizationStatus == .notDetermined {
+                let granted = (try? await center
+                    .requestAuthorization(
+                        options: [.alert, .sound, .badge]))
+                    ?? false
+                pushEnabled = granted
+            } else {
+                pushEnabled =
+                    current.authorizationStatus == .authorized
+                    || current.authorizationStatus == .provisional
+                    || current.authorizationStatus == .ephemeral
+            }
+            await refreshAuthStatus()
+            requesting = false
         }
     }
 }
 
-/// 定时关闭（改动10）：说明 + 默认时长选择，
-/// UserDefaults 持久化。播放器内「定时停止」已有
-/// 功能不动：播放时选的时长以播放器内选择为准，
-/// 本页不改动正在播放的定时。
+/// 定时关闭（改动10 入口、改动13 落实）：
+/// 默认时长 UserDefaults 持久化，播放器每次
+/// 打开时以它作「定时停止」初始值并真启动
+/// 计时（PlayerView applyDefaultSleepIfNeeded）；
+/// 播放器内临时改动只管本次播放，不回写默认。
 struct SleepTimerSettingsView: View {
     @AppStorage("lvguo.sleepTimer.defaultOption")
     private var defaultOption = "off"
@@ -598,13 +790,13 @@ struct SleepTimerSettingsView: View {
             GlassSettingsCard {
                 MenuSettingsRow(
                     title: "默认定时时长",
-                    subtitle: "保存在本机，作为定时关闭的默认选择",
+                    subtitle: "每次打开播放器时自动按此时长定时停止",
                     options: Self.options,
                     selection: $defaultOption
                 )
             }
             SettingsNote(
-                text: "播放时可在播放器里点「定时停止」随时开启、调整或取消，到时自动暂停。播放器内选的时长以播放器内选择为准，本页的默认时长不会改动正在播放的定时。"
+                text: "默认时长在每次打开播放器时生效并开始计时，到时自动暂停（播完本集则本集结束暂停）。播放时可在播放器里点「定时停止」临时调整或取消，只影响本次播放；本页改动不改动正在播放的定时。"
             )
         }
     }
@@ -1196,7 +1388,7 @@ struct StorageSettingsView: View {
             GlassSettingsCard {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("已使用 \(storageSizeText(usage?.totalBytes ?? 0))")
-                        .font(.title3.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                     Text(
                         "剩余 \(storageSizeText(usage?.freeBytes ?? -1)) · "
                             + "\(usage?.downloadFiles ?? 0) 个下载文件"

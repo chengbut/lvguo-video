@@ -40,13 +40,14 @@ struct HomeView: View {
             && horizontalSizeClass != .regular
     }
 
-    /// 首页网格列：手机固定两列，宽列/大布局自适应
+    /// 首页网格列：手机横版大卡列数读首页推荐
+    /// 设置（改动11，默认两列，可选三列），
+    /// 宽列/大布局自适应不变
     private var homeGridColumns: [GridItem] {
         if isWideHome {
-            return [
-                GridItem(.flexible(), spacing: 12),
-                GridItem(.flexible(), spacing: 12),
-            ]
+            return Array(
+                repeating: GridItem(.flexible(), spacing: 12),
+                count: settings.homeWideCardColumns)
         }
         return [GridItem(
             .adaptive(minimum: gridMinimumWidth), spacing: 12)]
@@ -178,7 +179,11 @@ struct HomeView: View {
     /// 后台刷新照常；未命中 loading 初始为真，首帧
     /// 直接全屏骨架（见 body），不闪空态
     @MainActor
-    init(seedModuleId: String = "", seedMode: StationViewMode = .feed) {
+    init(
+        seedModuleId: String = "",
+        seedMode: StationViewMode = .feed,
+        seedBlockedIds: Set<String> = []
+    ) {
         _stationMode = State(initialValue: seedMode)
         if !seedModuleId.isEmpty,
            let cached = HomeCatalogCache.load(moduleId: seedModuleId) {
@@ -191,7 +196,12 @@ struct HomeView: View {
                     $0.id == cached.selectedCategory
                 } ? cached.selectedCategory : (cats.first?.id ?? "")
             )
-            _items = State(initialValue: Self.deduped(cached.items))
+            // 冷启动种子同过滤不感兴趣名单（改动11）：
+            // 首帧就不顶出已过滤的剧
+            _items = State(initialValue: Self.deduped(
+                cached.items.filter {
+                    !seedBlockedIds.contains($0.id)
+                }))
             _itemsModuleId = State(initialValue: seedModuleId)
             _page = State(initialValue: max(1, cached.page))
             _hasMore = State(initialValue: cached.hasMore)
@@ -245,6 +255,10 @@ struct HomeView: View {
                             shortVideoMode: shortVideoOn,
                             refreshGeneration: feedRefreshGeneration,
                             onPullRefresh: { seenIds in
+                                // 下拉换一批开关（改动11）：
+                                // 关时下拉不换批，网格同口径
+                                guard settings.homePullRefresh
+                                else { return }
                                 await refreshHomeManually(
                                     seenIds: seenIds
                                 )
@@ -300,13 +314,18 @@ struct HomeView: View {
                             provider: provider,
                             scrollProxy: scrollProxy
                         )
-                        .id("homeTop")
                         .padding(.horizontal, 16)
                         // 改动2：标题行上移贴近状态栏，安全区内留2pt不重叠
                         .padding(.top, 2)
                         .padding(.bottom, 4)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
+                                // 回顶部锚点必须在滚动内容内
+                                // 首项（旧版挂在滚动区外的
+                                // 页头上，scrollTo 滚不动）
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("homeTop")
                                 stationContent(provider: provider)
                             }
                             .padding(.horizontal, 16)
@@ -319,6 +338,8 @@ struct HomeView: View {
                         // 有用户下拉才传 refresh+seen，首
                         // 开/后台刷新不传（见 loadFirstPage）
                         .refreshable {
+                            guard settings.homePullRefresh
+                            else { return }
                             await refreshHomeManually()
                         }
                         .onScrollGeometryChange(for: CGFloat.self) {
@@ -350,8 +371,9 @@ struct HomeView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("回到最上方")
+                        // 紧贴底栏搜索圆钮上方同列对齐
                         .padding(.trailing, 16)
-                        .padding(.bottom, 118)
+                        .padding(.bottom, 10)
                         .transition(.opacity.combined(with: .scale(scale: 0.8)))
                     }
                     }
@@ -426,6 +448,20 @@ struct HomeView: View {
             .onChange(of: settings.moduleHomeModes) { _, _ in
                 applyStationMode()
             }
+            // 真随机开关（改动11）：打开即把当前网格
+            // 推荐真洗牌一次，不等下次刷新才生效；
+            // 关闭后恢复源顺序在下次刷新/切分类时
+            .onChange(of: settings.homeTrueRandom) { _, on in
+                if on, stationMode == .grid, items.count > 1 {
+                    items.shuffle()
+                }
+            }
+            // 不感兴趣名单变化（改动11）：当前条目
+            // 立即过滤（长按标记与设置页清空同路；
+            // 清空只解除过滤，已移除条目刷新后回来）
+            .onChange(of: settings.homeNotInterested) { _, _ in
+                items = visibleItems(items)
+            }
             // 源设置开关（短视频模式）变更：首页立即
             // 跟随——开则固定推荐流分类，关回原展示
             .onChange(of: settings.moduleSwitchSettings) { _, _ in
@@ -490,8 +526,9 @@ struct HomeView: View {
     }
 
     /// 首页展示方式应用（修复轮 29 补修）：推荐流/网
-    /// 格只由资源页该源下方的设置决定，页头切换钮已
-    /// 撤；切模块时与设置变更时都经这里重应用
+    /// 格只由「首页推荐设置」里当前源的设置决定
+    /// （改动11/12，站源页不再重复摆），页头切换钮
+    /// 已撤；切模块时与设置变更时都经这里重应用
     private func applyStationMode() {
         // 源声明只网格（continuousFeed=false，网飞猫）：
         // 无推荐 tab/推荐流，盖过用户展示设置与短视频
@@ -654,17 +691,17 @@ struct HomeView: View {
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else {
-                        // 改动3：榜单悬浮玻璃胶囊（图标+文字，同底栏）
-                        HStack(spacing: 3) {
-                            Image(systemName: "chart.bar")
-                            Text("榜单")
-                        }
-                        .font(.subheadline)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
-                        .contentShape(Capsule())
+                        // build248 榜单去字：纯图标玻璃圆钮，
+                        // 与搜索圆钮同形（无障碍标签保留）
+                        Image(systemName: "chart.bar")
+                            .frame(width: 38, height: 38)
+                            .glassEffect(
+                                .regular.interactive(), in: Circle())
+                            .shadow(
+                                color: .black.opacity(0.16),
+                                radius: 10, y: 3)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                     }
                 }
                 .buttonStyle(.plain)
@@ -788,7 +825,9 @@ struct HomeView: View {
     @ViewBuilder
     private func heroCarousel(provider: ModuleProvider) -> some View {
         let heroItems = Array(items.prefix(10))
-        if heroItems.count >= 2 {
+        // 轮播大卡开关（改动11，默认开）：关时整块
+        // 不出，网格改从第一条全量展示（见网格 ForEach）
+        if settings.homeHeroCarousel, heroItems.count >= 2 {
             if isWideHome {
                 heroScroll(provider: provider, heroItems: heroItems)
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -821,6 +860,29 @@ struct HomeView: View {
                 }
                 .scrollTargetBehavior(.viewAligned)
                 .scrollPosition(id: $heroPageId)
+                // 自动轮播（改动11，默认关）：开时每
+                // 4 秒进下一张、末张回首张；手动横滑
+                // 改 heroPageId 即重启计时，不抢手势；
+                // 减弱动态效果/首页不可见时不自动走
+                .task(id: heroAutoplayKey(heroItems: heroItems)) {
+                    guard settings.homeHeroAutoplay,
+                          settings.homeHeroCarousel,
+                          !reduceMotion, homeRootVisible,
+                          heroItems.count >= 2 else { return }
+                    try? await Task.sleep(
+                        nanoseconds: 4_000_000_000)
+                    guard !Task.isCancelled,
+                          settings.homeHeroAutoplay,
+                          homeRootVisible else { return }
+                    let current = heroItems.firstIndex {
+                        $0.id == heroPageId
+                    } ?? 0
+                    let next = heroItems[
+                        (current + 1) % heroItems.count]
+                    withAnimation(GlassAnim.select) {
+                        heroPageId = next.id
+                    }
+                }
                 if isWideHome {
                     heroDots(heroItems: heroItems)
                 }
@@ -841,6 +903,30 @@ struct HomeView: View {
 
     private var heroCornerRadius: CGFloat {
         isWideHome ? 12 : 18
+    }
+
+    /// 自动轮播任务键：开关/当前页/可见性任一
+    /// 变化都重启 4 秒计时（手动滑走即顺延）
+    private func heroAutoplayKey(
+        heroItems: [DramaItem]
+    ) -> String {
+        "\(settings.homeHeroAutoplay)|\(heroPageId ?? "")"
+            + "|\(homeRootVisible)|\(heroItems.count)"
+            + "|\(heroItems.first?.id ?? "")"
+    }
+
+    /// 长按「不感兴趣」（改动11）：记入本机名单
+    /// （按源隔离持久化）并立即从当前首页移除，
+    /// 后续各加载路径经 visibleItems 统一过滤
+    private func markNotInterested(_ item: DramaItem) {
+        settings.markNotInterested(
+            moduleId: store.currentSourceId, itemId: item.id)
+        items.removeAll { $0.id == item.id }
+        if heroPageId == item.id { heroPageId = nil }
+        Haptics.selection()
+        DiaryStore.shared.add(
+            "首页不感兴趣：已过滤《\(item.title)》"
+                + "（\(store.currentSourceId)）")
     }
 
     /// 轮播点（236 参考图）：压图右下，当前页
@@ -920,6 +1006,13 @@ struct HomeView: View {
             TapGesture().onEnded {
                 Haptics.tap()
             })
+        .contextMenu {
+            Button(role: .destructive) {
+                markNotInterested(item)
+            } label: {
+                Label("不感兴趣", systemImage: "eye.slash")
+            }
+        }
     }
 
     /// 海报压图文字：手机横版标题 20 粗、简介
@@ -1036,7 +1129,8 @@ struct HomeView: View {
                 // 显示格子骨架，不再整屏只有一个转圈
                 HomeSkeletonGrid(
                         minimumWidth: gridMinimumWidth,
-                        wide: isWideHome)
+                        wide: isWideHome,
+                        wideColumns: settings.homeWideCardColumns)
                     .transition(.opacity)
             } else if items.isEmpty && errorText == nil && !loading {
                 ContentUnavailableView(
@@ -1061,7 +1155,8 @@ struct HomeView: View {
                 }
                 // 网格不再重复海报横滚的前 10 条：
                 // 旧版同 10 条出现两遍挤首屏、封面
-                // 双份加载。海报不足 2 条时网格全量
+                // 双份加载。海报不足 2 条或轮播大卡
+                // 关闭（改动11）时网格全量
                 LazyVGrid(
                     columns: homeGridColumns,
                     spacing: homeGridRowSpacing
@@ -1070,7 +1165,11 @@ struct HomeView: View {
                     // 全表拷贝 + 每格 onAppear 写 lastVisibleIndex
                     // 状态触发整页重算，滚动越深越卡。分页判定
                     // 改认尾部 12 条 id 集合，非尾格出现零状态写
-                    ForEach(items.count >= 2 ? Array(items.dropFirst(10)) : items) { item in
+                    ForEach(
+                        settings.homeHeroCarousel
+                            && items.count >= 2
+                            ? Array(items.dropFirst(10)) : items
+                    ) { item in
                         NavigationLink {
                             DramaDetailView(
                                 provider: provider, item: item,
@@ -1097,6 +1196,15 @@ struct HomeView: View {
                         .buttonStyle(CardPressButtonStyle())
                         .simultaneousGesture(
                             TapGesture().onEnded { Haptics.tap() })
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                markNotInterested(item)
+                            } label: {
+                                Label(
+                                    "不感兴趣",
+                                    systemImage: "eye.slash")
+                            }
+                        }
                         // 分页提前量（修复轮 15，F4）：滚到
                         // 距尾部约两行时就预拉下一页，不等
                         // 滚到底再点「加载更多」
@@ -1222,7 +1330,7 @@ struct HomeView: View {
                 $0.id == cached.selectedCategory
             } ? cached.selectedCategory
                 : (categories.first?.id ?? "")
-            items = Self.deduped(cached.items)
+            items = visibleItems(cached.items)
             itemsModuleId = provider.manifest.id
             // 短视频模式固定推荐流：缓存选中不是固定
             // 分类时缓存条目不顶上，改走分类拉取落固定类
@@ -1395,6 +1503,23 @@ struct HomeView: View {
     /// （目录变动时上页尾巴重现到下页头），重复 id 进
     /// 网格 ForEach 会让身份错乱、点错条目——替换与
     /// 追加都过一遍，只留第一条
+    /// 当前源可见条目（改动11）：去重 + 过滤长按
+    /// 「不感兴趣」本机名单。首页各加载路径
+    /// （缓存恢复/第一页/分页/预拉/分类缓存）
+    /// 统一经这里落地，过滤掉的剧不再顶回来
+    private func visibleItems(
+        _ list: [DramaItem]
+    ) -> [DramaItem] {
+        let blocked = settings.notInterestedIds(
+            store.currentSourceId)
+        guard !blocked.isEmpty else {
+            return Self.deduped(list)
+        }
+        return Self.deduped(list.filter {
+            !blocked.contains($0.id)
+        })
+    }
+
     static func deduped(_ list: [DramaItem]) -> [DramaItem] {
         var seen = Set<String>()
         seen.reserveCapacity(list.count)
@@ -1477,7 +1602,7 @@ struct HomeView: View {
                let stale = PageDataCache
                    .staleList(key: cacheKey),
                !stale.items.isEmpty {
-                items = Self.deduped(stale.items)
+                items = visibleItems(stale.items)
                 itemsModuleId = provider.manifest.id
                 page = max(1, stale.page)
                 hasMore = stale.hasMore
@@ -1538,7 +1663,7 @@ struct HomeView: View {
                             moduleId: provider.manifest.id,
                             category: category)),
                     !stale.items.isEmpty {
-                    items = Self.deduped(stale.items)
+                    items = visibleItems(stale.items)
                     itemsModuleId = provider.manifest.id
                     page = max(1, stale.page)
                     hasMore = stale.hasMore
@@ -1565,7 +1690,7 @@ struct HomeView: View {
                         + "\(provider.manifest.id)/"
                         + "\(category)")
             }
-            items = Self.deduped(result.items)
+            items = visibleItems(result.items)
             if result.warning.isEmpty {
                 PageDataCache.clearCooldown(key: cacheKey)
             } else {
@@ -1593,6 +1718,16 @@ struct HomeView: View {
                   selectedCategory == category,
                   itemsModuleId == provider.manifest.id
             else { return }
+            // 真随机（改动11，默认开）：网格首页推荐
+            // 每轮第一页（含下拉换批/切分类）落地后
+            // 整批真洗牌，不固定源顺序；推荐流保持
+            // 源官方顺序 + seen 换批，不在此洗牌打
+            // 乱首条起播。洗牌后落盘，下次冷启动秒
+            // 显的也是这一批随机序、后台刷新再换
+            if settings.homeTrueRandom,
+               stationMode == .grid, items.count > 1 {
+                items.shuffle()
+            }
             PageDataCache.storeList(
                 key: PageDataCache.catalogKey(
                     moduleId: provider.manifest.id,
@@ -1656,7 +1791,7 @@ struct HomeView: View {
                 !stale.items.isEmpty {
                 // 无当前条目但有落盘旧榜（195）：显
                 // 旧榜+失败横幅，不整页空白
-                items = Self.deduped(stale.items)
+                items = visibleItems(stale.items)
                 itemsModuleId = provider.manifest.id
                 page = max(1, stale.page)
                 hasMore = stale.hasMore
@@ -1752,7 +1887,7 @@ struct HomeView: View {
            prefetchedNextModuleId == provider.manifest.id,
            prefetchedNextGeneration == generation,
            !prefetchedNextItems.isEmpty {
-            items = Self.deduped(items + prefetchedNextItems)
+            items = visibleItems(items + prefetchedNextItems)
             page = next
             hasMore = prefetchedNextHasMore
             prefetchedNextItems = []
@@ -1787,7 +1922,7 @@ struct HomeView: View {
                prefetchedNextModuleId == provider.manifest.id,
                prefetchedNextGeneration == generation,
                !prefetchedNextItems.isEmpty {
-                items = Self.deduped(items + prefetchedNextItems)
+                items = visibleItems(items + prefetchedNextItems)
                 page = next
                 hasMore = prefetchedNextHasMore
                 prefetchedNextItems = []
@@ -1826,7 +1961,7 @@ struct HomeView: View {
                         category: category),
                     warning: result.warning)
             }
-            items = Self.deduped(items + result.items)
+            items = visibleItems(items + result.items)
             page = next
             hasMore = result.hasMore
             if !result.warning.isEmpty {
@@ -1928,7 +2063,7 @@ struct HomeView: View {
                 }
                 prefetchedNextCategory = category
                 prefetchedNextPage = next
-                prefetchedNextItems = Self.deduped(result.items)
+                prefetchedNextItems = visibleItems(result.items)
                 prefetchedNextHasMore = result.hasMore
                 prefetchedNextModuleId = moduleId
                 prefetchedNextGeneration = generation
@@ -2064,7 +2199,7 @@ struct HomeView: View {
         )
         if let cached = PageDataCache.list(key: cacheKey),
            !cached.items.isEmpty {
-            items = cached.items
+            items = visibleItems(cached.items)
             itemsModuleId = store.currentSourceId
             page = max(1, cached.page)
             hasMore = cached.hasMore
@@ -2077,7 +2212,7 @@ struct HomeView: View {
         // 表示不新鲜、照常发刷新请求
         if let stale = PageDataCache.staleList(
             key: cacheKey), !stale.items.isEmpty {
-            items = Self.deduped(stale.items)
+            items = visibleItems(stale.items)
             itemsModuleId = store.currentSourceId
             page = max(1, stale.page)
             hasMore = stale.hasMore
@@ -2155,7 +2290,7 @@ struct HomeView: View {
                         key: PageDataCache.catalogKey(
                             moduleId: moduleId, category: neighbor
                         ),
-                        items: Self.deduped(result.items),
+                        items: visibleItems(result.items),
                         hasMore: result.hasMore
                     )
                 }
@@ -2331,16 +2466,17 @@ struct HomeSkeletonCell: View {
 struct HomeSkeletonGrid: View {
     var minimumWidth: CGFloat = 104
     var wide: Bool = false
+    /// 横版骨架列数与真实网格同设置（改动11）
+    var wideColumns: Int = 2
     @Environment(\.accessibilityReduceMotion)
     private var reduceMotion
     @State private var pulsing = false
 
     private var columns: [GridItem] {
         if wide {
-            return [
-                GridItem(.flexible(), spacing: 12),
-                GridItem(.flexible(), spacing: 12),
-            ]
+            return Array(
+                repeating: GridItem(.flexible(), spacing: 12),
+                count: wideColumns)
         }
         return [GridItem(
             .adaptive(minimum: minimumWidth), spacing: 12)]

@@ -1408,6 +1408,10 @@ struct PlayerPage: View {
     @State private var eqSaturation = 0
     @State private var sleepOption: SleepOption = .off
     @State private var sleepDeadline: Date?
+    /// 定时关闭默认时长已应用标记（改动13）：
+    /// 只在播放页首次出现时应用一次，回页不
+    /// 覆盖用户本次播放里临时改的定时
+    @State private var sleepDefaultApplied = false
 
     private enum SleepOption: Equatable {
         case off
@@ -2168,6 +2172,9 @@ struct PlayerPage: View {
             // 页面在场标记（2.2.13，缺陷 2）：与
             // onDisappear 的 notePlayerPageExited 成对，
             // failNow 据此拦页面已退出后的后台落页
+            // 音量均衡：播放音量上限收至 80%
+            engine.player.volume =
+                appearance.volumeNormalize ? 0.8 : 1.0
             engine.notePlayerPageEntered()
             isOnScreen = true
             if !countedOnScreen {
@@ -2192,6 +2199,7 @@ struct PlayerPage: View {
                     excludingSystem: pipBridge,
                     excludingSoftware: softwarePipBridge
                 )
+            applyDefaultSleepIfNeeded()
             start()
             resumeCheckIfNeeded(source: "回播放界面收窗续播")
             scheduleDeferredResumeCheck()
@@ -5884,9 +5892,32 @@ struct PlayerPage: View {
         }
     }
 
-    private func applySleep(_ option: SleepOption) {
+    /// 定时关闭默认时长落地（改动13）：读设置页
+    /// 「定时关闭」的默认选择作初始值，分钟档
+    /// 立即启动计时、播完本集走既有集末暂停；
+    /// 只应用一次，播放器内临时改动不被回页覆盖
+    private func applyDefaultSleepIfNeeded() {
+        guard !sleepDefaultApplied else { return }
+        sleepDefaultApplied = true
+        let raw = UserDefaults.standard.string(
+            forKey: "lvguo.sleepTimer.defaultOption") ?? "off"
+        switch raw {
+        case "episodeEnd":
+            applySleep(.episodeEnd, revealControls: false)
+        default:
+            if let minutes = Int(raw),
+               [15, 30, 60, 90].contains(minutes) {
+                applySleep(
+                    .minutes(minutes), revealControls: false)
+            }
+        }
+    }
+
+    private func applySleep(
+        _ option: SleepOption, revealControls: Bool = true
+    ) {
         sleepOption = option
-        showControls()
+        if revealControls { showControls() }
         sleepTask?.cancel()
         sleepDeadline = nil
         if case .minutes(let minutes) = option {

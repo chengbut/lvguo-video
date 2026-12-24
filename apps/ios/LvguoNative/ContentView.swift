@@ -76,7 +76,10 @@ struct ContentView: View {
                 HomeView(
                     seedModuleId: moduleStore.currentModule != nil
                         ? moduleStore.currentSourceId : "",
-                    seedMode: seedStationMode
+                    seedMode: seedStationMode,
+                    seedBlockedIds: settingsStore
+                        .notInterestedIds(
+                            moduleStore.currentSourceId)
                 )
             }
             Tab("收藏", systemImage: "star.fill",
@@ -126,6 +129,14 @@ struct ContentView: View {
                 ? Color.secondary : appearance.themeColor.seed
         )
         .preferredColorScheme(appearance.colorScheme)
+        // 护眼模式：全屏暖色叠层，不挡触摸
+        .overlay {
+            if appearance.eyeCareMode {
+                Color.orange.opacity(0.08)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+        }
         .onAppear {
             applyWindowBackground()
             applyCompactTabBarAppearance()

@@ -63,47 +63,60 @@ extension View {
 
 /// 中性液态玻璃卡（参考图口径）：灰白实体、
 /// 细亮边 + 柔影，去蓝紫；深色下灰黑实体。
+/// 样图规格（build248）：深色页底 #000、卡片
+/// #1c1c1e、圆角 18；浅色走系统分组底/白卡。
+/// 内容层实体卡（HIG：玻璃只留浮层控件），
+/// 不再每卡玻璃采样，长列表滚动不重采样
+enum SampleStyle {
+    static let cardRadius: CGFloat = 18
+    static func pageBackground(dark: Bool) -> Color {
+        dark ? .black : Color(.systemGroupedBackground)
+    }
+    static func cardBackground(dark: Bool) -> Color {
+        dark
+            ? Color(red: 0x1c / 255, green: 0x1c / 255,
+                    blue: 0x1c / 255)
+            : Color(.secondarySystemGroupedBackground)
+    }
+}
+
 struct LiquidGlassCard: ViewModifier {
     @Environment(\.colorScheme) private var scheme
-    var cornerRadius: CGFloat = 20
+    var cornerRadius: CGFloat = SampleStyle.cardRadius
 
     func body(content: Content) -> some View {
-        // 显式定型拆链：background(in:)/glassEffect
-        // 泛型重载叠三元色推断曾致 type-check 超时
         let dark: Bool = scheme == .dark
         let shape = RoundedRectangle(cornerRadius: cornerRadius)
-        // 单层官方玻璃采样：旧版实体底+玻璃+描边+
-        // 阴影四层叠，设置/我的长列表滚动时每卡
-        // 重采样；实体感靠 tint 加深，描边保留
-        // （描边不采样），阴影撤掉
-        let tint: Color = dark
-            ? Color.white.opacity(0.10)
-            : Color.white.opacity(0.55)
-        let edge: Color = dark
-            ? Color.white.opacity(0.22)
-            : Color.white.opacity(0.9)
         return content
-            .glassEffect(.regular.tint(tint), in: shape)
-            .overlay { shape.stroke(edge, lineWidth: 1) }
+            .background(
+                SampleStyle.cardBackground(dark: dark),
+                in: shape)
+            .overlay {
+                shape.stroke(
+                    Color.primary.opacity(dark ? 0.08 : 0.05),
+                    lineWidth: 0.5)
+            }
+    }
+}
+
+private struct NeutralPageBackground: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    func body(content: Content) -> some View {
+        content.background(
+            SampleStyle.pageBackground(dark: scheme == .dark)
+                .ignoresSafeArea())
     }
 }
 
 extension View {
-    func liquidGlassCard(cornerRadius: CGFloat = 20) -> some View {
+    func liquidGlassCard(
+        cornerRadius: CGFloat = SampleStyle.cardRadius
+    ) -> some View {
         modifier(LiquidGlassCard(cornerRadius: cornerRadius))
     }
 
-    /// 中性页底：灰白渐变，不带主题蓝紫
+    /// 样图页底：深色纯黑 #000，浅色系统分组底
     func neutralPageBackground() -> some View {
-        background(
-            LinearGradient(
-                colors: [
-                    Color(.secondarySystemBackground),
-                    Color(.systemBackground),
-                ],
-                startPoint: .top, endPoint: .bottom
-            )
-            .ignoresSafeArea()
-        )
+        modifier(NeutralPageBackground())
     }
 }

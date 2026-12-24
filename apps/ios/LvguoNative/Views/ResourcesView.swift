@@ -1017,37 +1017,10 @@ struct ResourcesView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            // 源下方设置（修复轮 29 追加，用户定）：这个
-            // 模块在首页怎么呈现——推荐流还是网格。
-            // 网格块窄，标签与分段上下排；大卡横排
-            if prominent {
-                HStack(spacing: 8) {
-                    Text("首页展示")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    homeModeControl(module)
-                        .frame(maxWidth: 168)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("首页展示")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    homeModeControl(module)
-                }
-            }
-            if module.manifest?.gridOnlyHome != true,
-               module.manifest?.hasShortVideoMode == true,
-               settings.moduleSwitch(
-                   module.id,
-                   key: module.manifest?
-                       .shortVideoSettingKey ?? "",
-                   default: module.manifest?
-                       .shortVideoDefault ?? false) {
-                Text("短视频模式已开启，首页固定推荐流，展示选择暂不生效。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            // 改动12：推荐流/网格「首页展示」设置已
+            // 从站源页撤掉，统一在「首页推荐设置」
+            // 按当前源改，不两处重复；底层
+            // moduleHomeModes 存储保留兼容
             // 源设置开关（抖音 1.0.13 manifest.settings）：
             // 清单声明什么呈现什么，如短视频模式开关
             ForEach(

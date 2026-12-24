@@ -66,6 +66,7 @@ struct RankingsView: View {
             .padding()
             .animation(GlassAnim.fade, value: contentState)
         }
+        .neutralPageBackground()
         .navigationTitle("榜单")
         .navigationBarTitleDisplayMode(.inline)
         // 榜单表变化（模块更新后榜单才到货/换榜）
@@ -144,7 +145,7 @@ struct RankingsView: View {
     @ViewBuilder
     private var content: some View {
         if loading && items.isEmpty {
-            HomeSkeletonGrid()
+            HomeSkeletonGrid(wide: true, wideColumns: 2)
                 .transition(.opacity)
         } else if let errorText, items.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
@@ -222,8 +223,12 @@ struct RankingsView: View {
                     .contentShape(Rectangle())
                 }
             }
+            // build248：横版 16:9 两列，与骨架同形
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
+                columns: [
+                    GridItem(.flexible(), spacing: 12),
+                    GridItem(.flexible(), spacing: 12),
+                ],
                 spacing: 14
             ) {
                 // 带下标枚举：名次徽标与分页提前量都
@@ -440,7 +445,9 @@ private struct RankingCell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            CoverFrame(coverURL: item.coverURL, cornerRadius: 14)
+            CoverFrame(
+                coverURL: item.coverURL, cornerRadius: 12,
+                aspectRatio: 16.0 / 9.0)
                 .coverBlur(source: moduleId, explore: true)
                 .overlay(alignment: .topLeading) {
                     Text("\(rank)")

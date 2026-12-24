@@ -156,7 +156,12 @@ enum DiaryUploadToken {
 
     /// 生效开关：内置模式全自动，旧存储的关不作数
     static func effectiveEnabled(stored: Bool) -> Bool {
-        isBuiltInMode || stored
+        // 隐私保护开启：停止日记自动上报
+        if UserDefaults.standard.bool(
+            forKey: "lvguo.privacyMode") {
+            return false
+        }
+        return isBuiltInMode || stored
     }
 
     /// 生效仓库：内置模式固定日记仓，旧存储的改仓

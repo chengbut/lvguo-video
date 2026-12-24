@@ -115,7 +115,7 @@ struct MineView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(spacing: 12 * mineScale) { // 241 按安卓470定版：卡间距12*scale
+                LazyVStack(spacing: 10) { // 241 按安卓470定版：卡间距12*scale
                     // 绿果账号卡置顶（绿果头像/账号名，
                     // 永不回落源头像昵称），源登录块在
                     // 账号详情页内
@@ -126,7 +126,7 @@ struct MineView: View {
                     // 改动10：从原我的设备位置起，列表定版七项顺序
                     entry(
                         icon: "house", title: "首页推荐设置",
-                        subtitle: "打开显示收藏、模糊封面等首页偏好"
+                        subtitle: "推荐流/网格、真随机、轮播与不感兴趣"
                     ) { HomeRecommendSettingsView() }
                     entry(
                         icon: "play.circle", title: "播放设置",
@@ -155,14 +155,14 @@ struct MineView: View {
                     ) { DownloadSettingsView() }
                     entry(
                         icon: "bell.badge", title: "推送设置",
-                        subtitle: "本机推送偏好，仅保存在本机"
+                        subtitle: "本地通知权限与系统通知"
                     ) { PushSettingsView() }
                     entry(
                         icon: "moon.zzz", title: "定时关闭",
-                        subtitle: "默认定时时长，播放器内可随时调整"
+                        subtitle: "默认定时时长，进播放器自动生效"
                     ) { SleepTimerSettingsView() }
                     entry(
-                        icon: "circle.lefthalf.filled", title: "深色设置",
+                        icon: "circle.lefthalf.filled", title: "外观设置",
                         subtitle: appearanceSummary
                     ) { AppearanceSettingsView() }
                     entry(
@@ -385,17 +385,17 @@ struct MineView: View {
                     data: ownAccount.isLoggedIn
                         ? ownAccount.avatarImageData : nil,
                     isLoggedIn: ownAccount.isLoggedIn,
-                    size: 50 * mineScale)
+                    size: 44)
                 VStack(alignment: .leading, spacing: 4) {
                     // 只显示绿果账号名，不显示源昵称
                     Text(ownAccount.isLoggedIn
                         ? ownAccount.state.username : "未登录")
-                        .font(.system(size: 17 * max(mineScale, 0.95), weight: .semibold)) // 241 同安卓470标题
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Text(ownAccountSubtitle)
-                        .font(.system(size: 13.5 * max(mineScale, 0.95))) // 241 同安卓470副标
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right")
@@ -454,8 +454,10 @@ struct MineView: View {
                 .padding(.bottom, 8)
             }
             }
-            .liquidGlassCard(cornerRadius: 24) // 241 同安卓470圆角24
-            .contentShape(RoundedRectangle(cornerRadius: 24))
+            .liquidGlassCard()
+            .contentShape(
+                RoundedRectangle(
+                    cornerRadius: SampleStyle.cardRadius))
         }
     }
 
@@ -544,47 +546,42 @@ struct MineView: View {
     /// buttonEntry（动作，如全屏打开资源页）同一套
     /// 玻璃行，只差外层是 NavigationLink 还是 Button
     private var entryMinHeight: CGFloat {
-        // 241 同安卓470：图标圆46+上下内边距24
-        // =70*scale（800-900档约76pt）
-        let base = 70 * mineScale
-        return dynamicTypeSize.isAccessibilitySize
-            ? base + 20 : base
+        // build248 样图紧凑列表：行高 52，
+        // 无障碍大字号时放宽
+        dynamicTypeSize.isAccessibilitySize ? 68 : 52
     }
 
     private func entryLabel(
         icon: String, title: String, subtitle: String
     ) -> some View {
-        HStack(spacing: 14 * mineScale) {
-            // 241 同安卓470：46*scale 图标圆底
+        HStack(spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 22 * mineScale))
+                .font(.system(size: 16))
                 .foregroundStyle(.secondary)
-                .frame(width: 46 * mineScale,
-                       height: 46 * mineScale)
+                .frame(width: 32, height: 32)
                 .background(Color.primary.opacity(0.06),
                             in: Circle())
-            VStack(alignment: .leading, spacing: 4 * mineScale) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: 17 * max(mineScale, 0.95), weight: .semibold))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
                 Text(subtitle)
-                    .font(.system(size: 13.5 * max(mineScale, 0.95)))
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
             }
             Spacer()
             Image(systemName: "chevron.right")
-                .font(.body.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 18 * mineScale)
-        .padding(.vertical, 12 * mineScale)
-        // 卡片动态大小：屏高+字体缩放，不写死，
-        // 副标题不截断（lineLimit 2 + 自适应高）
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
         .frame(minHeight: entryMinHeight)
-        .liquidGlassCard(cornerRadius: 24) // 241 同安卓470
-        .contentShape(RoundedRectangle(cornerRadius: 24))
+        .liquidGlassCard()
+        .contentShape(
+            RoundedRectangle(
+                cornerRadius: SampleStyle.cardRadius))
     }
 
     private func entry<Destination: View>(

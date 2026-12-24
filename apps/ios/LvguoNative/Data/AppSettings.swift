@@ -309,6 +309,13 @@ final class AppearanceStore: ObservableObject {
     /// 保存时同步 Haptics 快照
     @Published var hapticsEnabled: Bool { didSet { save() } }
     @Published var hapticsIntensity: Double { didSet { save() } }
+    /// build248 外观整合四项（均有真实消费点）：
+    /// 青少年=封面全模糊、护眼=暖色叠层、
+    /// 音量均衡=播放音量上限 80%、隐私=停自动上报
+    @Published var youthMode: Bool { didSet { save() } }
+    @Published var eyeCareMode: Bool { didSet { save() } }
+    @Published var volumeNormalize: Bool { didSet { save() } }
+    @Published var privacyMode: Bool { didSet { save() } }
 
     private let file: URL
     private var loading = true
@@ -360,6 +367,10 @@ final class AppearanceStore: ObservableObject {
         let storedIntensity =
             (source["hapticsIntensity"] as? NSNumber)?.doubleValue
         hapticsIntensity = storedIntensity.map { min(1, max(0, $0)) } ?? 0.8
+        youthMode = JSON.dictBool(source["youthMode"])
+        eyeCareMode = JSON.dictBool(source["eyeCareMode"])
+        volumeNormalize = JSON.dictBool(source["volumeNormalize"])
+        privacyMode = JSON.dictBool(source["privacyMode"])
         loading = false
         Haptics.update(
             enabled: hapticsEnabled, intensity: hapticsIntensity
@@ -417,7 +428,15 @@ final class AppearanceStore: ObservableObject {
             "launchOnFavorites": launchOnFavorites,
             "hapticsEnabled": hapticsEnabled,
             "hapticsIntensity": hapticsIntensity,
+            "youthMode": youthMode,
+            "eyeCareMode": eyeCareMode,
+            "volumeNormalize": volumeNormalize,
+            "privacyMode": privacyMode,
         ]
+        // 隐私开关镜像到 UserDefaults 供上报器
+        // 在无外观存储引用处同步读取
+        UserDefaults.standard.set(
+            privacyMode, forKey: "lvguo.privacyMode")
         let target = file
         let work = DispatchWorkItem {
             AppData.writeJSON(snapshot, to: target)
@@ -451,6 +470,8 @@ final class CoverBlurState: ObservableObject {
     func blurs(
         sourceIsAdult: Bool, explore: Bool, appearance: AppearanceStore
     ) -> Bool {
+        // 青少年模式：封面全部模糊，不受眼睛按钮控制
+        if appearance.youthMode { return true }
         guard appearance.blurCoversButton else { return false }
         guard explore || appearance.blurAllCovers else { return false }
         switch mode {

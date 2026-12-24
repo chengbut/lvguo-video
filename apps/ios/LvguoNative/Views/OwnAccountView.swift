@@ -70,11 +70,7 @@ struct OwnAccountView: View {
                 sourceSection
             }
             SettingsNote(
-                text: "绿果账号同步所有源的观看历史、收藏和进度，"
-                    + "按源隔离（同剧不同源互不合并），安卓/iOS/TV "
-                    + "同账号互通。各源官方登录保持原样，与本账号互不干扰。"
-                    + "密码不保存，登录令牌只存本机钥匙串。"
-                    + "手机号为登记式绑定（不发短信），绑定后可用手机号登录。")
+                text: "同步历史、收藏和进度；密码不保存，令牌只存本机钥匙串。")
         }
         .onAppear {
             account.reload()

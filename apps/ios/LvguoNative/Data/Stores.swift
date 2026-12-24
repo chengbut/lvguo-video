@@ -264,12 +264,49 @@ final class SettingsStore: ObservableObject {
     @Published var rememberedSpeed: Double { didSet { save() } }
     /// 每个模块在首页的展示方式（修复轮 29 追加）：
     /// moduleId → "feed"（推荐流，默认）/ "grid"（网格）；
-    /// 在资源页该源下方的设置里改
+    /// 改动11 起在「首页推荐设置」里按当前源改，
+    /// 站源页不再重复摆（改动12），底层存储不变
     @Published var moduleHomeModes: [String: String] { didSet { save() } }
 
     /// 模块首页展示方式读取（缺省推荐流）
     func moduleHomeMode(_ id: String) -> String {
         moduleHomeModes[id] == "grid" ? "grid" : "feed"
+    }
+
+    /// 首页推荐配置（改动11，推荐默认值）：
+    /// 真随机开、轮播大卡开、自动轮播关、
+    /// 横版大卡两列、下拉换一批开。全部由
+    /// HomeView 实际消费，不是只落盘的假开关
+    @Published var homeTrueRandom: Bool { didSet { save() } }
+    @Published var homeHeroCarousel: Bool { didSet { save() } }
+    @Published var homeHeroAutoplay: Bool { didSet { save() } }
+    @Published var homeWideCardColumns: Int { didSet { save() } }
+    @Published var homePullRefresh: Bool { didSet { save() } }
+    /// 长按「不感兴趣」本机名单（改动11）：
+    /// moduleId → 条目 id 列表，按源隔离、
+    /// 本机持久化，首页各加载路径统一过滤
+    @Published var homeNotInterested: [String: [String]] {
+        didSet { save() }
+    }
+
+    func notInterestedIds(_ moduleId: String) -> Set<String> {
+        Set(homeNotInterested[moduleId] ?? [])
+    }
+
+    func markNotInterested(moduleId: String, itemId: String) {
+        guard !moduleId.isEmpty, !itemId.isEmpty else { return }
+        var ids = homeNotInterested[moduleId] ?? []
+        ids.removeAll { $0 == itemId }
+        ids.append(itemId)
+        // 名单封顶防无限膨胀：只留最近 500 条
+        if ids.count > 500 {
+            ids.removeFirst(ids.count - 500)
+        }
+        homeNotInterested[moduleId] = ids
+    }
+
+    func clearNotInterested(moduleId: String) {
+        homeNotInterested[moduleId] = nil
     }
 
     /// 源设置开关值（抖音 1.0.13 manifest.settings）：
@@ -459,6 +496,18 @@ final class SettingsStore: ObservableObject {
             (dict["rememberedSpeed"] as? NSNumber)?.doubleValue ?? 0
         rememberedSpeed = storedRemembered > 0 ? storedRemembered : 0
         moduleHomeModes = dict["moduleHomeModes"] as? [String: String] ?? [:]
+        homeTrueRandom = dict["homeTrueRandom"] == nil
+            ? true : JSON.dictBool(dict["homeTrueRandom"])
+        homeHeroCarousel = dict["homeHeroCarousel"] == nil
+            ? true : JSON.dictBool(dict["homeHeroCarousel"])
+        homeHeroAutoplay = JSON.dictBool(dict["homeHeroAutoplay"])
+        let storedColumns = JSON.dictInt(dict["homeWideCardColumns"])
+        homeWideCardColumns = [2, 3].contains(storedColumns)
+            ? storedColumns : 2
+        homePullRefresh = dict["homePullRefresh"] == nil
+            ? true : JSON.dictBool(dict["homePullRefresh"])
+        homeNotInterested =
+            dict["homeNotInterested"] as? [String: [String]] ?? [:]
         moduleSwitchSettings =
             dict["moduleSwitchSettings"] as? [String: Bool] ?? [:]
         adultPasswordRecord =
@@ -499,6 +548,12 @@ final class SettingsStore: ObservableObject {
             "speedMemoryEnabled": speedMemoryEnabled,
             "rememberedSpeed": rememberedSpeed,
             "moduleHomeModes": moduleHomeModes,
+            "homeTrueRandom": homeTrueRandom,
+            "homeHeroCarousel": homeHeroCarousel,
+            "homeHeroAutoplay": homeHeroAutoplay,
+            "homeWideCardColumns": homeWideCardColumns,
+            "homePullRefresh": homePullRefresh,
+            "homeNotInterested": homeNotInterested,
             "moduleSwitchSettings": moduleSwitchSettings,
             "adultPasswordRecord": adultPasswordRecord,
             "preferredSourceId": preferredSourceId,

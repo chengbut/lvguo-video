@@ -938,6 +938,7 @@ private final class DeltaDownloader: NSObject,
 import Combine
 import SwiftUI
 import UIKit
+import UserNotifications
 
 /// 启动/回前台自动检查更新（218）：旧版只有设置页
 /// 手动「检查更新」，主人装了新版也不知道有更新。
@@ -1006,11 +1007,57 @@ final class AppUpdateChecker: ObservableObject {
                     + "\(info.version)(\(info.build))")
             guard Self.dismissKey(info) != dismissedBuild
             else { return }
+            notifyUpdateIfEnabled(info)
             presentWhenIdle(info)
         } catch {
             DiaryStore.shared.add(
                 "检查更新（自动·\(reason)）失败："
                     + error.localizedDescription)
+        }
+    }
+
+    /// 系统通知投递（改动13）：推送设置主开关 +
+    /// 系统通知开关都开且系统已授权时，检查到
+    /// 新版发一条本地通知；同一通道+build 只
+    /// 发一次（落盘记账），不反复打扰
+    private func notifyUpdateIfEnabled(_ info: AppUpdateInfo) {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "lvguo.push.enabled"),
+              defaults.object(
+                  forKey: "lvguo.push.announcement") == nil
+                  || defaults.bool(
+                      forKey: "lvguo.push.announcement")
+        else { return }
+        let key = Self.dismissKey(info)
+        guard defaults.string(
+            forKey: "lvguo.push.lastNotifiedBuild") != key
+        else { return }
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            guard settings.authorizationStatus == .authorized
+                    || settings.authorizationStatus == .provisional
+                    || settings.authorizationStatus == .ephemeral
+            else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "绿果视频有新版本"
+            content.body = (info.isBeta ? "内测版 " : "")
+                + "\(info.version)（build \(info.build)）"
+                + "已可更新，打开应用即可升级。"
+            content.sound = .default
+            let request = UNNotificationRequest(
+                identifier: "lvguo-update-\(key)",
+                content: content, trigger: nil)
+            do {
+                try await center.add(request)
+                defaults.set(
+                    key,
+                    forKey: "lvguo.push.lastNotifiedBuild")
+            } catch {
+                DiaryStore.shared.add(
+                    "系统通知投递失败："
+                        + error.localizedDescription)
+            }
         }
     }
 
