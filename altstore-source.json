@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "247",
+          "date": "2026-12-24",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.0(247)：改动1-10/14-20（站源入口/标题上移/悬浮玻璃/网格秒显/回顶部/去追剧换历史/收藏只显收藏/账号头像与手动同步/我的设备挪账号/我的列表/字幕弹幕流量下载/播放手势与日记上报/站源两列/18+密码面容门）。真机未验",
+          "size": 16502799,
+          "version": "1.0.0"
+        },
+        {
           "buildVersion": "244",
           "date": "2026-12-23",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
