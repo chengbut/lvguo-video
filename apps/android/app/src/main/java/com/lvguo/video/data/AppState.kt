@@ -2865,11 +2865,15 @@ class AppState(context: Context) {
         var priority: Int,
         val seq: Long,
         val deferred: CompletableDeferred<Unit>,
+        val lvguo: Boolean = false,
     ) {
         var granted = false
     }
     private val resolveGateLock = Any()
     private var resolveGateRunning = 0
+    // 4.0.28配套:红果官方空响应限流,lvguo源取流并发限3
+    private var resolveGateLvguoRunning = 0
+    private val LVGUO_RESOLVE_LIMIT = 3
     private var resolveGateSeq = 0L
     private val resolveGateQueue = ArrayList<ResolveGateWaiter>()
     private val resolveGateWaiterByKey =
@@ -6672,33 +6676,42 @@ class AppState(context: Context) {
     ): List<CompletableDeferred<Unit>> {
         val admitted = ArrayList<CompletableDeferred<Unit>>()
         while (resolveGateQueue.isNotEmpty()) {
-            val next = resolveGateQueue.minWithOrNull(
-                compareBy<ResolveGateWaiter>({ it.priority }, { it.seq }),
-            ) ?: break
-            // 队首是最高优先；它都进不去（外圈留名额）
-            // 时后面优先级更低同样进不去
+            // lvguo限3:队首lvguo满额时跳过它放行其他源,
+            // 不让红果限流堵住全源取流
+            val next = resolveGateQueue
+                .filter { !it.lvguo ||
+                    resolveGateLvguoRunning < LVGUO_RESOLVE_LIMIT }
+                .minWithOrNull(
+                    compareBy<ResolveGateWaiter>(
+                        { it.priority }, { it.seq }),
+                ) ?: break
             if (resolveGateRunning >=
                 resolveGateLimitFor(next.priority)
             ) break
             resolveGateQueue.remove(next)
             next.granted = true
             resolveGateRunning++
+            if (next.lvguo) resolveGateLvguoRunning++
             admitted.add(next.deferred)
         }
         return admitted
     }
 
-    private suspend fun acquireResolveSlot(priority: Int, key: String) {
+    private suspend fun acquireResolveSlot(priority: Int, key: String, lvguo: Boolean = false) {
         val waiter: ResolveGateWaiter
         synchronized(resolveGateLock) {
             if (resolveGateRunning < resolveGateLimitFor(priority) &&
+                (!lvguo ||
+                    resolveGateLvguoRunning < LVGUO_RESOLVE_LIMIT) &&
                 resolveGateQueue.none { it.priority < priority }
             ) {
                 resolveGateRunning++
+                if (lvguo) resolveGateLvguoRunning++
                 return
             }
             waiter = ResolveGateWaiter(
                 priority, resolveGateSeq++, CompletableDeferred(),
+                lvguo,
             )
             resolveGateQueue.add(waiter)
             resolveGateWaiterByKey[key] = waiter
@@ -6716,6 +6729,7 @@ class AppState(context: Context) {
                 }
                 admitted = if (waiter.granted) {
                     resolveGateRunning--
+                    if (waiter.lvguo) resolveGateLvguoRunning--
                     admitResolveWaitersLocked()
                 } else {
                     resolveGateQueue.remove(waiter)
@@ -6732,10 +6746,11 @@ class AppState(context: Context) {
         }
     }
 
-    private fun releaseResolveSlot() {
+    private fun releaseResolveSlot(lvguo: Boolean = false) {
         val admitted: List<CompletableDeferred<Unit>>
         synchronized(resolveGateLock) {
             resolveGateRunning--
+            if (lvguo) resolveGateLvguoRunning--
             admitted = admitResolveWaitersLocked()
         }
         admitted.forEach { it.complete(Unit) }
@@ -6835,7 +6850,9 @@ class AppState(context: Context) {
                 scope.async {
                     // 285 先过准入闸再进实例池：超额链在闸内
                     // 按优先级排队可取消，池永不被过期链堵死
-                    acquireResolveSlot(priority, key)
+                    val lvguoGate = drama.source == "lvguo" ||
+                        drama.id.startsWith("lvguo:")
+                    acquireResolveSlot(priority, key, lvguoGate)
                     try {
                         // 279 种子跳过detail：只第1集可用，总集数
                         // 用 drama.totalEpisodes 兜底传给模块
@@ -6907,7 +6924,7 @@ class AppState(context: Context) {
                             }
                         }
                     } finally {
-                        releaseResolveSlot()
+                        releaseResolveSlot(lvguoGate)
                     }
                 }.also { d ->
                     d.invokeOnCompletion { inFlight.remove(key, d) }
