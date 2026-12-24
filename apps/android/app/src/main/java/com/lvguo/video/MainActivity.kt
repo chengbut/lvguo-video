@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -101,6 +102,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.semantics.Role
@@ -112,7 +114,10 @@ import com.lvguo.video.data.AppState
 import com.lvguo.video.ui.DetailScreen
 import com.lvguo.video.ui.DiagnosticsScreen
 import com.lvguo.video.ui.DownloadsScreen
-import com.lvguo.video.ui.GlassBottomBar
+import com.lvguo.video.ui.lvGlassStyle
+import com.qyin.liquidglass.GlassStyle
+import com.qyin.liquidglass.compose.GlassButton
+import com.qyin.liquidglass.compose.GlassTabsWithIcons
 import com.lvguo.video.ui.glassSurface
 import com.lvguo.video.ui.LvMotion
 import com.lvguo.video.ui.lvMotionDuration
@@ -143,8 +148,6 @@ import com.lvguo.video.ui.tvGradientBackground
 import com.lvguo.video.ui.TvNavFocusGate
 import com.lvguo.video.ui.TvBringIntoViewSpec
 import com.lvguo.video.ui.tvFocusHighlight
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1316,7 +1319,6 @@ fun LvguoApp(
                 }
             }
         }
-        val hazeState = remember { HazeState() }
         // 285 tab 覆盖层显隐弹簧是否减动效（系统关动画）
         val pageMotionReduced =
             lvMotionDuration(LvMotion.MEDIUM) == 0
@@ -1746,13 +1748,8 @@ fun LvguoApp(
                                 )
                         }
                     )
-                    // 279 feed沉浸时不录hazeSource：整页离屏录制含Pager滑动必掉帧，底栏此时假玻璃
-                    .then(
-                        // TV 无悬浮底栏用 haze，整页离屏录制
-                        // 纯浪费且每帧重录：TV 关（手机不变）
-                        if (immersive || isTv) Modifier
-                        else Modifier.hazeSource(hazeState),
-                    )
+                    // 493 底栏改 qyin 上游 GlassTabsWithIcons
+                    // (不传 backdrop)，不再录 hazeSource 整页离屏
                     .nestedScroll(navScrollConn)
             ) {
                 val req = playRequest
@@ -2930,7 +2927,7 @@ fun LvguoApp(
           // 悬浮玻璃胶囊底栏：内容延伸到其下透出。显隐动画恢复
           // Flutter app_shell：进子页下滑 1.6 倍高 + 淡出、回来滑入
           // + 淡入（位移 350ms enter/exit、透明度 300ms standard；
-          // 减动效时时长归零）。选中指示胶囊在 GlassBottomBar 内
+          // 减动效时时长归零）。选中镜片在 GlassTabsWithIcons 内
           // 滑动（350ms easeOutBack），此处只报选中下标。
           // 357 短视频模式下方导航栏渐渐透明（动画淡到半透，
           // 不消失、仍可点；切出短视频/首页渐渐恢复）
@@ -2968,13 +2965,11 @@ fun LvguoApp(
           ) {
               val anySelected = detailDrama == null && !showResources &&
                   !showDiagnostics && !searchActive
-              // 462 iOS 底栏：四项大胶囊 + 独立圆形搜索钮同排
-              // 474 收起态：胶囊宽弹簧收至56dp成左圆钮，搜索钮
-              // 钉右不动，中间让出画面；搜索态恒展开
-              BoxWithConstraints(
-                  Modifier.fillMaxWidth().navigationBarsPadding()
-                      .padding(start = 20.dp, end = 20.dp, bottom = 8.dp), // 471 底栏收窄：边距16->20
-              ) {
+              // 493 底栏改 qyin 上游 GlassTabsWithIcons：四项页签
+              // + 搜索为 actions 独立槽（槽宽56，不计入选中），
+              // 不传 backdrop 走分层光影。474 收起态保留：收成
+              // 左圆钮（当前页图标，点按恢复）+ 右搜索圆钮，
+              // 与展开条交叉淡入；搜索态恒展开。TV 无此底栏。
               val navCollapse by animateFloatAsState(
                   targetValue = if (navCollapsed && !searchActive) 1f else 0f,
                   animationSpec = if (lvMotionDuration(LvMotion.MEDIUM) == 0) {
@@ -2984,155 +2979,7 @@ fun LvguoApp(
                   },
                   label = "navCollapse",
               )
-              val capsuleWidth = (maxWidth - 64.dp) * (1f - navCollapse) +
-                  56.dp * navCollapse
-              Row(
-                  Modifier.fillMaxWidth(),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.SpaceBetween,
-              ) {
-              Box(Modifier.width(capsuleWidth)) {
-              GlassBottomBar(
-                  // 262: feed 全屏时底栏不用真模糊——Haze 模糊的
-                  // 是海报层而非视频 surface，每帧离屏渲染纯
-                  // 浪费；传 null 走假玻璃分支，其余页保留真玻璃
-                  if (immersive) null else hazeState,
-                  selectedIndex = if (anySelected) {
-                      visibleTabs.indexOf(tab)
-                  } else {
-                      -1
-                  },
-                  tabCount = visibleTabs.size,
-                  collapseFraction = navCollapse,
-                  modifier = Modifier.fillMaxWidth(),
-                  onDragSelect = { idx ->
-                      visibleTabs.getOrNull(idx)?.let { t ->
-                          if (searchActive) searchCloseRequest++
-                          tab = t; detailDrama = null
-                          showResources = false
-                          showDiagnostics = false
-                          // 418 切tab必清网页播放黑层，防收藏页全黑只底栏
-                          appState.closeWebPlay()
-                      }
-                  },
-              ) { scaleFor ->
-                  visibleTabs.forEachIndexed { tabIndex, t ->
-                      val selected = anySelected && tab == t
-                      // 选中图标轻微放大 1.12（Flutter _CapsuleTab
-                      // AnimatedScale 250ms enter），与指示胶囊滑动
-                      // 一起给选中态浮起感
-                      val tabInteraction = remember {
-                          MutableInteractionSource()
-                      }
-                      val tabPressed by tabInteraction
-                          .collectIsPressedAsState()
-                      val iconScale by animateFloatAsState(
-                          // 326 选中/滑动缩放由底栏 scaleFor 给
-                          // 整个按钮，这里只叠按压回缩。
-                          targetValue = if (tabPressed) 0.92f else 1f,
-                          // 282 停留弹性缩放：选中/按压弹簧
-                          // overshoot 回弹，减动效归零
-                          animationSpec = if (
-                              lvMotionDuration(LvMotion.SHORT) == 0
-                          ) {
-                              tween(0)
-                          } else {
-                              androidx.compose.animation.core.spring(
-                                  dampingRatio = 0.55f,
-                                  stiffness = androidx.compose
-                                      .animation.core.Spring
-                                      .StiffnessMedium,
-                              )
-                          },
-                          label = "tabIconScale",
-                      )
-                      val tabTint by animateColorAsState(
-                          targetValue = if (selected) scheme.onSurface
-                              else scheme.onSurfaceVariant,
-                          animationSpec = tween(
-                              lvMotionDuration(LvMotion.MEDIUM),
-                              easing = com.lvguo.video.ui.LvMotion.standard,
-                          ),
-                          label = "tabTint",
-                      )
-                      Column(
-                          Modifier.weight(1f).fillMaxHeight()
-                              .graphicsLayer {
-                                  val buttonScale =
-                                      scaleFor(tabIndex) * iconScale *
-                                          (1f - navCollapse * 0.25f)
-                                  scaleX = buttonScale
-                                  scaleY = buttonScale
-                                  alpha = (1f - navCollapse * 1.7f)
-                                      .coerceIn(0f, 1f)
-                              }
-                              .tvFocusHighlight(RoundedCornerShape(18.dp))
-                              .clip(RoundedCornerShape(18.dp))
-                              .semantics {
-                                  role = Role.Tab
-                                  this.selected = selected
-                              }
-                              .clickable(
-                                  interactionSource = tabInteraction,
-                                  indication = null,
-                              ) {
-                                  if (searchActive) searchCloseRequest++
-                                  tab = t; detailDrama = null
-                                  showResources = false
-                                  showDiagnostics = false
-                                  appState.closeWebPlay()
-                              }
-                              .padding(vertical = 2.dp), // 470
-                          horizontalAlignment = Alignment.CenterHorizontally,
-                          verticalArrangement = Arrangement.Center,
-                      ) {
-                          com.lvguo.video.ui.LvIconView(
-                              t.icon, size = 22.dp, // 471 底栏图标 26->22
-                              tint = tabTint,
-                              modifier = Modifier,
-                          )
-                          Text(
-                              t.label, fontSize = 11.sp, lineHeight = 12.sp, // 471 底栏字 12->11
-                              fontWeight = if (selected) {
-                                  FontWeight.SemiBold
-                              } else {
-                                  FontWeight.Normal
-                              },
-                              color = tabTint,
-                          )
-                      }
-                  }
-              }
-              // 474 收起态左圆钮：当前页图标淡入居中，点按恢复四项
-              if (navCollapse > 0.02f) {
-                  Box(
-                      Modifier.matchParentSize()
-                          .graphicsLayer {
-                              alpha = ((navCollapse - 0.35f) / 0.65f)
-                                  .coerceIn(0f, 1f)
-                              val s = 0.8f + 0.2f * navCollapse
-                              scaleX = s; scaleY = s
-                          }
-                          .then(
-                              if (navCollapse > 0.6f) {
-                                  Modifier.clickable { navCollapsed = false }
-                              } else Modifier
-                          )
-                          .semantics {
-                              contentDescription = "展开导航栏，当前页" +
-                                  (if (searchActive) "搜索" else tab.label)
-                          },
-                      contentAlignment = Alignment.Center,
-                  ) {
-                      com.lvguo.video.ui.LvIconView(
-                          tab.icon, size = 23.dp, tint = scheme.onSurface,
-                      )
-                  }
-              }
-              }
-              // 圆形搜索钮：与胶囊同高 56dp（471 由68收），搜索态实心高亮
-              // 466 图标切换补动画：实心高亮底色/图标色 250ms
-              // 渐变（原硬切），玻璃面常驻、实心色以 alpha 叠上
+              // 466 搜索态实心高亮底色/图标色渐变（原硬切）
               val searchFace by animateColorAsState(
                   targetValue = if (searchActive) {
                       scheme.onSurface
@@ -3157,40 +3004,186 @@ fun LvguoApp(
                   ),
                   label = "searchTint",
               )
+              val onSearchClick: () -> Unit = {
+                  if (!searchActive) {
+                      tabBeforeSearch = tab
+                      searchViaBottomBar = true
+                      tab = Tab.HOME
+                      detailDrama = null
+                      showResources = false
+                      showDiagnostics = false
+                      appState.closeWebPlay()
+                      searchRequest++
+                  }
+              }
               Box(
-                  Modifier.size(56.dp)
-                      .shadow(8.dp, CircleShape, clip = false)
-                      .clip(CircleShape)
-                      .glassSurface(
-                          CircleShape, elevation = 0.dp,
-                          specular = true, dense = true,
-                      )
-                      .background(searchFace, CircleShape)
-                      .semantics {
-                          role = Role.Tab
-                          this.selected = searchActive
-                          contentDescription = "搜索"
-                      }
-                      .clickable {
-                          if (!searchActive) {
-                              tabBeforeSearch = tab
-                              searchViaBottomBar = true
-                              tab = Tab.HOME
-                              detailDrama = null
-                              showResources = false
-                              showDiagnostics = false
-                              appState.closeWebPlay()
-                              searchRequest++
-                          }
-                      },
-                  contentAlignment = Alignment.Center,
+                  Modifier.fillMaxWidth().navigationBarsPadding()
+                      .padding(start = 20.dp, end = 20.dp, bottom = 8.dp)
+                      .height(56.dp), // 471 底栏高56
               ) {
-                  com.lvguo.video.ui.LvIconView(
-                      com.lvguo.video.ui.LvIcon.SEARCH, size = 23.dp, // 471 搜索图标27->23
-                      tint = searchTint,
-                  )
-              }
-              }
+                  if (navCollapse < 0.5f) {
+                      GlassTabsWithIcons(
+                          count = visibleTabs.size + 1,
+                          // 上游要求 selected 在槽位内且非 action；
+                          // 搜索/子页态无选中药丸口径改为停在当前
+                          // 页签，搜索态靠搜索槽实心高亮区分
+                          selected = visibleTabs.indexOf(tab)
+                              .coerceAtLeast(0),
+                          onSelect = { idx ->
+                              visibleTabs.getOrNull(idx)?.let { t ->
+                                  if (searchActive) {
+                                      searchCloseRequest++
+                                  }
+                                  tab = t; detailDrama = null
+                                  showResources = false
+                                  showDiagnostics = false
+                                  // 418 切tab必清网页播放黑层
+                                  appState.closeWebPlay()
+                              }
+                          },
+                          modifier = Modifier.fillMaxWidth()
+                              .height(56.dp)
+                              .shadow(
+                                  8.dp, RoundedCornerShape(50),
+                                  clip = false,
+                              )
+                              .graphicsLayer {
+                                  alpha = (1f - navCollapse * 1.7f)
+                                      .coerceIn(0f, 1f)
+                              },
+                          actions = setOf(visibleTabs.size),
+                          width = { i ->
+                              if (i == visibleTabs.size) {
+                                  56.dp
+                              } else {
+                                  Dp.Unspecified
+                              }
+                          },
+                          style = lvGlassStyle(
+                              reflection =
+                                  GlassStyle.Reflection.SOFT,
+                              radiusDp = 28f,
+                              neutralAccent = true,
+                          ),
+                          backdrop = null,
+                          caption = { i ->
+                              visibleTabs.getOrNull(i)?.let { t ->
+                                  val selected = anySelected && tab == t
+                                  Text(
+                                      t.label, fontSize = 11.sp,
+                                      lineHeight = 12.sp,
+                                      fontWeight = if (selected) {
+                                          FontWeight.SemiBold
+                                      } else {
+                                          FontWeight.Normal
+                                      },
+                                      color = if (selected) {
+                                          scheme.onSurface
+                                      } else {
+                                          scheme.onSurfaceVariant
+                                      },
+                                  )
+                              }
+                          },
+                      ) { i ->
+                          if (i == visibleTabs.size) {
+                              // 搜索独立槽：自带点击与语义，
+                              // 不参与页签选中/拖动选择
+                              Box(
+                                  Modifier.size(56.dp)
+                                      .background(searchFace, CircleShape)
+                                      .semantics {
+                                          role = Role.Tab
+                                          this.selected = searchActive
+                                          contentDescription = "搜索"
+                                      }
+                                      .clickable { onSearchClick() },
+                                  contentAlignment = Alignment.Center,
+                              ) {
+                                  com.lvguo.video.ui.LvIconView(
+                                      com.lvguo.video.ui.LvIcon.SEARCH,
+                                      size = 23.dp, tint = searchTint,
+                                  )
+                              }
+                          } else {
+                              val t = visibleTabs[i]
+                              val selected = anySelected && tab == t
+                              com.lvguo.video.ui.LvIconView(
+                                  t.icon, size = 22.dp,
+                                  tint = if (selected) {
+                                      scheme.onSurface
+                                  } else {
+                                      scheme.onSurfaceVariant
+                                  },
+                              )
+                          }
+                      }
+                  } else {
+                      // 474 收起态两圆钮：左当前页（点按恢复
+                      // 四项），右搜索钉右不动
+                      Row(
+                          Modifier.fillMaxWidth()
+                              .graphicsLayer {
+                                  alpha = ((navCollapse - 0.35f) /
+                                      0.65f).coerceIn(0f, 1f)
+                              },
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement =
+                              Arrangement.SpaceBetween,
+                      ) {
+                          GlassButton(
+                              onClick = { navCollapsed = false },
+                              modifier = Modifier.size(56.dp)
+                                  .shadow(
+                                      8.dp, CircleShape, clip = false,
+                                  )
+                                  .semantics {
+                                      contentDescription =
+                                          "展开导航栏，当前页" +
+                                              (if (searchActive) {
+                                                  "搜索"
+                                              } else {
+                                                  tab.label
+                                              })
+                                  },
+                              style = lvGlassStyle(
+                                  reflection =
+                                      GlassStyle.Reflection.SOFT,
+                                  radiusDp = 28f,
+                                  neutralAccent = true,
+                              ),
+                          ) {
+                              com.lvguo.video.ui.LvIconView(
+                                  tab.icon, size = 23.dp,
+                                  tint = scheme.onSurface,
+                              )
+                          }
+                          GlassButton(
+                              onClick = onSearchClick,
+                              modifier = Modifier.size(56.dp)
+                                  .shadow(
+                                      8.dp, CircleShape, clip = false,
+                                  )
+                                  .background(searchFace, CircleShape)
+                                  .semantics {
+                                      role = Role.Tab
+                                      this.selected = searchActive
+                                      contentDescription = "搜索"
+                                  },
+                              style = lvGlassStyle(
+                                  reflection =
+                                      GlassStyle.Reflection.SOFT,
+                                  radiusDp = 28f,
+                                  neutralAccent = true,
+                              ),
+                          ) {
+                              com.lvguo.video.ui.LvIconView(
+                                  com.lvguo.video.ui.LvIcon.SEARCH,
+                                  size = 23.dp, tint = searchTint,
+                              )
+                          }
+                      }
+                  }
               }
           }
         }

@@ -63,6 +63,10 @@ import android.net.TrafficStats
 import android.os.Build
 import android.util.Rational
 import androidx.compose.foundation.background
+import com.qyin.liquidglass.GlassStyle
+import com.qyin.liquidglass.compose.GlassButton
+import com.qyin.liquidglass.compose.GlassSlider
+import com.qyin.liquidglass.compose.GlassSurface
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -3851,14 +3855,16 @@ fun PlayerScreen(
                     targetScale = 0.85f,
                 ),
             ) {
-                Box(
-                    Modifier.padding(start = sideStart + 10.dp)
+                // 493 qyin 上游 GlassButton 解锁钮(crystal,实底保可读)
+                GlassButton(
+                    onClick = { locked = false; pokeChrome() },
+                    modifier = Modifier.padding(start = sideStart + 10.dp)
                         .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp) // 471 锁钮54->46
-                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, reflection = LvGlassReflection.CRYSTAL) // 492 播放器 crystal
-                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
-                        .tvFocusHighlight(RoundedCornerShape(50))
-                        .clickable { locked = false; pokeChrome() },
-                    contentAlignment = Alignment.Center,
+                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50)),
+                    style = lvGlassStyle(
+                        reflection = GlassStyle.Reflection.CRYSTAL,
+                        onDark = true, radiusDp = 23f,
+                    ),
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         LvIconView(LvIcon.UNLOCK, size = 18.dp, tint = Color.White)
@@ -4121,18 +4127,18 @@ fun PlayerScreen(
                 ) {
                 Row(
                     Modifier.weight(1f).height(topBarH)
-                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, reflection = LvGlassReflection.CRYSTAL) // 492 播放器 crystal
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, reflection = GlassStyle.Reflection.CRYSTAL) // 492 播放器 crystal
                         .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
                         .padding(start = 2.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        Modifier.size(40.dp) // 471 返回钮44->40
-                            .tvFocusHighlight(RoundedCornerShape(50))
-                            .clickable {
-                                releaseMpv(); PlaybackHolder.release(context); onBack()
-                            },
-                        contentAlignment = Alignment.Center,
+                    PlayerControlButton(
+                        modifier = Modifier.size(40.dp), // 471 返回钮44->40
+                        shape = RoundedCornerShape(50),
+                        onClick = {
+                            releaseMpv()
+                            PlaybackHolder.release(context); onBack()
+                        },
                     ) {
                         LvIconView(LvIcon.CHEVRON_LEFT, size = 16.dp, tint = Color.White)
                     }
@@ -4160,7 +4166,7 @@ fun PlayerScreen(
                 }
                 Row(
                     Modifier.height(topBarH)
-                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, reflection = LvGlassReflection.CRYSTAL) // 492 播放器 crystal
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, reflection = GlassStyle.Reflection.CRYSTAL) // 492 播放器 crystal
                         .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
                         .padding(start = 2.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -4183,14 +4189,12 @@ fun PlayerScreen(
                     }
                     // 461 定时（对齐 iOS 顶栏右胶囊）：直达定时面板，
                     // 已设定时显示分钟/播完本集，不再埋设置底部
-                    if (!isTv) Box(
-                        Modifier.height(40.dp).widthIn(min = 40.dp) // 471 定时钮44->40
-                            .tvFocusHighlight(RoundedCornerShape(50))
-                            .clickable {
-                                pokeChrome(); showSleepPanel = true
-                            }
-                            .padding(horizontal = 6.dp),
-                        contentAlignment = Alignment.Center,
+                    if (!isTv) PlayerControlButton(
+                        modifier = Modifier.size(width = 44.dp, height = 40.dp), // 471 定时钮44->40
+                        shape = RoundedCornerShape(50),
+                        onClick = {
+                            pokeChrome(); showSleepPanel = true
+                        },
                     ) {
                         // 468 右胶囊：网速、当前时间、月亮（定时）、设置
                         PlayerLabeledGlyph(
@@ -4204,29 +4208,29 @@ fun PlayerScreen(
                     }
                     // 305 设置与小窗互换：设置上移顶栏右端
                     // （横屏顶栏同样显示设置，底栏小窗在右端）
-                    Box(
-                        Modifier.size(40.dp) // 471 设置钮44->40
-                            .focusRequester(tvSettingsTopFocusRequester)
-                            .tvFocusHighlight(RoundedCornerShape(50))
-                            .clickable {
-                                pokeChrome()
-                                tvPanelReturnTarget = "settingsTop"
-                                showSettings = true
-                            },
-                        contentAlignment = Alignment.Center,
+                    PlayerControlButton(
+                        modifier = Modifier.size(40.dp) // 471 设置钮44->40
+                            .focusRequester(tvSettingsTopFocusRequester),
+                        shape = RoundedCornerShape(50),
+                        onClick = {
+                            pokeChrome()
+                            tvPanelReturnTarget = "settingsTop"
+                            showSettings = true
+                        },
                     ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                 }
                 }
                 // 锁定钮：左中，安全区 +10（TV 无触摸误触，隐藏）
-                if (!isTv) Box(
-                    Modifier.align(Alignment.CenterStart)
+                if (!isTv) GlassButton(
+                    onClick = { locked = true },
+                    modifier = Modifier.align(Alignment.CenterStart)
                         .padding(start = sideStart + 8.dp)
                         .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp) // 471 锁钮54->46
-                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, reflection = LvGlassReflection.CRYSTAL) // 492 播放器 crystal
-                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
-                        .tvFocusHighlight(RoundedCornerShape(50))
-                        .clickable { locked = true },
-                    contentAlignment = Alignment.Center,
+                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50)),
+                    style = lvGlassStyle(
+                        reflection = GlassStyle.Reflection.CRYSTAL,
+                        onDark = true, radiusDp = 23f,
+                    ),
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         LvIconView(LvIcon.LOCK, size = 16.dp, tint = Color.White) // 470
@@ -4243,7 +4247,7 @@ fun PlayerScreen(
                             bottom = safeBottom + if (isTv) 18.dp else 0.dp,
                         )
                         .onSizeChanged { chromeHeight = with(density) { it.height.toDp() } }
-                        .glassSurface(RoundedCornerShape(22.dp), elevation = 2.dp, specular = true, reflection = LvGlassReflection.CRYSTAL) // 492 播放器 crystal
+                        .glassSurface(RoundedCornerShape(22.dp), elevation = 2.dp, specular = true, reflection = GlassStyle.Reflection.CRYSTAL) // 492 播放器 crystal
                         .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(22.dp))
                         // 471 底胶囊内边距 h16->12 v6->4、圆角28->22
                         .padding(horizontal = if (!isTv && !isLandscape) 8.dp else 12.dp, vertical = if (isTv) 3.dp else 4.dp), // 472 竖屏内边距让给底排间距
@@ -4266,19 +4270,16 @@ fun PlayerScreen(
                     }
                     @Composable
                     fun SpeedButton() {
-                        Box(
-                            Modifier.heightIn(min = toolbarHeight)
-                                .widthIn(min = 40.dp) // 471 倍速钮宽收
-                                .focusRequester(tvSpeedFocusRequester)
-                                .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    // 305 点倍速只弹倍速（原点击轮换）
-                                    pokeChrome()
-                                    tvPanelReturnTarget = "speed"
-                                    showSpeedPanel = true
-                                }
-                                .padding(horizontal = 4.dp),
-                            contentAlignment = Alignment.Center,
+                        PlayerControlButton(
+                            modifier = Modifier
+                                .size(width = 40.dp, height = toolbarHeight)
+                                .focusRequester(tvSpeedFocusRequester),
+                            onClick = {
+                                // 305 点倍速只弹倍速（原点击轮换）
+                                pokeChrome()
+                                tvPanelReturnTarget = "speed"
+                                showSpeedPanel = true
+                            },
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
@@ -4299,10 +4300,9 @@ fun PlayerScreen(
                         // 475 全屏钮恒可手动切方向：竖版默认竖屏，
                         // 但比例误判（横版被判竖版）时不许锁死，
                         // 手动选择跨集保留。TV 不参与方向。
-                        Box(
-                            Modifier.size(width = if (isLandscape) 40.dp else 36.dp, height = toolbarHeight) // 472 竖屏全屏钮36给间距
-                                .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                .clickable {
+                        PlayerControlButton(
+                            modifier = Modifier.size(width = if (isLandscape) 40.dp else 36.dp, height = toolbarHeight), // 472 竖屏全屏钮36给间距
+                            onClick = {
                                     pokeChrome()
                                     // 471 手动切方向守卫防自动回弹
                                     manualOrientation = true
@@ -4312,8 +4312,7 @@ fun PlayerScreen(
                                         } else {
                                             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                                         }
-                                },
-                            contentAlignment = Alignment.Center,
+                            },
                         ) {
                             Box {
                                 PlayerLabeledGlyph(
@@ -4329,6 +4328,122 @@ fun PlayerScreen(
                         val trackH = if (isLandscape) 2.dp else 3.dp
                         val thumbW = if (isLandscape) 20.dp else 24.dp // 471 滑块收
                         val thumbH = if (isLandscape) 8.dp else 12.dp
+                        if (!isTv) {
+                            // 493 手机 qyin 上游 GlassSlider:deferred
+                            // 拖动只 onPreview(气泡显目标时间),松手
+                            // 提交才 seek;不传 backdrop 分层光影。
+                            // TV 走下方原 Material Slider+遥控步进。
+                            val fraction = if (scrubbing) {
+                                scrubValue
+                            } else if (durationMs > 0) {
+                                positionMs.toFloat() / durationMs
+                            } else {
+                                0f
+                            }
+                            Box(
+                                modifier.height(
+                                    if (isLandscape) 26.dp else 30.dp,
+                                ), // 471 进度行36/30->30/26
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                GlassSlider(
+                                    value = fraction.coerceIn(0f, 1f),
+                                    onValueChange = { f ->
+                                        if (durationMs > 0) {
+                                            doSeek(
+                                                (f * durationMs).toLong(),
+                                            )
+                                        }
+                                        scrubbing = false; pokeChrome()
+                                    },
+                                    deferred = true,
+                                    onPreview = { f ->
+                                        scrubbing = true; scrubValue = f
+                                    },
+                                    onCancel = { scrubbing = false },
+                                    modifier = Modifier.fillMaxWidth()
+                                        .height(
+                                            if (isLandscape) {
+                                                26.dp
+                                            } else {
+                                                30.dp
+                                            },
+                                        ),
+                                    style = lvGlassStyle(
+                                        reflection =
+                                            GlassStyle.Reflection.CRYSTAL,
+                                        onDark = true,
+                                    ),
+                                )
+                                // 缓冲段细线压在玻璃轨中心
+                                val bufferedFraction =
+                                    if (durationMs > 0) {
+                                        (curBufferedMs().toFloat() /
+                                            durationMs).coerceIn(0f, 1f)
+                                    } else {
+                                        0f
+                                    }
+                                Box(
+                                    Modifier.align(Alignment.CenterStart)
+                                        .fillMaxWidth(bufferedFraction)
+                                        .height(trackH)
+                                        .background(
+                                            Color.White
+                                                .copy(alpha = 0.45f),
+                                            RoundedCornerShape(50),
+                                        ),
+                                )
+                                // onPreview 气泡:拖动中拇指上方显
+                                // 目标时间,松手才 seek
+                                if (scrubbing && durationMs > 0) {
+                                    BoxWithConstraints(
+                                        Modifier.fillMaxWidth(),
+                                    ) {
+                                        GlassSurface(
+                                            modifier = Modifier
+                                                .align(
+                                                    Alignment.CenterStart,
+                                                )
+                                                .offset(
+                                                    x = ((maxWidth - 64.dp) *
+                                                        fraction
+                                                            .coerceIn(
+                                                                0f, 1f,
+                                                            )),
+                                                    y = (-30).dp,
+                                                )
+                                                .background(
+                                                    Color.Black
+                                                        .copy(alpha = 0.58f),
+                                                    RoundedCornerShape(50),
+                                                ),
+                                            style = lvGlassStyle(
+                                                reflection = GlassStyle
+                                                    .Reflection.CRYSTAL,
+                                                onDark = true,
+                                                radiusDp = 50f,
+                                            ),
+                                        ) {
+                                            Text(
+                                                formatTime(
+                                                    (scrubValue *
+                                                        durationMs)
+                                                        .toLong(),
+                                                ),
+                                                color = Color.White,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(
+                                                    horizontal = 10.dp,
+                                                    vertical = 4.dp,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            return
+                        }
                         Box(
                             modifier
                                 .height(if (isTv) 24.dp else if (isLandscape) 26.dp else 30.dp) // 471 进度行36/30->30/26
@@ -4547,7 +4662,7 @@ fun PlayerScreen(
                                                 elevation = 2.dp,
                                                 specular = true, solid = true,
                                                 reflection =
-                                                    LvGlassReflection.CRYSTAL,
+                                                    GlassStyle.Reflection.CRYSTAL,
                                             )
                                             .padding(
                                                 horizontal = 10.dp,
@@ -4633,18 +4748,18 @@ fun PlayerScreen(
                                 Arrangement.Start
                             },
                         ) {
-                            Box(
-                                Modifier.heightIn(min = 40.dp)
-                                    .widthIn(min = if (isLandscape) btnW else 40.dp) // 472 选集保40不挤字
-                                    .focusRequester(tvEpisodesFocusRequester)
-                                    .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        pokeChrome()
-                                        tvPanelReturnTarget = "episodes"
-                                        showEpisodes = true
-                                    }
-                                    .padding(horizontal = 4.dp),
-                                contentAlignment = Alignment.Center,
+                            PlayerControlButton(
+                                modifier = Modifier
+                                    .size(
+                                        width = if (isLandscape) btnW else 44.dp,
+                                        height = 40.dp,
+                                    ) // 472 选集保40不挤字
+                                    .focusRequester(tvEpisodesFocusRequester),
+                                onClick = {
+                                    pokeChrome()
+                                    tvPanelReturnTarget = "episodes"
+                                    showEpisodes = true
+                                },
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     LvIconView(LvIcon.GRID, size = 16.dp, tint = Color.White)
@@ -4661,8 +4776,9 @@ fun PlayerScreen(
                                 if (intentPlaying) "暂停" else "播放",
                                 "下一集",
                             ).forEachIndexed { idx, label ->
-                                Box(
-                                    Modifier.size(width = btnW, height = 42.dp)
+                                PlayerControlButton(
+                                    modifier = Modifier
+                                        .size(width = btnW, height = 42.dp)
                                         .then(
                                             if (idx == 1) {
                                                 Modifier.focusRequester(
@@ -4671,9 +4787,8 @@ fun PlayerScreen(
                                             } else {
                                                 Modifier
                                             }
-                                        )
-                                        .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                        .clickable {
+                                        ),
+                                    onClick = {
                                             pokeChrome()
                                             when (idx) {
                                                 0 -> if (chapterIndex > 0) {
@@ -4691,8 +4806,7 @@ fun PlayerScreen(
                                                     gestureText = "已经是最后一集"
                                                 }
                                             }
-                                        },
-                                    contentAlignment = Alignment.Center,
+                                    },
                                 ) {
                                     Column(
                                         horizontalAlignment =
@@ -4719,21 +4833,19 @@ fun PlayerScreen(
                             }
                             if (isTv || isLandscape) Spacer(Modifier.weight(1f))
                             SpeedButton()
-                            Box(
-                                Modifier.heightIn(min = 40.dp).widthIn(min = 40.dp)
-                                    .focusRequester(tvQualityFocusRequester)
-                                    .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        pokeChrome()
-                                        if (variant == null) {
-                                            gestureText = "画质加载中"
-                                        } else {
-                                            tvPanelReturnTarget = "quality"
-                                            showQualityPanel = true
-                                        }
+                            PlayerControlButton(
+                                modifier = Modifier
+                                    .size(width = 44.dp, height = 40.dp)
+                                    .focusRequester(tvQualityFocusRequester),
+                                onClick = {
+                                    pokeChrome()
+                                    if (variant == null) {
+                                        gestureText = "画质加载中"
+                                    } else {
+                                        tvPanelReturnTarget = "quality"
+                                        showQualityPanel = true
                                     }
-                                    .padding(horizontal = 4.dp),
-                                contentAlignment = Alignment.Center,
+                                },
                             ) {
                                 Column(
                                     horizontalAlignment =
@@ -4755,24 +4867,20 @@ fun PlayerScreen(
                             }
                             FullscreenButton()
                             if (!isTv) {
-                                Box(
-                                    Modifier.size(width = if (isLandscape) 40.dp else 36.dp, height = 42.dp) // 472 竖屏小窗钮36给间距
-                                        .tvFocusHighlight(
-                                            RoundedCornerShape(12.dp),
-                                        )
-                                        .clickable {
-                                            pokeChrome()
-                                            val pipOk = runCatching {
-                                                context.findActivity()
-                                                    ?.enterPictureInPictureMode(
-                                                        buildPipParams(),
-                                                    ) == true
-                                            }.getOrDefault(false)
-                                            if (!pipOk) {
-                                                gestureText = "小窗暂不可用"
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center,
+                                PlayerControlButton(
+                                    modifier = Modifier.size(width = if (isLandscape) 40.dp else 36.dp, height = 42.dp), // 472 竖屏小窗钮36给间距
+                                    onClick = {
+                                        pokeChrome()
+                                        val pipOk = runCatching {
+                                            context.findActivity()
+                                                ?.enterPictureInPictureMode(
+                                                    buildPipParams(),
+                                                ) == true
+                                        }.getOrDefault(false)
+                                        if (!pipOk) {
+                                            gestureText = "小窗暂不可用"
+                                        }
+                                    },
                                 ) {
                                     PlayerLabeledGlyph(
                                         PlayerGlyphKind.PIP, "小窗",
@@ -4813,7 +4921,7 @@ fun PlayerScreen(
                     )
                     .glassSurface(
                         RoundedCornerShape(24.dp),
-                        elevation = 2.dp, specular = true, solid = true, reflection = LvGlassReflection.CRYSTAL, // 492 播放器 crystal 实心
+                        elevation = 2.dp, specular = true, solid = true, reflection = GlassStyle.Reflection.CRYSTAL, // 492 播放器 crystal 实心
                     )
                     .background(
                         Color(0xFF14161A).copy(alpha = 0.72f), // 307 微信胶囊半透面板
@@ -4955,7 +5063,7 @@ fun PlayerScreen(
                     .heightIn(max = if (isLandscape) 300.dp else 440.dp)
                     .glassSurface(
                         RoundedCornerShape(24.dp),
-                        elevation = 2.dp, specular = true, solid = true, reflection = LvGlassReflection.CRYSTAL, // 492 播放器 crystal 实心
+                        elevation = 2.dp, specular = true, solid = true, reflection = GlassStyle.Reflection.CRYSTAL, // 492 播放器 crystal 实心
                     )
                     .background(
                         Color(0xFF14161A).copy(alpha = 0.72f), // 307 微信胶囊半透面板
@@ -5154,14 +5262,18 @@ fun PlayerScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(label, fontSize = 13.sp, maxLines = 1, softWrap = false, modifier = Modifier.size(width = 44.dp, height = 20.dp))
                     if (!isTv) {
-                        // 492 手机玻璃滑杆(crystal,压视频面板上)
-                        LvGlassSlider(
+                        // 493 qyin 上游玻璃滑杆(crystal,压视频面板上,
+                        // 不传 backdrop 分层光影)
+                        GlassSlider(
                             value = value.toFloat(),
                             onValueChange = { setValue(it.toInt()) },
                             valueRange = -100f..100f,
-                            reflection = LvGlassReflection.CRYSTAL,
-                            onDark = true,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).height(40.dp),
+                            style = lvGlassStyle(
+                                reflection =
+                                    GlassStyle.Reflection.CRYSTAL,
+                                onDark = true,
+                            ),
                         )
                     } else Slider(
                         value = value.toFloat(),
@@ -5454,7 +5566,7 @@ fun PlayerScreen(
             Column(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .padding(start = 12.dp + sideStart, end = 12.dp + sideEnd, bottom = safeBottom + chromeHeight + 12.dp)
-                    .glassSurface(RoundedCornerShape(24.dp), elevation = 2.dp, specular = true, solid = true, reflection = LvGlassReflection.CRYSTAL) // 492 播放器 crystal 实心
+                    .glassSurface(RoundedCornerShape(24.dp), elevation = 2.dp, specular = true, solid = true, reflection = GlassStyle.Reflection.CRYSTAL) // 492 播放器 crystal 实心
                     .background(Color(0xFF14161A).copy(alpha = 0.72f), RoundedCornerShape(24.dp))
                     .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
                     .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -5503,7 +5615,7 @@ fun PlayerScreen(
                     .heightIn(max = if (isLandscape) 300.dp else 440.dp)
                     .glassSurface(
                         RoundedCornerShape(24.dp),
-                        elevation = 2.dp, specular = true, solid = true, reflection = LvGlassReflection.CRYSTAL, // 492 播放器 crystal 实心
+                        elevation = 2.dp, specular = true, solid = true, reflection = GlassStyle.Reflection.CRYSTAL, // 492 播放器 crystal 实心
                     )
                     .background(
                         Color(0xFF14161A).copy(alpha = 0.72f), // 307 微信胶囊半透面板
@@ -5641,6 +5753,37 @@ fun PlayerScreen(
 
 /** 286 设置面板胶囊（深色实体玻璃上）：选中白底黑字，未选白 8% 底。 */
 @Composable
+/**
+ * 493 播放器控件按钮：手机走 qyin 上游 GlassButton（crystal、
+ * 不传 backdrop 分层光影），TV 走原 Box+焦点环路径，观感与
+ * 焦点口径不变。modifier 里的 focusRequester 两路都生效。
+ */
+@Composable
+private fun PlayerControlButton(
+    modifier: Modifier = Modifier,
+    shape: androidx.compose.ui.graphics.Shape =
+        RoundedCornerShape(12.dp),
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    if (LocalIsTv.current) {
+        Box(
+            modifier.tvFocusHighlight(shape).clickable { onClick() },
+            contentAlignment = Alignment.Center,
+        ) { content() }
+    } else {
+        GlassButton(
+            onClick = onClick,
+            modifier = modifier,
+            style = lvGlassStyle(
+                reflection = GlassStyle.Reflection.CRYSTAL,
+                onDark = true,
+                radiusDp = 12f,
+            ),
+        ) { content() }
+    }
+}
+
 private fun PlayerSettingsChip(
     text: String,
     selected: Boolean = false,
@@ -5648,6 +5791,52 @@ private fun PlayerSettingsChip(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    if (!LocalIsTv.current) {
+        // 493 手机 qyin 上游 GlassButton 芯片；选中白底口径保留
+        GlassButton(
+            onClick = onClick,
+            modifier = modifier.height(34.dp)
+                .background(
+                    if (selected) {
+                        Color.White
+                    } else {
+                        Color.White.copy(alpha = 0.08f)
+                    },
+                    RoundedCornerShape(50),
+                )
+                .border(
+                    1.dp,
+                    if (selected) {
+                        Color.Transparent
+                    } else {
+                        Color.White.copy(alpha = 0.14f)
+                    },
+                    RoundedCornerShape(50),
+                ),
+            enabled = enabled,
+            style = lvGlassStyle(
+                reflection = GlassStyle.Reflection.CRYSTAL,
+                onDark = true,
+                radiusDp = 17f,
+            ),
+        ) {
+            Text(
+                text, fontSize = 13.sp, maxLines = 1, softWrap = false,
+                fontWeight = if (selected) {
+                    FontWeight.SemiBold
+                } else {
+                    FontWeight.Normal
+                },
+                color = when {
+                    !enabled -> Color.White.copy(alpha = 0.35f)
+                    selected -> Color.Black
+                    else -> Color.White
+                },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+        }
+        return
+    }
     Box(
         modifier.height(34.dp)
             // 选中白底传黑框，未选保持白框
@@ -5694,6 +5883,57 @@ private fun PlayerActionChip(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    if (!LocalIsTv.current) {
+        // 493 手机 qyin 上游 GlassButton 芯片；选中白底口径保留
+        GlassButton(
+            onClick = onClick,
+            modifier = modifier.height(38.dp)
+                .background(
+                    if (selected) {
+                        Color.White
+                    } else {
+                        Color.White.copy(alpha = 0.08f)
+                    },
+                    RoundedCornerShape(50),
+                )
+                .border(
+                    1.dp,
+                    if (selected) {
+                        Color.Transparent
+                    } else {
+                        Color.White.copy(alpha = 0.14f)
+                    },
+                    RoundedCornerShape(50),
+                ),
+            style = lvGlassStyle(
+                reflection = GlassStyle.Reflection.CRYSTAL,
+                onDark = true,
+                radiusDp = 19f,
+            ),
+        ) {
+            Row(
+                Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                LvIconView(
+                    icon, size = 16.dp,
+                    tint = if (selected) Color.Black else Color.White,
+                )
+                Text(
+                    label, fontSize = 13.sp, maxLines = 1,
+                    softWrap = false,
+                    fontWeight = if (selected) {
+                        FontWeight.SemiBold
+                    } else {
+                        FontWeight.Normal
+                    },
+                    color = if (selected) Color.Black else Color.White,
+                )
+            }
+        }
+        return
+    }
     Row(
         modifier.height(38.dp)
             // 选中白底传黑框，未选保持白框

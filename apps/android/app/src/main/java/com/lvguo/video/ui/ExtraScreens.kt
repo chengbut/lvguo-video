@@ -52,6 +52,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Slider
+import com.qyin.liquidglass.GlassStyle
+import com.qyin.liquidglass.compose.GlassSlider
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -4870,21 +4872,17 @@ fun WebPlaybackScreen(
                             fontSize = 12.sp,
                         )
                         if (!isTv) {
-                            // 492 手机玻璃进度杆:deferred 拖动预览
-                            // (seekDrag 显时间),松手才 web seek
-                            LvGlassSlider(
+                            // 493 qyin 上游玻璃进度杆:deferred 拖动
+                            // 预览(seekDrag 显时间),松手提交才 web seek
+                            GlassSlider(
                                 value = seekDrag ?: if (durSec > 0) {
                                     posSec.toFloat() / durSec
                                 } else {
                                     0f
                                 },
-                                onValueChange = { seekDrag = it },
-                                deferred = true,
-                                onPreview = { seekDrag = it },
-                                onFinished = {
-                                    val f = seekDrag
+                                onValueChange = { f ->
                                     seekDrag = null
-                                    if (f != null && durSec > 0) {
+                                    if (durSec > 0) {
                                         webVideoJs(
                                             webSeekToJs(
                                                 (f * durSec).toInt(),
@@ -4892,9 +4890,15 @@ fun WebPlaybackScreen(
                                         )
                                     }
                                 },
-                                reflection = LvGlassReflection.CRYSTAL,
-                                onDark = true,
+                                deferred = true,
+                                onPreview = { seekDrag = it },
+                                onCancel = { seekDrag = null },
                                 modifier = Modifier.weight(1f),
+                                style = lvGlassStyle(
+                                    reflection =
+                                        GlassStyle.Reflection.CRYSTAL,
+                                    onDark = true,
+                                ),
                             )
                         } else Slider(
                             value = seekDrag ?: if (

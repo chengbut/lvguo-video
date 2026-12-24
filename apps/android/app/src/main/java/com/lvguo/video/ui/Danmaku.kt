@@ -58,6 +58,8 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import com.lvguo.video.module.DanmakuItem
+import com.qyin.liquidglass.compose.GlassSlider
+import com.qyin.liquidglass.compose.GlassSwitch
 import kotlin.math.roundToInt
 
 /**
@@ -418,7 +420,11 @@ fun DanmakuSettingsForm(
             if (LocalIsTv.current) {
                 Switch(prefs.bold, { onChange(prefs.copy(bold = it)) })
             } else {
-                LvGlassSwitch(prefs.bold, { onChange(prefs.copy(bold = it)) })
+                GlassSwitch(
+                    prefs.bold, { onChange(prefs.copy(bold = it)) },
+                    modifier = Modifier.size(52.dp, 32.dp),
+                    style = lvGlassStyle(),
+                )
             }
         }
         DanmakuSliderRow(
@@ -515,11 +521,12 @@ private fun DanmakuSliderRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (!LocalIsTv.current) {
-            // 492 手机玻璃滑杆(soft):拖动实时预览,松手提交回调
-            LvGlassSlider(
+            // 493 qyin 上游玻璃滑杆(soft):拖动实时预览
+            GlassSlider(
                 value = value, onValueChange = onChange,
                 valueRange = range, steps = steps,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+                style = lvGlassStyle(),
             )
         } else Slider(
             value = value, onValueChange = onChange,

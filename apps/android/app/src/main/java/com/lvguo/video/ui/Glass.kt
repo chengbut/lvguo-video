@@ -73,10 +73,20 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.HazeTint
-import dev.chrisbanes.haze.hazeEffect
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.window.Dialog
+import com.qyin.liquidglass.GlassStyle
+import com.qyin.liquidglass.compose.GlassSurface
 
 /**
  * 间距刻度（全 App 共用，勿再随手写一次性数值）：
@@ -116,6 +126,50 @@ object LvMotion {
     val springSnappy = spring<Float>(
         dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium,
     )
+    // 按压回弹（原借 qyin press Spring(28,.78) 口径，stiffness=k²）；
+    // 上游 GlassButton/GlassTabs 自带弹簧，此值只留给宿主胶囊/卡片
+    val pressSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 784f)
+}
+
+/**
+ * qyin 上游样式工厂（493 复制源码接入）：统一前景/强调色、反光档、
+ * 减动效与圆角。backdrop 一律不传——视频/滚动内容无可靠背景取样，
+ * 走上游分层光影降级；quality=AUTO 由上游 Governor 帧预算降档。
+ */
+@Composable
+fun lvGlassStyle(
+    reflection: GlassStyle.Reflection = GlassStyle.Reflection.SOFT,
+    onDark: Boolean = false,
+    radiusDp: Float? = null,
+    material: Float? = null,
+    // 底栏选中态中性色口径：强调色用前景色，不染主题色
+    neutralAccent: Boolean = false,
+): GlassStyle {
+    val dark = onDark || glassDark()
+    val foreground = if (onDark) {
+        Color.White
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val accent = if (onDark) {
+        Color.White
+    } else if (neutralAccent) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+    val reduced = lvMotionDuration(LvMotion.SHORT) == 0
+    return remember(reflection, dark, foreground, accent, radiusDp, material, reduced) {
+        GlassStyle().apply {
+            this.reflection = reflection
+            this.foreground = foreground.toArgb()
+            this.accent = accent.toArgb()
+            reduceMotion = reduced
+            quality = GlassStyle.Quality.AUTO
+            if (radiusDp != null) radius(radiusDp)
+            if (material != null) this.material = material
+        }
+    }
 }
 
 /** 入场动画：淡入+上浮+微缩放，graphicsLayer 读值不逐帧重组。 */
@@ -159,9 +213,9 @@ fun lvMotionDuration(baseMs: Int): Int {
 
 /**
  * 液态玻璃（对照 iOS 26 .glassEffect 与老版 Flutter LiquidGlass）：
- * 底栏走 Haze 真 backdrop 模糊（内容层 hazeSource 注册，胶囊内
- * 模糊背后像素 + 中性 tint + 高光描边）；其余浮层在内容层内部，
- * 无法对自身做 backdrop 模糊（hazeSource 与 hazeEffect 不能同层），
+ * 493 底栏/弹窗/播放器控件走 qyin 上游组件（见 lvGlassStyle，
+ * 不传 backdrop 分层光影）；其余浮层在内容层内部，
+ * 无法对自身做 backdrop 模糊，
  * 用老版同款三段对角渐变 + specular 边缘（顶亮线/上沿柔光/底暗线，
  * 见老版 liquid_glass.dart GlassEdgeOverlay）模拟。选中态一律玻璃
  * 高亮（中性亮面 + 描边），不用主题色实心填充。
@@ -202,12 +256,15 @@ private fun glassGradientColorsFor(dark: Boolean): List<Color> =
 @Composable
 private fun Modifier.specularOverlay(
     dark: Boolean,
-    // qyin 反光三档增益（CRYSTAL 1/SOFT .55/SUBTLE .29）；
-    // Governor LIGHT 档整层不叠（调用方门控），STANDARD 去折射环
-    reflection: LvGlassReflection = LvGlassReflection.SOFT,
-    tier: LvGlassTier = LvGlassTier.HIGH,
+    // qyin 反光三档（上游 GlassStyle.Reflection，增益口径同上游
+    // GlassLens：CRYSTAL 1/SOFT .55/SUBTLE .29）
+    reflection: GlassStyle.Reflection = GlassStyle.Reflection.SOFT,
 ): Modifier {
-    val gain = reflection.gain
+    val gain = when (reflection) {
+        GlassStyle.Reflection.CRYSTAL -> 1f
+        GlassStyle.Reflection.SOFT -> 0.55f
+        GlassStyle.Reflection.SUBTLE -> 0.29f
+    }
     return this.drawWithCache {
         val sheenBrush = Brush.verticalGradient(
             listOf(
@@ -252,7 +309,6 @@ private fun Modifier.specularOverlay(
             )
             // 273 Kyant 折射边：内圈 2dp 横向渐变亮环，
             // 模拟边缘折射高光；静态绘制不逐帧采样，流畅优先
-            if (tier != LvGlassTier.HIGH) return@onDrawWithContent
             val ringPx = 2.dp.toPx()
             drawRoundRect(
                 brush = topLineBrush,
@@ -338,11 +394,10 @@ fun Modifier.glassSurface(
     dense: Boolean = false,
     // 492 qyin 反光三档：底栏 soft/弹窗 subtle/播放器 crystal；
     // 只调高光增益，面 alpha 不降（实心定规），TV 忽略走原路径
-    reflection: LvGlassReflection = LvGlassReflection.SOFT,
+    reflection: GlassStyle.Reflection = GlassStyle.Reflection.SOFT,
 ): Modifier {
     val dark = glassDark()
     val isTv = LocalIsTv.current
-    val tier = if (isTv) LvGlassTier.HIGH else LvGlassQuality.tier
     val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.14f) // 307 实体感交阴影
     val gradient = remember(dark) { glassGradientColorsFor(dark) }
     var m = this
@@ -354,8 +409,7 @@ fun Modifier.glassSurface(
                 Modifier
             } else {
                 Modifier.shadow(
-                    // Governor LIGHT:去阴影层少合成
-                    if (tier == LvGlassTier.LIGHT) 0.dp else elevation,
+                    elevation,
                     shape, clip = false,
                     ambientColor = shadowColor,
                     spotColor = shadowColor,
@@ -393,10 +447,6 @@ fun Modifier.glassSurface(
                         isTv && solid -> 0.96f
                         isTv && dense -> 0.80f
                         isTv -> 0.76f
-                        // Governor LIGHT:面抬实少混合,实体感不降
-                        tier == LvGlassTier.LIGHT && solid -> 0.80f
-                        tier == LvGlassTier.LIGHT && dense -> 0.68f
-                        tier == LvGlassTier.LIGHT -> 0.60f
                         solid -> 0.68f
                         dense -> 0.52f
                         else -> 0.44f
@@ -433,8 +483,8 @@ fun Modifier.glassSurface(
             }
         }
     // TV 不叠 specular（4 层渐变绘制/面）
-    if (specular && !isTv && tier != LvGlassTier.LIGHT) {
-        m = m.specularOverlay(dark, reflection, tier)
+    if (specular && !isTv) {
+        m = m.specularOverlay(dark, reflection)
     }
     return m
 }
@@ -501,7 +551,7 @@ fun GlassChip(
         animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
             tween(0)
         } else {
-            LvGlassPressSpring
+            LvMotion.pressSpring
         },
         label = "chipPress",
     )
@@ -620,7 +670,7 @@ fun GlassCard(
     val pressScaleState = animateFloatAsState(
         // TV 焦点放大已够，按压 spring 长尾逐帧重绘整卡
         if (pressed && !isTv) 0.98f else 1f,
-        LvGlassPressSpring, label = "cardPress", // 492 qyin press 弹簧回弹
+        LvMotion.pressSpring, label = "cardPress", // 492 qyin press 弹簧回弹
     )
     if (onClick != null) m = m.tvFocusHighlight(shape).clickable(
         interactionSource = interaction,
@@ -664,309 +714,13 @@ fun Modifier.lvPressScale(
         animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
             tween(0)
         } else {
-            LvGlassPressSpring // 492 qyin press Spring(28,.78) 回弹
+            LvMotion.pressSpring // 492 qyin press Spring(28,.78) 回弹
         },
         label = "lvPressScale",
     )
     return this.graphicsLayer {
         scaleX = scaleState.value
         scaleY = scaleState.value
-    }
-}
-
-/**
- * 悬浮玻璃底栏：Haze 真 backdrop 模糊胶囊（对照 iOS 26 TabView
- * 液态玻璃底栏；老版 _CapsuleBar 专用参数 blur 30、tint 0.7、
- * specular 开、高 64、左右边距 16、底距 10 + 安全区）。hazeState
- * 由内容层 hazeSource 注册；无 state 时退化为 specular 玻璃面。
- * API < 31 无 RenderEffect，Haze 退化为 tint 遮罩——此时把 tint
- * 浓度抬高保文字对比，不让底栏在老系统上变成一片透明。
- *
- * 选中指示（恢复 Flutter _CapsuleBar 动画，安卓移植时丢了）：
- * 一块浅色高亮药丸（段宽-10 × 52、圆角 26、亮近白/暗白 .18、
- * 顶部高光渐变 white 暗 .25/亮 .5→0 stop .55、细白边
- * 暗 .22/亮 .45）在段间滑动，弹簧滑动微回弹；
- * 玻璃上沿另压一条高光带（左右收 28、高 26、white 暗 .22/
- * 亮 .45→0，老版原值）。[selectedIndex] < 0（详情等子页）时
- * 指示淡出。调用方须让每个 tab 等宽（weight 1）与指示段对齐。
- */
-@Composable
-fun GlassBottomBar(
-    hazeState: HazeState? = null,
-    selectedIndex: Int = -1,
-    tabCount: Int = 0,
-    onDragSelect: (Int) -> Unit = {},
-    // 474 下滑收圆钮：0=四项胶囊，1=只剩左圆（宽由调用方动画到56dp）
-    collapseFraction: Float = 0f,
-    modifier: Modifier = Modifier,
-    // 326 导航左右滑：外框不动，内部按钮按与滑动位置的
-    // 距离动态缩放，scaleFor(index) 给每个按钮倍率。
-    content: @Composable RowScope.((Int) -> Float) -> Unit,
-) {
-    // 282 椭圆导航栏：全圆角胶囊（用户定，改回椭圆）
-    val shape = RoundedCornerShape(50)
-    var dragXPx by remember { mutableFloatStateOf(-1f) }
-    // 326 外框不动：删整栏拖动放大，只缩放内部按钮/药丸。
-    val pillScale by animateFloatAsState(
-        targetValue = if (dragXPx >= 0f) 1.12f else 1f,
-        animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
-            tween(0)
-        } else {
-            LvGlassPressSpring // 492 qyin press 回弹
-        },
-        label = "navPillScale",
-    )
-    val dark = glassDark()
-    val bg = MaterialTheme.colorScheme.background
-    val isTv = LocalIsTv.current
-    // 492 Governor:底栏绘制喂帧时间(闲置不喂),慢帧自动降光影档
-    val tier = if (isTv) LvGlassTier.HIGH else LvGlassQuality.tier
-    // TV 禁 Haze backdrop 模糊：18dp 模糊压在滚动网格上
-    // 每帧全屏采样，低端盒子卡顿主因；走实体玻璃面
-    val realBlur = !isTv && Build.VERSION.SDK_INT >= 31
-    // 462 边距/安全区由调用方 Row 统一给（胶囊+搜索圆钮同排）
-    var m = modifier
-        // TV 跳过 shadow modifier 本身（shadow(0.dp) 仍建层，
-        // 同 glassSurface 口径）；手机 8dp 阴影不变
-        .then(
-            if (isTv) {
-                Modifier
-            } else {
-                Modifier.shadow(
-                    8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
-                    ambientColor = Color.Black.copy(
-                        alpha = if (dark) 0.25f else 0.12f,
-                    ),
-                    spotColor = Color.Black.copy(
-                        alpha = if (dark) 0.25f else 0.12f,
-                    ),
-                )
-            },
-        )
-        .clip(shape)
-    val hazeStyle = remember(bg, dark, realBlur, tier) {
-        HazeStyle(
-            backgroundColor = bg,
-            tint = HazeTint(
-                when {
-                    dark && realBlur -> Color.Black.copy(alpha = 0.34f) // 307 微信胶囊半透磨砂，304 的 .45 太死
-                    dark -> Color.Black.copy(alpha = 0.62f)
-                    realBlur -> Color(0xFFF2F2F4).copy(alpha = 0.42f) // 307 灰白半透透内容，304 纯白 .55 全白
-                    else -> Color(0xFFF2F2F4).copy(alpha = 0.78f)
-                }
-            ),
-            // 260：30->24dp 模糊 + 关噪点 shader，底栏压在
-            // 视频上时 GPU 负担明显降，玻璃观感基本不变
-            // （借 Kyant0 backdrop/Cloudy 的降采样模糊口径）
-            // 273 Kyant 口径：真玻璃只给底栏/搜索等静态面，
-            // blur 压到 8dp（2-8 档）保流畅；视频上走假玻璃
-            // （glassSurface 渐变+折射边，不做 backdrop 采样）
-            blurRadius = when (tier) {
-                // Governor 降档:模糊半径降/关,跟手第一
-                LvGlassTier.HIGH -> 18.dp // 307 磨砂靠模糊不靠刷白
-                LvGlassTier.STANDARD -> 12.dp
-                LvGlassTier.LIGHT -> 0.dp
-            },
-            noiseFactor = 0.02f,
-        )
-    }
-    m = if (hazeState != null && !isTv) {
-        m.hazeEffect(state = hazeState, style = hazeStyle)
-    } else {
-        m.glassSurface(shape, elevation = 0.dp, specular = true, dense = true, reflection = LvGlassReflection.SOFT) // 492 底栏 soft 档;307 首页底栏假玻璃半透灰白，同微信胶囊，不再 .94 全白
-    }
-    if (hazeState != null && !isTv) {
-        // 有限终点描边（旧 border 渐变 endY=∞，同 glassSurface）；
-        // 非 Haze 路径 glassSurface 内已画，不重复
-        m = m.drawWithContent {
-            drawContent()
-            drawGlassBorder(shape, dark)
-        }
-    }
-    // Haze 路径没走 glassSurface，specular 层（含色散边+入场光扫）
-    // 在此补上；非 Haze 路径已在 glassSurface 内叠过，不重复
-    if (hazeState != null && !isTv && tier != LvGlassTier.LIGHT) {
-        m = m.specularOverlay(dark, LvGlassReflection.SOFT, tier)
-    }
-    // Governor 采样点:只在底栏真绘制时喂帧,无常驻帧回调
-    if (!isTv) {
-        m = m.drawWithContent {
-            LvGlassQuality.onFrame(System.nanoTime())
-            drawContent()
-        }
-    }
-    BoxWithConstraints(m) {
-        if (tabCount > 0) {
-            val segment = maxWidth / tabCount
-            // 278 -1（子页）原位淡出，不滑回第一格
-            var lastSelected by remember { mutableIntStateOf(selectedIndex.coerceAtLeast(0)) }
-            SideEffect { if (selectedIndex >= 0) lastSelected = selectedIndex }
-            // 279 药丸跟手拖动：拖动中直跟手指，松手吸附最近段
-            val density = LocalDensity.current
-            val indicatorX by animateDpAsState(
-                targetValue = if (dragXPx >= 0f) {
-                    with(density) { dragXPx.toDp() }
-                } else {
-                    segment * lastSelected.coerceIn(0, (tabCount - 1).coerceAtLeast(0)) + 5.dp
-                },
-                // 277 导航切换：弹簧滑动（微回弹不抖），
-                // 减动效时 lvMotionDuration 归零走 tween
-                animationSpec = if (dragXPx >= 0f || isTv) {
-                    // TV 药丸直达不弹簧（逐帧 offset 重绘）
-                    tween(if (isTv) 120 else 0)
-                } else if (lvMotionDuration(LvMotion.INDICATOR) == 0) {
-                    tween(0)
-                } else {
-                    // 492 qyin tabs position Spring(39,.86)
-                    spring(dampingRatio = 0.86f, stiffness = 1521f)
-                },
-                label = "tabIndicatorX",
-            )
-            val indicatorAlpha by animateFloatAsState(
-                targetValue = if (selectedIndex >= 0) {
-                    (1f - collapseFraction * 1.8f).coerceIn(0f, 1f)
-                } else 0f,
-                animationSpec = tween(
-                    lvMotionDuration(LvMotion.MEDIUM),
-                    easing = LvMotion.standard,
-                ),
-                label = "tabIndicatorAlpha",
-            )
-            // 选中药丸（iOS 截图同款）：图标+标签背后的浅色
-            // 胶囊（亮色近白、暗色白 18%），段间弹簧滑动
-            val indicatorShape = RoundedCornerShape(50)
-            Box(
-                Modifier.align(Alignment.CenterStart)
-                    // 动画值在布局/绘制相位读，不逐帧重组整条底栏
-                    .offset { IntOffset(indicatorX.roundToPx(), 0) }
-                    .width(segment - 10.dp)
-                    .height(46.dp) // 471 底栏缩小：药丸 56->46
-                    .graphicsLayer {
-                        alpha = indicatorAlpha
-                        scaleX = pillScale; scaleY = pillScale
-                    }
-                    // 262: 移动中的指示药丸去掉阴影（逐帧阴影
-                    // 重绘是胶囊滑动卡顿源之一），高光+描边保
-                    // 液态玻璃观感
-                    .clip(indicatorShape)
-                    .background(
-                        if (dark) {
-                            Color.White.copy(alpha = 0.22f) // 307 灰药丸
-                        } else {
-                            Color(0xFFE6E6EA).copy(alpha = 0.88f) // 307 微信浅灰实面药丸
-                        },
-                        indicatorShape,
-                    )
-                    .drawWithCache {
-                        val brush = Brush.verticalGradient(
-                            0f to Color.White.copy(
-                                alpha = 0.10f, // 307 药丸高光不冲灰
-                            ),
-                            0.55f to Color.Transparent,
-                            startY = 0f,
-                            endY = size.height,
-                        )
-                        onDrawBehind { drawRect(brush) }
-                    }
-                    .border(
-                        1.dp,
-                        if (dark) Color.White.copy(alpha = 0.30f)
-                        else Color.Black.copy(alpha = 0.04f),
-                        indicatorShape,
-                    )
-            )
-            // 玻璃上沿高光带（老版 Positioned left/right 28、h26）
-            Box(
-                Modifier.align(Alignment.TopCenter)
-                    .padding(horizontal = 28.dp)
-                    .fillMaxWidth()
-                    .height(18.dp)
-                    .drawWithCache {
-                        // 有限 endY（background 渐变默认 endY=∞）
-                        val brush = Brush.verticalGradient(
-                            listOf(
-                                Color.White.copy(
-                                    alpha = if (dark) 0.14f else 0.12f, // 307 上沿高光带减淡
-                                ),
-                                Color.Transparent,
-                            ),
-                            startY = 0f,
-                            endY = size.height,
-                        )
-                        onDrawBehind { drawRect(brush) }
-                    }
-            )
-        }
-        // 按钮缩放位置：拖动跟手，松手弹簧落到选中格，
-        // 相邻按钮随进度此消彼长。
-        val densityForScale = LocalDensity.current
-        val settledPos by animateFloatAsState(
-            targetValue = selectedIndex.coerceAtLeast(0).toFloat(),
-            animationSpec = if (isTv ||
-                lvMotionDuration(LvMotion.SHORT) == 0
-            ) {
-                // TV 按钮不做距离缩放动画（settledPos 逐帧
-                // 重组整栏）；scaleFor 静态按选中格算
-                tween(0)
-            } else {
-                spring(
-                    dampingRatio = 0.55f,
-                    stiffness = Spring.StiffnessMedium,
-                )
-            },
-            label = "navButtonPos",
-        )
-        val buttonPos = if (dragXPx >= 0f && tabCount > 0) {
-            val segmentPx = with(densityForScale) {
-                (maxWidth / tabCount).toPx()
-            }
-            val insetPx = with(densityForScale) { 5.dp.toPx() }
-            ((dragXPx - insetPx) / segmentPx)
-                .coerceIn(0f, (tabCount - 1).coerceAtLeast(0).toFloat())
-        } else {
-            settledPos
-        }
-        val scaleFor: (Int) -> Float = { index ->
-            if (selectedIndex < 0 && dragXPx < 0f) {
-                1f
-            } else {
-                val proximity = (1f - kotlin.math.abs(
-                    buttonPos - index,
-                )).coerceIn(0f, 1f)
-                1f + 0.10f * proximity // 471 选中放大收一档
-            }
-        }
-        Row(
-            Modifier.height(56.dp) /*471 胶囊高 68->56*/.pointerInput(tabCount, selectedIndex, collapseFraction > 0.5f) {
-                if (tabCount <= 0 || selectedIndex < 0 || collapseFraction > 0.5f) return@pointerInput
-                val segmentPx = size.width.toFloat() / tabCount
-                val insetPx = 5.dp.toPx()
-                detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        dragXPx = (offset.x - segmentPx / 2f)
-                            .coerceIn(insetPx, maxOf(insetPx, size.width - segmentPx + insetPx))
-                    },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        val base = if (dragXPx >= 0f) dragXPx
-                            else segmentPx * selectedIndex + insetPx
-                        dragXPx = (base + dragAmount)
-                            .coerceIn(insetPx, maxOf(insetPx, size.width - segmentPx + insetPx))
-                    },
-                    onDragEnd = {
-                        val idx = kotlin.math.round(
-                            (dragXPx - insetPx) / segmentPx,
-                        ).toInt().coerceIn(0, tabCount - 1)
-                        dragXPx = -1f
-                        if (idx != selectedIndex) onDragSelect(idx)
-                    },
-                    onDragCancel = { dragXPx = -1f },
-                )
-            },
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            content(scaleFor)
-        }
     }
 }
 
@@ -1021,6 +775,9 @@ fun Modifier.hapticTouch(): Modifier = pointerInput(Unit) {
  * 315 登录弹窗太浅（0.84 半透压在「我的」页上，下层文字
  * 全透出来）：弹窗一律 0.98 近实底（同 314 类别弹窗口径），
  * 只留一丝玻璃感，实体感强、不透字；边框同步加深。
+ * 493 手机改 qyin 上游 GlassSurface（subtle 反光、哑光实底、
+ * 不传 backdrop 走分层光影）；TV 走原 AlertDialog 路径，
+ * 焦点环/初始焦点口径不变。
  */
 @Composable
 fun GlassAlertDialog(
@@ -1031,6 +788,84 @@ fun GlassAlertDialog(
     title: @Composable (() -> Unit)? = null,
     text: @Composable (() -> Unit)? = null,
 ) {
+    if (!LocalIsTv.current) {
+        val shape = RoundedCornerShape(28.dp)
+        Dialog(onDismissRequest = onDismissRequest) {
+            GlassSurface(
+                modifier = modifier.hapticTouch()
+                    .widthIn(min = 280.dp, max = 560.dp)
+                    .heightIn(
+                        max = (LocalConfiguration.current
+                            .screenHeightDp * 0.9f).dp,
+                    )
+                    // 315 近实底垫在玻璃面下，不透下层字
+                    .background(
+                        if (glassDark()) {
+                            MaterialTheme.colorScheme.surface
+                                .copy(alpha = 0.98f)
+                        } else {
+                            Color(0xFFECECF0).copy(alpha = 0.98f)
+                        },
+                        shape,
+                    )
+                    .border(
+                        1.dp,
+                        if (glassDark()) {
+                            Color.White.copy(alpha = 0.20f)
+                        } else {
+                            Color.Black.copy(alpha = 0.10f)
+                        },
+                        shape,
+                    ),
+                style = lvGlassStyle(
+                    reflection = GlassStyle.Reflection.SUBTLE,
+                    radiusDp = 28f,
+                    material = 1f,
+                ),
+                // 无可靠背景取样：不传 backdrop，分层光影降级
+                backdrop = null,
+            ) {
+                Column(Modifier.padding(24.dp)) {
+                    if (title != null) {
+                        CompositionLocalProvider(
+                            LocalContentColor provides
+                                MaterialTheme.colorScheme.onSurface,
+                            LocalTextStyle provides
+                                MaterialTheme.typography.headlineSmall,
+                        ) { title() }
+                        Spacer(Modifier.height(16.dp))
+                    }
+                    if (text != null) {
+                        Box(
+                            Modifier.weight(1f, fill = false)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            CompositionLocalProvider(
+                                LocalContentColor provides
+                                    MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                LocalTextStyle provides
+                                    MaterialTheme.typography.bodyMedium,
+                            ) { text() }
+                        }
+                        Spacer(Modifier.height(24.dp))
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (dismissButton != null) {
+                            dismissButton()
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        confirmButton()
+                    }
+                }
+            }
+        }
+        return
+    }
     AlertDialog(
         onDismissRequest = onDismissRequest,
         // TV：按钮焦点环；默认焦点落取消/安全项（无取消时落确认），
@@ -1063,41 +898,9 @@ fun GlassAlertDialog(
         modifier = modifier.hapticTouch()
             .border(
                 1.dp,
-                // 492 弹窗 subtle 档:细边弱一档,近实底不变(315)
                 if (glassDark()) Color.White.copy(alpha = 0.20f)
                 else Color.Black.copy(alpha = 0.10f),
                 RoundedCornerShape(28.dp),
-            )
-            .then(
-                if (LocalIsTv.current) {
-                    Modifier
-                } else {
-                    // subtle 顶柔光:分层光影不采样背景,实心不透字
-                    Modifier.clip(RoundedCornerShape(28.dp))
-                        .drawWithCache {
-                            val sheen = Brush.verticalGradient(
-                                listOf(
-                                    Color.White.copy(
-                                        alpha = 0.10f *
-                                            LvGlassReflection.SUBTLE.gain +
-                                            0.03f,
-                                    ),
-                                    Color.Transparent,
-                                ),
-                                startY = 0f,
-                                endY = size.height * 0.35f,
-                            )
-                            onDrawWithContent {
-                                drawContent()
-                                drawRect(
-                                    sheen,
-                                    size = Size(
-                                        size.width, size.height * 0.35f,
-                                    ),
-                                )
-                            }
-                        }
-                },
             ),
         shape = RoundedCornerShape(28.dp),
         containerColor = if (glassDark()) {

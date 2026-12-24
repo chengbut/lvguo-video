@@ -52,6 +52,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
+import com.qyin.liquidglass.compose.GlassSlider
+import com.qyin.liquidglass.compose.GlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -2581,8 +2583,12 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                     },
                 )
             } else {
-                // 492 手机玻璃开关:整行点按仍可切换,开关拖动跟手
-                LvGlassSwitch(checked, onChange)
+                // 493 qyin 上游玻璃开关:整行点按仍可切换,开关拖动跟手
+                GlassSwitch(
+                    checked, onChange,
+                    modifier = Modifier.size(52.dp, 32.dp),
+                    style = lvGlassStyle(),
+                )
             }
         }
     }
@@ -4988,8 +4994,8 @@ fun MineScreen(
                                 .onSurfaceVariant,
                         )
                     }
-                    // 492 手机玻璃滑杆(此块本就 !isTv)
-                    LvGlassSlider(
+                    // 493 qyin 上游玻璃滑杆(此块本就 !isTv)
+                    GlassSlider(
                         value = settings.hapticIntensity,
                         onValueChange = { value ->
                             onSettingsChange(
@@ -5003,7 +5009,8 @@ fun MineScreen(
                             com.lvguo.video.data.LvHaptics.tick()
                         },
                         valueRange = 0f..1f,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().height(40.dp),
+                        style = lvGlassStyle(),
                     )
                 }
             }
@@ -6177,7 +6184,11 @@ private fun InstalledModuleCard(
                         onClick = { onToggleEnabled(m, !m.enabled) },
                     )
                 } else {
-                    LvGlassSwitch(m.enabled, { onToggleEnabled(m, it) }) // 492 手机玻璃开关(TV 走胶囊钮)
+                    GlassSwitch(
+                        m.enabled, { onToggleEnabled(m, it) },
+                        modifier = Modifier.size(52.dp, 32.dp),
+                        style = lvGlassStyle(),
+                    ) // 493 qyin 上游玻璃开关(TV 走胶囊钮)
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -6309,9 +6320,11 @@ private fun InstalledModuleCard(
                             },
                         )
                     } else {
-                        LvGlassSwitch(
+                        GlassSwitch(
                             m.shortVideoMode,
                             { onSetShortVideoMode(m, it) },
+                            modifier = Modifier.size(52.dp, 32.dp),
+                            style = lvGlassStyle(),
                         )
                     }
                 }
