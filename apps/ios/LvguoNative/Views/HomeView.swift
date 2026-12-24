@@ -307,77 +307,7 @@ struct HomeView: View {
                         }
                     }
                 } else {
-                    ScrollViewReader { scrollProxy in
-                    ZStack(alignment: .bottomTrailing) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        headerRow(
-                            provider: provider,
-                            scrollProxy: scrollProxy
-                        )
-                        .padding(.horizontal, 16)
-                        // 改动2：标题行上移贴近状态栏，安全区内留2pt不重叠
-                        .padding(.top, 2)
-                        .padding(.bottom, 4)
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 16) {
-                                // 回顶部锚点必须在滚动内容内
-                                // 首项（旧版挂在滚动区外的
-                                // 页头上，scrollTo 滚不动）
-                                Color.clear
-                                    .frame(height: 1)
-                                    .id("homeTop")
-                                stationContent(provider: provider)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 16)
-                            .animation(
-                                GlassAnim.fade, value: homeContentState
-                            )
-                        }
-                        // 下拉刷新（抖音 1.0.15 换批）：只
-                        // 有用户下拉才传 refresh+seen，首
-                        // 开/后台刷新不传（见 loadFirstPage）
-                        .refreshable {
-                            guard settings.homePullRefresh
-                            else { return }
-                            await refreshHomeManually()
-                        }
-                        .onScrollGeometryChange(for: CGFloat.self) {
-                            $0.contentOffset.y
-                        } action: { _, y in
-                            let show = y > 600
-                            if show != showBackToTop {
-                                withAnimation(GlassAnim.fade) {
-                                    showBackToTop = show
-                                }
-                            }
-                        }
-                    }
-                    // 改动5：回顶部悬浮玻璃圆钮，搜索圆钮上方，顶部隐藏
-                    if showBackToTop {
-                        Button {
-                            Haptics.selection()
-                            withAnimation(GlassAnim.select) {
-                                scrollProxy.scrollTo("homeTop", anchor: .top)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 48, height: 48)
-                                .glassEffect(.regular.interactive(), in: Circle())
-                                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
-                                .frame(width: 56, height: 56)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("回到最上方")
-                        // 紧贴底栏搜索圆钮上方同列对齐
-                        .padding(.trailing, 16)
-                        .padding(.bottom, 10)
-                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
-                    }
-                    }
-                    }
+                    gridHome(provider: provider)
                 }
             }
             .onAppear {
@@ -582,6 +512,85 @@ struct HomeView: View {
         guard !fixed.isEmpty, selectedCategory != fixed
         else { return }
         selectCategory(fixed)
+    }
+
+    /// 网格首页（build248 自 body 拆出：body
+    /// 表达式过大在旧 Xcode 类型检查超时）
+    @ViewBuilder
+    private func gridHome(
+        provider: ModuleProvider?
+    ) -> some View {
+                    ScrollViewReader { scrollProxy in
+                    ZStack(alignment: .bottomTrailing) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        headerRow(
+                            provider: provider,
+                            scrollProxy: scrollProxy
+                        )
+                        .padding(.horizontal, 16)
+                        // 改动2：标题行上移贴近状态栏，安全区内留2pt不重叠
+                        .padding(.top, 2)
+                        .padding(.bottom, 4)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                // 回顶部锚点必须在滚动内容内
+                                // 首项（旧版挂在滚动区外的
+                                // 页头上，scrollTo 滚不动）
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("homeTop")
+                                stationContent(provider: provider)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 16)
+                            .animation(
+                                GlassAnim.fade, value: homeContentState
+                            )
+                        }
+                        // 下拉刷新（抖音 1.0.15 换批）：只
+                        // 有用户下拉才传 refresh+seen，首
+                        // 开/后台刷新不传（见 loadFirstPage）
+                        .refreshable {
+                            guard settings.homePullRefresh
+                            else { return }
+                            await refreshHomeManually()
+                        }
+                        .onScrollGeometryChange(for: CGFloat.self) {
+                            $0.contentOffset.y
+                        } action: { _, y in
+                            let show = y > 600
+                            if show != showBackToTop {
+                                withAnimation(GlassAnim.fade) {
+                                    showBackToTop = show
+                                }
+                            }
+                        }
+                    }
+                    // 改动5：回顶部悬浮玻璃圆钮，搜索圆钮上方，顶部隐藏
+                    if showBackToTop {
+                        Button {
+                            Haptics.selection()
+                            withAnimation(GlassAnim.select) {
+                                scrollProxy.scrollTo("homeTop", anchor: .top)
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.body.weight(.semibold))
+                                .frame(width: 48, height: 48)
+                                .glassEffect(.regular.interactive(), in: Circle())
+                                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+                                .frame(width: 56, height: 56)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("回到最上方")
+                        // 紧贴底栏搜索圆钮上方同列对齐
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                    }
+                    }
+                    }
     }
 
     /// 悬浮页头：当前模块名胶囊 + 站源侧按钮（眼睛 /

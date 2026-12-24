@@ -3571,7 +3571,20 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         }
 
         func kernelSetVolume(_ volume: Float) {
-            layer?.player.volume = volume
+            // KSPlayer 无 volume 成员：走 FFmpeg
+            // 音频滤镜 volume= 上限，与 EQ 同机制
+            // 就地重建滤镜图、不重开流；只动
+            // volume= 项，其余音频滤镜原样保留
+            guard let layer else { return }
+            var filters = layer.options.audioFilters.filter {
+                !$0.hasPrefix("volume=")
+            }
+            if volume < 1 {
+                filters.append(
+                    "volume="
+                        + String(format: "%.2f", volume))
+            }
+            layer.options.audioFilters = filters
         }
 
         /// 画面调节（2.3.5，Q1）：KSPlayer 滤镜面。
