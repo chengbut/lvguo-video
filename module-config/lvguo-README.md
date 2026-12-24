@@ -6,7 +6,7 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.34，sha256 `da8f89f679fdb373686701fb83535044e19fa045f805b270c89e33a0f01c140d`，size 299528。
+当前版本 4.0.35，sha256 `9df54538637cabc8f878e1e5279a40e1ef25e906aaa92cdc929223e6f1c4440c`，size 300588。
 
 4.0.28 空响应退避熔断(日记658《一昭成名》78集):官方间歇空正文时签名+App双路都空即全局冷却45秒,不再扇出官网/换身份/重映射,冷却期直接报暂时失败不发取流请求,同集并发单飞合并,成功清冷却。真下架判定不变。含4.0.27全部。离线单测+审计过,真机未验。
 
@@ -25,3 +25,5 @@
 4.0.33回归4.0.24正常播放版(老板2026-12-24下令回归):取流逻辑与4.0.24原样一致,仅版本号递增到4.0.33。真机未验。
 
 4.0.34以4.0.24为底升级官方接口(老板2026-12-24批准):74732画像统一、Medusa字段21 377→369、device envelope补齐36字段、video_model/v1平坦gzip主取流+preload/v1回退+video_tab空体摘要、账号隔离匿名取流全档五档齐全默认最高(缺档继续回退合并补档,全路仍缺如实报错)、空包不轮换身份不扇出不判下架不负缓存。不含4.0.28-4.0.32改法。离线单测过,真机未验。
+
+4.0.35修日记677/678:video_model JSON字符串先直解析(旧base64先解致iOS四路格式异常),兼容对象/base64/双层JSON/多层嵌套/dynamic_video;清4.0.32旧空冷却残留,冷却只认本版实测;失败日志带HTTP状态/正文字节/脱敏前200字。离线单测过,真机未验。

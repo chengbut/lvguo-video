@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.34",
+  "version": "4.0.35",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.34.zip",
-  "sha256": "da8f89f679fdb373686701fb83535044e19fa045f805b270c89e33a0f01c140d",
-  "size": 299528,
-  "released_at": "2026-12-24T09:54:32.490429+00:00",
-  "note": "4.0.34以4.0.24为底升级官方接口:74732画像统一、Medusa字段21=369、envelope补齐36字段、video_model/v1平坦gzip主取流+preload/v1回退、账号隔离匿名取流全档五档齐全默认最高、空包不轮换不判下架不负缓存。不含4.0.28-4.0.32退避熔断/多身份改法。离线单测过,真机未验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.35.zip",
+  "sha256": "9df54538637cabc8f878e1e5279a40e1ef25e906aaa92cdc929223e6f1c4440c",
+  "size": 300588,
+  "released_at": "2026-12-24T10:02:04.238795+00:00",
+  "note": "4.0.35修日记677/678四路格式异常:video_model为JSON字符串,旧解析先base64解码被iOS宽容解码器解成垃圾;改先直解析仅base64形态才解码,兼容多层嵌套/dynamic_video;清4.0.32旧空冷却残留;失败带响应形态诊断(状态/字节/脱敏前200字)。全档五档/账号隔离匿名/单套画像不变。离线单测过,真机未验。"
 }
