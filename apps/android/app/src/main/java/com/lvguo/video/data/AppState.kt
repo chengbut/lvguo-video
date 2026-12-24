@@ -6958,7 +6958,10 @@ class AppState(context: Context) {
                 throw e
             } catch (e: Exception) {
                 lastError = e
-                if (attempt + 1 < attempts) {
+                // 下架/官方空返回不自动重试：600ms 后同结果且放大限流
+                val noRetry = Regex("下架|返回为空|冷却中")
+                    .containsMatchIn(e.message ?: "")
+                if (attempt + 1 < attempts && !noRetry) {
                     DiaryStore.add(
                         "取流失败自动重试：《${drama.title}》$tag " +
                             "${e.message ?: "取流失败"}",

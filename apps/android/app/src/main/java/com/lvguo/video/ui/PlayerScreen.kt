@@ -1864,14 +1864,19 @@ fun PlayerScreen(
         recoveryText = "正在准备播放"
         onNeedVariants(chapterIndex)
         var ok = false
+        var lastResolveError = ""
         for (tryIndex in 0..1) {
             val resolved = withTimeoutOrNull(20_000L) {
-                runCatching { onRecoverResolve(chapterIndex) }.getOrNull()
+                runCatching { onRecoverResolve(chapterIndex) }
+                    .onFailure { lastResolveError = it.message ?: "" }
+                    .getOrNull()
             }
             if (!resolved.isNullOrEmpty()) {
                 ok = true
                 break
             }
+            // 下架/官方空返回冷却期重试只会放大限流，直接落失败页透传原因
+            if (Regex("下架|返回为空|冷却中").containsMatchIn(lastResolveError)) break
             if (tryIndex == 0) delay(1500L)
         }
         // 266 取址成功即撤「正在准备播放」：旧版只在首帧+
@@ -1879,7 +1884,10 @@ fun PlayerScreen(
         // 画面已出文字还挂着转圈（截图症状）
         if (ok && recoveryText == "正在准备播放") recoveryText = ""
         if (!ok && variant == null) {
-            terminalFailure("open_exception", "取播放地址失败")
+            terminalFailure(
+                "open_exception",
+                lastResolveError.ifBlank { "取播放地址失败" },
+            )
         }
     }
 
