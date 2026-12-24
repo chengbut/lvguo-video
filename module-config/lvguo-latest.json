@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.31",
+  "version": "4.0.32",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.31.zip",
-  "sha256": "6b55e822fc11773313089e07b49c3878464a850651649eabae94187332087d2f",
-  "size": 302051,
-  "released_at": "2026-12-24T09:16:59.068467+00:00",
-  "note": "4.0.31空返回全局冷却5分钟起指数退避至30分钟封顶,冷却期零官方请求;单次取流只走一路登录态优先,空返回不换身份不扇出。真机未验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.32.zip",
+  "sha256": "cb955fc219ed34c2eb1e018cb8a76b85dd8b2673c74fc1c27786a71d768707cd",
+  "size": 305239,
+  "released_at": "2026-12-24T09:32:12.412222+00:00",
+  "note": "4.0.32匿名恢复原取流五档;多设备多匿名身份整套绑定持久化克制轮换,单身份冷却换下一个,多身份都空才全局冷却;账号隔离只保记录不取流。真机未验。"
 }
