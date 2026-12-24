@@ -6,7 +6,9 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.27，sha256 `88c1b45ccf7a737a63d54fd2db3469bc221cd8acb59fb42760f0db73395cb376`，size 301993。
+当前版本 4.0.28，sha256 `347ebb80dbfdb67ad6e2fafabdc7d8960f1d6b3ce3e6154123672fdce6704f07`，size 302961。
+
+4.0.28 空响应退避熔断(日记658《一昭成名》78集):官方间歇空正文时签名+App双路都空即全局冷却45秒,不再扇出官网/换身份/重映射,冷却期直接报暂时失败不发取流请求,同集并发单飞合并,成功清冷却。真下架判定不变。含4.0.27全部。离线单测+审计过,真机未验。
 
 4.0.27 下架误判修复(日记640《一昭成名》第49集):空响应/限流不再误判官方下架,明确下架才负缓存60秒(旧10分钟),重试真重试;取流预算重分配给换身份/分集id重映射留恢复时间,第6集起跳过无权益网页路,重映射按集号标题匹配。含4.0.26全部。仿真分类/搜索/详情/取流通,真机未验。
 
