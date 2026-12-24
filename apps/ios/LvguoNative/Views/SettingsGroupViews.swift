@@ -274,7 +274,7 @@ struct SettingsNavRow<Destination: View>: View {
 /// 播放聚合：播放设置 + 弹幕（弹幕挪进播放）
 struct PlaybackHubView: View {
     var body: some View {
-        SettingsGroupPage(title: "播放") {
+        SettingsGroupPage(title: "播放设置") {
             SettingsNavRow(
                 icon: "play.circle", title: "播放设置",
                 subtitle: "内核、倍速、静音、跳过片头片尾、手势与显示"
@@ -287,10 +287,10 @@ struct PlaybackHubView: View {
     }
 }
 
-/// 我的储存聚合：储存 + 下载设置（下载设置挪进储存）
+/// 缓存设置聚合：储存 + 下载设置（下载设置挪进储存）
 struct StorageHubView: View {
     var body: some View {
-        SettingsGroupPage(title: "我的储存") {
+        SettingsGroupPage(title: "缓存设置") {
             SettingsNavRow(
                 icon: "folder", title: "储存空间",
                 subtitle: "下载目录、清理缓存、删除全部数据"
@@ -303,7 +303,7 @@ struct StorageHubView: View {
     }
 }
 
-/// 我的系统聚合：诊断改名 + 代理/备份挪进
+/// 我的系统聚合：诊断改名 + 代理/备份挪进（改动10 起入口收进关于绿果视频页）
 struct SystemHubView: View {
     var body: some View {
         SettingsGroupPage(title: "我的系统") {
@@ -326,7 +326,7 @@ struct AppearanceSettingsView: View {
     @State private var hapticsPreviewStep = -1
 
     var body: some View {
-        SettingsGroupPage(title: "外观") {
+        SettingsGroupPage(title: "深色设置") {
             GlassSettingsCard {
                 MenuSettingsRow(
                     title: "主题模式",
@@ -353,41 +353,6 @@ struct AppearanceSettingsView: View {
                 )
                 SettingsRowDivider()
                 swatches
-            }
-            GlassSettingsCard {
-                SwitchSettingsRow(
-                    title: "打开应用时显示收藏页",
-                    subtitle: "打开后进应用直接显示收藏页，关闭则显示首页",
-                    isOn: $appearance.launchOnFavorites
-                )
-                SettingsRowDivider()
-                SwitchSettingsRow(
-                    title: "在主页显示模糊封面按钮",
-                    subtitle: "首页站源按钮左边显示眼睛按钮，点一下模糊封面，再点恢复",
-                    isOn: $appearance.blurCoversButton
-                )
-                SettingsRowDivider()
-                SwitchSettingsRow(
-                    title: "模糊所有界面的封面",
-                    subtitle: appearance.blurCoversButton
-                        ? "关闭后只模糊首页的封面"
-                        : "需先打开在主页显示模糊封面按钮",
-                    isOn: Binding(
-                        get: { appearance.blurCoversButton
-                            && appearance.blurAllCovers },
-                        set: { appearance.blurAllCovers = $0 }
-                    ),
-                    disabled: !appearance.blurCoversButton
-                )
-                SettingsRowDivider()
-                MenuSettingsRow(
-                    title: "开屏自动模糊封面",
-                    subtitle: appearance.blurCoversButton
-                        ? nil : "需先打开在主页显示模糊封面按钮",
-                    options: AppearanceStore.blurLaunchModes,
-                    selection: $appearance.blurCoversLaunch,
-                    disabled: !appearance.blurCoversButton
-                )
             }
             GlassSettingsCard {
                 MenuSettingsRow(
@@ -503,6 +468,168 @@ struct AppearanceSettingsView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+}
+
+
+// MARK: - 改动10 新增设置页
+
+/// 首页推荐设置（改动10）：收原外观页首页段——打开
+/// 显示收藏页 / 模糊封面按钮 / 模糊所有界面 / 开屏
+/// 自动模糊，绑定仍是 AppearanceStore 原字段，
+/// 存储不变、行为不变，只是入口归到本页。
+struct HomeRecommendSettingsView: View {
+    @EnvironmentObject private var appearance: AppearanceStore
+
+    var body: some View {
+        SettingsGroupPage(title: "首页推荐设置") {
+            GlassSettingsCard {
+                SwitchSettingsRow(
+                    title: "打开应用时显示收藏页",
+                    subtitle: "打开后进应用直接显示收藏页，关闭则显示首页",
+                    isOn: $appearance.launchOnFavorites
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
+                    title: "在主页显示模糊封面按钮",
+                    subtitle: "首页站源按钮左边显示眼睛按钮，点一下模糊封面，再点恢复",
+                    isOn: $appearance.blurCoversButton
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
+                    title: "模糊所有界面的封面",
+                    subtitle: appearance.blurCoversButton
+                        ? "关闭后只模糊首页的封面"
+                        : "需先打开在主页显示模糊封面按钮",
+                    isOn: Binding(
+                        get: { appearance.blurCoversButton
+                            && appearance.blurAllCovers },
+                        set: { appearance.blurAllCovers = $0 }
+                    ),
+                    disabled: !appearance.blurCoversButton
+                )
+                SettingsRowDivider()
+                MenuSettingsRow(
+                    title: "开屏自动模糊封面",
+                    subtitle: appearance.blurCoversButton
+                        ? nil : "需先打开在主页显示模糊封面按钮",
+                    options: AppearanceStore.blurLaunchModes,
+                    selection: $appearance.blurCoversLaunch,
+                    disabled: !appearance.blurCoversButton
+                )
+            }
+            SettingsNote(
+                text: "这些偏好保存在本机，改完立即生效；打开应用时显示收藏页在下次启动时生效。"
+            )
+        }
+    }
+}
+
+/// 推送设置（改动10）：本地开关，UserDefaults
+/// 持久化。明说本机偏好：当前不据此发送推送，
+/// 以后接入推送时按此偏好。
+struct PushSettingsView: View {
+    @AppStorage("lvguo.push.enabled")
+    private var pushEnabled = false
+    @AppStorage("lvguo.push.newEpisode")
+    private var newEpisode = true
+    @AppStorage("lvguo.push.favoriteUpdate")
+    private var favoriteUpdate = true
+    @AppStorage("lvguo.push.announcement")
+    private var announcement = true
+
+    var body: some View {
+        SettingsGroupPage(title: "推送设置") {
+            GlassSettingsCard {
+                SwitchSettingsRow(
+                    title: "接收推送通知",
+                    subtitle: "本机偏好，仅保存在本机",
+                    isOn: $pushEnabled
+                )
+            }
+            GlassSettingsCard {
+                SwitchSettingsRow(
+                    title: "新剧更新提醒",
+                    subtitle: "关注的剧集更新时提醒",
+                    isOn: $newEpisode,
+                    disabled: !pushEnabled
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
+                    title: "收藏更新提醒",
+                    subtitle: "收藏的内容更新时提醒",
+                    isOn: $favoriteUpdate,
+                    disabled: !pushEnabled
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
+                    title: "系统通知",
+                    subtitle: "版本与服务相关的通知",
+                    isOn: $announcement,
+                    disabled: !pushEnabled
+                )
+            }
+            SettingsNote(
+                text: "这里保存的是本机偏好，仅保存在本机。绿果当前不会据此向你发送推送；以后接入推送时，会按这里的偏好发送。"
+            )
+        }
+    }
+}
+
+/// 定时关闭（改动10）：说明 + 默认时长选择，
+/// UserDefaults 持久化。播放器内「定时停止」已有
+/// 功能不动：播放时选的时长以播放器内选择为准，
+/// 本页不改动正在播放的定时。
+struct SleepTimerSettingsView: View {
+    @AppStorage("lvguo.sleepTimer.defaultOption")
+    private var defaultOption = "off"
+
+    private static let options: [(String, String)] = [
+        ("off", "关闭"),
+        ("episodeEnd", "播完本集"),
+        ("15", "15 分钟"),
+        ("30", "30 分钟"),
+        ("60", "60 分钟"),
+        ("90", "90 分钟"),
+    ]
+
+    var body: some View {
+        SettingsGroupPage(title: "定时关闭") {
+            GlassSettingsCard {
+                MenuSettingsRow(
+                    title: "默认定时时长",
+                    subtitle: "保存在本机，作为定时关闭的默认选择",
+                    options: Self.options,
+                    selection: $defaultOption
+                )
+            }
+            SettingsNote(
+                text: "播放时可在播放器里点「定时停止」随时开启、调整或取消，到时自动暂停。播放器内选的时长以播放器内选择为准，本页的默认时长不会改动正在播放的定时。"
+            )
+        }
+    }
+}
+
+/// 关于绿果视频（改动10）：版本号 + 简介。原「我的
+/// 系统」入口收进本页，代理/诊断/备份/更新不丢。
+struct AboutLvguoView: View {
+    var body: some View {
+        SettingsGroupPage(title: "关于绿果视频") {
+            GlassSettingsCard {
+                ValueSettingsRow(
+                    title: "绿果视频",
+                    subtitle: "聚合站源浏览、收藏、观看历史与播放",
+                    value: AppVersion.display
+                )
+            }
+            SettingsNote(
+                text: "绿果视频把各站源的剧集、收藏与观看进度收在一起，方便接着上次的位置继续看。"
+            )
+            SettingsNavRow(
+                icon: "gearshape", title: "我的系统",
+                subtitle: "代理、诊断、备份与更新"
+            ) { SystemHubView() }
+        }
     }
 }
 

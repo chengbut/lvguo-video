@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// 我的：照搬 Flutter mine_page.dart 的结构——页头下一列
-/// 设置分组入口卡（内容层卡片，批次 B 起不用液态玻璃，
-/// 玻璃只留浮层），点开进各自的子页。分组与原版设置页同序：
-/// 外观 / 播放 / 弹幕 / 下载 / 存储 / 代理 / 诊断（摸鱼组是
-/// 桌面端专属，iOS 上原版也不显示）。底栏历史页签被外观
-/// 设置关掉时，这里补一个观看记录入口（原版语义）。
+/// 我的：账号卡置顶，其下设置列表（改动10 定版顺序）：
+/// 首页推荐设置 / 播放设置 / 缓存设置 / 推送设置 /
+/// 定时关闭 / 深色设置 / 关于绿果视频。原外观/播放/
+/// 我的储存/我的系统入口按此表替换，功能不丢：播放进
+/// PlaybackHubView、缓存进 StorageHubView、深色进
+/// AppearanceSettingsView、我的系统收进关于页。
 struct MineView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var moduleStore: ModuleStore
@@ -122,22 +122,35 @@ struct MineView: View {
                     // 改动9：「我的设备」入口已挪进绿果
                     // 账号界面（OwnAccountView 紧凑行）
                     // 改动1：「我的资源」站源入口去掉，站源改走首页网格页头
+                    // 改动10：从原我的设备位置起，列表定版七项顺序
                     entry(
-                        icon: "paintpalette", title: "外观",
-                        subtitle: appearanceSummary
-                    ) { AppearanceSettingsView() }
+                        icon: "house", title: "首页推荐设置",
+                        subtitle: "打开显示收藏、模糊封面等首页偏好"
+                    ) { HomeRecommendSettingsView() }
                     entry(
-                        icon: "play.circle", title: "播放",
+                        icon: "play.circle", title: "播放设置",
                         subtitle: "播放设置、弹幕、倍速与手势"
                     ) { PlaybackHubView() }
                     entry(
-                        icon: "folder", title: "我的储存",
+                        icon: "internaldrive", title: "缓存设置",
                         subtitle: "储存空间、下载设置、清理缓存"
                     ) { StorageHubView() }
                     entry(
-                        icon: "gearshape", title: "我的系统",
-                        subtitle: "代理、诊断、备份与更新"
-                    ) { SystemHubView() }
+                        icon: "bell.badge", title: "推送设置",
+                        subtitle: "本机推送偏好，仅保存在本机"
+                    ) { PushSettingsView() }
+                    entry(
+                        icon: "moon.zzz", title: "定时关闭",
+                        subtitle: "默认定时时长，播放器内可随时调整"
+                    ) { SleepTimerSettingsView() }
+                    entry(
+                        icon: "circle.lefthalf.filled", title: "深色设置",
+                        subtitle: appearanceSummary
+                    ) { AppearanceSettingsView() }
+                    entry(
+                        icon: "info.circle", title: "关于绿果视频",
+                        subtitle: AppVersion.display
+                    ) { AboutLvguoView() }
                     Text(AppVersion.display)
                         .font(.system(size: 13.5)) // 241 同安卓470版本号
                         .foregroundStyle(.secondary)
