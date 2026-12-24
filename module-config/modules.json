@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "绿果视频 4.0.33 回归4.0.24正常播放版",
+      "description": "绿果视频 4.0.34 74732接口升级全档",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "d4d66e5d5f491c947f04e20a13d7ed525f30cc74c2fa4cf221f63f2e6b0ff80c",
-      "size": 298937,
+      "sha256": "da8f89f679fdb373686701fb83535044e19fa045f805b270c89e33a0f01c140d",
+      "size": 299528,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.33"
+      "version": "4.0.34"
     },
     {
       "adult": true,
