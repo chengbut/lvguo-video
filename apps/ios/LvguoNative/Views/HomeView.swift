@@ -136,6 +136,8 @@ struct HomeView: View {
     @State private var navSuspended = false
     /// 站源入口（改动1）：网格页头「站源」按钮全屏打开资源页切源
     @State private var showResources = false
+    /// 改动5：下滑后显示回顶部悬浮钮
+    @State private var showBackToTop = false
     /// 首页根视图是否可见（navSuspended 兜底自愈
     /// 判定用）：推入子页/切标签时 onDisappear 置
     /// 假，回到根视图 onAppear 置真
@@ -292,11 +294,13 @@ struct HomeView: View {
                     }
                 } else {
                     ScrollViewReader { scrollProxy in
+                    ZStack(alignment: .bottomTrailing) {
                     VStack(alignment: .leading, spacing: 0) {
                         headerRow(
                             provider: provider,
                             scrollProxy: scrollProxy
                         )
+                        .id("homeTop")
                         .padding(.horizontal, 16)
                         // 改动2：标题行上移贴近状态栏，安全区内留2pt不重叠
                         .padding(.top, 2)
@@ -317,6 +321,39 @@ struct HomeView: View {
                         .refreshable {
                             await refreshHomeManually()
                         }
+                        .onScrollGeometryChange(for: CGFloat.self) {
+                            $0.contentOffset.y
+                        } action: { _, y in
+                            let show = y > 600
+                            if show != showBackToTop {
+                                withAnimation(GlassAnim.fade) {
+                                    showBackToTop = show
+                                }
+                            }
+                        }
+                    }
+                    // 改动5：回顶部悬浮玻璃圆钮，搜索圆钮上方，顶部隐藏
+                    if showBackToTop {
+                        Button {
+                            Haptics.selection()
+                            withAnimation(GlassAnim.select) {
+                                scrollProxy.scrollTo("homeTop", anchor: .top)
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.body.weight(.semibold))
+                                .frame(width: 48, height: 48)
+                                .glassEffect(.regular.interactive(), in: Circle())
+                                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+                                .frame(width: 56, height: 56)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("回到最上方")
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 118)
+                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                    }
                     }
                     }
                 }
@@ -617,11 +654,17 @@ struct HomeView: View {
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else {
-                        Image(systemName: "chart.bar")
-                            .frame(width: 38, height: 38)
-                            .glassEffect(.regular.interactive(), in: Circle())
-                            .frame(width: 44, height: 44)
-                            .contentShape(Circle())
+                        // 改动3：榜单悬浮玻璃胶囊（图标+文字，同底栏）
+                        HStack(spacing: 3) {
+                            Image(systemName: "chart.bar")
+                            Text("榜单")
+                        }
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
+                        .contentShape(Capsule())
                     }
                 }
                 .buttonStyle(.plain)
@@ -649,7 +692,9 @@ struct HomeView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .glassEffect(.regular, in: Capsule())
+                // 改动3：与底栏同款悬浮玻璃胶囊
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
                 .accessibilityLabel("站源")
             } else {
             NavigationLink {
@@ -838,7 +883,7 @@ struct HomeView: View {
                     .overlay {
                         CoverImageView(
                             url: CoverURL.make(item.coverURL),
-                            maxPixelSize: isWideHome ? 720 : 540
+                            maxPixelSize: 540
                         )
                         .frame(
                             maxWidth: .infinity,
@@ -1039,11 +1084,8 @@ struct HomeView: View {
                                 blurMode: blurState.mode,
                                 blurButton: appearance.blurCoversButton,
                                 blurAll: appearance.blurAllCovers,
-                                coverPixelSize:
-                                    isWideHome
-                                        ? 540
-                                        : (gridMinimumWidth > 120
-                                            ? 540 : 384),
+                                // 改动4：网格封面384降采样秒显（原540解码慢）
+                                coverPixelSize: 384,
                                 wide: isWideHome
                             )
                             .equatable()
@@ -2137,7 +2179,7 @@ struct HomeView: View {
         // 整集预下同抢带宽 CPU，滑动掉帧；网格一屏
         // 多条保留 42
         let window = showsFeed
-            ? (feedFirstFrameLifted ? 12 : 6) : 42
+            ? (feedFirstFrameLifted ? 12 : 6) : 24
         let end = min(start + window, items.count)
         CoverImageCache.prefetch(
             urls: items[start..<end].compactMap {

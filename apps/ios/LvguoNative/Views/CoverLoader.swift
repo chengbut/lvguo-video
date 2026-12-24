@@ -322,7 +322,7 @@ final class CoverImageCache {
     /// 可见格子+预取共用，可见优先于预取排队——旧版
     /// 无封顶，整页格子+42 条预取同时打图床互相抢
     /// 带宽，首屏封面反而最慢
-    private static let downloadGate = CoverDownloadGate(limit: 8)
+    private static let downloadGate = CoverDownloadGate(limit: 12) // 改动4：并发8→12可见格更快
 
     private struct CoverRequestVariant {
         var referer: String?
@@ -808,7 +808,7 @@ struct CoverImageView: View {
         if reduceMotion {
             fadedIn = true
         } else {
-            withAnimation(.easeOut(duration: 0.25)) {
+            withAnimation(.easeOut(duration: 0.12)) {
                 fadedIn = true
             }
         }
