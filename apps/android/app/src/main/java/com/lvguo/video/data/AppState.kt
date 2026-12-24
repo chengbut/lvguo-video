@@ -7823,7 +7823,7 @@ class AppState(context: Context) {
                 // 当前条取流终局失败：放独占门，后台别陪等；
                 // 分段日记记未出首帧（竞速未决时等候选）
                 if (highPriority && !revalidate &&
-                    drama.id == feedCurrentId && !coldRaceActive
+                    drama.id == feedCurrentId
                 ) {
                     releaseColdGate("当前取流失败")
                     if (drama.id == coldHeadId) {
