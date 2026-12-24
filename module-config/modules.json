@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "4.0.29 空返回/下架原因透传+预算压进宿主超时",
+      "description": "绿果视频 4.0.30 学官方降密度单路退避",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "72869c92ce46cc51ce93b055814a4e5f95094ea2f9d79c0749dac8c89fcc6f74",
-      "size": 302939,
+      "sha256": "6092d4f41be0f85259b29c93e61773276828ca17b1bce1c23815aeea1a8f77b8",
+      "size": 302992,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.29"
+      "version": "4.0.30"
     },
     {
       "adult": true,
