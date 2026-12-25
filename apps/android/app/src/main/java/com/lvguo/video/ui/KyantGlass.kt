@@ -6,6 +6,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -34,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -170,7 +172,8 @@ fun GlassButton(
         style.onDark -> Color(0xFF121212).copy(alpha = 0.40f)
         else -> style.containerColor()
     }
-    val m = if (kyantEnabled && backdrop != null && !LocalIsTv.current) {
+    // 503 搜索/收起圆钮走 iOS 静态材质，不取样页面（错位黑块）
+    val m = if (false && kyantEnabled && backdrop != null && !LocalIsTv.current) {
         modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { shape },
@@ -189,9 +192,16 @@ fun GlassButton(
         modifier.graphicsLayer {
             scaleX = pressScale
             scaleY = pressScale
-        }.glassSurface(
-            shape, elevation = 4.dp, specular = true,
-            reflection = style.reflection, onDark = style.onDark,
+        }.clip(shape).background(
+            if (surfaceColor != Color.Unspecified) surfaceColor
+            else if (style.onDark || glassDark()) Color(0xFF2C2C2E).copy(alpha = 0.88f)
+            else Color.White.copy(alpha = 0.88f),
+            shape,
+        ).border(
+            0.5.dp,
+            if (style.onDark || glassDark()) Color.White.copy(alpha = 0.14f)
+            else Color.Black.copy(alpha = 0.06f),
+            shape,
         ).then(
             if (surfaceColor != Color.Unspecified) {
                 Modifier.background(surfaceColor, shape)
@@ -553,14 +563,23 @@ fun KyantBottomTabs(
     content: @Composable RowScope.(Int, Float) -> Unit,
 ) {
     val dark = glassDark()
+    // 503 iOS 底栏静态材质：近实心白/深灰，不取样不透内容
     val containerColor = if (dark) {
-        Color(0xFF121212).copy(alpha = 0.40f)
+        Color(0xFF2C2C2E).copy(alpha = 0.88f)
     } else {
-        Color(0xFFFAFAFA).copy(alpha = 0.40f)
+        Color.White.copy(alpha = 0.88f)
     }
     val accentColor = MaterialTheme.colorScheme.onSurface
     BoxWithConstraints(
-        modifier.pointerInput(tabsCount, selected) {
+        modifier.clip(RoundedCornerShape(50))
+            .background(containerColor, RoundedCornerShape(50))
+            .border(
+                0.5.dp,
+                if (dark) Color.White.copy(alpha = 0.14f)
+                else Color.Black.copy(alpha = 0.06f),
+                RoundedCornerShape(50),
+            )
+            .pointerInput(tabsCount, selected) {
             // 整条可点可横滑（iOS 底栏横滑切相邻页签）：点按落点定页，
             // 横滑药丸跟手、松手按最近页落定，边界停住不绕圈；
             // 15dp 内不取消点按（detectHorizontalDragGestures slop）
@@ -622,7 +641,7 @@ fun KyantBottomTabs(
                 )
             }
         }
-        val interactiveHighlight = if (!kyantEnabled) null else remember(animationScope) {
+        val interactiveHighlight = if (true) null else remember(animationScope) { // 503 静态材质不用高光取样
             InteractiveHighlight(
                 animationScope = animationScope,
                 position = { size, _ ->
@@ -679,25 +698,9 @@ fun KyantBottomTabs(
             val b = if (index == currentIndex) bounce.value else 1f
             return (base + neighbor) * b
         }
+        // 503 内容行透明，药丸在下层（见下 zIndex），图标文字恒在上
         Row(
-            (if (!kyantEnabled) Modifier.background(containerColor, RoundedCornerShape(50)) else Modifier.drawBackdrop(
-                backdrop = backdrop,
-                shape = { RoundedCornerShape(50) },
-                effects = {
-                    vibrancy()
-                    blur(8f.dp.toPx())
-                    lens(24f.dp.toPx(), 24f.dp.toPx())
-                },
-                layerBlock = {
-                    val progress = drag.pressProgress
-                    val scale = lerp(
-                        1f, 1f + 16f.dp.toPx() / size.width, progress,
-                    )
-                    scaleX = scale
-                    scaleY = scale
-                },
-                onDrawSurface = { drawRect(containerColor) },
-            )).then(interactiveHighlight?.modifier ?: Modifier)
+            Modifier.then(interactiveHighlight?.modifier ?: Modifier)
                 .then(interactiveHighlight?.gestureModifier ?: Modifier)
                 .then(barDragModifier)
                 .height(56.dp).fillMaxWidth().padding(4.dp),
@@ -705,9 +708,10 @@ fun KyantBottomTabs(
         ) {
             for (i in 0 until tabsCount) content(i, tabScale(i))
         }
-        // 可拖透镜药丸
+        // 可拖透镜药丸（503 垫在图标文字下层，静态灰药丸，
+        // 不取样页面、不盖选中项）
         Box(
-            Modifier.padding(horizontal = 4.dp)
+            Modifier.zIndex(-1f).padding(horizontal = 4.dp)
                 .graphicsLayer {
                     translationX = if (isLtr) {
                         drag.value * tabWidth
@@ -715,47 +719,13 @@ fun KyantBottomTabs(
                         size.width - (drag.value + 1f) * tabWidth
                     }
                 }
-                .then(if (!kyantEnabled) Modifier.background(if (dark) Color.White.copy(alpha=0.10f) else Color.Black.copy(alpha=0.10f), RoundedCornerShape(50)) else Modifier.drawBackdrop(
-backdrop = backdrop,
-                    shape = { RoundedCornerShape(50) },
-                    effects = {
-                        val progress = drag.pressProgress
-                        lens(
-                            10f.dp.toPx() * progress,
-                            14f.dp.toPx() * progress,
-                            chromaticAberration = true,
-                        )
-                    },
-                    highlight = {
-                        Highlight.Default.copy(alpha = drag.pressProgress)
-                    },
-                    shadow = { Shadow(alpha = drag.pressProgress) },
-                    innerShadow = {
-                        val progress = drag.pressProgress
-                        InnerShadow(
-                            radius = 8.dp * progress, alpha = progress,
-                        )
-                    },
-                    layerBlock = {
-                        scaleX = drag.scaleX
-                        scaleY = drag.scaleY
-                        val velocity = drag.velocity / 10f
-                        scaleX /= 1f - (velocity * 0.75f)
-                            .fastCoerceIn(-0.2f, 0.2f)
-                        scaleY *= 1f - (velocity * 0.25f)
-                            .fastCoerceIn(-0.2f, 0.2f)
-                    },
-                    onDrawSurface = {
-                        val progress = drag.pressProgress
-                        drawRect(
-                            if (dark) Color.White.copy(alpha = 0.10f)
-                            else Color.Black.copy(alpha = 0.10f),
-                            alpha = 1f - progress,
-                        )
-                        drawRect(Color.Black.copy(alpha = 0.03f * progress))
-                    },
-                ))
-                .height(48.dp)
+                                .clip(RoundedCornerShape(50))
+                .background(
+                    if (dark) Color.White.copy(alpha = 0.16f)
+                    else Color.Black.copy(alpha = 0.08f),
+                    RoundedCornerShape(50),
+                )
+.height(48.dp)
                 .fillMaxWidth(1f / tabsCount),
         )
     }

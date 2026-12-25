@@ -334,8 +334,9 @@ fun CoverImage(
             // 498 手机网格磁盘缓存同步秒显（名称先显、骨架只占封面）；
             // TV/大图仍异步，不占焦点帧
             if (!isTvCover && maxPixelSize <= 512) {
-                CoverLoader.cachedSync(url, 384)
-                    ?: CoverLoader.cached(url, cachedSize)
+                // 503 只取内存缓存：cachedSync 在组合主线程读盘+解码，
+                // 网格滚动/刷新逐格卡顿、封面出不全。磁盘走异步 load。
+                CoverLoader.cached(url, cachedSize)
             } else {
                 CoverLoader.cached(url, cachedSize)
             },
@@ -544,7 +545,7 @@ fun DramaCard(
                 blur = blurCover,
                 // TV 卡宽约 124dp，512 解码是
                 // 显示尺寸 2-3 倍，解码/上传/采样全浪费；320 足够
-                maxPixelSize = if (isTv) 320 else 512,
+                maxPixelSize = if (isTv) 320 else 448,
                 fade = !isTv,
                 onBitmapRatio = ratioCallback)
             // TV 定版：非焦点海报盖黑 18%（只盖图，标题
@@ -2375,7 +2376,7 @@ fun HomeScreen(
             if (!isTv && items.isNotEmpty()) {
                 CoverLoader.prefetch(
                     items.take(36).map { it.coverUrl },
-                    maxPixelSize = 384,
+                    maxPixelSize = 448,
                 )
             }
         }
@@ -2398,7 +2399,7 @@ fun HomeScreen(
                         CoverLoader.prefetch(
                             itemsNow.subList(from, to)
                                 .map { it.coverUrl },
-                            maxPixelSize = if (isTv) 320 else 384,
+                            maxPixelSize = if (isTv) 320 else 448,
                         )
                     }
                 }
@@ -3101,7 +3102,10 @@ fun HomeScreen(
             }
             // 459 主人参考图：手机首页两列横版大卡（原三列
             // 竖版小卡太小）；TV/平板保留原固定列数与竖卡
-            else -> LazyVerticalGrid(
+            else -> {
+                // 503 去重只算一次，不在每次重组全表 distinctBy
+                val gridItems = remember(items) { items.distinctBy { it.id } }
+                LazyVerticalGrid(
                 if (isTv || LocalIsPad.current) {
                     GridCells.Fixed(columns)
                 } else {
@@ -3131,7 +3135,7 @@ fun HomeScreen(
                 }
                 itemsIndexed(
                     // 498 刷新后同 id 重复条目去重，网格显示齐全不丢格/不崩
-                    items.distinctBy { it.id }, key = { _, it -> it.id },
+                    gridItems, key = { _, it -> it.id },
                     contentType = { _, _ -> "drama" },
                 ) { index, drama ->
                     DramaCard(
@@ -3216,6 +3220,7 @@ fun HomeScreen(
                     }
                 }
             }
+                }
         }
         // TV 加载更多失败底部小条：不压类别行，可聚焦重试
         if (isTv && warning.startsWith("加载更多失败")) {

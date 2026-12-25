@@ -2562,10 +2562,14 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                     if (isTv) {
                         Modifier
                     } else {
+                        // 503 iOS 分组白卡：实心白/深灰，不半透玻璃发紫
                         Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                            .glassSurface(
-                                RoundedCornerShape(18.dp),
-                                elevation = 2.dp, dense = true,
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(iosCardColor(), RoundedCornerShape(16.dp))
+                            .border(
+                                0.5.dp,
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
+                                RoundedCornerShape(16.dp),
                             )
                     },
                 )
@@ -2640,10 +2644,14 @@ private fun ValueRow(
                     if (isTv) {
                         Modifier
                     } else {
+                        // 503 iOS 分组白卡：实心白/深灰，不半透玻璃发紫
                         Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                            .glassSurface(
-                                RoundedCornerShape(18.dp),
-                                elevation = 2.dp, dense = true,
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(iosCardColor(), RoundedCornerShape(16.dp))
+                            .border(
+                                0.5.dp,
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
+                                RoundedCornerShape(16.dp),
                             )
                     },
                 )
@@ -3181,22 +3189,9 @@ private fun MineEntryCard(
                                 // 386 二级页玻璃衬底：灰白/深灰
                                 // 纵向渐变，玻璃行卡压在上面有
                                 // 层次（静态渐变不逐帧采样）
+                                // 503 iOS 分组底：中性灰，白卡压上面
                                 Modifier.background(
-                                    androidx.compose.ui.graphics.Brush
-                                        .verticalGradient(
-                                            if (glassDark()) {
-                                                listOf(
-                                                    Color(0xFF222222),
-                                                    Color(0xFF121212),
-                                                )
-                                            } else {
-                                                listOf(
-                                                    // 387 中性灰渐变去蓝紫
-                                                    Color(0xFFF2F2F2),
-                                                    Color(0xFFE8E8E8),
-                                                )
-                                            },
-                                        ),
+                                    MaterialTheme.colorScheme.background,
                                 )
                             },
                         )
@@ -4539,6 +4534,38 @@ fun MineScreen(
                     onLvguoSyncNow()
                 }
             }
+            // 503 账号头卡（iOS 紧凑版）：头像圆+昵称+状态一行
+            if (!isTv) {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(iosCardColor(), RoundedCornerShape(16.dp))
+                        .border(
+                            0.5.dp,
+                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
+                            RoundedCornerShape(16.dp),
+                        )
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    MineEntryIcon("sync", sizeDp = 52f)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            if (loggedIn) accountName else "绿果账号",
+                            fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            if (loggedIn) "绿果账号 · 三端同步" else "未登录 · 本机记录",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                SectionTitle("账号")
+            }
             ValueRow(
                 "账号状态",
                 if (loggedIn) {
@@ -4938,6 +4965,7 @@ fun MineScreen(
                     if (expandedSection == "首页推荐") null else "首页推荐"
             },
         ) {
+            SectionTitle("推荐")
             ChoiceRow(
                 "首页形态",
                 if (settings.homeLayout == "grid") "网格" else "推荐流",
@@ -4970,6 +4998,7 @@ fun MineScreen(
             // MP4 走 libmpv 解密，其余走系统内核。旧内核偏好/
             // 记忆/失败换核已删，这里只摆说明不摆假开关
             // 496 内核记忆/播放内核行已删
+            SectionTitle("播放")
             ChoiceRow(
                 "默认倍速", "${settings.defaultSpeed}x",
                 listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
@@ -5196,6 +5225,7 @@ fun MineScreen(
                     if (expandedSection == "外观") null else "外观"
             },
         ) {
+            SectionTitle("外观")
             if (!isTv) ChoiceRow(
                 "外观", settings.appearance,
                 listOf("跟随系统", "浅色", "深色").map { it to it },
@@ -5607,6 +5637,7 @@ fun MineScreen(
                     if (expandedSection == "推送") null else "推送"
             },
         ) {
+            SectionTitle("通知")
             SwitchRow("推送通知", "开启后请求系统通知权限；无推送内容时不打扰", settings.pushEnabled) {
                 onSettingsChange(settings.copy(pushEnabled = it))
             }
@@ -5643,13 +5674,38 @@ fun MineScreen(
                     if (expandedSection == "我的系统") null else "我的系统"
             },
         ) {
-            if (!isTv) ValueRow(
-                "绿果视频",
-                settings.versionText,
-                showChevron = false,
-            ) {}
-            if (!isTv) ValueRow("更新日志", "检查更新时显示新版说明") {
-                updateFlow.startCheck(manual = true, autoDownload = false)
+            // 503 关于顶部块（iOS build250）：图标+名+版本，
+            // 检查更新/更新日志并入块内，下方不重复
+            if (!isTv) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(iosCardColor(), RoundedCornerShape(16.dp))
+                        .border(
+                            0.5.dp,
+                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
+                            RoundedCornerShape(16.dp),
+                        )
+                        .padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MineEntryIcon("diagnostics", sizeDp = 56f)
+                    Text("绿果视频", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        settings.versionText, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        AccountCapsule("检查更新", dark = true) {
+                            updateFlow.startCheck(manual = true, autoDownload = true)
+                        }
+                        AccountCapsule("更新日志", dark = false) {
+                            updateFlow.startCheck(manual = true, autoDownload = false)
+                        }
+                    }
+                }
             }
             if (!isTv) ValueRow("意见反馈", "直接写入日记随自动上传") {
                 showFeedback = true
@@ -5797,7 +5853,7 @@ fun MineScreen(
                 }
             }
             // 496 本地备份导出/恢复已删（云端账号同步保留）
-            SectionTitle("诊断")
+            SectionTitle(if (isTv) "诊断" else "更多")
             // 观看记录分组入口（9.1 对齐 iOS MineView）：恒显，
             // 底栏历史页签关闭时这是唯一入口
             ValueRow(
@@ -5810,7 +5866,7 @@ fun MineScreen(
             // 检查更新（自动更新流程）：手动点下即查，查到
             // 新版自动下载，下完弹「立即安装」；下载中再点
             // 重新打开进度弹窗
-            ValueRow(
+            if (isTv) ValueRow(
                 "检查更新",
                 when {
                     updateFlow.statusText.isNotEmpty() ->

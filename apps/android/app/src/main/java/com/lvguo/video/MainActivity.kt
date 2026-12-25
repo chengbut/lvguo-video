@@ -895,12 +895,36 @@ fun LvguoApp(
             dark && settings.pureBlack -> Color.Black
             dark -> Color(0xFF0B0B0F) // 261: 纯黑开关旧版两分支同色无效
             settings.eyeCare -> Color(0xFFF5ECD7) // 496 护眼暖纸底
-            else -> Color(0xFFF2F2F7)
+            else -> Color(0xFFF2F2F2) // 503 中性灰底去蓝紫
         },
         surface = if (dark) Color(0xFF1C1C1E) else if (settings.eyeCare) Color(0xFFFBF3DE) else Color.White,
         onSurface = if (dark) Color.White else Color.Black,
         onSurfaceVariant = if (dark) Color(0xFF98989F) else Color(0xFF6C6C70),
         surfaceVariant = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
+        // 503 Material 默认配色带紫调，只覆盖几项时
+        // surfaceContainer/secondary/tertiary 等仍发紫（老板真机
+        // 块颜色奇怪）。全族改 iOS 中性灰，白卡灰底。
+        secondary = if (dark) Color(0xFF98989F) else Color(0xFF6C6C70),
+        onSecondary = if (dark) Color.Black else Color.White,
+        secondaryContainer = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
+        onSecondaryContainer = if (dark) Color.White else Color(0xFF1C1C1E),
+        tertiary = if (dark) Color(0xFF98989F) else Color(0xFF6C6C70),
+        onTertiary = if (dark) Color.Black else Color.White,
+        tertiaryContainer = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
+        onTertiaryContainer = if (dark) Color.White else Color(0xFF1C1C1E),
+        surfaceDim = if (dark) Color(0xFF0B0B0F) else Color(0xFFE8E8E8),
+        surfaceBright = if (dark) Color(0xFF2C2C2E) else Color.White,
+        surfaceContainerLowest = if (dark) Color.Black else Color.White,
+        surfaceContainerLow = if (dark) Color(0xFF1C1C1E) else Color.White,
+        surfaceContainer = if (dark) Color(0xFF1C1C1E) else Color.White,
+        surfaceContainerHigh = if (dark) Color(0xFF2C2C2E) else Color(0xFFF2F2F2),
+        surfaceContainerHighest = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
+        outline = if (dark) Color(0xFF48484A) else Color(0xFFC6C6C8),
+        outlineVariant = if (dark) Color(0xFF38383A) else Color(0xFFD1D1D6),
+        inverseSurface = if (dark) Color.White else Color(0xFF1C1C1E),
+        inverseOnSurface = if (dark) Color.Black else Color.White,
+        inversePrimary = if (dark) Color.Black else Color.White,
+        scrim = Color.Black,
     ) }
     // 298 界面方向：非播放界面按自定义锁定横/竖/自动；
     // 进播放页后交给 PlayerScreen 自管（横版默认竖屏可切
@@ -1773,10 +1797,10 @@ fun LvguoApp(
                                 )
                         }
                     )
-                    .then(
-                        if (isTv || android.os.Build.VERSION.SDK_INT < 33) Modifier
-                        else Modifier.layerBackdrop(pageBackdrop),
-                    )
+                    // 503 去整页 backdrop 录制：每帧录全屏供底栏
+                    // 取样是网格刷新卡顿主因，且取样坐标与底栏
+                    // 不齐透镜错位盖图标。底栏改 iOS 静态材质。
+                    .then(Modifier)
                     .nestedScroll(navScrollConn)
             ) {
                 val req = playRequest
