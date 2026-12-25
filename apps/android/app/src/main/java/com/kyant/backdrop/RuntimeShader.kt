@@ -8,7 +8,6 @@ package com.kyant.backdrop
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toColorLong
 import androidx.compose.ui.graphics.Shader
 
 
@@ -87,6 +86,6 @@ internal class AndroidRuntimeShader(val shader: android.graphics.RuntimeShader) 
     }
 
     override fun setColorUniform(name: String, color: Color) {
-        shader.setColorUniform(name, color.toColorLong())
+        shader.setColorUniform(name, color.value.toLong())
     }
 }
