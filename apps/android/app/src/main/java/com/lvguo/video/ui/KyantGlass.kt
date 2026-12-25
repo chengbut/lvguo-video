@@ -244,17 +244,7 @@ fun GlassSlider(
         return (valueRange.start + n * stepSize).coerceIn(valueRange)
     }
     BoxWithConstraints(
-        modifier.pointerInput(tabsCount, selected) {
-            // 整条可点可横滑（iOS 底栏横滑切相邻页签）：点按落点定页，
-            // 横滑药丸跟手、松手按最近页落定，边界停住不绕圈；
-            // 15dp 内不取消点按（detectHorizontalDragGestures slop）
-            detectTapGestures { offset ->
-                val w = size.width.toFloat() / tabsCount
-                val idx = (offset.x / w).toInt()
-                    .coerceIn(0, tabsCount - 1)
-                if (idx != selected) onSelect(idx)
-            }
-        },
+        modifier,
         contentAlignment = Alignment.CenterStart,
     ) {
         val trackWidth = constraints.maxWidth.coerceAtLeast(1)
@@ -598,7 +588,7 @@ fun KyantBottomTabs(
                 onDragStarted = {},
                 onDragStopped = {
                     val target = targetValue.fastRoundToInt()
-                        .fastCoerceIn(0, tabsCount - 1)
+                        .coerceIn(0, tabsCount - 1)
                     currentIndex = target
                     animateToValue(target.toFloat())
                 },
@@ -665,7 +655,7 @@ fun KyantBottomTabs(
                 },
                 onDragEnd = {
                     val target = drag.targetValue.fastRoundToInt()
-                        .fastCoerceIn(0, tabsCount - 1)
+                        .coerceIn(0, tabsCount - 1)
                     currentIndex = target
                     drag.animateToValue(target.toFloat())
                     drag.release()
