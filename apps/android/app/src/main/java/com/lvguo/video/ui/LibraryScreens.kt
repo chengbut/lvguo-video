@@ -6642,7 +6642,7 @@ fun ResourcesScreen(
                         adultNotice = "密码错误（$adultFails/3）"
                         if (adultFails >= 3) {
                             adultDialog = false; adultFails = 0
-                            modules.firstOrNull { !isAdultModule(it) }
+                            modules.firstOrNull { !it.adult }
                                 ?.let { onSetCurrent(it) }
                         }
                     }
