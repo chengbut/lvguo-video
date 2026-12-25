@@ -69,6 +69,8 @@ import com.qyin.liquidglass.compose.GlassSlider
 import com.qyin.liquidglass.compose.GlassSurface
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
@@ -3855,12 +3857,12 @@ fun PlayerScreen(
                     targetScale = 0.85f,
                 ),
             ) {
-                // 493 qyin 上游 GlassButton 解锁钮(crystal,实底保可读)
+                // 496 解锁钮单层：只留 GlassButton 一层玻璃底，
+                // 去掉外套黑底（原玻璃+黑底两层）
                 GlassButton(
                     onClick = { locked = false; pokeChrome() },
                     modifier = Modifier.padding(start = sideStart + 10.dp)
-                        .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp) // 471 锁钮54->46
-                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50)),
+                        .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp), // 471 锁钮54->46
                     style = lvGlassStyle(
                         reflection = GlassStyle.Reflection.CRYSTAL,
                         onDark = true, radiusDp = 23f,
@@ -4127,8 +4129,10 @@ fun PlayerScreen(
                 ) {
                 Row(
                     Modifier.weight(1f).height(topBarH)
-                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, reflection = GlassStyle.Reflection.CRYSTAL) // 492 播放器 crystal
-                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
+                        // 496 手机顶胶囊单层：深色实心玻璃一层底，
+                        // 去外套黑底；TV 保持原玻璃+黑底不变
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, solid = !isTv, reflection = GlassStyle.Reflection.CRYSTAL, onDark = !isTv)
+                        .then(if (isTv) Modifier.background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50)) else Modifier)
                         .padding(start = 2.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -4166,8 +4170,9 @@ fun PlayerScreen(
                 }
                 Row(
                     Modifier.height(topBarH)
-                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, reflection = GlassStyle.Reflection.CRYSTAL) // 492 播放器 crystal
-                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
+                        // 496 手机顶胶囊单层（同左胶囊），TV 不变
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, solid = !isTv, reflection = GlassStyle.Reflection.CRYSTAL, onDark = !isTv)
+                        .then(if (isTv) Modifier.background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50)) else Modifier)
                         .padding(start = 2.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -4221,12 +4226,12 @@ fun PlayerScreen(
                 }
                 }
                 // 锁定钮：左中，安全区 +10（TV 无触摸误触，隐藏）
+                // 496 锁定钮单层：只留 GlassButton 一层玻璃底去黑底
                 if (!isTv) GlassButton(
                     onClick = { locked = true },
                     modifier = Modifier.align(Alignment.CenterStart)
                         .padding(start = sideStart + 8.dp)
-                        .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp) // 471 锁钮54->46
-                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50)),
+                        .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp), // 471 锁钮54->46
                     style = lvGlassStyle(
                         reflection = GlassStyle.Reflection.CRYSTAL,
                         onDark = true, radiusDp = 23f,
@@ -4247,8 +4252,10 @@ fun PlayerScreen(
                             bottom = safeBottom + if (isTv) 18.dp else 0.dp,
                         )
                         .onSizeChanged { chromeHeight = with(density) { it.height.toDp() } }
-                        .glassSurface(RoundedCornerShape(22.dp), elevation = 2.dp, specular = true, reflection = GlassStyle.Reflection.CRYSTAL) // 492 播放器 crystal
-                        .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(22.dp))
+                        // 496 手机底胶囊单层：深色实心玻璃一层底去黑底，
+                        // 内钮透明不再叠第二层；TV 保持原样不变
+                        .glassSurface(RoundedCornerShape(22.dp), elevation = 2.dp, specular = true, solid = !isTv, reflection = GlassStyle.Reflection.CRYSTAL, onDark = !isTv)
+                        .then(if (isTv) Modifier.background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(22.dp)) else Modifier)
                         // 471 底胶囊内边距 h16->12 v6->4、圆角28->22
                         .padding(horizontal = if (!isTv && !isLandscape) 8.dp else 12.dp, vertical = if (isTv) 3.dp else 4.dp), // 472 竖屏内边距让给底排间距
                 ) {
@@ -4412,11 +4419,9 @@ fun PlayerScreen(
                                                             )),
                                                     y = (-30).dp,
                                                 )
-                                                .background(
-                                                    Color.Black
-                                                        .copy(alpha = 0.58f),
-                                                    RoundedCornerShape(50),
-                                                ),
+                                                // 496 气泡单层：只留 GlassSurface
+                                                // 一层玻璃底，去外套黑底
+                                                ,
                                             style = lvGlassStyle(
                                                 reflection = GlassStyle
                                                     .Reflection.CRYSTAL,
@@ -5752,9 +5757,10 @@ fun PlayerScreen(
 }
 
 /**
- * 493 播放器控件按钮：手机走 qyin 上游 GlassButton（crystal、
- * 不传 backdrop 分层光影），TV 走原 Box+焦点环路径，观感与
- * 焦点口径不变。modifier 里的 focusRequester 两路都生效。
+ * 496 播放器控件按钮单层：手机按钮本身透明无底（顶/底胶囊
+ * 已是一层玻璃底，按钮再套 GlassButton 就是老板指出的双层），
+ * 只留图标文字+按压缩放反馈；TV 走原 Box+焦点环路径不变。
+ * modifier 里的 focusRequester 两路都生效。
  */
 @Composable
 private fun PlayerControlButton(
@@ -5770,14 +5776,19 @@ private fun PlayerControlButton(
             contentAlignment = Alignment.Center,
         ) { content() }
     } else {
-        GlassButton(
-            onClick = onClick,
-            modifier = modifier,
-            style = lvGlassStyle(
-                reflection = GlassStyle.Reflection.CRYSTAL,
-                onDark = true,
-                radiusDp = 12f,
-            ),
+        val interaction = remember { MutableInteractionSource() }
+        val pressed by interaction.collectIsPressedAsState()
+        Box(
+            modifier.clip(shape)
+                .graphicsLayer {
+                    val sc = if (pressed) 0.92f else 1f
+                    scaleX = sc; scaleY = sc
+                }
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                ) { onClick() },
+            contentAlignment = Alignment.Center,
         ) { content() }
     }
 }
@@ -5792,9 +5803,9 @@ private fun PlayerSettingsChip(
     onClick: () -> Unit,
 ) {
     if (!LocalIsTv.current) {
-        // 493 手机 qyin 上游 GlassButton 芯片；选中白底口径保留
-        GlassButton(
-            onClick = onClick,
+        // 496 手机芯片单层：去掉 GlassButton 玻璃层，只留一层
+        // 填充+描边（选中白底口径保留），不再玻璃+填充双层
+        Box(
             modifier = modifier.height(34.dp)
                 .background(
                     if (selected) {
@@ -5812,13 +5823,10 @@ private fun PlayerSettingsChip(
                         Color.White.copy(alpha = 0.14f)
                     },
                     RoundedCornerShape(50),
-                ),
-            enabled = enabled,
-            style = lvGlassStyle(
-                reflection = GlassStyle.Reflection.CRYSTAL,
-                onDark = true,
-                radiusDp = 17f,
-            ),
+                )
+                .clip(RoundedCornerShape(50))
+                .clickable(enabled = enabled) { onClick() },
+            contentAlignment = Alignment.Center,
         ) {
             Text(
                 text, fontSize = 13.sp, maxLines = 1, softWrap = false,
@@ -5884,9 +5892,8 @@ private fun PlayerActionChip(
     onClick: () -> Unit,
 ) {
     if (!LocalIsTv.current) {
-        // 493 手机 qyin 上游 GlassButton 芯片；选中白底口径保留
-        GlassButton(
-            onClick = onClick,
+        // 496 手机芯片单层（同 PlayerSettingsChip）
+        Box(
             modifier = modifier.height(38.dp)
                 .background(
                     if (selected) {
@@ -5904,12 +5911,10 @@ private fun PlayerActionChip(
                         Color.White.copy(alpha = 0.14f)
                     },
                     RoundedCornerShape(50),
-                ),
-            style = lvGlassStyle(
-                reflection = GlassStyle.Reflection.CRYSTAL,
-                onDark = true,
-                radiusDp = 19f,
-            ),
+                )
+                .clip(RoundedCornerShape(50))
+                .clickable { onClick() },
+            contentAlignment = Alignment.Center,
         ) {
             Row(
                 Modifier.padding(horizontal = 12.dp),

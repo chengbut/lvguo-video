@@ -395,8 +395,12 @@ fun Modifier.glassSurface(
     // 492 qyin 反光三档：底栏 soft/弹窗 subtle/播放器 crystal；
     // 只调高光增益，面 alpha 不降（实心定规），TV 忽略走原路径
     reflection: GlassStyle.Reflection = GlassStyle.Reflection.SOFT,
+    // 496 播放器手机单层玻璃：视频上恒深色面（不随 App 主题
+    // 变浅面），一层玻璃底保白字可读，不再外套黑底叠层；
+    // 默认 false，其余调用（含 TV）行为不变
+    onDark: Boolean = false,
 ): Modifier {
-    val dark = glassDark()
+    val dark = onDark || glassDark()
     val isTv = LocalIsTv.current
     val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.14f) // 307 实体感交阴影
     val gradient = remember(dark) { glassGradientColorsFor(dark) }

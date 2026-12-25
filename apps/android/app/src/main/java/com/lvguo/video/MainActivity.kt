@@ -862,7 +862,7 @@ fun LvguoApp(
     // 对照 iOS 系统色：浅色分组底 #F2F2F7/白面，深色黑底/#1C1C1E 面
     val scheme = remember(
         baseScheme, primary, dynamicScheme, isWhiteTheme, dark,
-        seed, settings.pureBlack, isTv,
+        seed, settings.pureBlack, isTv, settings.eyeCare,
     ) { baseScheme.copy(
         primary = primary,
         onPrimary = when {
@@ -888,9 +888,10 @@ fun LvguoApp(
             isTv -> Color(0xFFF2F2F7)
             dark && settings.pureBlack -> Color.Black
             dark -> Color(0xFF0B0B0F) // 261: 纯黑开关旧版两分支同色无效
+            settings.eyeCare -> Color(0xFFF5ECD7) // 496 护眼暖纸底
             else -> Color(0xFFF2F2F7)
         },
-        surface = if (dark) Color(0xFF1C1C1E) else Color.White,
+        surface = if (dark) Color(0xFF1C1C1E) else if (settings.eyeCare) Color(0xFFFBF3DE) else Color.White,
         onSurface = if (dark) Color.White else Color.Black,
         onSurfaceVariant = if (dark) Color(0xFF98989F) else Color(0xFF6C6C70),
         surfaceVariant = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
@@ -921,9 +922,11 @@ fun LvguoApp(
         Tab.entries.filter {
             // TV 历史恒显示：不受 historyTab 开关隐藏
             // （开关只管手机收藏页历史切换）
+            // 496 追剧全去除：手机底栏原追剧位换历史
+            // （首页/历史/收藏/我的），TV 同口径无追剧
             if (isTv) it != Tab.FOLLOWS
-            else it == Tab.HOME || it == Tab.FAVORITES ||
-                it == Tab.FOLLOWS || it == Tab.MINE
+            else it == Tab.HOME || it == Tab.HISTORY ||
+                it == Tab.FAVORITES || it == Tab.MINE
         }
     }
     LaunchedEffect(settings.historyTab, isTv) {
@@ -957,7 +960,21 @@ fun LvguoApp(
             baseDensity.fontScale * settings.tvFontScale,
         )
     } else {
-        baseDensity
+        // 496 外观字体档位真生效（手机字号倍率）
+        Density(
+            baseDensity.density,
+            baseDensity.fontScale * when (settings.fontScaleChoice) {
+                "small" -> 0.9f; "large" -> 1.15f; "xlarge" -> 1.3f
+                else -> 1.0f
+            },
+        )
+    }
+    // 496 定时关闭真生效：到时退出应用
+    LaunchedEffect(settings.sleepTimerMin) {
+        if (settings.sleepTimerMin > 0) {
+            delay(settings.sleepTimerMin * 60_000L)
+            (context as? Activity)?.finish()
+        }
     }
     MaterialTheme(colorScheme = scheme, typography = androidx.compose.material3.Typography(
         bodyLarge = androidx.compose.ui.text.TextStyle(fontSize = 17.sp, lineHeight = 22.sp),
@@ -2502,7 +2519,7 @@ fun LvguoApp(
                                 appState.toggleHistoryFavorite(it)
                             },
                         )
-                        Tab.FAVORITES -> if (isTv) {
+                        Tab.FAVORITES -> if (true) { // 496 收藏只显示收藏（历史独立底栏）
                             HistoryScreen(
                                 items = appState.historyItems,
                                 sourceName = appState.currentSourceName,

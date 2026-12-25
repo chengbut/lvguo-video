@@ -870,6 +870,7 @@ private object HomeGridStateCache {
 private fun HeroCarousel(
     items: List<UiDrama>,
     sourceName: String,
+    onOpenResources: () -> Unit = {},
     onOpen: (UiDrama, Int) -> Unit,
 ) {
     val heroes = items.take(5)
@@ -1051,10 +1052,11 @@ private fun HeroCarousel(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
-            Text(
-                "查看全部 ›", fontSize = 14.sp,
-                color = MaterialTheme.colorScheme.primary,
-            )
+            // 496 网格右上「查看全部」换站源纯图标（同 iOS）
+            GlassIconButton(
+                LvIcon.SOURCE, size = 38.dp,
+                contentDescription = "站源",
+            ) { onOpenResources() }
         }
     }
 }
@@ -1638,7 +1640,7 @@ fun HomeScreen(
             if (showTitle && mode == HomeMode.GRID && !feedOverlay) {
                 // 323 iOS图：左大标题源名，右圆钮
                 Text(
-                    sourceName.ifBlank { "绿果视频" },
+                    if (isTv) sourceName.ifBlank { "绿果视频" } else "绿果视频",
                     fontSize = 22.sp, fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -1658,21 +1660,43 @@ fun HomeScreen(
                 EyeGlassButton(coverBlurred, size = headerButtonSize) { onToggleBlur() }
                 Spacer(Modifier.size(8.dp))
             }
-            GlassIconButton(
-                LvIcon.SEARCH, size = headerButtonSize,
-                contentDescription = "搜索",
-            ) {
-                // 推入独立搜索页，每次打开回到最近搜索态（对齐 iOS SearchView）
-                query = ""
-                tvSearchKeyboardOpen = true
-                onResetSearch()
-                searching = true
+            if (isTv) {
+                GlassIconButton(
+                    LvIcon.SEARCH, size = headerButtonSize,
+                    contentDescription = "搜索",
+                ) {
+                    query = ""
+                    tvSearchKeyboardOpen = true
+                    onResetSearch()
+                    searching = true
+                }
+                if (!feedOverlay && mode != HomeMode.GRID) Spacer(Modifier.size(8.dp))
+                if (!feedOverlay && mode != HomeMode.GRID) GlassIconButton(
+                    LvIcon.REFRESH, size = headerButtonSize,
+                    contentDescription = "刷新",
+                ) { onRefresh() }
+            } else {
+                // 496 手机页头同 iOS：榜单纯图标+站源纯图标与
+                // 标题同排靠右悬浮玻璃同高；推荐流上方搜索
+                // 换站源（搜索只留底栏圆钮）
+                if (!feedOverlay && rankingBoards.isNotEmpty()) {
+                    GlassIconButton(
+                        LvIcon.RANKING, size = headerButtonSize,
+                        contentDescription = "榜单",
+                    ) {
+                        homeInitialFocusGuard.consumed = true
+                        showRankings = true
+                        if (selectedRankingBoardId.isBlank()) {
+                            onSelectRankingBoard(rankingBoards.first().id)
+                        }
+                    }
+                    Spacer(Modifier.size(8.dp))
+                }
+                GlassIconButton(
+                    LvIcon.SOURCE, size = headerButtonSize,
+                    contentDescription = "站源",
+                ) { onOpenResources() }
             }
-            if (!feedOverlay && mode != HomeMode.GRID) Spacer(Modifier.size(8.dp))
-            if (!feedOverlay && mode != HomeMode.GRID) GlassIconButton(
-                LvIcon.REFRESH, size = headerButtonSize,
-                contentDescription = "刷新",
-            ) { onRefresh() }
         }
         }
         @Composable
@@ -2342,17 +2366,20 @@ fun HomeScreen(
                 homeGridState.layoutInfo.visibleItemsInfo
                     .lastOrNull()?.index ?: -1
             }.collect { lastVisible ->
-                if (isTv && lastVisible >= 0) {
+                if (lastVisible >= 0) {
+                    // 496 手机网格预取下一屏封面 36 张（同 iOS
+                    // build251），名称先显、缓存秒显；TV 原 2 行
                     val itemsNow = itemsState.value
                     val from = lastVisible + 1
                     val to = minOf(
-                        itemsNow.size, from + columns * 2,
+                        itemsNow.size,
+                        from + if (isTv) columns * 2 else 36,
                     )
                     if (from < to) {
                         CoverLoader.prefetch(
                             itemsNow.subList(from, to)
                                 .map { it.coverUrl },
-                            maxPixelSize = 320,
+                            maxPixelSize = if (isTv) 320 else 384,
                         )
                     }
                 }
@@ -3078,7 +3105,7 @@ fun HomeScreen(
             ) {
                 if (!isTv && items.isNotEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        HeroCarousel(items, sourceName) { d, _ ->
+                        HeroCarousel(items, sourceName, onOpenResources) { d, _ ->
                             onOpenDrama(d)
                         }
                     }
@@ -3225,6 +3252,25 @@ fun HomeScreen(
                 onOpenDrama(it)
             },
         )
+    }
+    // 496 回顶部：网格下滑后出现，与底栏搜索圆钮同尺寸
+    // 同列（右 16dp）紧贴其上方；点按真滚回顶部
+    if (!isTv && !searching && mode == HomeMode.GRID &&
+        homeGridState.firstVisibleItemIndex > 6
+    ) {
+        Box(
+            Modifier.align(Alignment.BottomEnd)
+                .padding(end = 16.dp, bottom = 168.dp),
+        ) {
+            GlassIconButton(
+                LvIcon.ARROW_UP, size = 52.dp,
+                contentDescription = "回顶部",
+            ) {
+                gestureScope.launch {
+                    homeGridState.animateScrollToItem(0)
+                }
+            }
+        }
     }
     if (feedOverlay) {
         // 真全屏悬浮层：只有顶行（源胶囊+搜索）；分类/榜单胶囊

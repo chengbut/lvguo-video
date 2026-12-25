@@ -3101,17 +3101,7 @@ fun DiagnosticsScreen(
             Spacer(Modifier.height(16.dp))
             GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                 Column(Modifier.padding(16.dp)) {
-                    Text(
-                        "下载任务",
-                        fontWeight = FontWeight.Bold, fontSize = 15.sp,
-                    )
-                    Text(
-                        DownloadDirSettings.store?.taskSummary()
-                            ?: "下载引擎尚未就绪",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
+                    // 496 下载任务显示已删
                     Text(
                         "版本与更新",
                         fontWeight = FontWeight.Bold, fontSize = 15.sp,
@@ -3193,15 +3183,7 @@ fun DiagnosticsScreen(
                     modifier = Modifier
                         .tvFocusHighlight(RoundedCornerShape(50)),
                 ) { Text("清理缓存") }
-                if (onBackup != null) {
-                    OutlinedButton(
-                        onClick = onBackup,
-                        modifier = Modifier
-                            .tvFocusHighlight(RoundedCornerShape(50)),
-                    ) {
-                        Text("导出备份")
-                    }
-                }
+                // 496 本地备份导出已删
             }
             Spacer(Modifier.height(if (isTv) 32.dp else 96.dp))
         }

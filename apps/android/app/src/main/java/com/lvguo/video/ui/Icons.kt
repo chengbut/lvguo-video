@@ -25,7 +25,7 @@ enum class LvIcon {
     HOUSE, HISTORY, STAR, STAR_FILL, HEART_FILL, DOWNLOAD, PERSON,
     SEARCH, GRID, PLAY, PAUSE, REFRESH, CLOSE, CHEVRON_LEFT,
     CHEVRON_RIGHT, SHARE, LOCK, UNLOCK, CHECK,
-    FOLDER,
+    FOLDER, RANKING, SOURCE, ARROW_UP,
 }
 
 @Composable
@@ -203,6 +203,29 @@ fun LvIconView(
                     close()
                 }
                 drawPath(p, tint)
+            }
+            LvIcon.RANKING -> {
+                // 496 榜单纯图标：三柱高低（chart.bar）
+                drawRect(tint, Offset(x(0.10f), y(0.55f)), Size(x(0.20f), y(0.35f)))
+                drawRect(tint, Offset(x(0.40f), y(0.28f)), Size(x(0.20f), y(0.62f)))
+                drawRect(tint, Offset(x(0.70f), y(0.42f)), Size(x(0.20f), y(0.48f)))
+            }
+            LvIcon.SOURCE -> {
+                // 496 站源纯图标：三层叠片（square.stack）
+                val p = Path().apply {
+                    moveTo(x(0.50f), y(0.08f)); lineTo(x(0.92f), y(0.32f))
+                    lineTo(x(0.50f), y(0.56f)); lineTo(x(0.08f), y(0.32f)); close()
+                }
+                drawPath(p, tint)
+                drawLine(tint, Offset(x(0.12f), y(0.58f)), Offset(x(0.50f), y(0.78f)), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(x(0.50f), y(0.78f)), Offset(x(0.88f), y(0.58f)), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(x(0.12f), y(0.74f)), Offset(x(0.50f), y(0.94f)), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(x(0.50f), y(0.94f)), Offset(x(0.88f), y(0.74f)), stroke.width, StrokeCap.Round)
+            }
+            LvIcon.ARROW_UP -> {
+                drawLine(tint, Offset(x(0.50f), y(0.88f)), Offset(x(0.50f), y(0.16f)), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(x(0.50f), y(0.12f)), Offset(x(0.22f), y(0.42f)), stroke.width, StrokeCap.Round)
+                drawLine(tint, Offset(x(0.50f), y(0.12f)), Offset(x(0.78f), y(0.42f)), stroke.width, StrokeCap.Round)
             }
         }
     }

@@ -5024,7 +5024,22 @@ class AppState(context: Context) {
      * (探索面 || 模糊所有界面) && (模式=全部 || (模式=仅限制级 &&
      * 当前模块声明 adult))。explore=true 为首页/搜索/推荐流。
      */
+    // 496 音量均衡：全局输出 LoudnessEnhancer（失败静默不崩）
+    private var loudness: android.media.audiofx.LoudnessEnhancer? = null
+    fun applyVolumeBalance(on: Boolean) {
+        runCatching {
+            if (on && loudness == null) {
+                loudness = android.media.audiofx.LoudnessEnhancer(0).apply {
+                    setTargetGain(300); enabled = true
+                }
+            } else if (!on) {
+                loudness?.release(); loudness = null
+            }
+        }
+    }
+
     fun blursCover(explore: Boolean): Boolean {
+        if (settings.youthMode) return true // 496 青少年：封面全模糊
         if (!settings.blurCoversButton) return false
         if (!explore && !settings.blurAllCovers) return false
         return when (coverBlurMode) {
@@ -5054,6 +5069,8 @@ class AppState(context: Context) {
         }
         homeMode = mode
         settingsStore.put("homeMode", if (mode == HomeMode.FEED) "feed" else "grid")
+        settingsStore.put("homeLayout", if (mode == HomeMode.FEED) "feed" else "grid")
+        settings = settings.copy(homeLayout = if (mode == HomeMode.FEED) "feed" else "grid")
         val moduleId = moduleStore.currentSourceId
         if (moduleId.isNotEmpty()) {
             setModuleHomeMode(
@@ -8417,6 +8434,30 @@ class AppState(context: Context) {
         settingsStore.put("blurCoversButton", next.blurCoversButton)
         settingsStore.put("blurCoversLaunch", next.blurCoversLaunch)
         settingsStore.put("blurAllCovers", next.blurAllCovers)
+        // 496 跟进iOS设置持久化
+        settingsStore.put("homeLayout", next.homeLayout)
+        settingsStore.put("homeMode", if (next.homeLayout == "grid") "grid" else "feed")
+        homeMode = if (next.homeLayout == "grid") HomeMode.GRID else HomeMode.FEED
+        settingsStore.put("homeRandom", next.homeRandom)
+        settingsStore.put("homeCarousel", next.homeCarousel)
+        settingsStore.put("homeLongPressDislike", next.homeLongPressDislike)
+        settingsStore.put("pullRefreshBatch", next.pullRefreshBatch)
+        settingsStore.put("pushEnabled", next.pushEnabled)
+        settingsStore.put("sleepTimerMin", next.sleepTimerMin)
+        settingsStore.put("youthMode", next.youthMode)
+        settingsStore.put("eyeCare", next.eyeCare)
+        settingsStore.put("volumeBalance", next.volumeBalance)
+        settingsStore.put("privacyMode", next.privacyMode)
+        settingsStore.put("subtitleEnabled", next.subtitleEnabled)
+        settingsStore.put("subtitleSize", next.subtitleSize)
+        settingsStore.put("trafficWarn", next.trafficWarn)
+        settingsStore.put("downloadNotify", next.downloadNotify)
+        settingsStore.put("fontScaleChoice", next.fontScaleChoice)
+        settingsStore.put("gridDensity", next.gridDensity)
+        settingsStore.put("showQualityBadge", next.showQualityBadge)
+        settingsStore.put("preferredSourceId", next.preferredSourceId)
+        settingsStore.put("adultGateEnabled", next.adultGateEnabled)
+        applyVolumeBalance(next.volumeBalance)
         downloadStore.wifiOnly = next.downloadWifiOnly
         downloadStore.maxConcurrent = next.downloadConcurrency
         downloadStore.bySource = next.downloadBySource
@@ -8694,6 +8735,26 @@ class AppState(context: Context) {
         blurCoversButton = blurButton,
         blurCoversLaunch = blurLaunch,
         blurAllCovers = blurAll,
+        homeLayout = settingsStore.getString("homeLayout", settingsStore.getString("homeMode", "feed")),
+        homeRandom = settingsStore.getBoolean("homeRandom", true),
+        homeCarousel = settingsStore.getBoolean("homeCarousel", true),
+        homeLongPressDislike = settingsStore.getBoolean("homeLongPressDislike", true),
+        pullRefreshBatch = settingsStore.getBoolean("pullRefreshBatch", true),
+        pushEnabled = settingsStore.getBoolean("pushEnabled"),
+        sleepTimerMin = settingsStore.getInt("sleepTimerMin", 0),
+        youthMode = settingsStore.getBoolean("youthMode"),
+        eyeCare = settingsStore.getBoolean("eyeCare"),
+        volumeBalance = settingsStore.getBoolean("volumeBalance"),
+        privacyMode = settingsStore.getBoolean("privacyMode"),
+        subtitleEnabled = settingsStore.getBoolean("subtitleEnabled", true),
+        subtitleSize = settingsStore.getString("subtitleSize", "standard"),
+        trafficWarn = settingsStore.getBoolean("trafficWarn", true),
+        downloadNotify = settingsStore.getBoolean("downloadNotify", true),
+        fontScaleChoice = settingsStore.getString("fontScaleChoice", "standard"),
+        gridDensity = settingsStore.getString("gridDensity", "standard"),
+        showQualityBadge = settingsStore.getBoolean("showQualityBadge", true),
+        preferredSourceId = settingsStore.getString("preferredSourceId", ""),
+        adultGateEnabled = settingsStore.getBoolean("adultGateEnabled"),
         versionText = APP_VERSION,
         )
     }

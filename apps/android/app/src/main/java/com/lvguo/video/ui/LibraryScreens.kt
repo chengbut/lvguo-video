@@ -248,6 +248,27 @@ data class UiSettings(
     val blurAllCovers: Boolean = true,
     val storageText: String = "",
     val versionText: String = "",
+    // 496 跟进iOS设置：首页推荐/推送/定时/青少年护眼等
+    val homeLayout: String = "feed", // feed/grid
+    val homeRandom: Boolean = true,
+    val homeCarousel: Boolean = true,
+    val homeLongPressDislike: Boolean = true,
+    val pullRefreshBatch: Boolean = true,
+    val pushEnabled: Boolean = false,
+    val sleepTimerMin: Int = 0,
+    val youthMode: Boolean = false,
+    val eyeCare: Boolean = false,
+    val volumeBalance: Boolean = false,
+    val privacyMode: Boolean = false,
+    val subtitleEnabled: Boolean = true,
+    val subtitleSize: String = "standard",
+    val trafficWarn: Boolean = true,
+    val downloadNotify: Boolean = true,
+    val fontScaleChoice: String = "standard",
+    val gridDensity: String = "standard",
+    val showQualityBadge: Boolean = true,
+    val preferredSourceId: String = "",
+    val adultGateEnabled: Boolean = false,
 )
 
 /** iOS 截图同款浅灰大卡底色（亮 #E9E9EE 量级、暗提一档保层次）。 */
@@ -3380,6 +3401,38 @@ fun MineScreen(
     LaunchedEffect(Unit) { onRefreshAccount() }
     var showDeleteAll by remember { mutableStateOf(false) }
     var showTerms by remember { mutableStateOf(false) }
+    var showFeedback by remember { mutableStateOf(false) }
+    var feedbackDraft by remember { mutableStateOf("") }
+    if (showFeedback) {
+        GlassAlertDialog(
+            onDismissRequest = { showFeedback = false },
+            title = { Text("意见反馈") },
+            text = {
+                OutlinedTextField(
+                    feedbackDraft, { feedbackDraft = it },
+                    placeholder = { Text("写下你的意见，提交后随日记自动上传") },
+                    shape = RoundedCornerShape(18.dp),
+                    colors = glassFieldColors(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (feedbackDraft.isNotBlank()) {
+                        com.lvguo.video.data.DiaryStore.add(
+                            "意见反馈：" + feedbackDraft.trim(),
+                        )
+                    }
+                    feedbackDraft = ""
+                    showFeedback = false
+                }) { Text("提交") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFeedback = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
     if (showTerms) {
         GlassAlertDialog(
             onDismissRequest = { showTerms = false },
@@ -3390,7 +3443,7 @@ fun MineScreen(
                         "不提供任何付费服务。本项目与各站源的运营方无任何关联。" +
                         "应用本身不存储、不上传、不分发任何影视内容，所有内容" +
                         "均来自第三方站点。下载内容请于 24 小时内删除。" +
-                        "观看记录、追剧和下载等数据只保存在本设备。",
+                        "观看记录和下载等数据只保存在本设备。",
                 )
             },
             confirmButton = {
@@ -3406,7 +3459,7 @@ fun MineScreen(
             title = { Text("删除全部数据？") },
             text = {
                 Text(
-                    "将删除所有用户、追剧、观看记录、设置、已安装模块、" +
+                    "将删除所有用户、观看记录、设置、已安装模块、" +
                         "缓存和已下载的视频，无法恢复。",
                 )
             },
@@ -4651,7 +4704,7 @@ fun MineScreen(
                         Text(
                             if (syncClient.phone.isEmpty())
                                 "手机号（绑定后可用手机号登录）"
-                            else "已绑定 ${syncClient.phone}，填新号换绑"
+                            else "已绑定 ${syncClient.phone.take(3)}****${syncClient.phone.takeLast(4)}，填新号换绑"
                         )
                     },
                     singleLine = true,
@@ -4907,18 +4960,247 @@ fun MineScreen(
         // 325 资源删中间层：点卡直接进资源页（已安装 +
         // 模块仓库一页到底），不再先展开「站源模块与商店」
         // 一行再点进去。
-        MineEntryCard(
+        if (isTv) MineEntryCard(
             kind = "resources",
-            title = if (isTv) "资源" else "我的资源",
+            title = if (isTv) "资源" else "站源",
             subtitle = "站源模块管理",
             expanded = false,
             onToggle = onOpenResources,
             initialFocus = !isTv,
         ) {}
+
+        // 496 首页推荐设置（iOS顺序第一卡，手机）
+        if (!isTv) MineEntryCard(
+            kind = "appearance", title = "首页推荐设置",
+            subtitle = if (settings.homeLayout == "grid") "网格" else "推荐流",
+            expanded = expandedSection == "首页推荐",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "首页推荐") null else "首页推荐"
+            },
+        ) {
+            ChoiceRow(
+                "首页形态",
+                if (settings.homeLayout == "grid") "网格" else "推荐流",
+                listOf("feed" to "推荐流", "grid" to "网格"),
+            ) { onSettingsChange(settings.copy(homeLayout = it)) }
+            SwitchRow("真随机推荐", "每次打开顺序随机，不按固定排序", settings.homeRandom) {
+                onSettingsChange(settings.copy(homeRandom = it))
+            }
+            SwitchRow("大海报轮播", "网格顶部横版16:9轮播", settings.homeCarousel) {
+                onSettingsChange(settings.copy(homeCarousel = it))
+            }
+            SwitchRow("长按不感兴趣", "长按卡片可标记不感兴趣", settings.homeLongPressDislike) {
+                onSettingsChange(settings.copy(homeLongPressDislike = it))
+            }
+            SwitchRow("下拉换一批", "下拉刷新换一批推荐", settings.pullRefreshBatch) {
+                onSettingsChange(settings.copy(pullRefreshBatch = it))
+            }
+        }
+        MineEntryCard(
+            modifier = tvCardOffsetModifier("播放"),
+            kind = "playback", title = if (isTv) "播放" else "播放设置",
+            subtitle = "播放设置、弹幕、倍速与手势",
+            expanded = expandedSection == "播放",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "播放") null else "播放"
+            },
+        ) {
+            // 播放内核按流自动分工、不可选（255 起）：带密钥
+            // MP4 走 libmpv 解密，其余走系统内核。旧内核偏好/
+            // 记忆/失败换核已删，这里只摆说明不摆假开关
+            // 496 内核记忆/播放内核行已删
+            ChoiceRow(
+                "默认倍速", "${settings.defaultSpeed}x",
+                listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
+                    .map { it.toString() to "${it}x" },
+            ) {
+                onSettingsChange(
+                    settings.copy(defaultSpeed = it.toFloat()),
+                )
+            }
+            SwitchRow("默认静音播放", "打开后每次进播放先静音，点音量按钮恢复声音", settings.startMuted) {
+                onSettingsChange(settings.copy(startMuted = it))
+            }
+            ChoiceRow(
+                "跳过片头",
+                if (settings.skipIntroSec == 0) "关闭"
+                else "${settings.skipIntroSec} 秒",
+                listOf(0, 5, 10, 15, 30).map {
+                    it.toString() to if (it == 0) "关闭" else "$it 秒"
+                },
+            ) {
+                onSettingsChange(
+                    settings.copy(skipIntroSec = it.toInt()),
+                )
+            }
+            ChoiceRow(
+                "跳过片尾",
+                if (settings.skipOutroSec == 0) "关闭"
+                else "${settings.skipOutroSec} 秒",
+                listOf(0, 10, 30, 60, 90).map {
+                    it.toString() to if (it == 0) "关闭" else "$it 秒"
+                },
+            ) {
+                onSettingsChange(
+                    settings.copy(skipOutroSec = it.toInt()),
+                )
+            }
+            SwitchRow("播放时保持屏幕常亮", "", settings.keepScreenAwake) {
+                onSettingsChange(settings.copy(keepScreenAwake = it))
+            }
+            SwitchRow("记录观看历史", "", settings.recordHistory) {
+                onSettingsChange(settings.copy(recordHistory = it))
+            }
+            if (!isTv) SwitchRow("后台播放", "退到后台继续出声", settings.backgroundPlay) {
+                onSettingsChange(settings.copy(backgroundPlay = it))
+            }
+            if (!isTv) SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
+                onSettingsChange(settings.copy(autoPip = it))
+            }
+            SwitchRow("自动播放下一集", "", settings.autoAdvance) {
+                onSettingsChange(settings.copy(autoAdvance = it))
+            }
+            SwitchRow("音量均衡", "减小集与集之间音量忽大忽小", settings.volumeBalance) {
+                onSettingsChange(settings.copy(volumeBalance = it))
+            }
+            SwitchRow("流量播放提醒", "蜂窝网络播放前提醒", settings.trafficWarn) {
+                onSettingsChange(settings.copy(trafficWarn = it))
+            }
+            SectionTitle("字幕")
+            SwitchRow("字幕", "源提供字幕时显示；源无字幕则暂无", settings.subtitleEnabled) {
+                onSettingsChange(settings.copy(subtitleEnabled = it))
+            }
+            ChoiceRow(
+                "字幕字号",
+                when (settings.subtitleSize) {
+                    "small" -> "小"; "large" -> "大"; else -> "标准"
+                },
+                listOf("small" to "小", "standard" to "标准", "large" to "大"),
+            ) { onSettingsChange(settings.copy(subtitleSize = it)) }
+            // 日记自动上报（对齐 iOS「我的→播放」同组位置）：手机默认关、
+            // 令牌只存本机加密存储不进设置 JSON；TV 内置令牌全自动，
+            // 不显示开关（数据层强制有效开启，见 AppState）
+            if (!isTvDevice) SwitchRow(
+                "日记自动上报",
+                "令牌已内置，播放失败后自动上报，也可手动上报",
+                settings.diaryUploadEnabled,
+            ) {
+                onSettingsChange(settings.copy(diaryUploadEnabled = it))
+            }
+            if (settings.diaryUploadEnabled || isTvDevice) {
+                if (isTv) {
+                    Text(
+                        "已内置上报令牌，播放失败后自动上报，无需手动填写。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            horizontal = 20.dp, vertical = 4.dp,
+                        ),
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (!isTv) {
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
+                            onClick = onDiaryManualUpload, enabled = !diaryBusy,
+                        ) {
+                            Text("立即上报全部日记")
+                        }
+                    }
+                }
+                if (diaryUploadStatusText != null) {
+                    Text(
+                        diaryUploadStatusText,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            SectionTitle(if (isTv) "显示" else "手势与显示")
+            if (!isTv) SwitchRow("双击快进 / 快退", "双击画面外侧快进或快退 10 秒", settings.doubleTapSeek) {
+                onSettingsChange(settings.copy(doubleTapSeek = it))
+            }
+            if (!isTv) SwitchRow("滑动调节亮度 / 音量", "左半屏上下滑调亮度，右半屏调音量", settings.swipeLevels) {
+                onSettingsChange(settings.copy(swipeLevels = it))
+            }
+            if (!isTv) SwitchRow("滑动切换集数", "上下滑动切换上一集 / 下一集", settings.swipeEpisodes) {
+                onSettingsChange(settings.copy(swipeEpisodes = it))
+            }
+            SwitchRow("显示时钟", "", settings.showClock) {
+                onSettingsChange(settings.copy(showClock = it))
+            }
+            SwitchRow("显示网速", "", settings.showSpeedMeter) {
+                onSettingsChange(settings.copy(showSpeedMeter = it))
+            }
+            if (!isTv) SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
+                onSettingsChange(settings.copy(longPressBoostEnabled = it))
+            }
+            if (!isTv) ChoiceRow(
+                "长按倍速倍率", "${settings.longPressSpeed}x",
+                listOf(1.5f, 2f, 2.5f, 3f, 4f)
+                    .map { it.toString() to "${it}x" },
+            ) {
+                onSettingsChange(
+                    settings.copy(longPressSpeed = it.toFloat()),
+                )
+            }
+            if (!isTv) ChoiceRow(
+                "长按倍速区域",
+                if (settings.boostZone == "sides") "两侧中间条" else "中央区域",
+                listOf("center" to "中央区域", "sides" to "两侧中间条"),
+            ) { onSettingsChange(settings.copy(boostZone = it)) }
+            if (!isTv) ChoiceRow(
+                "区域宽度",
+                "${(settings.boostZoneWidth * 100).toInt()}%",
+                listOf(0.2f, 0.26f, 0.34f, 0.42f, 0.5f, 0.6f)
+                    .map { it.toString() to "${(it * 100).toInt()}%" },
+            ) {
+                onSettingsChange(
+                    settings.copy(boostZoneWidth = it.toFloat()),
+                )
+            }
+            ChoiceRow(
+                "默认画面比例",
+                when (settings.videoFit) {
+                    "stretch" -> "拉伸"; "crop" -> "裁切"
+                    "fitWidth" -> "等宽"; "fitHeight" -> "等高"
+                    "original" -> "原始"; "4:3" -> "4:3"
+                    "16:9" -> "16:9"; else -> "自动"
+                },
+                listOf(
+                    "auto" to "自动", "stretch" to "拉伸",
+                    "crop" to "裁切", "fitWidth" to "等宽",
+                    "fitHeight" to "等高", "original" to "原始",
+                    "4:3" to "4:3", "16:9" to "16:9",
+                ),
+            ) { onSettingsChange(settings.copy(videoFit = it)) }
+            // 386 弹幕挪进播放二级页
+            SectionTitle("弹幕")
+            SwitchRow("弹幕", "", settings.danmakuEnabled) {
+                onSettingsChange(settings.copy(danmakuEnabled = it))
+            }
+            if (settings.danmakuEnabled) {
+                ValueRow("弹幕设置", "字号、颜色、显示区域与屏蔽词") {
+                    showDanmakuSettings = !showDanmakuSettings
+                }
+                if (showDanmakuSettings) {
+                    DanmakuSettingsForm(settings.danmakuPrefs) { prefs ->
+                        onSettingsChange(settings.copy(danmakuPrefs = prefs))
+                    }
+                }
+            }
+        }
         // TV 外观入口：主题/字号/密度/画质角标/首页布局在此调整
         MineEntryCard(
             modifier = tvCardOffsetModifier("外观"),
-            kind = "appearance", title = "外观",
+            kind = "appearance", title = if (isTv) "外观" else "外观设置",
             subtitle = if (isTv) {
                 (if (settings.tvThemeMode == "light") "浅色" else "深色") +
                     " · 首页" +
@@ -4961,6 +5243,33 @@ fun MineScreen(
             ) { onSettingsChange(settings.copy(appearance = it)) }
             if (!isTv) SwitchRow("纯黑背景", "深色下背景纯黑", settings.pureBlack) {
                 onSettingsChange(settings.copy(pureBlack = it))
+            }
+            if (!isTv) ChoiceRow(
+                "字体大小",
+                when (settings.fontScaleChoice) {
+                    "small" -> "小"; "large" -> "大"; "xlarge" -> "特大"
+                    else -> "标准"
+                },
+                listOf("small" to "小", "standard" to "标准", "large" to "大", "xlarge" to "特大"),
+            ) { onSettingsChange(settings.copy(fontScaleChoice = it)) }
+            if (!isTv) ChoiceRow(
+                "网格密度",
+                when (settings.gridDensity) {
+                    "compact" -> "紧凑"; "large" -> "大卡"; else -> "标准"
+                },
+                listOf("compact" to "紧凑", "standard" to "标准", "large" to "大卡"),
+            ) { onSettingsChange(settings.copy(gridDensity = it)) }
+            if (!isTv) SwitchRow("画质角标", "卡片上显示画质标记", settings.showQualityBadge) {
+                onSettingsChange(settings.copy(showQualityBadge = it))
+            }
+            if (!isTv) SwitchRow("青少年模式", "封面全部模糊，限制成人内容露出", settings.youthMode) {
+                onSettingsChange(settings.copy(youthMode = it))
+            }
+            if (!isTv) SwitchRow("护眼模式", "暖纸色底，减少蓝光感", settings.eyeCare) {
+                onSettingsChange(settings.copy(eyeCare = it))
+            }
+            if (!isTv) SwitchRow("隐私模式", "开启后不记录观看历史", settings.privacyMode) {
+                onSettingsChange(settings.copy(privacyMode = it, recordHistory = if (it) false else settings.recordHistory))
             }
             if (!isTv) ChoiceRow("主题色", when (settings.themeColor) {
                 "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
@@ -5185,258 +5494,9 @@ fun MineScreen(
             }
         }
         MineEntryCard(
-            modifier = tvCardOffsetModifier("播放"),
-            kind = "playback", title = "播放",
-            subtitle = "播放设置、弹幕、倍速与手势",
-            expanded = expandedSection == "播放",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "播放") null else "播放"
-            },
-        ) {
-            // 播放内核按流自动分工、不可选（255 起）：带密钥
-            // MP4 走 libmpv 解密，其余走系统内核。旧内核偏好/
-            // 记忆/失败换核已删，这里只摆说明不摆假开关
-            ValueRow("播放内核", "自动", showChevron = false) {}
-            Text(
-                "加密 MP4 自动用 libmpv 内核解密播放，其余内容用系统内核，无需手动切换。",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-            )
-            ChoiceRow(
-                "默认倍速", "${settings.defaultSpeed}x",
-                listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
-                    .map { it.toString() to "${it}x" },
-            ) {
-                onSettingsChange(
-                    settings.copy(defaultSpeed = it.toFloat()),
-                )
-            }
-            SwitchRow("默认静音播放", "打开后每次进播放先静音，点音量按钮恢复声音", settings.startMuted) {
-                onSettingsChange(settings.copy(startMuted = it))
-            }
-            ChoiceRow(
-                "跳过片头",
-                if (settings.skipIntroSec == 0) "关闭"
-                else "${settings.skipIntroSec} 秒",
-                listOf(0, 5, 10, 15, 30).map {
-                    it.toString() to if (it == 0) "关闭" else "$it 秒"
-                },
-            ) {
-                onSettingsChange(
-                    settings.copy(skipIntroSec = it.toInt()),
-                )
-            }
-            ChoiceRow(
-                "跳过片尾",
-                if (settings.skipOutroSec == 0) "关闭"
-                else "${settings.skipOutroSec} 秒",
-                listOf(0, 10, 30, 60, 90).map {
-                    it.toString() to if (it == 0) "关闭" else "$it 秒"
-                },
-            ) {
-                onSettingsChange(
-                    settings.copy(skipOutroSec = it.toInt()),
-                )
-            }
-            SwitchRow("播放时保持屏幕常亮", "", settings.keepScreenAwake) {
-                onSettingsChange(settings.copy(keepScreenAwake = it))
-            }
-            SwitchRow("记录观看历史", "", settings.recordHistory) {
-                onSettingsChange(settings.copy(recordHistory = it))
-            }
-            if (!isTv) SwitchRow("后台播放", "退到后台继续出声", settings.backgroundPlay) {
-                onSettingsChange(settings.copy(backgroundPlay = it))
-            }
-            if (!isTv) SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
-                onSettingsChange(settings.copy(autoPip = it))
-            }
-            // 日记自动上报（对齐 iOS「我的→播放」同组位置）：手机默认关、
-            // 令牌只存本机加密存储不进设置 JSON；TV 内置令牌全自动，
-            // 不显示开关（数据层强制有效开启，见 AppState）
-            if (!isTvDevice) SwitchRow(
-                "日记自动上报",
-                "播放失败后自动把全部调试日记发到上报仓库，也可手动上报，省去手动截图导出",
-                settings.diaryUploadEnabled,
-            ) {
-                onSettingsChange(settings.copy(diaryUploadEnabled = it))
-            }
-            if (settings.diaryUploadEnabled || isTvDevice) {
-                if (isTv) {
-                    Text(
-                        "已内置上报令牌，播放失败后自动上报，无需手动填写。",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
-                        modifier = Modifier.padding(
-                            horizontal = 20.dp, vertical = 4.dp,
-                        ),
-                    )
-                }
-                if (!isTv) Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("上报仓库", fontSize = 17.sp, modifier = Modifier.width(84.dp))
-                    OutlinedTextField(
-                        settings.diaryUploadRepo,
-                        { onSettingsChange(settings.copy(diaryUploadRepo = it)) },
-                        Modifier.weight(1f),
-                        placeholder = { Text("owner/repo") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(18.dp),
-                        colors = glassFieldColors(),
-                    )
-                }
-                if (!isTv) Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("上报令牌", fontSize = 17.sp, modifier = Modifier.width(84.dp))
-                    OutlinedTextField(
-                        diaryTokenDraft,
-                        onDiaryTokenChange,
-                        Modifier.weight(1f),
-                        placeholder = { Text("GitHub 令牌") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(18.dp),
-                        colors = glassFieldColors(),
-                        visualTransformation =
-                            androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                    )
-                }
-                if (!isTv) Text(
-                    DiaryUploader.DEVICE_REPORT_DISCLOSURE,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                )
-                if (!isTv && diaryTokenSaveFailed) {
-                    Text(
-                        "令牌保存失败，请重新粘贴",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                    )
-                }
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("连接状态", fontSize = 17.sp, modifier = Modifier.weight(1f))
-                    Text(
-                        diaryConnStatusText, fontSize = 16.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(
-                        onClick = onDiaryValidate, enabled = !diaryBusy,
-                        modifier = Modifier
-                            .tvFocusHighlight(RoundedCornerShape(50)),
-                    ) {
-                        Text("检测连接")
-                    }
-                    if (!isTv) {
-                        Spacer(Modifier.weight(1f))
-                        TextButton(
-                            onClick = onDiaryManualUpload, enabled = !diaryBusy,
-                        ) {
-                            Text("立即上报全部日记")
-                        }
-                    }
-                }
-                if (diaryUploadStatusText != null) {
-                    Text(
-                        diaryUploadStatusText,
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                    )
-                }
-            }
-            SectionTitle(if (isTv) "显示" else "手势与显示")
-            if (!isTv) SwitchRow("双击快进 / 快退", "双击画面外侧快进或快退 10 秒", settings.doubleTapSeek) {
-                onSettingsChange(settings.copy(doubleTapSeek = it))
-            }
-            if (!isTv) SwitchRow("滑动调节亮度 / 音量", "左半屏上下滑调亮度，右半屏调音量", settings.swipeLevels) {
-                onSettingsChange(settings.copy(swipeLevels = it))
-            }
-            if (!isTv) SwitchRow("滑动切换集数", "上下滑动切换上一集 / 下一集", settings.swipeEpisodes) {
-                onSettingsChange(settings.copy(swipeEpisodes = it))
-            }
-            SwitchRow("显示时钟", "", settings.showClock) {
-                onSettingsChange(settings.copy(showClock = it))
-            }
-            SwitchRow("显示网速", "", settings.showSpeedMeter) {
-                onSettingsChange(settings.copy(showSpeedMeter = it))
-            }
-            if (!isTv) SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
-                onSettingsChange(settings.copy(longPressBoostEnabled = it))
-            }
-            if (!isTv) ChoiceRow(
-                "长按倍速倍率", "${settings.longPressSpeed}x",
-                listOf(1.5f, 2f, 2.5f, 3f, 4f)
-                    .map { it.toString() to "${it}x" },
-            ) {
-                onSettingsChange(
-                    settings.copy(longPressSpeed = it.toFloat()),
-                )
-            }
-            if (!isTv) ChoiceRow(
-                "长按倍速区域",
-                if (settings.boostZone == "sides") "两侧中间条" else "中央区域",
-                listOf("center" to "中央区域", "sides" to "两侧中间条"),
-            ) { onSettingsChange(settings.copy(boostZone = it)) }
-            if (!isTv) ChoiceRow(
-                "区域宽度",
-                "${(settings.boostZoneWidth * 100).toInt()}%",
-                listOf(0.2f, 0.26f, 0.34f, 0.42f, 0.5f, 0.6f)
-                    .map { it.toString() to "${(it * 100).toInt()}%" },
-            ) {
-                onSettingsChange(
-                    settings.copy(boostZoneWidth = it.toFloat()),
-                )
-            }
-            ChoiceRow(
-                "默认画面比例",
-                when (settings.videoFit) {
-                    "stretch" -> "拉伸"; "crop" -> "裁切"
-                    "fitWidth" -> "等宽"; "fitHeight" -> "等高"
-                    "original" -> "原始"; "4:3" -> "4:3"
-                    "16:9" -> "16:9"; else -> "自动"
-                },
-                listOf(
-                    "auto" to "自动", "stretch" to "拉伸",
-                    "crop" to "裁切", "fitWidth" to "等宽",
-                    "fitHeight" to "等高", "original" to "原始",
-                    "4:3" to "4:3", "16:9" to "16:9",
-                ),
-            ) { onSettingsChange(settings.copy(videoFit = it)) }
-            // 386 弹幕挪进播放二级页
-            SectionTitle("弹幕")
-            SwitchRow("弹幕", "", settings.danmakuEnabled) {
-                onSettingsChange(settings.copy(danmakuEnabled = it))
-            }
-            if (settings.danmakuEnabled) {
-                ValueRow("弹幕设置", "字号、颜色、显示区域与屏蔽词") {
-                    showDanmakuSettings = !showDanmakuSettings
-                }
-                if (showDanmakuSettings) {
-                    DanmakuSettingsForm(settings.danmakuPrefs) { prefs ->
-                        onSettingsChange(settings.copy(danmakuPrefs = prefs))
-                    }
-                }
-            }
-        }
-        MineEntryCard(
             modifier = tvCardOffsetModifier("存储"),
             kind = "storage",
-            title = if (isTv) "存储" else "我的储存",
+            title = if (isTv) "存储" else "缓存设置",
             subtitle = "储存空间、下载设置、清理缓存",
             expanded = expandedSection == "存储",
             onToggle = {
@@ -5483,6 +5543,16 @@ fun MineScreen(
             ) {
                 onSettingsChange(settings.copy(downloadBySource = it))
             }
+            ValueRow("我的下载", "查看已下载与下载中") { onOpenDownloads() }
+            SwitchRow("下载完成通知", "", settings.downloadNotify) {
+                onSettingsChange(settings.copy(downloadNotify = it))
+            }
+            Text(
+                "加密流（如部分 VIP 内容）不可下载，会如实提示。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+            )
             SwitchRow(
                 "仅 Wi-Fi 下载",
                 "蜂窝网络下不启动新下载，单个请求也不走蜂窝",
@@ -5566,19 +5636,63 @@ fun MineScreen(
                 "删除用户、记录、设置、站源模块、缓存和已下载的视频",
             ) { showDeleteAll = true }
         }
+
+        // 496 推送设置 / 定时关闭（iOS顺序，手机）
+        if (!isTv) MineEntryCard(
+            kind = "sync", title = "推送设置",
+            subtitle = if (settings.pushEnabled) "已开启" else "已关闭",
+            expanded = expandedSection == "推送",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "推送") null else "推送"
+            },
+        ) {
+            SwitchRow("推送通知", "开启后请求系统通知权限；无推送内容时不打扰", settings.pushEnabled) {
+                onSettingsChange(settings.copy(pushEnabled = it))
+            }
+            SwitchRow("下载完成通知", "下载完成时通知", settings.downloadNotify) {
+                onSettingsChange(settings.copy(downloadNotify = it))
+            }
+        }
+        if (!isTv) MineEntryCard(
+            kind = "storage", title = "定时关闭",
+            subtitle = if (settings.sleepTimerMin == 0) "关闭" else "${settings.sleepTimerMin} 分钟后关闭",
+            expanded = expandedSection == "定时",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "定时") null else "定时"
+            },
+        ) {
+            ChoiceRow(
+                "定时关闭",
+                if (settings.sleepTimerMin == 0) "关闭" else "${settings.sleepTimerMin} 分钟",
+                listOf("0" to "关闭", "15" to "15 分钟", "30" to "30 分钟", "60" to "60 分钟", "90" to "90 分钟"),
+            ) { onSettingsChange(settings.copy(sleepTimerMin = it.toInt())) }
+        }
         // 386 诊断改名我的系统，代理和备份挪进来，
         // 排第五我的储存之后（第六），我的页不单独摆
         MineEntryCard(
             modifier = tvCardOffsetModifier("诊断"),
             kind = "diagnostics",
-            title = if (isTv) "诊断" else "我的系统",
-            subtitle = "代理、诊断、备份与更新",
+            title = if (isTv) "诊断" else "关于绿果视频",
+            subtitle = "检查更新、代理、日记与反馈",
             expanded = expandedSection == "我的系统",
             onToggle = {
                 expandedSection =
                     if (expandedSection == "我的系统") null else "我的系统"
             },
         ) {
+            if (!isTv) ValueRow(
+                "绿果视频",
+                settings.versionText,
+                showChevron = false,
+            ) {}
+            if (!isTv) ValueRow("更新日志", "检查更新时显示新版说明") {
+                updateFlow.startCheck(manual = true, autoDownload = false)
+            }
+            if (!isTv) ValueRow("意见反馈", "直接写入日记随自动上传") {
+                showFeedback = true
+            }
             SectionTitle("代理")
             if (settings.proxyMode == "manual" &&
                 com.lvguo.video.data.ProxySettings
@@ -5721,15 +5835,7 @@ fun MineScreen(
                     }
                 }
             }
-            SectionTitle("备份")
-            ValueRow(
-                "导出备份",
-                "包含本地用户、追剧、观看记录、设置、站源开关和已安装模块，不含视频文件",
-            ) { onBackup() }
-            ValueRow(
-                "恢复备份",
-                "替换本机的用户、追剧、观看记录、设置和站源开关，已下载视频保留，完成后重启应用生效",
-            ) { onRestore() }
+            // 496 本地备份导出/恢复已删（云端账号同步保留）
             SectionTitle("诊断")
             // 观看记录分组入口（9.1 对齐 iOS MineView）：恒显，
             // 底栏历史页签关闭时这是唯一入口
@@ -6487,6 +6593,66 @@ fun ResourcesScreen(
     var pendingRemoveModule by remember {
         mutableStateOf<UiModuleItem?>(null)
     }
+    // 496 18+单独开启：默认隐藏，先设密码，错三次切首选源
+    val adultContext = androidx.compose.ui.platform.LocalContext.current
+    val adultPrefs = remember {
+        adultContext.getSharedPreferences("adult_gate", android.content.Context.MODE_PRIVATE)
+    }
+    var adultUnlocked by remember { mutableStateOf(false) }
+    var adultDialog by remember { mutableStateOf(false) }
+    var adultDraft by remember { mutableStateOf("") }
+    var adultFails by remember { mutableStateOf(0) }
+    var adultNotice by remember { mutableStateOf("") }
+    if (adultDialog) {
+        val hasPassword = adultPrefs.getString("hash", "").isNullOrEmpty().not()
+        GlassAlertDialog(
+            onDismissRequest = { adultDialog = false },
+            title = { Text(if (hasPassword) "输入18+密码" else "设置18+密码") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        adultDraft, { adultDraft = it },
+                        placeholder = { Text("密码") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
+                        visualTransformation =
+                            androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    )
+                    if (adultNotice.isNotEmpty()) Text(
+                        adultNotice, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val hash = adultDraft.hashCode().toString()
+                    if (!hasPassword) {
+                        if (adultDraft.length >= 4) {
+                            adultPrefs.edit().putString("hash", hash).apply()
+                            adultUnlocked = true; adultDialog = false
+                            adultDraft = ""; adultNotice = ""
+                        } else adultNotice = "密码至少4位"
+                    } else if (hash == adultPrefs.getString("hash", "")) {
+                        adultUnlocked = true; adultDialog = false
+                        adultDraft = ""; adultFails = 0; adultNotice = ""
+                    } else {
+                        adultFails++
+                        adultNotice = "密码错误（$adultFails/3）"
+                        if (adultFails >= 3) {
+                            adultDialog = false; adultFails = 0
+                            modules.firstOrNull { !isAdultModule(it) }
+                                ?.let { onSetCurrent(it) }
+                        }
+                    }
+                }) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { adultDialog = false }) { Text("取消") }
+            },
+        )
+    }
     // 模块商店（289）：行状态/安装中/失败全在 AppState
     // 强通道发布，UI 只留成人确认；打开资源页刷新一次
     // 索引（动态目录，模块更新自动出现；已安装分组的
@@ -6537,7 +6703,7 @@ fun ResourcesScreen(
             title = { Text("卸载「${m.name}」？") },
             text = {
                 Text(
-                    "追剧、观看记录和已下载视频会保留，重新安装前不显示；" +
+                    "观看记录和已下载视频会保留，重新安装前不显示；" +
                         "正在下载的集会暂停。"
                 )
             },
@@ -6813,7 +6979,7 @@ fun ResourcesScreen(
             }
         }
         LazyVerticalGrid(
-            columns = GridCells.Fixed(if (isTv) 2 else 1),
+            columns = GridCells.Fixed(2),
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 start = if (isTv) 32.dp else 16.dp,
@@ -6863,13 +7029,16 @@ fun ResourcesScreen(
                     )
                 }
             }
+            // 496 当前源置顶大卡，下面紧凑两列；18+默认隐藏
             val normalModules = modules
                 .filter { !isAdultModule(it) }
+                .sortedByDescending { it.isCurrent }
             val adultModules = modules
                 .filter { isAdultModule(it) }
+                .sortedByDescending { it.isCurrent }
             if (normalModules.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("非18+") }
-                items(normalModules, key = { "m-" + it.id }) { m ->
+                items(normalModules, span = { if (it.isCurrent) GridItemSpan(maxLineSpan) else GridItemSpan(1) }, key = { "m-" + it.id }) { m ->
                     InstalledModuleCard(
                         module = m,
                         adult = false,
@@ -6896,9 +7065,21 @@ fun ResourcesScreen(
                     )
                 }
             }
-            if (adultModules.isNotEmpty()) {
-                item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("18+") }
-                items(adultModules, key = { "m-" + it.id }) { m ->
+            if (adultModules.isNotEmpty() && !isTv) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ModuleGroupTitle("18+")
+                        Spacer(Modifier.weight(1f))
+                        GlassChip(if (adultUnlocked) "隐藏18+" else "单独开启18+") {
+                            if (adultUnlocked) adultUnlocked = false
+                            else adultDialog = true
+                        }
+                    }
+                }
+            }
+            if (adultModules.isNotEmpty() && (isTv || adultUnlocked)) {
+                if (isTv) item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("18+") }
+                items(adultModules, span = { if (it.isCurrent) GridItemSpan(maxLineSpan) else GridItemSpan(1) }, key = { "m-" + it.id }) { m ->
                     InstalledModuleCard(
                         module = m,
                         adult = true,

@@ -576,12 +576,7 @@ fun DetailScreen(
                                 } else {
                                     Spacer(Modifier.weight(1f))
                                 }
-                                Spacer(Modifier.width(8.dp))
-                                // GlassChip 已内置 tvFocusHighlight，不再外包（防双环）
-                                GlassChip(
-                                    if (isFollowing) "已追剧" else "追剧",
-                                    selected = isFollowing,
-                                ) { onToggleFollow() }
+                                // 496 追剧功能全去除：详情不再有追剧钮
                             }
                             if (drama.tags.isNotEmpty()) {
                                 Spacer(Modifier.height(6.dp))
