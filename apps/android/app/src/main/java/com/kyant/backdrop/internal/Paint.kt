@@ -7,16 +7,39 @@ package com.kyant.backdrop.internal
 
 import android.graphics.BlurMaskFilter
 import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.asAndroidPaint
 import com.kyant.backdrop.RuntimeShader
 import com.kyant.backdrop.asAndroidRuntimeShader
+import java.lang.reflect.Field
+
+// Compose 1.7 无 Paint.nativePaint/asAndroidPaint 公开 API
+// （上游以 Compose 1.13 编译），反射取 AndroidPaint 的
+// nativePaint 字段，字段查找只做一次并缓存。
+private var nativePaintField: Field? = null
+
+private fun Paint.androidPaint(): android.graphics.Paint {
+    val field = nativePaintField ?: run {
+        var cls: Class<*>? = javaClass
+        var found: Field? = null
+        while (cls != null && found == null) {
+            found = cls.declaredFields.firstOrNull {
+                it.type == android.graphics.Paint::class.java
+            }
+            cls = cls.superclass
+        }
+        val f = requireNotNull(found) { "nativePaint field not found" }
+        f.isAccessible = true
+        nativePaintField = f
+        f
+    }
+    return field.get(this) as android.graphics.Paint
+}
 
 internal fun Paint.blur(radius: Float) {
-    this.asAndroidPaint().maskFilter =
+    this.androidPaint().maskFilter =
         if (radius > 0f) BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL)
         else null
 }
 
 internal fun Paint.setRuntimeShader(runtimeShader: RuntimeShader?) {
-    this.asAndroidPaint().shader = runtimeShader?.asAndroidRuntimeShader()
+    this.androidPaint().shader = runtimeShader?.asAndroidRuntimeShader()
 }
