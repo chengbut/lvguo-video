@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 首页：当前模块的推荐流 / 分类网格（榜单、搜索在页头）。
+/// 首页：当前模块的推荐流 / 分类网格（榜单、站源纯图标在页头，搜索在底栏）。
 struct HomeView: View {
     @EnvironmentObject private var store: ModuleStore
     @EnvironmentObject private var settings: SettingsStore
@@ -59,6 +59,15 @@ struct HomeView: View {
     }
 
     private var homeGridRowSpacing: CGFloat { 18 }
+
+    /// 网格封面降采样像素（build251）：手机横版卡
+    /// 384、大布局横卡 540，与显示尺寸对齐；格子
+    /// 与封面预取共用同一值——旧版预取恒 384，大
+    /// 布局格子要 540 时缓存桶对不上、预取白做，
+    /// 滚到还要重解码/重下载
+    private var gridCoverPixelSize: CGFloat {
+        isWideHome ? 384 : 540
+    }
     /// 首页页头呈现的当前模块名字
     private var currentSourceName: String {
         store.currentModule?.name ?? "站源"
@@ -67,15 +76,6 @@ struct HomeView: View {
     @State private var categories: [CatalogCategory] = []
     @State private var selectedCategory = ""
 
-    /// 首页四态键：驱动骨架/空/内容 opacity 过渡
-    private var homeContentState: String {
-        if store.currentModule == nil { return "none" }
-        if loading && items.isEmpty { return "loading" }
-        if items.isEmpty && errorText == nil && !loading {
-            return "empty"
-        }
-        return "content"
-    }
     @State private var items: [DramaItem] = []
     /// 网格最近可见条目下标（夜班精简）：封面预取
     /// 只预取可见区后约 30 条，不再全量预取把缓存
@@ -138,7 +138,7 @@ struct HomeView: View {
     /// （搜索）时置位、流暂停；回到首页（根视图重新
     /// 出现）时复位恢复。只传给推荐流，网格不播不受影响
     @State private var navSuspended = false
-    /// 站源入口（改动1）：网格页头「站源」按钮全屏打开资源页切源
+    /// 站源入口：页头纯图标按钮全屏打开资源页切源（build251 推荐流/网格统一）
     @State private var showResources = false
     /// 改动5：下滑后显示回顶部悬浮钮
     @State private var showBackToTop = false
@@ -171,7 +171,7 @@ struct HomeView: View {
     /// 打源。同源同代次 120 秒内已刷过且有内容
     /// 直接跳过（手动下拉/切源/源更新不受限）
     @MainActor private static var lastReloadAt: [String: Date] = [:]
-    /// 封面预取跟滚触发点：每 12 条一个 id→下标，
+    /// 封面预取跟滚触发点：每 6 条一个 id→下标，
     /// items 变化时重建，格子 onAppear 只查字典
     @State private var prefetchTriggers: [String: Int] = [:]
 
@@ -277,9 +277,14 @@ struct HomeView: View {
             // 到安全区下沿。其余
             // 四个 Tab 根页改 .inline 小标题统一口径
             .toolbar(.hidden, for: .navigationBar)
-            // 站源页全屏呈现（改动1）：与原「我的-我的资源」同口径
+            // 站源页全屏呈现（改动1）：与原「我的-我的资源」同口径；
+            // build251 推荐流上方搜索换站源入口，打开时挂起
+            // 推荐流、关闭复位（与原推入搜索页同口径）
             .fullScreenCover(isPresented: $showResources) {
-                ResourcesView(onDismiss: { showResources = false })
+                ResourcesView(onDismiss: {
+                    showResources = false
+                    navSuspended = false
+                })
             }
             // 短视频导航透明：底栏不带不透明底，
             // 画面出血到底栏下（短剧/网格恢复系统底）
@@ -301,7 +306,7 @@ struct HomeView: View {
             .onChange(of: items) { _, newItems in
                 var triggers: [String: Int] = [:]
                 for (index, item) in newItems.enumerated()
-                where index % 12 == 0 {
+                where index % 6 == 0 {
                     triggers[item.id] = index
                 }
                 prefetchTriggers = triggers
@@ -555,9 +560,9 @@ struct HomeView: View {
                             }
                             .padding(.horizontal, 16)
                             .padding(.bottom, 16)
-                            .animation(
-                                GlassAnim.fade, value: homeContentState
-                            )
+                            // build251 名称先显：骨架→内容不再
+                            // 整块淡入，条目一到名称立即上屏，
+                            // 骨架只占封面位、封面后到淡入
                         }
                         // 下拉刷新（抖音 1.0.15 换批）：只
                         // 有用户下拉才传 refresh+seen，首
@@ -620,7 +625,7 @@ struct HomeView: View {
     }
 
     /// 悬浮页头：当前模块名胶囊 + 站源侧按钮（眼睛 /
-    /// 榜单 / 搜索），各自带玻璃、互不相连。短视频
+    /// 榜单 / 站源），各自带玻璃、互不相连。短视频
     /// 模式导航透明：名字与按钮去玻璃底、白字投影
     /// 直接压画面（见 stationHeaderActions 同口径）
     private func floatingHeader(provider: ModuleProvider?) -> some View {
@@ -652,15 +657,17 @@ struct HomeView: View {
         .padding(.top, 4)
     }
 
-    /// 页头按钮（封面模糊眼睛 + 搜索）：悬浮
+    /// 页头按钮（封面模糊眼睛 + 榜单 + 站源）：悬浮
     /// 页头与流内页头共用。floating 决定外观——修复
     /// 轮 21 前悬浮时图标直接落整块容器玻璃上，容器
     /// 拆掉后各钮自带玻璃圆底：悬浮用 .clear（它们原
     /// 本就落在 .clear 容器上，透明度保持），36×36；
-    /// 流内保持原 .regular 玻璃圆钮 38×38
+    /// 流内保持原 .regular 玻璃圆钮 38×38。
+    /// build251 老板定：推荐流上方搜索控件换站源入口
+    /// 纯图标无文字，网格站源也纯图标统一；搜索只留
+    /// 底栏独立圆钮
     private func stationHeaderActions(
-        floating: Bool, provider: ModuleProvider?,
-        viewAllAction: (() -> Void)? = nil
+        floating: Bool, provider: ModuleProvider?
     ) -> some View {
         // 间距 0：各圆钮命中框 44、视觉圆 36/38
         // 居中，圆间视觉间隙与旧版 spacing 8 对齐
@@ -750,65 +757,46 @@ struct HomeView: View {
                     TapGesture().onEnded { navSuspended = true }
                 )
             }
-            if let viewAllAction {
-                // 网格页头（改动1）：原「查看全部」换「站源」，
-                // 点按打开站源页切源；搜索走底栏独立圆钮
-                Button {
-                    Haptics.selection()
-                    viewAllAction()
-                } label: {
-                    HStack(spacing: 2) {
-                        Text("站源")
-                        Image(systemName: "chevron.right")
-                    }
-                    .font(.subheadline)
-                    .padding(.horizontal, 12)
-                    // 视觉高 38 与榜单图标圆同高同排，
-                    // 玻璃实底（.regular）收进 label；
-                    // 外层 44 命中框不撑高标题行
-                    .frame(height: 38)
-                    .glassEffect(
-                        .regular.interactive(), in: Capsule())
-                    .frame(minHeight: 44)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
-                .accessibilityLabel("站源")
-            } else {
-            NavigationLink {
-                SearchView()
+            // 站源入口（build251）：推荐流与网格统一纯
+            // 图标无文字（原推荐流是搜索、网格是带字
+            // 胶囊），与榜单图标同排同尺寸玻璃实底；
+            // 点按全屏打开站源页切源，搜索走底栏圆钮
+            Button {
+                Haptics.selection()
+                // 打开站源页 = 离开推荐流：挂起流播放，
+                // 关闭时 fullScreenCover onDismiss 复位
+                navSuspended = true
+                showResources = true
             } label: {
                 if floating, shortVideoOn {
-                    Image(systemName: "magnifyingglass")
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
                         .shadow(radius: 4)
                         .frame(width: 36, height: 36)
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 } else if floating {
-                    Image(systemName: "magnifyingglass")
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.system(size: 17, weight: .semibold))
                         .frame(width: 36, height: 36)
                         .glassEffect(.regular.interactive(), in: Circle())
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 } else {
-                    Image(systemName: "magnifyingglass")
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.system(size: 17, weight: .semibold))
                         .frame(width: 38, height: 38)
                         .glassEffect(.regular.interactive(), in: Circle())
+                        .shadow(
+                            color: .black.opacity(0.16),
+                            radius: 10, y: 3)
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("搜索")
-            // 推入搜索页 = 离开推荐流（修复轮 18）：
-            // 点按同时置导航挂起，流暂停；返回时
-            // HomeView.onAppear 复位恢复
-            .simultaneousGesture(
-                TapGesture().onEnded { navSuspended = true }
-            )
-            }
+            .accessibilityLabel("站源")
         }
     }
 
@@ -843,8 +831,7 @@ struct HomeView: View {
             }
             Spacer(minLength: 8)
             stationHeaderActions(
-                floating: false, provider: provider,
-                viewAllAction: { showResources = true }
+                floating: false, provider: provider
             )
             .fixedSize()
         }
@@ -1234,7 +1221,7 @@ struct HomeView: View {
                                 blurAll: appearance.blurAllCovers,
                                 // 改动4：网格封面384降采样秒显（原540解码慢）；
                                 // 大布局横卡更宽，升 540 保清晰
-                                coverPixelSize: isWideHome ? 384 : 540,
+                                coverPixelSize: gridCoverPixelSize,
                                 // 封面统一 16:9 横版大卡
                                 wide: true
                             )
@@ -2119,11 +2106,13 @@ struct HomeView: View {
                 prefetchedNextModuleId = moduleId
                 prefetchedNextGeneration = generation
                 // 下一页条目已预拉，封面顺带低优先预取
-                // 前 24 张：拼上网格时封面已在缓存，不再
-                // 整页灰格等下载（可见格高优先排其前）
+                // 前 36 张（约下一屏半）：拼上网格时封面
+                // 已在缓存，不再整页灰格等下载（可见格
+                // 高优先排其前）；像素与格子同口径
                 CoverImageCache.prefetch(
-                    urls: prefetchedNextItems.prefix(24)
-                        .compactMap { CoverURL.make($0.coverURL) }
+                    urls: prefetchedNextItems.prefix(36)
+                        .compactMap { CoverURL.make($0.coverURL) },
+                    maxPixelSize: gridCoverPixelSize
                 )
             }
         }
@@ -2364,13 +2353,17 @@ struct HomeView: View {
         // 流内一屏一条，42 条封面下载+解码与影子预热/
         // 整集预下同抢带宽 CPU，滑动掉帧；网格一屏
         // 多条保留 42
+        // 网格窗口 36（约下一屏半，build251）：旧版
+        // 24 且触发点每 12 条，快滑时预取还没跑到
+        // 下一屏格子已上屏、封面名称一起等网络
         let window = showsFeed
-            ? (feedFirstFrameLifted ? 12 : 6) : 24
+            ? (feedFirstFrameLifted ? 12 : 6) : 36
         let end = min(start + window, items.count)
         CoverImageCache.prefetch(
             urls: items[start..<end].compactMap {
                 CoverURL.make($0.coverURL)
-            }
+            },
+            maxPixelSize: showsFeed ? 384 : gridCoverPixelSize
         )
     }
 }

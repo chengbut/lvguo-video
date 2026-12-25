@@ -194,6 +194,34 @@ final class CoverImageCache {
         image(for: url, maxPixelSize: 384)
     }
 
+    /// 同步秒显（build251）：内存命中直出；磁盘命中
+    /// 当场降采样解码并回填内存，格子首帧即有图——
+    /// 旧版磁盘命中也要等 .task 调度+后台任务，
+    /// 重开 App/内存被清后整页先灰格再逐张冒图，
+    /// 名称封面一起显得慢。只对网格级尺寸（≤540）
+    /// 同步解，大图背景仍走异步不堵主线程；磁盘
+    /// 文件超 1MB 不同步读（异常大图走异步管线）
+    func syncImage(
+        for url: URL, maxPixelSize: CGFloat
+    ) -> UIImage? {
+        if let hit = image(for: url, maxPixelSize: maxPixelSize) {
+            return hit
+        }
+        guard maxPixelSize <= 540 else { return nil }
+        let file = Self.diskFileURL(for: url)
+        let size = (try? file.resourceValues(
+            forKeys: [.fileSizeKey]
+        ))?.fileSize ?? 0
+        guard size > 0, size <= 1 << 20,
+              let data = try? Data(contentsOf: file),
+              let decoded = Self.downsampledImage(
+                  data: data, maxPixelSize: maxPixelSize)
+        else { return nil }
+        store(decoded, for: url,
+              bucket: Self.bucket(for: maxPixelSize))
+        return decoded
+    }
+
     private func store(
         _ image: UIImage, for url: URL, bucket: Int
     ) {
@@ -213,7 +241,8 @@ final class CoverImageCache {
     /// 重开秒出。在途请求合并、只发一次
     func load(
         url: URL, maxPixelSize: CGFloat,
-        priority: TaskPriority = .userInitiated
+        priority: TaskPriority = .userInitiated,
+        staleCheck: (@Sendable () -> Bool)? = nil
     ) async -> UIImage? {
         let bucket = Self.bucket(for: maxPixelSize)
         if let cached = image(for: url, maxPixelSize: maxPixelSize) {
@@ -232,7 +261,7 @@ final class CoverImageCache {
             _ = await existing.task.value
             return await load(
                 url: url, maxPixelSize: maxPixelSize,
-                priority: priority)
+                priority: priority, staleCheck: staleCheck)
         }
         let token = UUID()
         let task = Task.detached(priority: priority) {
@@ -256,14 +285,21 @@ final class CoverImageCache {
                 await Self.downloadGate.acquire(
                     highPriority: priority == .userInitiated
                 )
-                // 排队期间被取消（快滑/切类预取作废）：
-                // 拿到名额也不再下载，把闸门让给可见格
-                if Task.isCancelled {
+                // 排队期间预取已作废（build251）：detached
+                // 任务不继承取消，旧版靠 Task.isCancelled
+                // 永远查不到作废，过期预取排队拿到名额照
+                // 样下载、占闸门拖慢可见格；改查代次，
+                // 作废即让闸门给可见格、不发请求
+                if staleCheck?() == true {
                     Self.downloadGate.release()
                 } else {
+                    // 预取超时短于可见（5s vs 8s）：慢图床
+                    // 预取早点让位，不长占闸门名额
+                    let timeout: TimeInterval =
+                        priority == .background ? 5 : 8
                     var downloaded = await Self.downloadDecoded(
                         url, maxPixelSize: maxPixelSize,
-                        logFailure: false
+                        logFailure: false, timeout: timeout
                     )
                     if downloaded == nil,
                        let fallback =
@@ -276,7 +312,7 @@ final class CoverImageCache {
                         downloaded = await Self.downloadDecoded(
                             fallback,
                             maxPixelSize: maxPixelSize,
-                            logFailure: true)
+                            logFailure: true, timeout: timeout)
                     } else if downloaded == nil {
                         Self.noteCoverFailure(url)
                     }
@@ -382,13 +418,14 @@ final class CoverImageCache {
     /// 返回的永远是明文，密文不进磁盘缓存
     private static func downloadDecoded(
         _ url: URL, maxPixelSize: CGFloat,
-        logFailure: Bool = true
+        logFailure: Bool = true, timeout: TimeInterval = 8
     ) async -> (data: Data, image: UIImage)? {
         var lastStatus: Int?
         var lastBytes = 0
         var triedDecrypt = false
         for variant in requestVariants(for: url) {
-            let result = await downloadOnce(url, variant: variant)
+            let result = await downloadOnce(
+                url, variant: variant, timeout: timeout)
             lastStatus = result.status ?? lastStatus
             lastBytes = max(lastBytes, result.bytes)
             guard let data = result.data else { continue }
@@ -493,14 +530,15 @@ final class CoverImageCache {
     }
 
     private static func downloadOnce(
-        _ url: URL, variant: CoverRequestVariant
+        _ url: URL, variant: CoverRequestVariant,
+        timeout: TimeInterval = 8
     ) async -> CoverDownload {
         let limit = 12 << 20
         var request = URLRequest(url: url)
         // 8 秒超时对齐安卓：旧版无超时，死连接格子
         // 长时间灰着还占在途表；忽略本地 HTTP 缓存，
         // 防签名过期/错误响应被 URLCache 毒化复用
-        request.timeoutInterval = 8
+        request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(
             variant.userAgent, forHTTPHeaderField: "User-Agent"
@@ -557,7 +595,9 @@ final class CoverImageCache {
     /// 预取（修复轮 15，F4）：可见区外的封面先入缓存，
     /// 快滑时不再白格等网络
     static func prefetch(urls: [URL], maxPixelSize: CGFloat = 384) {
-        // 去重 + 只取未缓存的。滑动窗口 6 路：旧版
+        // 去重 + 只取未缓存的。滑动窗口 4 路（build251
+        // 由 6 降）：预取占满下载闸门时可见格排队等
+        // 名额，4 路留一半闸门给可见格；旧版
         // 4 张一批整批等最慢一张才推进下一批，慢图
         // 堵住整条管线；改任一完成即补下一张，管线
         // 恒满。降采样 384 与网格格子实际像素对齐
@@ -571,14 +611,17 @@ final class CoverImageCache {
         Task.detached(priority: .background) {
             await withTaskGroup(of: Void.self) { group in
                 var nextIndex = 0
-                let width = min(6, pending.count)
+                let width = min(4, pending.count)
                 while nextIndex < width {
                     let url = pending[nextIndex]
                     nextIndex += 1
                     group.addTask {
                         _ = await shared.load(
                             url: url, maxPixelSize: maxPixelSize,
-                            priority: .background
+                            priority: .background,
+                            staleCheck: {
+                                !isCurrentPrefetch(generation)
+                            }
                         )
                     }
                 }
@@ -595,7 +638,10 @@ final class CoverImageCache {
                         group.addTask {
                             _ = await shared.load(
                                 url: url, maxPixelSize: maxPixelSize,
-                                priority: .background
+                                priority: .background,
+                                staleCheck: {
+                                    !isCurrentPrefetch(generation)
+                                }
                             )
                         }
                     }
@@ -755,11 +801,12 @@ struct CoverImageView: View {
         self.url = url
         self.maxPixelSize = maxPixelSize
         self.priority = priority
-        // 命中内存缓存同步上屏：旧版初始 nil、等 .task
-        // 调度才赋值，滚动中每格先闪占位图标再换图，
-        // 多一轮 body+布局；同步初值零闪烁零等待
+        // 命中缓存同步上屏（build251 含磁盘层）：旧版
+        // 初始 nil、等 .task 调度才赋值，滚动中每格先
+        // 闪占位图标再换图，多一轮 body+布局；磁盘命
+        // 中也当场解码秒显，不等后台任务
         let cached = url.flatMap {
-            CoverImageCache.shared.image(
+            CoverImageCache.shared.syncImage(
                 for: $0, maxPixelSize: maxPixelSize)
         }
         _image = State(initialValue: cached)
