@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 497 // 497修496编译:isAdultModule前向引用改adult字段,TV不动 // 496手机跟进iOS改动(首页榜单站源纯图标/底栏历史去追剧/我的七卡重排/设置补全/站源两列18+密码/删备份日记令牌行)+播放器玻璃单层:顶/底胶囊只留一层深色实心玻璃底去黑底叠层+内钮透明无第二层底+锁/解锁钮与进度气泡去黑底+设置芯片去GlassButton只留一层填充,TV不动 // 495手机修PlayerScreen重复@Composable+PlayerSettingsChip漏标,TV不动 // 494 494手机修1.0.1.2构建:删LiquidGlassPreview与旧单测(引用已删LvGlass符号),TV不动 // 493 493手机复制qyin-liquid-glass v3.0.1源码进工程(底栏GlassTabsWithIcons搜索独立槽+弹窗GlassSurface+播放器GlassButton/GlassSlider deferred气泡/设置GlassSwitch滑杆,自研LiquidGlass改空壳,TV不动) // 492手机液态玻璃(qyin v3.0.1三档反光+按压弹簧+玻璃滑杆开关+Governor降档,TV不动) // 491手机恢复重取址带forceRefresh清模块缓存换死主机+死主机不空等(日记694) // 490手机取流首路即播单链去叠加 // 485学官方降请求密度防红果限流 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
-        versionName = "1.0.1.6"
+        versionCode = 498 // 498手机Kyant0液态玻璃换旧玻璃(底栏胶囊+搜索正圆分离/页签序首页收藏历史我的/横滑跟手/下滑收起上滑展开)+首页网格名称先显骨架只占封面预取36磁盘同步秒显+我的白卡灰圆图标账号下载合并设备入账号说明恢复iOS+回顶部56,TV不动 // 497修496编译:isAdultModule前向引用改adult字段,TV不动 // 496手机跟进iOS改动(首页榜单站源纯图标/底栏历史去追剧/我的七卡重排/设置补全/站源两列18+密码/删备份日记令牌行)+播放器玻璃单层:顶/底胶囊只留一层深色实心玻璃底去黑底叠层+内钮透明无第二层底+锁/解锁钮与进度气泡去黑底+设置芯片去GlassButton只留一层填充,TV不动 // 495手机修PlayerScreen重复@Composable+PlayerSettingsChip漏标,TV不动 // 494 494手机修1.0.1.2构建:删LiquidGlassPreview与旧单测(引用已删LvGlass符号),TV不动 // 493 493手机复制旧液态玻璃 v3.0.1源码进工程(底栏GlassTabsWithIcons搜索独立槽+弹窗GlassSurface+播放器GlassButton/GlassSlider deferred气泡/设置GlassSwitch滑杆,自研LiquidGlass改空壳,TV不动) // 492手机液态玻璃(旧玻璃 v3.0.1三档反光+按压弹簧+玻璃滑杆开关+Governor降档,TV不动) // 491手机恢复重取址带forceRefresh清模块缓存换死主机+死主机不空等(日记694) // 490手机取流首路即播单链去叠加 // 485学官方降请求密度防红果限流 // 478 回退播放器到475/2.9.78(老板真机:2.9.80不能正常播放,2.9.78可以):撤476画质标签回填+477停滞处理,版本号递增可覆盖477
+        versionName = "1.0.1.7"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

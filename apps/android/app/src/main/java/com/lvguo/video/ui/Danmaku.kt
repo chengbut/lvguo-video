@@ -58,8 +58,6 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import com.lvguo.video.module.DanmakuItem
-import com.qyin.liquidglass.compose.GlassSlider
-import com.qyin.liquidglass.compose.GlassSwitch
 import kotlin.math.roundToInt
 
 /**
@@ -521,7 +519,7 @@ private fun DanmakuSliderRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (!LocalIsTv.current) {
-            // 493 qyin 上游玻璃滑杆(soft):拖动实时预览
+            // 493 Kyant玻璃滑杆(soft):拖动实时预览
             GlassSlider(
                 value = value, onValueChange = onChange,
                 valueRange = range, steps = steps,

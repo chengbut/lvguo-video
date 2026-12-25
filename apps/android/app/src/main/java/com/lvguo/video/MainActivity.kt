@@ -109,15 +109,19 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.contentDescription
 import androidx.core.content.FileProvider
 import com.lvguo.video.data.AppState
 import com.lvguo.video.ui.DetailScreen
 import com.lvguo.video.ui.DiagnosticsScreen
 import com.lvguo.video.ui.DownloadsScreen
 import com.lvguo.video.ui.lvGlassStyle
-import com.qyin.liquidglass.GlassStyle
-import com.qyin.liquidglass.compose.GlassButton
-import com.qyin.liquidglass.compose.GlassTabsWithIcons
+import com.lvguo.video.ui.LvReflection
+import com.lvguo.video.ui.GlassButton
+import com.lvguo.video.ui.KyantBottomTabs
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.lvguo.video.ui.glassSurface
 import com.lvguo.video.ui.LvMotion
 import com.lvguo.video.ui.lvMotionDuration
@@ -629,7 +633,9 @@ fun LvguoApp(
                         if (!navCollapsed) navCollapsed = true
                         acc = 0f
                     } else if (acc > 50f) {
-                        // 上滑只清累计量，不恢复导航（475 点击才恢复）
+                        // 498 对齐 iOS tabBarMinimizeBehavior
+                        // .onScrollDown：下滑收起、上滑弹回
+                        if (navCollapsed) navCollapsed = false
                         acc = 0f
                     }
                 }
@@ -919,14 +925,12 @@ fun LvguoApp(
         }
     }
     val visibleTabs = remember(settings.historyTab, isTv) {
-        Tab.entries.filter {
-            // TV 历史恒显示：不受 historyTab 开关隐藏
-            // （开关只管手机收藏页历史切换）
-            // 496 追剧全去除：手机底栏原追剧位换历史
-            // （首页/历史/收藏/我的），TV 同口径无追剧
-            if (isTv) it != Tab.FOLLOWS
-            else it == Tab.HOME || it == Tab.HISTORY ||
-                it == Tab.FAVORITES || it == Tab.MINE
+        // 498 手机底栏序对齐 iOS build251：首页/收藏/历史/我的
+        // + 独立搜索正圆；TV 顶栏序不变（仅编译不改 TV）
+        if (isTv) {
+            Tab.entries.filter { it != Tab.FOLLOWS }
+        } else {
+            listOf(Tab.HOME, Tab.FAVORITES, Tab.HISTORY, Tab.MINE)
         }
     }
     LaunchedEffect(settings.historyTab, isTv) {
@@ -1349,6 +1353,10 @@ fun LvguoApp(
         // 过扫描边距，不垫。横屏挖孔走 displayCutout 横向垫。
         val noSubPage = detailDrama == null && !showResources &&
             !showDiagnostics
+        // 498 Kyant 底栏/搜索真折射：页面内容录入 layerBackdrop，
+        // 底栏胶囊与搜索圆钮 drawBackdrop 取样（模糊+透镜+高光）。
+        // TV 不录（无底栏，静态玻璃保跟手）
+        val pageBackdrop = rememberLayerBackdrop()
         val immersive = !isTv && login == null &&
             (playRequest != null ||
                 appState.webPlayRequest != null ||
@@ -1765,8 +1773,10 @@ fun LvguoApp(
                                 )
                         }
                     )
-                    // 493 底栏改 qyin 上游 GlassTabsWithIcons
-                    // (不传 backdrop)，不再录 hazeSource 整页离屏
+                    .then(
+                        if (isTv) Modifier
+                        else Modifier.layerBackdrop(pageBackdrop),
+                    )
                     .nestedScroll(navScrollConn)
             ) {
                 val req = playRequest
@@ -2982,7 +2992,7 @@ fun LvguoApp(
           ) {
               val anySelected = detailDrama == null && !showResources &&
                   !showDiagnostics && !searchActive
-              // 493 底栏改 qyin 上游 GlassTabsWithIcons：四项页签
+              // 493 底栏改 Kyant GlassTabsWithIcons：四项页签
               // + 搜索为 actions 独立槽（槽宽56，不计入选中），
               // 不传 backdrop 走分层光影。474 收起态保留：收成
               // 左圆钮（当前页图标，点按恢复）+ 右搜索圆钮，
@@ -3033,62 +3043,86 @@ fun LvguoApp(
                       searchRequest++
                   }
               }
+              // 498 底栏对齐 iOS：左 Kyant 液态玻璃胶囊四项
+              // （首页/收藏/历史/我的，高 56）+ 右独立搜索正圆
+              // （56x56，与胶囊同高、间距 12、右距 16 与回顶部同列）；
+              // 收起态左当前页圆钮+右搜索圆钮。真折射取样页面层。
               Box(
                   Modifier.fillMaxWidth().navigationBarsPadding()
-                      .padding(start = 20.dp, end = 20.dp, bottom = 8.dp)
-                      .height(56.dp), // 471 底栏高56
+                      .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+                      .height(56.dp),
               ) {
                   if (navCollapse < 0.5f) {
-                      GlassTabsWithIcons(
-                          count = visibleTabs.size + 1,
-                          // 上游要求 selected 在槽位内且非 action；
-                          // 搜索/子页态无选中药丸口径改为停在当前
-                          // 页签，搜索态靠搜索槽实心高亮区分
-                          selected = visibleTabs.indexOf(tab)
-                              .coerceAtLeast(0),
-                          onSelect = { idx ->
-                              visibleTabs.getOrNull(idx)?.let { t ->
-                                  if (searchActive) {
-                                      searchCloseRequest++
-                                  }
-                                  tab = t; detailDrama = null
-                                  showResources = false
-                                  showDiagnostics = false
-                                  // 418 切tab必清网页播放黑层
-                                  appState.closeWebPlay()
-                              }
-                          },
-                          modifier = Modifier.fillMaxWidth()
-                              .height(56.dp)
-                              .shadow(
-                                  8.dp, RoundedCornerShape(50),
-                                  clip = false,
-                              )
+                      Row(
+                          Modifier.fillMaxWidth()
                               .graphicsLayer {
                                   alpha = (1f - navCollapse * 1.7f)
                                       .coerceIn(0f, 1f)
                               },
-                          actions = setOf(visibleTabs.size),
-                          width = { i ->
-                              if (i == visibleTabs.size) {
-                                  56.dp
-                              } else {
-                                  Dp.Unspecified
-                              }
-                          },
-                          style = lvGlassStyle(
-                              reflection =
-                                  GlassStyle.Reflection.SOFT,
-                              radiusDp = 28f,
-                              neutralAccent = true,
-                          ),
-                          backdrop = null,
-                          caption = { i ->
-                              visibleTabs.getOrNull(i)?.let { t ->
-                                  val selected = anySelected && tab == t
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(12.dp),
+                      ) {
+                          KyantBottomTabs(
+                              selected = visibleTabs.indexOf(tab)
+                                  .coerceAtLeast(0),
+                              onSelect = { idx ->
+                                  visibleTabs.getOrNull(idx)?.let { t ->
+                                      if (t != tab) {
+                                          com.lvguo.video.data
+                                              .LvHaptics.tick()
+                                      }
+                                      if (searchActive) {
+                                          searchCloseRequest++
+                                      }
+                                      tab = t; detailDrama = null
+                                      showResources = false
+                                      showDiagnostics = false
+                                      appState.closeWebPlay()
+                                  }
+                              },
+                              backdrop = pageBackdrop,
+                              tabsCount = visibleTabs.size,
+                              modifier = Modifier.weight(1f).height(56.dp),
+                          ) { i, scale ->
+                              val t = visibleTabs[i]
+                              val selected = anySelected && tab == t
+                              Column(
+                                  Modifier.weight(1f)
+                                      .semantics {
+                                          role = Role.Tab
+                                          this.selected = selected
+                                          contentDescription = t.label
+                                          onClick {
+                                              if (searchActive) {
+                                                  searchCloseRequest++
+                                              }
+                                              tab = t; detailDrama = null
+                                              showResources = false
+                                              showDiagnostics = false
+                                              appState.closeWebPlay()
+                                              true
+                                          }
+                                      }
+                                      .graphicsLayer {
+                                          scaleX = scale
+                                          scaleY = scale
+                                      },
+                                  horizontalAlignment =
+                                      Alignment.CenterHorizontally,
+                                  verticalArrangement =
+                                      Arrangement.spacedBy(1.dp),
+                              ) {
+                                  com.lvguo.video.ui.LvIconView(
+                                      t.icon, size = 22.dp,
+                                      tint = if (selected) {
+                                          scheme.onSurface
+                                      } else {
+                                          scheme.onSurfaceVariant
+                                      },
+                                  )
                                   Text(
-                                      t.label, fontSize = 11.sp,
-                                      lineHeight = 12.sp,
+                                      t.label, fontSize = 9.sp,
+                                      lineHeight = 11.sp,
                                       fontWeight = if (selected) {
                                           FontWeight.SemiBold
                                       } else {
@@ -3101,43 +3135,35 @@ fun LvguoApp(
                                       },
                                   )
                               }
-                          },
-                      ) { i ->
-                          if (i == visibleTabs.size) {
-                              // 搜索独立槽：自带点击与语义，
-                              // 不参与页签选中/拖动选择
-                              Box(
-                                  Modifier.size(56.dp)
-                                      .background(searchFace, CircleShape)
-                                      .semantics {
-                                          role = Role.Tab
-                                          this.selected = searchActive
-                                          contentDescription = "搜索"
-                                      }
-                                      .clickable { onSearchClick() },
-                                  contentAlignment = Alignment.Center,
-                              ) {
-                                  com.lvguo.video.ui.LvIconView(
-                                      com.lvguo.video.ui.LvIcon.SEARCH,
-                                      size = 23.dp, tint = searchTint,
-                                  )
-                              }
-                          } else {
-                              val t = visibleTabs[i]
-                              val selected = anySelected && tab == t
-                              com.lvguo.video.ui.LvIconView(
-                                  t.icon, size = 22.dp,
-                                  tint = if (selected) {
-                                      scheme.onSurface
-                                  } else {
-                                      scheme.onSurfaceVariant
+                          }
+                          GlassButton(
+                              onClick = onSearchClick,
+                              modifier = Modifier.size(56.dp)
+                                  .semantics {
+                                      role = Role.Tab
+                                      this.selected = searchActive
+                                      contentDescription = "搜索"
                                   },
+                              style = lvGlassStyle(
+                                  reflection = LvReflection.SOFT,
+                                  radiusDp = 28f,
+                                  neutralAccent = true,
+                              ),
+                              backdrop = pageBackdrop,
+                              surfaceColor = if (searchActive) {
+                                  searchFace
+                              } else {
+                                  androidx.compose.ui.graphics
+                                      .Color.Unspecified
+                              },
+                          ) {
+                              com.lvguo.video.ui.LvIconView(
+                                  com.lvguo.video.ui.LvIcon.SEARCH,
+                                  size = 23.dp, tint = searchTint,
                               )
                           }
                       }
                   } else {
-                      // 474 收起态两圆钮：左当前页（点按恢复
-                      // 四项），右搜索钉右不动
                       Row(
                           Modifier.fillMaxWidth()
                               .graphicsLayer {
@@ -3151,9 +3177,6 @@ fun LvguoApp(
                           GlassButton(
                               onClick = { navCollapsed = false },
                               modifier = Modifier.size(56.dp)
-                                  .shadow(
-                                      8.dp, CircleShape, clip = false,
-                                  )
                                   .semantics {
                                       contentDescription =
                                           "展开导航栏，当前页" +
@@ -3164,11 +3187,11 @@ fun LvguoApp(
                                               })
                                   },
                               style = lvGlassStyle(
-                                  reflection =
-                                      GlassStyle.Reflection.SOFT,
+                                  reflection = LvReflection.SOFT,
                                   radiusDp = 28f,
                                   neutralAccent = true,
                               ),
+                              backdrop = pageBackdrop,
                           ) {
                               com.lvguo.video.ui.LvIconView(
                                   tab.icon, size = 23.dp,
@@ -3178,21 +3201,23 @@ fun LvguoApp(
                           GlassButton(
                               onClick = onSearchClick,
                               modifier = Modifier.size(56.dp)
-                                  .shadow(
-                                      8.dp, CircleShape, clip = false,
-                                  )
-                                  .background(searchFace, CircleShape)
                                   .semantics {
                                       role = Role.Tab
                                       this.selected = searchActive
                                       contentDescription = "搜索"
                                   },
                               style = lvGlassStyle(
-                                  reflection =
-                                      GlassStyle.Reflection.SOFT,
+                                  reflection = LvReflection.SOFT,
                                   radiusDp = 28f,
                                   neutralAccent = true,
                               ),
+                              backdrop = pageBackdrop,
+                              surfaceColor = if (searchActive) {
+                                  searchFace
+                              } else {
+                                  androidx.compose.ui.graphics
+                                      .Color.Unspecified
+                              },
                           ) {
                               com.lvguo.video.ui.LvIconView(
                                   com.lvguo.video.ui.LvIcon.SEARCH,

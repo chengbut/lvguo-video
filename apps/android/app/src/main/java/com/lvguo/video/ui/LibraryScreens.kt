@@ -53,8 +53,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
-import com.qyin.liquidglass.compose.GlassSlider
-import com.qyin.liquidglass.compose.GlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -293,9 +291,8 @@ private fun followSourceLabel(
 
 @Composable
 private fun iosCardColor(): Color =
-    MaterialTheme.colorScheme.onSurface.copy(
-        alpha = if (glassDark()) 0.10f else 0.055f,
-    )
+    // 498 iOS SampleStyle 白卡：浅色白卡、深色 #1c1c1e
+    if (glassDark()) Color(0xFF1C1C1E) else Color.White
 
 /** 标题/分组/卡片字收口 colorScheme：TV 深色 onSurface
  *  为白、浅色为黑，随 tvThemeMode 自动翻，不再写死白字。 */
@@ -2613,7 +2610,7 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                     },
                 )
             } else {
-                // 493 qyin 上游玻璃开关:整行点按仍可切换,开关拖动跟手
+                // 493 Kyant玻璃开关:整行点按仍可切换,开关拖动跟手
                 GlassSwitch(
                     checked, onChange,
                     modifier = Modifier.size(52.dp, 32.dp),
@@ -2871,28 +2868,22 @@ private fun SectionTitle(text: String) {
 /** 我的页入口图标（Canvas 手绘 SF 风格线条图，圆底内居中）。 */
 @Composable
 private fun MineEntryIcon(kind: String, sizeDp: Float = 38f) {
-    val tint = MaterialTheme.colorScheme.onSurface
+    // 498 我的页照 iOS 截图定版：灰圆图标（primary 0.06 圆底+
+    // secondary 图标），不再大块灰玻璃圆；TV 不变
+    val tint = if (LocalIsTv.current) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
     val isTv = LocalIsTv.current
     Box(
-        Modifier.size(if (isTv) 38.dp else sizeDp.dp) // 389 动态图标圆
-            .then(
-                if (isTv) {
-                    Modifier.clip(CircleShape).background(
-                        MaterialTheme.colorScheme.onSurface.copy(
-                            alpha = if (glassDark()) 0.14f else 0.07f,
-                        ),
-                    )
-                } else {
-                    // 387 图标圆底加深：solid 档 +
-                    // 一层中性灰垫底，386 太淡
-                    Modifier.glassSurface(
-                        CircleShape, elevation = 2.dp, solid = true,
-                    ).background(
-                        MaterialTheme.colorScheme.onSurface
-                            .copy(alpha = if (glassDark()) 0.10f else 0.06f),
-                        CircleShape,
-                    )
-                },
+        Modifier.size(if (isTv) 38.dp else sizeDp.dp)
+            .clip(CircleShape).background(
+                MaterialTheme.colorScheme.onSurface.copy(
+                    alpha = if (isTv) {
+                        if (glassDark()) 0.14f else 0.07f
+                    } else 0.06f,
+                ),
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -3061,22 +3052,9 @@ private fun MineEntryCard(
     // 不写死数值。scale 约 0.82~1.12
     val cfg = LocalConfiguration.current
     val fontScale = LocalDensity.current.fontScale
-    val mineScale = if (isTv) 1f else {
-        // 470 我的页放大：主人反馈比例太小太丑，
-        // 基准整体上调一档（旧 0.84/0.92/1/1.1）
-        val byHeight = when {
-            cfg.screenHeightDp < 700 -> 0.92f
-            cfg.screenHeightDp < 800 -> 1f
-            cfg.screenHeightDp < 900 -> 1.08f
-            else -> 1.18f
-        }
-        val byFont = when {
-            fontScale > 1.25f -> 0.86f
-            fontScale > 1.1f -> 0.93f
-            else -> 1f
-        }
-        (byHeight * byFont).coerceIn(0.86f, 1.20f)
-    }
+    // 498 我的页照 iOS 截图原比例：不再放大（大块空），
+    // 卡间距 12、内边距 18/14、图标圆 46、标题 17/副 13.5
+    val mineScale = 1f
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
         animationSpec = tween(
@@ -3090,7 +3068,7 @@ private fun MineEntryCard(
                 // TV 横 24/竖 7：焦点行放大+光晕外扩约
                 // 19/11dp，留白够才不被滚动视口和邻卡裁边
                 horizontal = if (isTv) 24.dp else 16.dp,
-                vertical = if (isTv) 7.dp else (6f * mineScale).dp, // 470 卡间距放大
+                vertical = if (isTv) 7.dp else 6.dp, // 卡间距 12
             )
             // TV 不 clip：clip 会把焦点放大行与光晕切成
             // 平边缺角（真机反馈）；背景/描边自带圆角形，
@@ -3104,12 +3082,17 @@ private fun MineEntryCard(
                         RoundedCornerShape(20.dp),
                     )
                 } else {
-                    // 386 我的页入口卡液态玻璃（与二级页一致）
-                    // 470 放大卡圆角 20->24
-                    Modifier.glassSurface(
-                        RoundedCornerShape(24.dp),
-                        elevation = 5.dp, dense = true,
-                    )
+                    // 498 七项白卡（iOS 截图定版）：白/#1c1c1e 实体卡
+                    // 圆角 18 + 0.5 描边，玻璃只留浮层控件
+                    Modifier.clip(RoundedCornerShape(18.dp))
+                        .background(iosCardColor())
+                        .border(
+                            0.5.dp,
+                            MaterialTheme.colorScheme.onSurface.copy(
+                                alpha = if (glassDark()) 0.08f else 0.05f,
+                            ),
+                            RoundedCornerShape(18.dp),
+                        )
                 },
             ),
     ) {
@@ -3129,36 +3112,36 @@ private fun MineEntryCard(
                 )
                 .clickable { onToggle() }
                 .padding(
-                    horizontal = if (isTv) 16.dp else (18f * mineScale).dp,
-                    vertical = if (isTv) 8.dp else (12f * mineScale).dp, // 470 卡高放大
+                    horizontal = if (isTv) 16.dp else 18.dp,
+                    vertical = if (isTv) 8.dp else 14.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (avatarUrl.isNotBlank()) {
                 CoverImage(
                     avatarUrl, title,
-                    Modifier.size((50f * mineScale).dp).clip(CircleShape), // 470 头像放大
+                    Modifier.size(46.dp).clip(CircleShape),
                     maxPixelSize = 160,
                     placeholderIcon = LvIcon.PERSON,
                 )
             } else {
-                MineEntryIcon(kind, sizeDp = 46f * mineScale) // 470 图标圆放大
+                MineEntryIcon(kind, sizeDp = 46f)
             }
-            Spacer(Modifier.width(if (isTv) 14.dp else (14f * mineScale).dp))
+            Spacer(Modifier.width(14.dp))
             Column(
                 Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(
-                    if (isTv) 2.dp else (4f * mineScale).dp,
+                    if (isTv) 2.dp else 3.dp,
                 ),
             ) {
                 Text(
                     title,
-                    fontSize = if (isTv) 15.sp else (17f * mineScale.coerceAtLeast(0.95f)).sp, // 470 标题放大
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = if (isTv) 15.sp else 17.sp,
+                    fontWeight = if (isTv) FontWeight.SemiBold else FontWeight.Bold,
                 )
                 Text(
                     subtitle,
-                    fontSize = if (isTv) 12.sp else (13.5f * mineScale.coerceAtLeast(0.95f)).sp, // 470 副标题放大
+                    fontSize = if (isTv) 12.sp else 13.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3166,7 +3149,7 @@ private fun MineEntryCard(
             }
             Spacer(Modifier.width(10.dp))
             LvIconView(
-                LvIcon.CHEVRON_RIGHT, size = if (isTv) 15.dp else 18.dp,
+                LvIcon.CHEVRON_RIGHT, size = 15.dp,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 // 动画值在绘制相位读（graphicsLayer），
                 // chevron 转动不逐帧重组整张入口卡
@@ -3934,7 +3917,13 @@ fun MineScreen(
         }
     // TV 限宽居中不拉满；顶部视口留边，滚动行不贴顶栏被切
     Box(
-        Modifier.fillMaxSize(),
+        Modifier.fillMaxSize().then(
+            // 498 我的页 iOS 分组底：浅色 systemGroupedBackground、
+            // 深色纯黑，白卡才立得住；TV 背景不变
+            if (isTv) Modifier else Modifier.background(
+                if (glassDark()) Color.Black else Color(0xFFF2F2F7),
+            ),
+        ),
         contentAlignment = Alignment.TopCenter,
     ) {
     Row(Modifier.fillMaxSize()) {
@@ -4014,7 +4003,13 @@ fun MineScreen(
             .verticalScroll(mineScrollState),
     ) {
         // 360 顶部紧凑：不再留54dp标题行，账号卡直接顶上
-        Spacer(Modifier.height(if (isTv) 4.dp else 10.dp)) // 470 顶部留白
+        if (!isTv) {
+            // iOS inline 标题「我的」17 半粗居中
+            Box(Modifier.fillMaxWidth().height(44.dp), Alignment.Center) {
+                Text("我的", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Spacer(Modifier.height(if (isTv) 4.dp else 10.dp))
         // TV 我的页登录分区：绿果自有账号在上管三端
         // 同步（优先级最高），源账号在下只管当前源
         // 内登录/同步，最终汇入绿果账号。手机布局不变。
@@ -4439,15 +4434,14 @@ fun MineScreen(
         }
         MineEntryCard(
             kind = "sync",
-            title = hongguoModule?.accountName
-                ?.takeIf { it.isNotBlank() }
-                ?: lvguoAccount.ifBlank { "绿果账号" },
+            // 498 账号卡照 iOS：只显绿果账号名，永不回落源昵称/头像
+            title = lvguoAccount.ifBlank { "绿果账号" },
             subtitle = if (lvguoAccount.isBlank()) {
                 "绿果账号 · 未登录"
             } else {
                 "绿果账号 · 三端同步"
             },
-            avatarUrl = hongguoModule?.accountAvatarUrl ?: "",
+            avatarUrl = "",
             expanded = expandedSection == "绿果账号",
             onToggle = {
                 expandedSection =
@@ -4493,7 +4487,7 @@ fun MineScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            "下载", fontSize = 15.5.sp,
+                            "我的下载", fontSize = 15.5.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Spacer(Modifier.width(8.dp))
@@ -4820,6 +4814,45 @@ fun MineScreen(
                     ),
                 )
                 sourceAccountCard()
+                // 498 我的设备挪进账号界面（iOS 定版），不再单独一张卡
+                SectionTitle("我的设备")
+                LaunchedEffect(Unit) { onLoadDevices() }
+                when {
+                    lvguoAccount.isBlank() -> ValueRow(
+                        "请先登录绿果账号",
+                        "设备只和绿果账号挂钩，登录后只显示同一账号登录的设备",
+                        showChevron = false,
+                    ) {}
+                    devicesLoading -> ValueRow(
+                        "正在拉取设备列表…", "", showChevron = false,
+                    ) {}
+                    devicesError.isNotEmpty() -> ValueRow(
+                        "拉取失败", devicesError,
+                    ) { onLoadDevices() }
+                    devices.isEmpty() -> ValueRow(
+                        "还没有本账号的设备记录",
+                        "本机登录后会自动登记，稍后点刷新；其他设备登录同一绿果账号后出现",
+                        showChevron = false,
+                    ) {}
+                    else -> devices.forEach { device ->
+                        val formLabel = when (device.form) {
+                            "tv" -> "电视"
+                            "pad" -> "平板"
+                            "ios" -> "iPhone/iPad"
+                            else -> "手机"
+                        }
+                        ValueRow(
+                            (device.alias.ifBlank { device.model }) +
+                                if (device.isSelf) "（本机）" else "",
+                            "$formLabel · ${device.os} · 绿果 " +
+                                "${device.versionName}(${device.versionCode})",
+                            showChevron = false,
+                        ) {}
+                    }
+                }
+                if (lvguoAccount.isNotBlank()) {
+                    ValueRow("刷新设备列表", "") { onLoadDevices() }
+                }
             }
         }
         if (isTv) {
@@ -4883,80 +4916,6 @@ fun MineScreen(
         // 不显示任何设备只提示先登录，已登录只显示同
         // 账号、计数只数同账号。TV 不显示入口（用户要求）；
         // 后台登记未登录也报，供空间后台显示未登录设备。
-        if (!isTv) MineEntryCard(
-            kind = "devices", title = "我的设备",
-            subtitle = when {
-                lvguoAccount.isBlank() -> "登录绿果账号后查看"
-                devices.isEmpty() -> "只显示本账号登录的设备"
-                else -> "共 ${devices.size} 台设备"
-            },
-            expanded = expandedSection == "我的设备",
-            onToggle = {
-                if (expandedSection == "我的设备") {
-                    expandedSection = null
-                } else {
-                    expandedSection = "我的设备"
-                    onLoadDevices()
-                }
-            },
-        ) {
-            when {
-                lvguoAccount.isBlank() -> ValueRow(
-                    "请先登录绿果账号",
-                    "设备只和绿果账号挂钩，登录后只显示" +
-                        "同一账号登录的设备",
-                    showChevron = false,
-                ) {}
-                devicesLoading -> ValueRow(
-                    "正在拉取设备列表…", "",
-                    showChevron = false,
-                ) {}
-                devicesError.isNotEmpty() -> ValueRow(
-                    "拉取失败", devicesError,
-                ) { onLoadDevices() }
-                devices.isEmpty() -> ValueRow(
-                    "还没有本账号的设备记录",
-                    "本机登录后会自动登记，稍后点刷新；" +
-                        "其他设备登录同一绿果账号后出现",
-                    showChevron = false,
-                ) {}
-                else -> devices.forEach { device ->
-                    val formLabel = when (device.form) {
-                        "tv" -> "电视"
-                        "pad" -> "平板"
-                        "ios" -> "iPhone/iPad"
-                        else -> "手机"
-                    }
-                    val agoMin = (System.currentTimeMillis() -
-                        device.lastSeen) / 60_000
-                    val agoText = when {
-                        device.lastSeen <= 0 -> ""
-                        agoMin < 2 -> "刚刚在线"
-                        agoMin < 60 -> "${agoMin} 分钟前"
-                        agoMin < 60 * 24 ->
-                            "${agoMin / 60} 小时前"
-                        else -> "${agoMin / (60 * 24)} 天前"
-                    }
-                    ValueRow(
-                        (device.alias.ifBlank { device.model }) +
-                            if (device.isSelf) "（本机）" else "",
-                        "$formLabel · ${device.os} · " +
-                            "绿果 ${device.versionName}" +
-                            "(${device.versionCode}) · $agoText\n" +
-                            "绿果账号：${device.account}" +
-                            if (device.modules.isNotBlank()) {
-                                "\n" + device.modules
-                            } else {
-                                ""
-                            },
-                        showChevron = false,
-                    ) {}
-                }
-            }
-            if (lvguoAccount.isNotBlank()) {
-                ValueRow("刷新设备列表", "") { onLoadDevices() }
-            }
-        }
         // 325 资源删中间层：点卡直接进资源页（已安装 +
         // 模块仓库一页到底），不再先展开「站源模块与商店」
         // 一行再点进去。
@@ -4972,7 +4931,7 @@ fun MineScreen(
         // 496 首页推荐设置（iOS顺序第一卡，手机）
         if (!isTv) MineEntryCard(
             kind = "appearance", title = "首页推荐设置",
-            subtitle = if (settings.homeLayout == "grid") "网格" else "推荐流",
+            subtitle = "推荐流/网格、真随机、轮播与不感兴趣",
             expanded = expandedSection == "首页推荐",
             onToggle = {
                 expandedSection =
@@ -5000,7 +4959,7 @@ fun MineScreen(
         MineEntryCard(
             modifier = tvCardOffsetModifier("播放"),
             kind = "playback", title = if (isTv) "播放" else "播放设置",
-            subtitle = "播放设置、弹幕、倍速与手势",
+            subtitle = if (isTv) "播放设置、弹幕、倍速与手势" else "倍速、画质、字幕、弹幕、手势与显示",
             expanded = expandedSection == "播放",
             onToggle = {
                 expandedSection =
@@ -5416,7 +5375,7 @@ fun MineScreen(
                                 .onSurfaceVariant,
                         )
                     }
-                    // 493 qyin 上游玻璃滑杆(此块本就 !isTv)
+                    // 493 Kyant玻璃滑杆(此块本就 !isTv)
                     GlassSlider(
                         value = settings.hapticIntensity,
                         onValueChange = { value ->
@@ -5497,7 +5456,7 @@ fun MineScreen(
             modifier = tvCardOffsetModifier("存储"),
             kind = "storage",
             title = if (isTv) "存储" else "缓存设置",
-            subtitle = "储存空间、下载设置、清理缓存",
+            subtitle = if (isTv) "储存空间、下载设置、清理缓存" else "下载、储存空间、清理缓存",
             expanded = expandedSection == "存储",
             onToggle = {
                 expandedSection =
@@ -5640,7 +5599,8 @@ fun MineScreen(
         // 496 推送设置 / 定时关闭（iOS顺序，手机）
         if (!isTv) MineEntryCard(
             kind = "sync", title = "推送设置",
-            subtitle = if (settings.pushEnabled) "已开启" else "已关闭",
+            subtitle = "本地通知权限与系统通知 · " +
+                if (settings.pushEnabled) "已开启" else "已关闭",
             expanded = expandedSection == "推送",
             onToggle = {
                 expandedSection =
@@ -5656,7 +5616,8 @@ fun MineScreen(
         }
         if (!isTv) MineEntryCard(
             kind = "storage", title = "定时关闭",
-            subtitle = if (settings.sleepTimerMin == 0) "关闭" else "${settings.sleepTimerMin} 分钟后关闭",
+            subtitle = "默认定时时长，进播放器自动生效 · " +
+                if (settings.sleepTimerMin == 0) "关闭" else "${settings.sleepTimerMin} 分钟后关闭",
             expanded = expandedSection == "定时",
             onToggle = {
                 expandedSection =
@@ -5675,7 +5636,7 @@ fun MineScreen(
             modifier = tvCardOffsetModifier("诊断"),
             kind = "diagnostics",
             title = if (isTv) "诊断" else "关于绿果视频",
-            subtitle = "检查更新、代理、日记与反馈",
+            subtitle = if (isTv) "检查更新、代理、日记与反馈" else settings.versionText.ifBlank { "检查更新、代理、日记与反馈" },
             expanded = expandedSection == "我的系统",
             onToggle = {
                 expandedSection =
@@ -5881,7 +5842,7 @@ fun MineScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Spacer(Modifier.height(if (isTv) 24.dp else 96.dp))
+        Spacer(Modifier.height(if (isTv) 24.dp else 110.dp)) // iOS 底净空 110
     }
     }
     }
@@ -6411,7 +6372,7 @@ private fun InstalledModuleCard(
                         m.enabled, { onToggleEnabled(m, it) },
                         modifier = Modifier.size(52.dp, 32.dp),
                         style = lvGlassStyle(),
-                    ) // 493 qyin 上游玻璃开关(TV 走胶囊钮)
+                    ) // 493 Kyant玻璃开关(TV 走胶囊钮)
                 }
             }
             Spacer(Modifier.height(6.dp))

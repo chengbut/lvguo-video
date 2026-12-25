@@ -25,6 +25,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -328,12 +330,19 @@ fun CoverImage(
         maxOf(maxPixelSize, 720)
     }
     var bitmap by remember(url) {
-        mutableStateOf(CoverLoader.cached(url, cachedSize))
+        mutableStateOf(
+            // 498 手机网格磁盘缓存同步秒显（名称先显、骨架只占封面）；
+            // TV/大图仍异步，不占焦点帧
+            if (!isTvCover && maxPixelSize <= 512) {
+                CoverLoader.cachedSync(url, 384)
+                    ?: CoverLoader.cached(url, cachedSize)
+            } else {
+                CoverLoader.cached(url, cachedSize)
+            },
+        )
     }
     var fadedIn by remember(url) {
-        mutableStateOf(
-            CoverLoader.cached(url, cachedSize) != null,
-        )
+        mutableStateOf(bitmap != null)
     }
     // 已按哪个尺寸请求过：格子复用到更大尺寸（网格 512→feed 720）
     // 时缓存里的小图不够清晰要补拉大图，但源图本身小于目标时
@@ -2360,6 +2369,16 @@ fun HomeScreen(
         // 并发封顶，连按时重复调用只剩已缓存过滤。items
         // 经 UpdatedState 取最新表（分页回填不重启收集器）
         val itemsState = rememberUpdatedState(items)
+        // 498 首页网格刷新同 iOS build251：名称先显、骨架只占封面，
+        // 新表一到先预取前 36 张封面（缓存秒显），滚动再预取下一屏 36
+        LaunchedEffect(items) {
+            if (!isTv && items.isNotEmpty()) {
+                CoverLoader.prefetch(
+                    items.take(36).map { it.coverUrl },
+                    maxPixelSize = 384,
+                )
+            }
+        }
         LaunchedEffect(items.size, hasMore, loading, warning, isTv, columns) {
             val prefetchAhead = if (isTv) columns * 2 else 6
             snapshotFlow {
@@ -3111,7 +3130,8 @@ fun HomeScreen(
                     }
                 }
                 itemsIndexed(
-                    items, key = { _, it -> it.id },
+                    // 498 刷新后同 id 重复条目去重，网格显示齐全不丢格/不崩
+                    items.distinctBy { it.id }, key = { _, it -> it.id },
                     contentType = { _, _ -> "drama" },
                 ) { index, drama ->
                     DramaCard(
@@ -3253,23 +3273,49 @@ fun HomeScreen(
             },
         )
     }
-    // 496 回顶部：网格下滑后出现，与底栏搜索圆钮同尺寸
-    // 同列（右 16dp）紧贴其上方；点按真滚回顶部
-    if (!isTv && !searching && mode == HomeMode.GRID &&
-        homeGridState.firstVisibleItemIndex > 6
+    // 498 回顶部对齐 iOS：滚动>600 显示、56 正圆与搜索同尺寸
+    // 同列（右 16）紧贴其上方（底栏 56+底距 8+间距 12=76），
+    // fade 0.22 + scale 0.8 显隐，点按 easeInOut 0.35 真滚回顶部
+    val showBackTop = !isTv && !searching && mode == HomeMode.GRID &&
+        (homeGridState.firstVisibleItemIndex > 0 &&
+            homeGridState.firstVisibleItemScrollOffset > 600 ||
+            homeGridState.firstVisibleItemIndex > 2)
+    androidx.compose.animation.AnimatedVisibility(
+        visible = showBackTop,
+        modifier = Modifier.align(Alignment.BottomEnd)
+            .padding(end = 16.dp, bottom = 76.dp),
+        enter = androidx.compose.animation.fadeIn(
+            tween(220, easing = LvMotion.standard),
+        ) + androidx.compose.animation.scaleIn(
+            tween(220, easing = LvMotion.standard),
+            initialScale = 0.8f,
+        ),
+        exit = androidx.compose.animation.fadeOut(
+            tween(220, easing = LvMotion.standard),
+        ) + androidx.compose.animation.scaleOut(
+            tween(220, easing = LvMotion.standard),
+            targetScale = 0.8f,
+        ),
     ) {
         Box(
-            Modifier.align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = 168.dp),
-        ) {
-            GlassIconButton(
-                LvIcon.ARROW_UP, size = 52.dp,
-                contentDescription = "回顶部",
-            ) {
-                gestureScope.launch {
-                    homeGridState.animateScrollToItem(0)
+            Modifier.size(56.dp)
+                .shadow(12.dp, CircleShape, clip = false)
+                .glassSurface(CircleShape, elevation = 4.dp, dense = true, specular = true)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = "回顶部"
                 }
-            }
+                .clickable {
+                    gestureScope.launch {
+                        homeGridState.animateScrollToItem(0)
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            LvIconView(
+                LvIcon.ARROW_UP, size = 20.dp,
+                tint = MaterialTheme.colorScheme.onSurface,
+            )
         }
     }
     if (feedOverlay) {

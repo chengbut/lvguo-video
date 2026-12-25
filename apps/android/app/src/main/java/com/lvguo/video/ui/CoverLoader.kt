@@ -47,7 +47,8 @@ object CoverLoader {
     // 不变）：磁盘 120->60MB（盒子存储小）、预取 24->12 张、
     // 预取并发 6->3、下载并发 8->4、内存下限 12->8MB。
     @Volatile private var diskLimitBytes = DISK_LIMIT_BYTES
-    @Volatile private var prefetchLimit = 24
+    // 498 预取上限 36（同 iOS 下一屏 36，旧 24 把 36 截断）
+    @Volatile private var prefetchLimit = 36
     @Volatile private var prefetchConcurrency = PREFETCH_CONCURRENCY
     // 单图下载/落盘封顶 6MB：封面正常几百 KB，TV 解码目标
     // 最高 960px，6MB 已远超所需；超限多半是图床返回了
@@ -139,6 +140,21 @@ object CoverLoader {
      * 时返回 null，load 会从磁盘原图降采样出小图档入缓存
      * （一次性解码，之后网格恒小图）。
      */
+    /**
+     * 498 磁盘缓存同步秒显（同 iOS build251）：内存未命中时同步读
+     * 磁盘层解码小图档并回填内存，刷新/重开网格封面不先灰后显。
+     * 只给手机网格小图档调用（<=512），大图/TV 仍走异步 load。
+     */
+    fun cachedSync(url: String, maxPixelSize: Int = 384): Bitmap? {
+        if (url.isBlank() || maxPixelSize > 512) return cached(url, maxPixelSize)
+        cached(url, maxPixelSize)?.let { return it }
+        if (isNegativelyCached(url)) return null
+        val data = diskData(url) ?: return null
+        val bmp = downsampled(data, maxPixelSize) ?: return null
+        memory.put(url, bmp)
+        return bmp
+    }
+
     fun cached(url: String, maxPixelSize: Int = 512): Bitmap? =
         if (url.isBlank()) {
             null

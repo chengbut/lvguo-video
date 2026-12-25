@@ -85,8 +85,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.window.Dialog
-import com.qyin.liquidglass.GlassStyle
-import com.qyin.liquidglass.compose.GlassSurface
 
 /**
  * 间距刻度（全 App 共用，勿再随手写一次性数值）：
@@ -126,49 +124,37 @@ object LvMotion {
     val springSnappy = spring<Float>(
         dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium,
     )
-    // 按压回弹（原借 qyin press Spring(28,.78) 口径，stiffness=k²）；
-    // 上游 GlassButton/GlassTabs 自带弹簧，此值只留给宿主胶囊/卡片
+    // 按压回弹 spring；Kyant 组件自带阻尼弹簧，此值留给宿主胶囊/卡片
     val pressSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 784f)
+    // 498 对齐 iOS GlassAnim：fade=easeInOut 0.22，
+    // select=spring response 0.32 dampingFraction 0.86
+    // （stiffness=(2π/0.32)²≈385）
+    val fade = tween<Float>(220, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f))
+    val selectSpring = spring<Float>(dampingRatio = 0.86f, stiffness = 385f)
 }
 
 /**
- * qyin 上游样式工厂（493 复制源码接入）：统一前景/强调色、反光档、
- * 减动效与圆角。backdrop 一律不传——视频/滚动内容无可靠背景取样，
- * 走上游分层光影降级；quality=AUTO 由上游 Governor 帧预算降档。
+ * Kyant 玻璃样式工厂（498）：统一反光档/深色/圆角/减动效，
+ * 供 KyantGlass 组件层使用。backdrop 由调用方显式传
+ * （底栏/搜索传页面层真折射，播放器/弹窗不传走单层降级）。
  */
 @Composable
 fun lvGlassStyle(
-    reflection: GlassStyle.Reflection = GlassStyle.Reflection.SOFT,
+    reflection: LvReflection = LvReflection.SOFT,
     onDark: Boolean = false,
     radiusDp: Float? = null,
     material: Float? = null,
-    // 底栏选中态中性色口径：强调色用前景色，不染主题色
     neutralAccent: Boolean = false,
-): GlassStyle {
+): LvGlassStyle {
     val dark = onDark || glassDark()
-    val foreground = if (onDark) {
-        Color.White
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
-    val accent = if (onDark) {
-        Color.White
-    } else if (neutralAccent) {
-        MaterialTheme.colorScheme.onSurface
-    } else {
-        MaterialTheme.colorScheme.primary
-    }
     val reduced = lvMotionDuration(LvMotion.SHORT) == 0
-    return remember(reflection, dark, foreground, accent, radiusDp, material, reduced) {
-        GlassStyle().apply {
-            this.reflection = reflection
-            this.foreground = foreground.toArgb()
-            this.accent = accent.toArgb()
-            reduceMotion = reduced
-            quality = GlassStyle.Quality.AUTO
-            if (radiusDp != null) radius(radiusDp)
-            if (material != null) this.material = material
-        }
+    return remember(reflection, onDark, radiusDp, material, neutralAccent, dark, reduced) {
+        LvGlassStyle(
+            reflection = reflection, onDark = onDark,
+            radiusDp = radiusDp, material = material,
+            neutralAccent = neutralAccent, dark = dark,
+            reducedMotion = reduced,
+        )
     }
 }
 
@@ -213,7 +199,7 @@ fun lvMotionDuration(baseMs: Int): Int {
 
 /**
  * 液态玻璃（对照 iOS 26 .glassEffect 与老版 Flutter LiquidGlass）：
- * 493 底栏/弹窗/播放器控件走 qyin 上游组件（见 lvGlassStyle，
+ * 493 底栏/弹窗/播放器控件走 Kyant 上游组件（见 lvGlassStyle，
  * 不传 backdrop 分层光影）；其余浮层在内容层内部，
  * 无法对自身做 backdrop 模糊，
  * 用老版同款三段对角渐变 + specular 边缘（顶亮线/上沿柔光/底暗线，
@@ -256,14 +242,14 @@ private fun glassGradientColorsFor(dark: Boolean): List<Color> =
 @Composable
 private fun Modifier.specularOverlay(
     dark: Boolean,
-    // qyin 反光三档（上游 GlassStyle.Reflection，增益口径同上游
+    // Kyant 反光三档（上游 LvReflection，增益口径同上游
     // GlassLens：CRYSTAL 1/SOFT .55/SUBTLE .29）
-    reflection: GlassStyle.Reflection = GlassStyle.Reflection.SOFT,
+    reflection: LvReflection = LvReflection.SOFT,
 ): Modifier {
     val gain = when (reflection) {
-        GlassStyle.Reflection.CRYSTAL -> 1f
-        GlassStyle.Reflection.SOFT -> 0.55f
-        GlassStyle.Reflection.SUBTLE -> 0.29f
+        LvReflection.CRYSTAL -> 1f
+        LvReflection.SOFT -> 0.55f
+        LvReflection.SUBTLE -> 0.29f
     }
     return this.drawWithCache {
         val sheenBrush = Brush.verticalGradient(
@@ -392,9 +378,9 @@ fun Modifier.glassSurface(
     // 弹窗例外走 .98 近实底（315，半透透字被用户否）
     solid: Boolean = false,
     dense: Boolean = false,
-    // 492 qyin 反光三档：底栏 soft/弹窗 subtle/播放器 crystal；
+    // 492 Kyant 反光三档：底栏 soft/弹窗 subtle/播放器 crystal；
     // 只调高光增益，面 alpha 不降（实心定规），TV 忽略走原路径
-    reflection: GlassStyle.Reflection = GlassStyle.Reflection.SOFT,
+    reflection: LvReflection = LvReflection.SOFT,
     // 496 播放器手机单层玻璃：视频上恒深色面（不随 App 主题
     // 变浅面），一层玻璃底保白字可读，不再外套黑底叠层；
     // 默认 false，其余调用（含 TV）行为不变
@@ -550,7 +536,7 @@ fun GlassChip(
     val pressed by interaction.collectIsPressedAsState()
     val pressScaleState = animateFloatAsState(
         // TV 已有焦点放大，按压再叠一层缩放动画纯占帧
-        // 492 qyin press Spring(28,.78):按下缩、松手过冲回弹
+        // 492 Kyant press Spring(28,.78):按下缩、松手过冲回弹
         targetValue = if (pressed && !isTv) 0.97f else 1f,
         animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
             tween(0)
@@ -656,15 +642,20 @@ fun GlassChip(
 fun GlassCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
-    radius: Dp = 20.dp,
+    radius: Dp = 18.dp,
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
     var m = modifier.clip(shape)
-        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+        .background(
+            // iOS SampleStyle：深色卡 #1c1c1e、浅色白卡
+            if (glassDark()) Color(0xFF1C1C1E) else Color.White,
+        )
         .border(
-            1.dp,
-            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+            0.5.dp,
+            MaterialTheme.colorScheme.onSurface.copy(
+                alpha = if (glassDark()) 0.08f else 0.05f,
+            ),
             shape,
         )
     // 289动画全覆盖:卡片按压缩放回弹
@@ -674,7 +665,7 @@ fun GlassCard(
     val pressScaleState = animateFloatAsState(
         // TV 焦点放大已够，按压 spring 长尾逐帧重绘整卡
         if (pressed && !isTv) 0.98f else 1f,
-        LvMotion.pressSpring, label = "cardPress", // 492 qyin press 弹簧回弹
+        LvMotion.selectSpring, label = "cardPress", // 498 iOS GlassAnim.select
     )
     if (onClick != null) m = m.tvFocusHighlight(shape).clickable(
         interactionSource = interaction,
@@ -718,7 +709,7 @@ fun Modifier.lvPressScale(
         animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
             tween(0)
         } else {
-            LvMotion.pressSpring // 492 qyin press Spring(28,.78) 回弹
+            LvMotion.pressSpring // 492 Kyant press Spring(28,.78) 回弹
         },
         label = "lvPressScale",
     )
@@ -779,7 +770,7 @@ fun Modifier.hapticTouch(): Modifier = pointerInput(Unit) {
  * 315 登录弹窗太浅（0.84 半透压在「我的」页上，下层文字
  * 全透出来）：弹窗一律 0.98 近实底（同 314 类别弹窗口径），
  * 只留一丝玻璃感，实体感强、不透字；边框同步加深。
- * 493 手机改 qyin 上游 GlassSurface（subtle 反光、哑光实底、
+ * 493 手机改 Kyant 上游 GlassSurface（subtle 反光、哑光实底、
  * 不传 backdrop 走分层光影）；TV 走原 AlertDialog 路径，
  * 焦点环/初始焦点口径不变。
  */
@@ -804,9 +795,9 @@ fun GlassAlertDialog(
                     )
                     // 315 近实底垫在玻璃面下，不透下层字
                     .background(
+                        // iOS solidSheet：实体深底 rgb(.075,.075,.095)
                         if (glassDark()) {
-                            MaterialTheme.colorScheme.surface
-                                .copy(alpha = 0.98f)
+                            Color(0xFF131318)
                         } else {
                             Color(0xFFECECF0).copy(alpha = 0.98f)
                         },
@@ -822,7 +813,7 @@ fun GlassAlertDialog(
                         shape,
                     ),
                 style = lvGlassStyle(
-                    reflection = GlassStyle.Reflection.SUBTLE,
+                    reflection = LvReflection.SUBTLE,
                     radiusDp = 28f,
                     material = 1f,
                 ),

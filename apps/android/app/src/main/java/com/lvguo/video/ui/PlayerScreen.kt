@@ -63,10 +63,6 @@ import android.net.TrafficStats
 import android.os.Build
 import android.util.Rational
 import androidx.compose.foundation.background
-import com.qyin.liquidglass.GlassStyle
-import com.qyin.liquidglass.compose.GlassButton
-import com.qyin.liquidglass.compose.GlassSlider
-import com.qyin.liquidglass.compose.GlassSurface
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -3864,7 +3860,7 @@ fun PlayerScreen(
                     modifier = Modifier.padding(start = sideStart + 10.dp)
                         .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp), // 471 锁钮54->46
                     style = lvGlassStyle(
-                        reflection = GlassStyle.Reflection.CRYSTAL,
+                        reflection = LvReflection.CRYSTAL,
                         onDark = true, radiusDp = 23f,
                     ),
                 ) {
@@ -4131,7 +4127,7 @@ fun PlayerScreen(
                     Modifier.weight(1f).height(topBarH)
                         // 496 手机顶胶囊单层：深色实心玻璃一层底，
                         // 去外套黑底；TV 保持原玻璃+黑底不变
-                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, solid = !isTv, reflection = GlassStyle.Reflection.CRYSTAL, onDark = !isTv)
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, solid = !isTv, reflection = LvReflection.CRYSTAL, onDark = !isTv)
                         .then(if (isTv) Modifier.background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50)) else Modifier)
                         .padding(start = 2.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -4171,7 +4167,7 @@ fun PlayerScreen(
                 Row(
                     Modifier.height(topBarH)
                         // 496 手机顶胶囊单层（同左胶囊），TV 不变
-                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, solid = !isTv, reflection = GlassStyle.Reflection.CRYSTAL, onDark = !isTv)
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp, specular = true, solid = !isTv, reflection = LvReflection.CRYSTAL, onDark = !isTv)
                         .then(if (isTv) Modifier.background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50)) else Modifier)
                         .padding(start = 2.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -4233,7 +4229,7 @@ fun PlayerScreen(
                         .padding(start = sideStart + 8.dp)
                         .size(if (configuration.screenWidthDp < 360) 42.dp else 46.dp), // 471 锁钮54->46
                     style = lvGlassStyle(
-                        reflection = GlassStyle.Reflection.CRYSTAL,
+                        reflection = LvReflection.CRYSTAL,
                         onDark = true, radiusDp = 23f,
                     ),
                 ) {
@@ -4254,7 +4250,7 @@ fun PlayerScreen(
                         .onSizeChanged { chromeHeight = with(density) { it.height.toDp() } }
                         // 496 手机底胶囊单层：深色实心玻璃一层底去黑底，
                         // 内钮透明不再叠第二层；TV 保持原样不变
-                        .glassSurface(RoundedCornerShape(22.dp), elevation = 2.dp, specular = true, solid = !isTv, reflection = GlassStyle.Reflection.CRYSTAL, onDark = !isTv)
+                        .glassSurface(RoundedCornerShape(22.dp), elevation = 2.dp, specular = true, solid = !isTv, reflection = LvReflection.CRYSTAL, onDark = !isTv)
                         .then(if (isTv) Modifier.background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(22.dp)) else Modifier)
                         // 471 底胶囊内边距 h16->12 v6->4、圆角28->22
                         .padding(horizontal = if (!isTv && !isLandscape) 8.dp else 12.dp, vertical = if (isTv) 3.dp else 4.dp), // 472 竖屏内边距让给底排间距
@@ -4336,7 +4332,7 @@ fun PlayerScreen(
                         val thumbW = if (isLandscape) 20.dp else 24.dp // 471 滑块收
                         val thumbH = if (isLandscape) 8.dp else 12.dp
                         if (!isTv) {
-                            // 493 手机 qyin 上游 GlassSlider:deferred
+                            // 493 手机 Kyant GlassSlider:deferred
                             // 拖动只 onPreview(气泡显目标时间),松手
                             // 提交才 seek;不传 backdrop 分层光影。
                             // TV 走下方原 Material Slider+遥控步进。
@@ -4378,7 +4374,7 @@ fun PlayerScreen(
                                         ),
                                     style = lvGlassStyle(
                                         reflection =
-                                            GlassStyle.Reflection.CRYSTAL,
+                                            LvReflection.CRYSTAL,
                                         onDark = true,
                                     ),
                                 )
@@ -4423,8 +4419,7 @@ fun PlayerScreen(
                                                 // 一层玻璃底，去外套黑底
                                                 ,
                                             style = lvGlassStyle(
-                                                reflection = GlassStyle
-                                                    .Reflection.CRYSTAL,
+                                                reflection = LvReflection.CRYSTAL,
                                                 onDark = true,
                                                 radiusDp = 50f,
                                             ),
@@ -4667,7 +4662,7 @@ fun PlayerScreen(
                                                 elevation = 2.dp,
                                                 specular = true, solid = true,
                                                 reflection =
-                                                    GlassStyle.Reflection.CRYSTAL,
+                                                    LvReflection.CRYSTAL,
                                             )
                                             .padding(
                                                 horizontal = 10.dp,
@@ -4690,7 +4685,7 @@ fun PlayerScreen(
                                         .offset(x = (maxWidth - thumbW) * fraction.coerceIn(0f, 1f))
                                         .size(width = thumbW, height = thumbH)
                                         // 492 玻璃拇指:实心白+crystal
-                                        // 高光环,拖动弹簧放大(qyin press)
+                                        // 高光环,拖动弹簧放大(Kyant press)
                                         .graphicsLayer {
                                             val sc = if (scrubbing && !isTv) {
                                                 1.25f
@@ -4926,7 +4921,7 @@ fun PlayerScreen(
                     )
                     .glassSurface(
                         RoundedCornerShape(24.dp),
-                        elevation = 2.dp, specular = true, solid = true, reflection = GlassStyle.Reflection.CRYSTAL, // 492 播放器 crystal 实心
+                        elevation = 2.dp, specular = true, solid = true, reflection = LvReflection.CRYSTAL, // 492 播放器 crystal 实心
                     )
                     .background(
                         Color(0xFF14161A).copy(alpha = 0.72f), // 307 微信胶囊半透面板
@@ -5068,7 +5063,7 @@ fun PlayerScreen(
                     .heightIn(max = if (isLandscape) 300.dp else 440.dp)
                     .glassSurface(
                         RoundedCornerShape(24.dp),
-                        elevation = 2.dp, specular = true, solid = true, reflection = GlassStyle.Reflection.CRYSTAL, // 492 播放器 crystal 实心
+                        elevation = 2.dp, specular = true, solid = true, reflection = LvReflection.CRYSTAL, // 492 播放器 crystal 实心
                     )
                     .background(
                         Color(0xFF14161A).copy(alpha = 0.72f), // 307 微信胶囊半透面板
@@ -5267,7 +5262,7 @@ fun PlayerScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(label, fontSize = 13.sp, maxLines = 1, softWrap = false, modifier = Modifier.size(width = 44.dp, height = 20.dp))
                     if (!isTv) {
-                        // 493 qyin 上游玻璃滑杆(crystal,压视频面板上,
+                        // 493 Kyant玻璃滑杆(crystal,压视频面板上,
                         // 不传 backdrop 分层光影)
                         GlassSlider(
                             value = value.toFloat(),
@@ -5276,7 +5271,7 @@ fun PlayerScreen(
                             modifier = Modifier.weight(1f).height(40.dp),
                             style = lvGlassStyle(
                                 reflection =
-                                    GlassStyle.Reflection.CRYSTAL,
+                                    LvReflection.CRYSTAL,
                                 onDark = true,
                             ),
                         )
@@ -5571,7 +5566,7 @@ fun PlayerScreen(
             Column(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .padding(start = 12.dp + sideStart, end = 12.dp + sideEnd, bottom = safeBottom + chromeHeight + 12.dp)
-                    .glassSurface(RoundedCornerShape(24.dp), elevation = 2.dp, specular = true, solid = true, reflection = GlassStyle.Reflection.CRYSTAL) // 492 播放器 crystal 实心
+                    .glassSurface(RoundedCornerShape(24.dp), elevation = 2.dp, specular = true, solid = true, reflection = LvReflection.CRYSTAL) // 492 播放器 crystal 实心
                     .background(Color(0xFF14161A).copy(alpha = 0.72f), RoundedCornerShape(24.dp))
                     .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
                     .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -5620,7 +5615,7 @@ fun PlayerScreen(
                     .heightIn(max = if (isLandscape) 300.dp else 440.dp)
                     .glassSurface(
                         RoundedCornerShape(24.dp),
-                        elevation = 2.dp, specular = true, solid = true, reflection = GlassStyle.Reflection.CRYSTAL, // 492 播放器 crystal 实心
+                        elevation = 2.dp, specular = true, solid = true, reflection = LvReflection.CRYSTAL, // 492 播放器 crystal 实心
                     )
                     .background(
                         Color(0xFF14161A).copy(alpha = 0.72f), // 307 微信胶囊半透面板

@@ -52,8 +52,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Slider
-import com.qyin.liquidglass.GlassStyle
-import com.qyin.liquidglass.compose.GlassSlider
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -4854,7 +4852,7 @@ fun WebPlaybackScreen(
                             fontSize = 12.sp,
                         )
                         if (!isTv) {
-                            // 493 qyin 上游玻璃进度杆:deferred 拖动
+                            // 493 Kyant玻璃进度杆:deferred 拖动
                             // 预览(seekDrag 显时间),松手提交才 web seek
                             GlassSlider(
                                 value = seekDrag ?: if (durSec > 0) {
@@ -4878,7 +4876,7 @@ fun WebPlaybackScreen(
                                 modifier = Modifier.weight(1f),
                                 style = lvGlassStyle(
                                     reflection =
-                                        GlassStyle.Reflection.CRYSTAL,
+                                        LvReflection.CRYSTAL,
                                     onDark = true,
                                 ),
                             )
