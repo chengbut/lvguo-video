@@ -16,7 +16,8 @@ import java.lang.reflect.Field
 // nativePaint 字段，字段查找只做一次并缓存。
 private var nativePaintField: Field? = null
 
-private fun Paint.androidPaint(): android.graphics.Paint {
+private fun Paint.androidPaint(): android.graphics.Paint? {
+    return try {
     val field = nativePaintField ?: run {
         var cls: Class<*>? = javaClass
         var found: Field? = null
@@ -31,15 +32,16 @@ private fun Paint.androidPaint(): android.graphics.Paint {
         nativePaintField = f
         f
     }
-    return field.get(this) as android.graphics.Paint
+    field.get(this) as? android.graphics.Paint
+    } catch (_: Throwable) { null }
 }
 
 internal fun Paint.blur(radius: Float) {
-    this.androidPaint().maskFilter =
+    this.androidPaint()?.maskFilter =
         if (radius > 0f) BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL)
         else null
 }
 
 internal fun Paint.setRuntimeShader(runtimeShader: RuntimeShader?) {
-    this.androidPaint().shader = runtimeShader?.asAndroidRuntimeShader()
+    this.androidPaint()?.shader = runtimeShader?.asAndroidRuntimeShader()
 }

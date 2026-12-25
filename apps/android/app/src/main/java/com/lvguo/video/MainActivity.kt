@@ -1774,7 +1774,7 @@ fun LvguoApp(
                         }
                     )
                     .then(
-                        if (isTv) Modifier
+                        if (isTv || android.os.Build.VERSION.SDK_INT < 33) Modifier
                         else Modifier.layerBackdrop(pageBackdrop),
                     )
                     .nestedScroll(navScrollConn)

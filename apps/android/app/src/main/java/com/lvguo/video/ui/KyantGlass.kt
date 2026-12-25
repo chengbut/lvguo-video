@@ -64,6 +64,7 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.catalog.utils.DampedDragAnimation
 import com.kyant.backdrop.catalog.utils.InteractiveHighlight
 import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.isRuntimeShaderSupported
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
@@ -84,6 +85,9 @@ import kotlin.math.roundToInt
  * backdrop 为空时（播放器/弹窗无可靠背景取样）走单层玻璃面降级，
  * 不叠第二层底（496 单层定规保留）。
  */
+/** 502: Android12(API31)无RuntimeShader,Kyant折射链闪退降级静态玻璃 */
+private val kyantEnabled: Boolean get() = isRuntimeShaderSupported()
+
 enum class LvReflection { CRYSTAL, SOFT, SUBTLE }
 
 data class LvGlassStyle(
@@ -121,7 +125,7 @@ fun GlassSurface(
     content: @Composable () -> Unit,
 ) {
     val shape = style.shape()
-    val m = if (backdrop != null && !LocalIsTv.current) {
+    val m = if (kyantEnabled && backdrop != null && !LocalIsTv.current) {
         modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { shape },
@@ -166,7 +170,7 @@ fun GlassButton(
         style.onDark -> Color(0xFF121212).copy(alpha = 0.40f)
         else -> style.containerColor()
     }
-    val m = if (backdrop != null && !LocalIsTv.current) {
+    val m = if (kyantEnabled && backdrop != null && !LocalIsTv.current) {
         modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { shape },
@@ -328,7 +332,7 @@ fun GlassSlider(
                         trackWidth - size.width * 3f / 4f,
                     ) * if (isLtr) 1f else -1f
             }.then(drag.modifier)
-                .drawBackdrop(
+                .then(if (!kyantEnabled) Modifier.background(Color.White, RoundedCornerShape(50)) else Modifier.drawBackdrop(
                     backdrop = rememberCombinedBackdrop(
                         backdrop ?: emptyBackdrop(),
                         rememberBackdrop(trackBackdrop) { drawBackdrop ->
@@ -381,7 +385,7 @@ fun GlassSlider(
                             Color.White.copy(alpha = 1f - drag.pressProgress),
                         )
                     },
-                )
+                ))
                 .size(40.dp, 24.dp),
         )
     }
@@ -472,7 +476,7 @@ fun GlassSwitch(
                 }
             }.semantics { role = Role.Switch }
                 .then(drag.modifier)
-                .drawBackdrop(
+                .then(if (!kyantEnabled) Modifier.background(Color.White, RoundedCornerShape(50)) else Modifier.drawBackdrop(
                     backdrop = rememberCombinedBackdrop(
                         emptyBackdrop(),
                         rememberBackdrop(trackBackdrop) { drawBackdrop ->
@@ -525,7 +529,7 @@ fun GlassSwitch(
                             Color.White.copy(alpha = 1f - drag.pressProgress),
                         )
                     },
-                )
+                ))
                 .size(28.dp, 28.dp),
         )
     }
@@ -618,7 +622,7 @@ fun KyantBottomTabs(
                 )
             }
         }
-        val interactiveHighlight = remember(animationScope) {
+        val interactiveHighlight = if (!kyantEnabled) null else remember(animationScope) {
             InteractiveHighlight(
                 animationScope = animationScope,
                 position = { size, _ ->
@@ -676,7 +680,7 @@ fun KyantBottomTabs(
             return (base + neighbor) * b
         }
         Row(
-            Modifier.drawBackdrop(
+            (if (!kyantEnabled) Modifier.background(containerColor, RoundedCornerShape(50)) else Modifier.drawBackdrop(
                 backdrop = backdrop,
                 shape = { RoundedCornerShape(50) },
                 effects = {
@@ -693,8 +697,8 @@ fun KyantBottomTabs(
                     scaleY = scale
                 },
                 onDrawSurface = { drawRect(containerColor) },
-            ).then(interactiveHighlight.modifier)
-                .then(interactiveHighlight.gestureModifier)
+            )).then(interactiveHighlight?.modifier ?: Modifier)
+                .then(interactiveHighlight?.gestureModifier ?: Modifier)
                 .then(barDragModifier)
                 .height(56.dp).fillMaxWidth().padding(4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -711,7 +715,7 @@ fun KyantBottomTabs(
                         size.width - (drag.value + 1f) * tabWidth
                     }
                 }
-                .drawBackdrop(
+                .then(if (!kyantEnabled) Modifier.background(if (dark) Color.White.copy(alpha=0.10f) else Color.Black.copy(alpha=0.10f), RoundedCornerShape(50)) else Modifier.drawBackdrop(
 backdrop = backdrop,
                     shape = { RoundedCornerShape(50) },
                     effects = {
@@ -750,7 +754,7 @@ backdrop = backdrop,
                         )
                         drawRect(Color.Black.copy(alpha = 0.03f * progress))
                     },
-                )
+                ))
                 .height(48.dp)
                 .fillMaxWidth(1f / tabsCount),
         )
