@@ -185,6 +185,15 @@ class AppState(context: Context) {
     /** 真 TV 设备（flavor/UiMode/leanback/无触摸屏，同 ui.isTvDevice 口径）：
      *  日记上报 TV 内置令牌全自动，不看手动开关存量值。 */
     private val tvDevice: Boolean by lazy { appContext.isTvDevice() }
+    // 10114 TV 首页调用超时：引擎 categories/catalog 自带 20s
+    // 总预算，旧外层 9s withTimeout+runInterruptible 先到点
+    // 中断 future.get，引擎报「模块调用已取消」并报废实例；
+    // TV 池仅 2，报废后冷建实例更慢，分类→第一页→加载
+    // 更多级联 9s 超时（日记#715）。TV 外层放宽到 25s 让
+    // 引擎 20s 口径收口，9-20s 慢源正常返回不取消；手机
+    // 保持 9s 不回归。缓存先显/失败保留旧内容口径不变。
+    private val homeCallTimeoutMs: Long
+        get() = if (tvDevice) 25_000L else 9_000L
     private val moduleStore = ModuleStore(appContext)
     private val historyStore = HistoryStore(appContext)
     private val settingsStore = SettingsStore(appContext)
@@ -3057,6 +3066,9 @@ class AppState(context: Context) {
     private var suggestionsGeneration = 0
     private var rankingGeneration = 0
     private var rankingPage = 0
+    // 10114 追剧全去除开关（定规）：检查/周期任务停跑，
+    // 数据与同步字段保留兼容，不删云端字段。
+    private val FOLLOW_REMOVED = true
     private var followCheckRunning = false
     private var followPeriodicStarted = false
     /** 历史推送防抖（6.6）：moduleId -> 待推送任务，进度连写只推最后一轮。 */
@@ -3880,7 +3892,7 @@ class AppState(context: Context) {
             try {
                 // 类别拉取 9s 超时：超时保留已上屏缓存分类/
                 // 内容，不无限等模块；无任何内容才报超时可重试
-                val cats = withTimeoutOrNull(9_000L) {
+                val cats = withTimeoutOrNull(homeCallTimeoutMs) {
                     runInterruptible(Dispatchers.IO) {
                         engine.categories()
                     }
@@ -3888,7 +3900,7 @@ class AppState(context: Context) {
                 if (cats == null) {
                     if (generation != homeGeneration) return@launch
                     DiaryStore.add(
-                        "首页类别拉取超时 9 秒，保留缓存内容",
+                        "首页类别拉取超时 ${homeCallTimeoutMs / 1000} 秒，保留缓存内容",
                     )
                     if (homeItems.isEmpty()) {
                         homeWarning = "首页加载超时，请重试"
@@ -4242,14 +4254,14 @@ class AppState(context: Context) {
                 }
             // 类别刷新 9s 超时：超时保留缓存分类继续拉
             // 第一页，不让类别表堵住首页内容刷新
-            val fresh = withTimeoutOrNull(9_000L) {
+            val fresh = withTimeoutOrNull(homeCallTimeoutMs) {
                 runInterruptible(Dispatchers.IO) {
                     engine.categories(force = incomplete)
                 }
             }
             if (fresh == null) {
                 DiaryStore.add(
-                    "首页分类刷新超时 9 秒，保留缓存分类",
+                    "首页分类刷新超时 ${homeCallTimeoutMs / 1000} 秒，保留缓存分类",
                 )
                 return false
             }
@@ -4528,7 +4540,7 @@ class AppState(context: Context) {
         try {
             // 第一页 9s 超时：超时保留已上屏缓存内容，
             // 不无限等模块占池；无内容才报超时可重试
-            val page = withTimeoutOrNull(9_000L) {
+            val page = withTimeoutOrNull(homeCallTimeoutMs) {
                 runInterruptible(Dispatchers.IO) {
                     when {
                         // 短视频官方推荐：refresh 在 cursor 里，
@@ -4560,7 +4572,7 @@ class AppState(context: Context) {
             if (page == null) {
                 if (generation != homeGeneration) return
                 DiaryStore.add(
-                    "首页第一页拉取超时 9 秒，保留缓存内容" +
+                    "首页第一页拉取超时 ${homeCallTimeoutMs / 1000} 秒，保留缓存内容" +
                         " 类别=$categoryId",
                 )
                 if (homeItems.isEmpty()) {
@@ -4825,7 +4837,7 @@ class AppState(context: Context) {
                     try {
                         // 续拉单次 9s 超时：超时按失败走下方
                         // TV 重试一次/退避，已上屏内容保留
-                        page = withTimeoutOrNull(9_000L) {
+                        page = withTimeoutOrNull(homeCallTimeoutMs) {
                             runInterruptible(Dispatchers.IO) {
                                 if (shortOfficial) {
                                     engine.recommendations(
@@ -5878,7 +5890,14 @@ class AppState(context: Context) {
         message = null
         // TV 双实例池：进详情先停网格详情预取让池，
         // 预取占满 2 实例时详情排队 15s 超时选集为 0
-        if (tvDevice) cancelGridDetailPrefetch()
+        if (tvDevice) {
+            cancelGridDetailPrefetch()
+            // 10114 TV 双池：进详情同时停首页加载更多，
+            // 分页请求占池会让详情排队等满引擎预算
+            // （日记#715 详情 27.9/12.4/11.5s）；已加载
+            // 内容保留，回首页可继续续拉。
+            homeLoadMoreJob?.cancel()
+        }
         detailRequestId = drama.id
         detailDrama = drama
         detailChapters = chaptersRaw[drama.id]?.map { it.toUi() } ?: emptyList()
@@ -8763,7 +8782,9 @@ class AppState(context: Context) {
 
     private fun publishFollows() {
         follows = followStore.entries
-        followUpdates = follows.filter { it.hasUpdate }
+        // 10114 追剧去除：新集角标/提醒不再发布（旧数据
+        // hasUpdate 残留不显），数据本身保留兼容同步。
+        followUpdates = emptyList()
     }
 
     fun isFollowing(dramaId: String): Boolean = followStore.isFollowing(dramaId)
@@ -9064,6 +9085,11 @@ class AppState(context: Context) {
      * dueEntries 里判）。进程内只起一份，close() 随 scope 取消。
      */
     fun startFollowPeriodicCheck() {
+        // 10114 老板定规：追剧功能全去除。停周期检查任务
+        // （旧版启动30s后逐条 detail 占 TV 双实例池，与
+        // 首页/详情抢池是慢因之一）；追剧数据与同步字段
+        // 保留兼容旧数据，不盲删云端字段、不崩旧版本。
+        if (FOLLOW_REMOVED) return
         if (followPeriodicStarted) return
         followPeriodicStarted = true
         scope.launch {
@@ -9082,6 +9108,9 @@ class AppState(context: Context) {
      * force=true 时无视到期判定、查全部未完结（手动刷新口径）。
      */
     fun checkFollowUpdates(force: Boolean = false) {
+        // 10114 追剧全去除：停检查/停通知，入口已无（TV
+        // 段二去入口、手机底栏换历史）；数据/同步保留。
+        if (FOLLOW_REMOVED) return
         if (followCheckRunning) return
         val due = if (force) {
             followStore.entries.filter { !it.finished }

@@ -96,9 +96,10 @@ fun TvImmersiveBackground(enabled: Boolean, dark: Boolean) {
         ) {
             return@LaunchedEffect
         }
-        // 防抖：焦点停稳 350ms 才取图，长按连移零解码
-        delay(350)
-        val loaded = CoverLoader.load(reported, 640) ?: return@LaunchedEffect
+        // 防抖：10114 焦点停稳 600ms 才取图（旧350连移中途
+        // 停顿即触发全屏双层淡入抢 GPU），长按连移零解码
+        delay(600)
+        val loaded = CoverLoader.load(reported, 384) ?: return@LaunchedEffect
         val blurred = withContext(Dispatchers.Default) {
             runCatching {
                 Bitmap.createScaledBitmap(
@@ -113,7 +114,7 @@ fun TvImmersiveBackground(enabled: Boolean, dark: Boolean) {
         current = blurred
         currentUrl = reported
         fade.snapTo(0f)
-        fade.animateTo(1f, tween(450, easing = FastOutSlowInEasing))
+        fade.animateTo(1f, tween(220, easing = FastOutSlowInEasing))
         previous = null
     }
     val layerAlpha by animateFloatAsState(

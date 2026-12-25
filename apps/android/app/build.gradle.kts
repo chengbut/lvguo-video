@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10113 // TV界面层重制四段:设置双栏(左类别聚焦选中,右栏展开滚动定位)+设置写盘防抖增量批量;手机布局不动
-            versionName = "1.0.0.14"
+            versionCode = 10114 // TV按源适配:首页分类/第一页/加载更多外层超时9s->25s不中断引擎不报废实例(日记715级联超时)+追剧检查停跑去角标占池+进详情停加载更多让池+主线5xx跳同址mpv主机判死首轮换备线+备线首帧超时直换异线+卡顿:滚动120ms/沉浸背景防抖600淡入220取图384;手机版本号不动
+            versionName = "1.0.0.15"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

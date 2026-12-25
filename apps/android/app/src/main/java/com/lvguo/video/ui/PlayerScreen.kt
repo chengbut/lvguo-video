@@ -1500,6 +1500,24 @@ fun PlayerScreen(
                 it is androidx.media3.datasource.HttpDataSource
                     .InvalidResponseCodeException && it.responseCode == 403
             }
+        // 10114 主线 5xx（日记#715《新聊斋》19集 HTTP 502）：
+        // 网关/源站已明确拒绝，同址切 libmpv 只会再吃一个
+        // Failed to open 白等一轮。5xx 与 403 同口径：跳过
+        // 同址换核、主机立即判死、恢复链首轮直接换异主机
+        // 备线/重取址，不等首帧看门狗。raw 兜底认 mpv/
+        // 系统核把状态码写进文案的情况。
+        val is5xx = generateSequence(error as Throwable?) { it.cause }
+            .any {
+                it is androidx.media3.datasource.HttpDataSource
+                    .InvalidResponseCodeException &&
+                    it.responseCode in 500..599
+            } || Regex("HTTP[/ ] ?5\\d\\d|response code:? 5\\d\\d")
+            .containsMatchIn(raw)
+        // 10114 恢复链已换过的备线首帧超时（swap_no_start
+        // 且已有排除线）：同址再切 libmpv 等于把死线再试
+        // 一遍，直接进链换下一条异线/重取址。
+        val skipMpvSameUrl = is403 || is5xx ||
+            (reason == "swap_no_start" && excludedUrls.isNotEmpty())
         // 双核自动切换（420 手机/TV 同口径）：系统核播不好（报错/起播超时/
         // 停滞）先同址切内置 libmpv 试播，不先换线重取址；
         // 403 是节点拒绝、换核同址无用，直接走恢复链换线；
@@ -1508,7 +1526,7 @@ fun PlayerScreen(
         val failedNow = variant
         if (mpvEngine == null && failedNow != null &&
             failedNow.isPlayable && !usesMpvKernel(failedNow) &&
-            failedNow.url !in mpvFallbackUrls && !is403 &&
+            failedNow.url !in mpvFallbackUrls && !skipMpvSameUrl &&
             reason != "early_completion"
         ) {
             mpvFallbackUrls = mpvFallbackUrls + failedNow.url
@@ -1563,11 +1581,15 @@ fun PlayerScreen(
             if (host.isNotBlank()) {
                 val count = (hostFailCounts[host] ?: 0) + 1
                 hostFailCounts = hostFailCounts + (host to count)
-                if (count >= 2 || is403) {
+                if (count >= 2 || is403 || is5xx) {
                     if (host !in deadHosts) {
                         DiaryStore.add(
                             "恢复链换主机：排除主机 $host" +
-                                if (is403) "（403 判死）" else "（累计 $count 个变体失败）"
+                                when {
+                                    is403 -> "（403 判死）"
+                                    is5xx -> "（5xx 判死）"
+                                    else -> "（累计 $count 个变体失败）"
+                                }
                         )
                     }
                     deadHosts = deadHosts + host
@@ -1582,7 +1604,7 @@ fun PlayerScreen(
         val recoveryChapter = chapterIndex
         scope.launch {
             var currentRaw = raw
-            var current403 = is403
+            var current403 = is403 || is5xx
             var currentFormat = isFormat
             // 代际/章节已变 = 本轮恢复作废，静默退出不碰状态
             fun stale(): Boolean =
@@ -1669,7 +1691,7 @@ fun PlayerScreen(
                     break
                 }
                 if (current403) {
-                    DiaryStore.add("恢复链：上轮为 403 明确拒绝，跳过退避立即重取址")
+                    DiaryStore.add("恢复链：上轮为 403/5xx 明确拒绝，跳过退避立即重取址")
                 } else {
                     delay(backoffs[(attempts - 1).coerceIn(0, 5)])
                 }

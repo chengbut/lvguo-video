@@ -271,7 +271,7 @@ private fun Modifier.tvFocusContrastRing(
 @OptIn(ExperimentalFoundationApi::class)
 object TvBringIntoViewSpec : BringIntoViewSpec {
     override val scrollAnimationSpec: AnimationSpec<Float> =
-        tween(180, easing = FastOutSlowInEasing)
+        tween(120, easing = FastOutSlowInEasing)
 
     override fun calculateScrollDistance(
         offset: Float,
