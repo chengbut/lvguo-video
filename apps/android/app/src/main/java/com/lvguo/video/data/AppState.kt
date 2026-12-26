@@ -11388,7 +11388,14 @@ class AppState(context: Context) {
         var attempts = 0
         var verified = false
         if (engine != null) {
-            val retryDelaysMs = listOf(1_500L, 3_000L)
+            // 10115 TV 核验只重试一次：status 已封顶
+            // 20 秒，三次串行占池近一分钟堵详情取流；
+            // 两次未核验到如实报未核验，下轮刷新再验
+            val retryDelaysMs = if (tvDevice) {
+                listOf(1_500L)
+            } else {
+                listOf(1_500L, 3_000L)
+            }
             for (attempt in 0..retryDelaysMs.size) {
                 if (attempt > 0) {
                     try {
@@ -12019,7 +12026,22 @@ class AppState(context: Context) {
     }
 
     fun refreshAccountStatuses() {
-        modules.filter { it.hasLogin }.forEach { refreshAccountStatus(it.id) }
+        val targets = modules.filter { it.hasLogin }
+        if (!tvDevice) {
+            targets.forEach { refreshAccountStatus(it.id) }
+            return
+        }
+        // 10115 TV 账号状态刷新错峰：多源 status 同刻
+        // 并发各占一份 WebView 实例抢 CPU，导航切换/
+        // 焦点移动同帧卡顿；当前源先验，其余每 1.2 秒
+        // 放一家，资料晚到几秒不影响浏览播放
+        val ordered = targets.sortedByDescending { it.isCurrent }
+        scope.launch {
+            ordered.forEachIndexed { index, module ->
+                if (index > 0) delay(1_200L)
+                refreshAccountStatus(module.id)
+            }
+        }
     }
 
     /** 330 进「我的」时补刷：头像/昵称缺失或资料过期才查，

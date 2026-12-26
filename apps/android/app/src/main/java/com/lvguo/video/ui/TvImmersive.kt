@@ -7,7 +7,6 @@ import android.os.Looper
 import android.view.PixelCopy
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -46,7 +45,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -87,7 +85,6 @@ object TvImmersiveBackdrop {
 fun TvImmersiveBackground(enabled: Boolean, dark: Boolean) {
     val reported = TvImmersiveBackdrop.focusedCoverUrl
     var current by remember { mutableStateOf<Bitmap?>(null) }
-    var previous by remember { mutableStateOf<Bitmap?>(null) }
     var currentUrl by remember { mutableStateOf("") }
     val fade = remember { Animatable(1f) }
     LaunchedEffect(reported, enabled) {
@@ -96,9 +93,10 @@ fun TvImmersiveBackground(enabled: Boolean, dark: Boolean) {
         ) {
             return@LaunchedEffect
         }
-        // 防抖：10114 焦点停稳 600ms 才取图（旧350连移中途
-        // 停顿即触发全屏双层淡入抢 GPU），长按连移零解码
-        delay(600)
+        // 防抖：10115 焦点停稳 900ms 才取图（连移/切页
+        // 中途停顿不触发全屏背景换图抢 GPU），长按连移
+        // 零解码；换图直达不淡入（见下）
+        delay(900)
         val loaded = CoverLoader.load(reported, 384) ?: return@LaunchedEffect
         val blurred = withContext(Dispatchers.Default) {
             runCatching {
@@ -110,34 +108,19 @@ fun TvImmersiveBackground(enabled: Boolean, dark: Boolean) {
                 )
             }.getOrNull() ?: loaded
         }
-        previous = current
+        // 10115 直达换图：旧版全屏双层交叉淡入 220ms
+        // +整层 alpha 300ms，低端电视 GPU 每帧全屏
+        // 混合，焦点移动/切页同帧抢预算极卡。背景已
+        // 压暗 62-78%，直达换图观感差异小，跟手优先
         current = blurred
         currentUrl = reported
-        fade.snapTo(0f)
-        fade.animateTo(1f, tween(220, easing = FastOutSlowInEasing))
-        previous = null
+        fade.snapTo(1f)
     }
-    val layerAlpha by animateFloatAsState(
-        targetValue = if (enabled && current != null) 1f else 0f,
-        animationSpec = tween(300, easing = FastOutSlowInEasing),
-        label = "tvImmersiveAlpha",
-    )
-    if (layerAlpha <= 0.01f) return
-    Box(
-        Modifier.fillMaxSize().graphicsLayer { alpha = layerAlpha },
-    ) {
-        previous?.let { bmp ->
-            Image(
-                bmp.asImageBitmap(), null, Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
-        }
+    if (!enabled || current == null) return
+    Box(Modifier.fillMaxSize()) {
         current?.let { bmp ->
             Image(
-                bmp.asImageBitmap(), null,
-                Modifier.fillMaxSize().graphicsLayer {
-                    alpha = fade.value
-                },
+                bmp.asImageBitmap(), null, Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
             )
         }

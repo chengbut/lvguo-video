@@ -491,16 +491,42 @@ object TvNavFocusGate {
     @Volatile
     private var suppressUntilMs: Long = 0L
 
-    fun suppress() {
-        suppressUntilMs = System.currentTimeMillis() + 2500L
+    // 10115 导航扫描停住后内容首项认领时刻：导航栏
+    // 焦点停住 claimDelayMs 不再移动，内容初始焦点
+    // 才认领进首项（历史首卡白框可见）；扫描中途每
+    // 次获焦续期+换 epoch，旧页认领作废不抢。子页
+    // 返回归还导航栏的 suppress 不带认领（claimAt=0），
+    // 内容永不反抢。clear（按下键/确认进页）换 epoch
+    // 作废待认领，焦点落点交方向键搜索/显式映射。
+    @Volatile
+    private var claimAtMs: Long = 0L
+
+    @Volatile
+    private var epoch: Long = 0L
+
+    fun suppress(claimDelayMs: Long = -1L) {
+        val now = System.currentTimeMillis()
+        epoch++
+        suppressUntilMs = now + 2500L
+        claimAtMs = if (claimDelayMs >= 0L) {
+            now + claimDelayMs
+        } else {
+            0L
+        }
     }
 
     fun clear() {
+        epoch++
         suppressUntilMs = 0L
+        claimAtMs = 0L
     }
 
     fun isSuppressed(): Boolean =
         System.currentTimeMillis() < suppressUntilMs
+
+    fun currentEpoch(): Long = epoch
+
+    fun claimAt(): Long = claimAtMs
 }
 
 fun Modifier.tvInitialFocus(key: Any? = Unit): Modifier = composed {
@@ -512,21 +538,48 @@ fun Modifier.tvInitialFocus(key: Any? = Unit): Modifier = composed {
     // 以 onFocusChanged 实测为准，没真获焦就延帧重试
     var granted by remember { mutableStateOf(false) }
     LaunchedEffect(isTv, key) {
-        // 顶栏获焦切页期间不抢焦：焦点留在导航栏，用户
-        // 才能继续左右移 tab；按下键进内容走焦点搜索，
-        // 不依赖这里的初始请求。重试中途闸关上也停，
-        // 防旧页初始焦点迟到抢走导航栏焦点
-        if (isTv && !TvNavFocusGate.isSuppressed()) {
-            granted = false
-            var attempt = 0
-            while (attempt <= 10 && !granted &&
-                !TvNavFocusGate.isSuppressed()
-            ) {
-                runCatching { requester.requestFocus() }
-                attempt++
-                if (!granted && attempt <= 10) {
-                    kotlinx.coroutines.delay(100)
+        if (!isTv) return@LaunchedEffect
+        // 10115：旧版导航获焦切页时初始焦点被抢焦闸
+        // 一次性抑制、闸解除后永不重试，切到历史页
+        // 自动滚到首条却没有焦点框，用户还得猜落点。
+        // 现分两路：导航扫描 suppress 带认领时刻，
+        // 焦点在导航栏停住到认领时刻（期间 epoch 不
+        // 变=没再移焦/没按下键/没确认）才进内容首项；
+        // 子页返回的 suppress 无认领，永不反抢导航栏。
+        // 无闸（子页/弹窗/确认进页）照旧立即请求。
+        val epochAtStart = TvNavFocusGate.currentEpoch()
+        if (TvNavFocusGate.isSuppressed()) {
+            val claimAt = TvNavFocusGate.claimAt()
+            if (claimAt <= 0L) return@LaunchedEffect
+            while (System.currentTimeMillis() < claimAt) {
+                if (TvNavFocusGate.currentEpoch() !=
+                    epochAtStart
+                ) {
+                    return@LaunchedEffect
                 }
+                kotlinx.coroutines.delay(50)
+            }
+            // 认领时刻到但 epoch 已变（又移焦/已进
+            // 内容/返回归还）不抢；闸自然过期且 epoch
+            // 不变才认领
+            if (TvNavFocusGate.currentEpoch() !=
+                epochAtStart
+            ) {
+                return@LaunchedEffect
+            }
+        }
+        granted = false
+        var attempt = 0
+        // 首卡挂载可能晚于认领（切页重页面组合慢），
+        // 重试窗放宽到约 2 秒；epoch 变化即停，防
+        // 迟到抢走用户已移走的焦点
+        while (attempt <= 20 && !granted &&
+            TvNavFocusGate.currentEpoch() == epochAtStart
+        ) {
+            runCatching { requester.requestFocus() }
+            attempt++
+            if (!granted && attempt <= 20) {
+                kotlinx.coroutines.delay(100)
             }
         }
     }

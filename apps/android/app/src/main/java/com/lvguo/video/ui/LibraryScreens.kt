@@ -792,10 +792,18 @@ fun HistoryScreen(
     var pageFocusLostAtMs by remember { mutableStateOf(0L) }
     // 上次焦点格（key+下标）：导航栏下移/丢焦自愈
     // 回上次位置而非跳顶首卡；格被删则按下标钳到
-    // 最近邻格。mounted/requesters 用普通集合不走
-    // snapshot state，滚动挂载/回收不连带整页重组
-    var lastFocusedKey by remember { mutableStateOf<String?>(null) }
-    var lastFocusedIndex by remember { mutableStateOf(0) }
+    // 最近邻格。10115 改普通持有者不走 snapshot：
+    // 旧版每移一格写页面级状态，整页（网格全部
+    // 可见格）重组，是 TV 焦点切换极卡主因之一；
+    // enter/自愈都在运行时读持有者，不需重组通知。
+    // 预取只认行号状态，跨行才触发一次
+    val lastFocused = remember {
+        object {
+            var key: String? = null
+            var index: Int = 0
+        }
+    }
+    var lastFocusedRow by remember { mutableStateOf(0) }
     val mountedCellKeys = remember { mutableSetOf<String>() }
     val cellFocusRequesters =
         remember { mutableMapOf<String, FocusRequester>() }
@@ -850,10 +858,9 @@ fun HistoryScreen(
     // TV 下两行封面预取：焦点行往下两行先解码进缓存，
     // 下键滚动时封面不白闪。CoverLoader 自带去重/封顶，
     // 焦点每移一格重发也只补新行
-    LaunchedEffect(isTv, lastFocusedIndex, historyColumns, shown) {
+    LaunchedEffect(isTv, lastFocusedRow, historyColumns, shown) {
         if (isTv && shown.isNotEmpty()) {
-            val start = (lastFocusedIndex / historyColumns + 1) *
-                historyColumns
+            val start = (lastFocusedRow + 1) * historyColumns
             CoverLoader.prefetch(
                 shown.drop(start).take(historyColumns * 2)
                     .map { it.drama.coverUrl },
@@ -918,9 +925,9 @@ fun HistoryScreen(
         val targetItem = shown.firstOrNull {
             historyKeyOf(it) == focusTargetKey
         } ?: shown.firstOrNull {
-            historyKeyOf(it) == lastFocusedKey
+            historyKeyOf(it) == lastFocused.key
         } ?: shown.getOrNull(
-            lastFocusedIndex.coerceIn(0, shown.lastIndex),
+            lastFocused.index.coerceIn(0, shown.lastIndex),
         ) ?: shown.first()
         val targetKey = historyKeyOf(targetItem)
         // 网格下标含分组标题行（每组 1 行 span）
@@ -969,7 +976,7 @@ fun HistoryScreen(
                             // 挂载才 Default 空间搜索落可见
                             // 格，不指向未挂载 requester
                             // （指向未挂载是死键、焦点消失）
-                            val lastReq = lastFocusedKey
+                            val lastReq = lastFocused.key
                                 ?.takeIf {
                                     it in mountedCellKeys
                                 }
@@ -1422,10 +1429,20 @@ fun HistoryScreen(
                             )
                         },
                         onFocusGained = {
-                            lastFocusedKey = cellKey
-                            lastFocusedIndex =
+                            // 只写持有者不触发整页重组；
+                            // 跨行才更新行号触发预取
+                            lastFocused.key = cellKey
+                            lastFocused.index =
                                 shown.indexOf(item)
                                     .coerceAtLeast(0)
+                            val row = if (historyColumns > 0) {
+                                lastFocused.index / historyColumns
+                            } else {
+                                0
+                            }
+                            if (row != lastFocusedRow) {
+                                lastFocusedRow = row
+                            }
                             if (cellKey == focusTargetKey) {
                                 focusTargetKey = null
                             }

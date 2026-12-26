@@ -493,9 +493,11 @@ private fun LvPageTransition(
         Animatable(
             when {
                 reduced -> 1f
-                // TV 去 alpha：整页半透明混合是低端盒子切页
-                // 掉帧主因，进度只驱动 4dp 上浮，画面恒不透明
-                isTv -> 0f
+                // 10115 TV 切页直达：旧版 90ms 整页
+                // graphicsLayer 上浮，切页挂载重页面
+                // 同帧再压一层全屏合成，导航切换极卡；
+                // 焦点框瞬时+页面直达最跟手，手机不变
+                isTv -> 1f
                 else -> 0.35f // 289防白屏:新页不从全透明起
             },
         )
@@ -1619,29 +1621,38 @@ fun LvguoApp(
                                             if (selected) {
                                                 tvTabGranted = true
                                             }
-                                            // 获焦即切页：先关抢
-                                            // 焦闸（新页初始焦点
-                                            // 不许抢走导航栏焦
-                                            // 点），80ms 防抖后
-                                            // 焦点还停在这个 tab
-                                            // 且无子页才真切；
-                                            // 快速扫过只切最后
-                                            // 停住的，不逐页挂载
+                                            // 获焦即切页：抢焦闸
+                                            // 带 700ms 认领，扫描
+                                            // 中不抢、停住后内容
+                                            // 首项认领焦点（历史
+                                            // 首卡白框）；160ms
+                                            // 防抖后焦点还停在
+                                            // 这个 tab 且无子页
+                                            // 才真切，快速扫过只
+                                            // 切最后停住的，不逐
+                                            // 页挂载重页面卡帧
                                             tvNavFocusHolder
                                                 .focusedTab = t
                                             TvNavFocusGate
-                                                .suppress()
+                                                .suppress(
+                                                    claimDelayMs = 700L,
+                                                )
                                             tvNavFocusHolder
                                                 .switchJob?.cancel()
                                             if (t != tab) {
                                                 tvNavFocusHolder
                                                     .switchJob =
                                                     tvNavScope.launch {
-                                                        // 80ms 防抖（旧 160
-                                                        // 切页迟钝）：连按扫
-                                                        // 过中间 tab 不逐页
-                                                        // 挂载，停住即切
-                                                        delay(80)
+                                                        // 10115 防抖 80->160ms：
+                                                        // 遥控连按间隔常在
+                                                        // 100ms 级，80ms 每
+                                                        // 个中间 tab 都挂载
+                                                        // 重页面（历史网格/
+                                                        // 我的整页）极卡；
+                                                        // 焦点框即时移动不
+                                                        // 受影响，停住 160ms
+                                                        // 切页仍跟手
+                                                        delay(160)
                                                         if (tvNavFocusHolder
                                                                 .focusedTab == t &&
                                                             tab != t &&

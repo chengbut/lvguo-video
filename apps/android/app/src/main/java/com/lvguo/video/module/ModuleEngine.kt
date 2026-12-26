@@ -335,6 +335,7 @@ class ModuleEngine(
         "account",
         JSONArray().put(command).put(payload ?: JSONObject.NULL),
         accountTimeoutMs(command),
+        priority = accountPriority(command),
     )
 
     /** accountEntry(action, payload)：单入口账号通道（status/history/pullSession）。 */
@@ -343,7 +344,26 @@ class ModuleEngine(
             "accountEntry",
             JSONArray().put(action).put(payload),
             accountTimeoutMs(action),
+            priority = accountPriority(action),
         )
+
+    /**
+     * 10115 源状态验证不占池：status/profile/vipStatus/
+     * keepAlive/dailySync 是后台核验，TV 双实例池里
+     * 以 NORMAL 优先级+180 秒预算占满实例，首页分类/
+     * 详情/取流排队超时、界面跟着卡（老板真机源验证
+     * 超时）。核验降 LOW 优先（resolve/detail/分类
+     * 先借实例），TV 超时封顶 20 秒，超时保留旧资料
+     * 下轮再验，不假报未登录。登录/拉会话/历史同步
+     * 等用户动作保持原优先级与慢动作预算；降优先
+     * 三端同口径，20 秒封顶只 TV。
+     */
+    private fun accountPriority(action: String): Int =
+        if (action in VERIFY_ACCOUNT_ACTIONS) {
+            PRIORITY_LOW
+        } else {
+            PRIORITY_NORMAL
+        }
 
     /**
      * 账号慢动作超时：pullSession/loginPage/history 等在模块
@@ -351,17 +371,19 @@ class ModuleEngine(
      * 误报超时；放宽到 180 秒。status/logout 等快查保持
      * 60 秒，模块真卡死时不拖住状态刷新。loginEntry/
      * historySyncEntry 是清单自报的命令名，一并认。
+     * TV 状态核验类封顶 20 秒（见 accountPriority）。
      */
     private fun accountTimeoutMs(action: String): Long =
-        if (action in SLOW_ACCOUNT_ACTIONS ||
-            (manifest.loginEntry.isNotEmpty() &&
-                action == manifest.loginEntry) ||
-            (manifest.historySyncEntry.isNotEmpty() &&
-                action == manifest.historySyncEntry)
-        ) {
-            ACCOUNT_CALL_TIMEOUT_MS
-        } else {
-            CALL_TIMEOUT_MS
+        when {
+            tvDevice && action in VERIFY_ACCOUNT_ACTIONS ->
+                TV_VERIFY_TIMEOUT_MS
+            action in SLOW_ACCOUNT_ACTIONS ||
+                (manifest.loginEntry.isNotEmpty() &&
+                    action == manifest.loginEntry) ||
+                (manifest.historySyncEntry.isNotEmpty() &&
+                    action == manifest.historySyncEntry) ->
+                ACCOUNT_CALL_TIMEOUT_MS
+            else -> CALL_TIMEOUT_MS
         }
 
     /** 模块是否声明榜单能力（manifest capabilities 含 rankings）。 */
@@ -1263,6 +1285,15 @@ class ModuleEngine(
 
         /** 账号慢动作（取会话/登录页/历史同步）超时，见 accountTimeoutMs。 */
         private const val ACCOUNT_CALL_TIMEOUT_MS = 180_000L
+
+        /** TV 源状态核验封顶，见 accountPriority。 */
+        private const val TV_VERIFY_TIMEOUT_MS = 20_000L
+
+        /** 后台状态核验动作：低优先不占池。 */
+        private val VERIFY_ACCOUNT_ACTIONS = setOf(
+            "status", "profile", "vipStatus",
+            "keepAlive", "dailySync",
+        )
 
         private val SLOW_ACCOUNT_ACTIONS = setOf(
             "pullSession", "loginPage", "history", "pushHistory",
