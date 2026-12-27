@@ -109,6 +109,16 @@
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/youku.zip",
       "sha256": "dc6b8c9f5f90fb49b76e73f9de7c96b4dc9adfaebb220f316207d7d79527896a",
       "size": 115169
+    },
+    {
+      "id": "dsxys",
+      "name": "大师兄影视",
+      "version": "1.0.0",
+      "description": "大师兄影视源 1.0.0：逆向官方安卓包新接入，网格分类/搜索/详情/多线路取流，免登录。真机未验。",
+      "adult": false,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys.zip",
+      "sha256": "d3da1e484afd6b3a2c89f1cbfa9de670c34bb23d33fd9dd4c934ed9373f7267e",
+      "size": 12064
     }
   ]
 }
