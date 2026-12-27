@@ -62,13 +62,13 @@
     },
     {
       "id": "ncat",
-      "name": "网飞猫",
-      "version": "1.0.9",
-      "description": "1.0.9 晚高峰抗卡:极速蓝光/超清2/IK异构CDN三线,详情有界预热取流零请求,缺直达只短等1.6s,失败负缓存,熔断生效,token自动刷新;网格-only/不登官方;真机未验",
+      "name": "绿果影视",
+      "version": "1.0.10",
+      "description": "1.0.10 改名绿果影视(id仍ncat);极速蓝光>超清>蓝光10>大陆专用>HN>IK多线自适应保可播;网格-only/不登官方;真机未验",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
-      "sha256": "ff64e23d00e3c17b105ac0da36040470a928908fc592e83c031a3c4049c21b37",
-      "size": 12757
+      "sha256": "eda544441597244d74000ae079eaa21b80f51b6a73d08fae260dd96bebf0591f",
+      "size": 12967
     },
     {
       "id": "adult3",
