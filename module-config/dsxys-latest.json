@@ -1,0 +1,12 @@
+{
+  "id": "dsxys",
+  "name": "大师兄影视",
+  "version": "1.0.0",
+  "sha256": "d3da1e484afd6b3a2c89f1cbfa9de670c34bb23d33fd9dd4c934ed9373f7267e",
+  "size": 12064,
+  "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys.zip",
+  "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys.zip",
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys-1.0.0.zip",
+  "released_at": "2026-12-27T18:57:53Z",
+  "note": "1.0.0 新接入：逆向大师兄影视官方安卓包4.5.2，AppV7协议，网格分类(电影/剧集/综艺/动漫/短剧/AI漫剧/少儿)/搜索/详情/多线路取流，免登录。离线仿真14/14、联网7/7，真机未验。"
+}
