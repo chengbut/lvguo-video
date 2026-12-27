@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "256",
+          "date": "2026-12-27",
+          "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.0(256)：CatTV竖版+网飞猫适配+横屏导航栏+宿主接口版本2(支持api1和2)+清晰度线路名健康排行。真机未验",
+          "size": 16512795,
+          "version": "1.0.0"
+        },
+        {
           "buildVersion": "252",
           "date": "2026-12-27",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
