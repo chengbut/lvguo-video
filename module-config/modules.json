@@ -83,12 +83,12 @@
     {
       "id": "tencent",
       "name": "腾讯视频",
-      "version": "1.1.20",
+      "version": "1.1.21",
       "description": "腾讯源1.1.17 cKey测试版:getinfo带离线cKey(encryptVer=7.1)+tm+appver,固定指纹,defn封顶fhd,diag带ckKey标记。含1.1.16全部。device-unverified待真机验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "3e593b3232e7964d91183b15bcc218a13f284d9ae1e32466c9e6bb1ecb6a786a",
-      "size": 142109
+      "sha256": "0cb75e805d1d4e4a8229ff5b4195cbaed25f8b32c86d04af92b195e42afd2b53",
+      "size": 142168
     },
     {
       "id": "iqiyi",
