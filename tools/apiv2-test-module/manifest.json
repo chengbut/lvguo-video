@@ -1,0 +1,11 @@
+{
+  "id": "apiv2test",
+  "name": "接口2自测模块",
+  "version": "1.0.0",
+  "runtime": "js",
+  "api": 2,
+  "adult": false,
+  "hosts": [],
+  "capabilities": ["search", "apiv2TestUnknownCap"],
+  "futureFieldV3": { "note": "未知字段应被宿主忽略，不拦安装" }
+}

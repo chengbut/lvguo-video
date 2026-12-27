@@ -336,7 +336,12 @@ struct ModuleManifest: Equatable {
             || declaredSingleAccount
     }
 
-    static let apiVersion = 1
+    /// 宿主当前接口版本（接口2为接口1的超集，见
+    /// docs/CONTRACT.md）：宿主同时支持1和2，旧模块
+    /// api:1 继续兼容，api:2 模块走同一加载/分类/
+    /// 详情/取流链，不设额外门控
+    static let apiVersion = 2
+    static let supportedApiVersions = [1, 2]
     static let knownCapabilities: Set<String> = [
         "search", "account", "suggestions", "recommendations", "danmaku",
         "devices", "rankings", "seasons", "cover", "metadata", "catalogState",
@@ -625,9 +630,14 @@ struct ModuleManifest: Equatable {
         guard runtime == "js" else {
             throw ModuleValidationError(message: "不支持的模块运行时 \(runtime)")
         }
-        guard api == Self.apiVersion else {
+        guard api > 0 else {
             throw ModuleValidationError(
-                message: "模块接口版本为 \(api)，当前应用支持 \(Self.apiVersion)"
+                message: "模块缺少接口版本声明（manifest.api），当前应用支持接口版本1和2"
+            )
+        }
+        guard Self.supportedApiVersions.contains(api) else {
+            throw ModuleValidationError(
+                message: "模块接口版本为 \(api)，当前应用支持1和2，请更新应用"
             )
         }
         guard adult != nil else {

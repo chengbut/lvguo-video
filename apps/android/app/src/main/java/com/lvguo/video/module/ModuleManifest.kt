@@ -181,8 +181,11 @@ data class ModuleManifest(
         }
         if (name.isBlank()) throw ModuleException("模块缺少名称")
         if (runtime != "js") throw ModuleException("不支持的模块运行时 $runtime")
-        if (api != API_VERSION) {
-            throw ModuleException("模块接口版本为 $api，当前应用支持 $API_VERSION")
+        if (api <= 0) {
+            throw ModuleException("模块缺少接口版本声明（manifest.api），当前应用支持接口版本1和2")
+        }
+        if (api !in SUPPORTED_API_VERSIONS) {
+            throw ModuleException("模块接口版本为 $api，当前应用支持1和2，请更新应用")
         }
         if (adult == null) throw ModuleException("模块缺少 adult 声明")
         // 未知能力不拦安装（iOS 修复轮 36）：宿主不认识的能力忽略即可
@@ -198,7 +201,12 @@ data class ModuleManifest(
     }
 
     companion object {
-        const val API_VERSION = 1
+        // 宿主当前接口版本（接口2为接口1的超集，见
+        // docs/CONTRACT.md）：同时支持1和2，旧模块
+        // api:1 继续兼容，api:2 走同一加载/分类/详情/
+        // 取流链，不设额外门控（手机/TV 共用本契约）
+        const val API_VERSION = 2
+        val SUPPORTED_API_VERSIONS = listOf(1, 2)
         const val MANIFEST_LIMIT = 64 shl 10
 
         val KNOWN_CAPABILITIES: Set<String> = setOf(

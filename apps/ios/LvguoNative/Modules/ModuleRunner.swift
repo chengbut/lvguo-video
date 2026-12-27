@@ -2546,6 +2546,8 @@ function __parseHtml(text) {
 
 var __hostObject = {
   source: '',
+  apiVersion: 2,
+  supportedApiVersions: [1, 2],
   dramaId: function (sourceId) {
     return __hostObject.source + ':' + String(sourceId).trim();
   },
