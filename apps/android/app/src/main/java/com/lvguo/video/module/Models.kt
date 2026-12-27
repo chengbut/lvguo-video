@@ -346,6 +346,16 @@ data class MediaVariant(
     /** 线路名（网飞猫 超清2/极速蓝光/IK…）：同画质多线路靠它区分切线。 */
     val label: String = "",
     /**
+     * 504 线路健康反馈契约：源变体自带 siteId（线路站点
+     * 标识）与纯线路名 lineName 原样透传，播放失败重取址
+     * 时经 task.failedSiteId/failedLineName 回传模块记
+     * 健康账降权。lineName 与 label 同源解析（lineName/
+     * label/name），label 可能被宿主拼画质显示，lineName
+     * 保持源原名不拼。源未给 siteId 时为空，不编造。
+     */
+    val siteId: String = "",
+    val lineName: String = "",
+    /**
      * 366：IP 直连 HTTPS 证书不匹配容忍（网飞猫超清2）。
      * 模块显式声明 tlsInsecure，或地址本身是 IP 字面量
      * HTTPS 时自动为真；播放走 libmpv 关 tls-verify，
@@ -1371,6 +1381,9 @@ data class MediaPlan(
     val decryptionKeyHex: String = "",
     /** 所选变体线路名/tls 容忍（同 MediaVariant 口径）。 */
     val label: String = "",
+    /** 504 所选变体 siteId/纯线路名（同 MediaVariant 口径）。 */
+    val siteId: String = "",
+    val lineName: String = "",
     val tlsInsecure: Boolean = false,
     val variants: List<MediaVariant> = emptyList(),
     /** 369 外部播放（爱优腾官方 App 路线）：非空时宿主
@@ -1515,6 +1528,22 @@ data class MediaPlan(
                     if (label.isNotEmpty()) break
                 }
             }
+            // 504 siteId 只认变体自身（siteId/site_id，数字
+            // 亦可），不回落外层：外层 siteId 多是整剧/整源
+            // 标识，套到每条线路健康账全串。同址变体缺失才
+            // 回落外层（与线路名同口径）。lineName 即上方
+            // 解析出的纯线路名（未拼画质），与 label 同值。
+            var siteId = ""
+            for (key in listOf("siteId", "site_id")) {
+                siteId = ModuleJson.str(dict.opt(key)).trim()
+                if (siteId.isNotEmpty()) break
+            }
+            if (siteId.isEmpty() && sameAsOuter) {
+                for (key in listOf("siteId", "site_id")) {
+                    siteId = ModuleJson.str(fallback?.opt(key)).trim()
+                    if (siteId.isNotEmpty()) break
+                }
+            }
             // 容器声明：变体自身 type/container/format/mimeType
             // 优先，同址变体缺失才回落外层（异址不套外层声明，
             // 外层 type 还可能是 external/web 等非容器值，
@@ -1556,6 +1585,8 @@ data class MediaPlan(
                 headers = headers,
                 durationMs = durationMs,
                 label = label,
+                siteId = siteId,
+                lineName = label,
                 tlsInsecure = tlsInsecure,
                 decryptionKeyHex = keyHex,
                 declaredContainer = declaredContainer,
@@ -1791,6 +1822,8 @@ data class MediaPlan(
                 durationMs = effective.durationMs,
                 decryptionKeyHex = effective.decryptionKeyHex,
                 label = effective.label,
+                siteId = effective.siteId,
+                lineName = effective.lineName,
                 tlsInsecure = effective.tlsInsecure,
                 variants = variants.ifEmpty { listOf(outer) },
                 external = ExternalPlayback.parse(media),

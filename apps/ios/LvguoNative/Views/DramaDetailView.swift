@@ -1989,7 +1989,8 @@ struct DramaDetailView: View {
             return await switchTo(session, index)
         }
         session.onRefresh = { [self] session in
-            await resolveRequest(index: session.index, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama)
+            // 恢复重取址消费失败反馈（build252）
+            await resolveRequest(index: session.index, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama, feedback: session.consumeRecoveryFeedback())
         }
         // 相邻集预解析（修复轮 25）：只取址存缓存，
         // 不推进 index；失败静默（切集时会正常再取），
@@ -2180,14 +2181,23 @@ struct DramaDetailView: View {
         index: Int, start: Double,
         session: PlaybackSession,
         box: CapturedBox? = nil,
-        allowLocalStream: Bool = true
+        allowLocalStream: Bool = true,
+        feedback: (forceRefresh: Bool,
+                   failedSiteId: String,
+                   failedLineName: String)? = nil
     ) async -> (PlaybackRequest?, Bool) {
         guard chapters.indices.contains(index)
         else { return (nil, false) }
         do {
             let plan = try await provider.resolveMedia(
                 drama: drama, chapter: chapters[index],
-                index: index, total: chapters.count)
+                index: index, total: chapters.count,
+                forceRefresh: feedback?.forceRefresh
+                    ?? false,
+                failedSiteId: feedback?.failedSiteId
+                    ?? "",
+                failedLineName: feedback?.failedLineName
+                    ?? "")
             if let locked = plan.lockedInfo {
                 session.lastLockedEpisode = locked
                 session.lastError = "该集已锁定"
@@ -2369,7 +2379,9 @@ struct DramaDetailView: View {
                     drama: drama, chapters: chapters,
                     index: session.index,
                     start: box.latestPosition,
-                    session: session, box: box)
+                    session: session, box: box,
+                    feedback: session
+                        .consumeRecoveryFeedback())
             if presentedWeb {
                 box.webFallbackPresented = true
                 DiaryStore.shared.add(
@@ -2439,7 +2451,10 @@ struct DramaDetailView: View {
 
     private func resolveRequest(
         index: Int, startPosition: Double, session: PlaybackSession,
-        chapters: [ChapterItem], drama: DramaItem
+        chapters: [ChapterItem], drama: DramaItem,
+        feedback: (forceRefresh: Bool,
+                   failedSiteId: String,
+                   failedLineName: String)? = nil
     ) async -> PlaybackRequest? {
         guard chapters.indices.contains(index) else { return nil }
         do {
@@ -2447,7 +2462,13 @@ struct DramaDetailView: View {
                 drama: drama,
                 chapter: chapters[index],
                 index: index,
-                total: chapters.count
+                total: chapters.count,
+                forceRefresh: feedback?.forceRefresh
+                    ?? false,
+                failedSiteId: feedback?.failedSiteId
+                    ?? "",
+                failedLineName: feedback?.failedLineName
+                    ?? ""
             )
             // 锁集计划不装载：先判 lockedInfo 写会话
             // 并返回 nil（带 url 也不当正常计划播；
@@ -2497,6 +2518,8 @@ struct DramaDetailView: View {
                 },
                 playlistText: variant.playlistText.isEmpty ? nil : variant.playlistText,
                 headers: variant.headers,
+                lineName: variant.lineName,
+                siteId: variant.siteId,
                 decryptionKeyHex: variant.decryptionKeyHex
             )
         }
@@ -2509,6 +2532,8 @@ struct DramaDetailView: View {
             startPosition: start,
             variants: variants,
             quality: plan.quality,
+            lineName: plan.lineName,
+            siteId: plan.siteId,
             sourceId: sourceId ?? provider.manifest.id,
             platformId: platformId,
             expectedDuration: Double(plan.durationMs) / 1000,

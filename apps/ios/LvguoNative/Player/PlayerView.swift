@@ -1156,6 +1156,41 @@ final class PlaybackSession {
     var onSelectEpisode: ((PlaybackSession, Int) async -> PlaybackRequest?)?
     /// 恢复时重新取址（重走 resolveMedia / 重新 target）
     var onRefresh: ((PlaybackSession) async -> PlaybackRequest?)?
+    /// 恢复链失败反馈（build252）：播放页/推荐流
+    /// 在调 onRefresh 前把当前失败变体的线路
+    /// id/名写这里，onRefresh 的取址闭包消费一次
+    /// （consumeRecoveryFeedback）并经
+    /// task.forceRefresh/playbackFailed/
+    /// failedSiteId/failedLineName 传给模块；
+    /// 闭包本轮不取址（如截流会话前两次留给
+    /// 回网页）时保留，下一轮刷新再消费，不串
+    /// 到切集/预解析（那两路不消费）
+    var pendingFailedSiteId: String = ""
+    var pendingFailedLineName: String = ""
+    var pendingForceRefresh: Bool = false
+
+    /// 记一次恢复失败反馈（当前请求认领的线路）
+    func noteRecoveryFailure(_ request: PlaybackRequest) {
+        let variant = request.currentVariant
+        pendingFailedSiteId = variant?.siteId
+            ?? request.siteId
+        pendingFailedLineName = variant?.lineName
+            ?? request.lineName
+        pendingForceRefresh = true
+    }
+
+    /// 消费恢复失败反馈（取走即清，一次一用）
+    func consumeRecoveryFeedback()
+        -> (forceRefresh: Bool, failedSiteId: String,
+            failedLineName: String) {
+        defer {
+            pendingForceRefresh = false
+            pendingFailedSiteId = ""
+            pendingFailedLineName = ""
+        }
+        return (pendingForceRefresh, pendingFailedSiteId,
+                pendingFailedLineName)
+    }
     /// 相邻集预解析缓存（修复轮 25）：预解析好的请求
     /// 按集号存这里，上下集/选集 handler 先查缓存、
     /// 命中就不必在切集当口再走一遍模块取址（切集
@@ -3114,6 +3149,10 @@ struct PlayerPage: View {
         let position = engine.currentTime
         Task {
             var reload = effectiveRequest(activeRequest)
+            // 失败态整段重装同样是恢复重取址（build252）：
+            // 失败线路反馈照记，模块清缓存再给新计划
+            session?.noteRecoveryFailure(
+                engine.currentRequest ?? activeRequest)
             if let session,
                let fresh = await session.onRefresh?(session) {
                 currentRequest = fresh
@@ -3348,6 +3387,12 @@ struct PlayerPage: View {
                 return switched
             }
         }
+        // 播放反馈契约（build252）：重取址前把当前
+        // 失败变体的线路 id/名记进会话，取址闭包
+        // 消费后经 task.failedSiteId/
+        // failedLineName + forceRefresh/
+        // playbackFailed 传给模块
+        session.noteRecoveryFailure(current)
         let fresh = await session.onRefresh?(session)
         if let fresh {
             currentRequest = fresh
@@ -3842,7 +3887,8 @@ struct PlayerPage: View {
            actual?.playlistText == pending.playlistText {
             showToast("已切换到 \(pending.title)")
         } else if let actual, actual.quality > 0 {
-            showToast("已切换到 \(actual.quality)P")
+            showToast(
+                "已切换到 \(actual.currentQualityLabel)")
         }
     }
 
@@ -5599,21 +5645,11 @@ struct PlayerPage: View {
     }
 
     private var qualityLabel: String {
-        let current = qualityRequest
-        if current.quality > 0 {
-            return "\(current.quality)P"
-        }
-        // quality=0 时按当前地址匹配变体（181）：
-        // 旧版拿 variants 最高档冒充当前画质，
-        // 实际播的可能是默认低档，标签说谎；
-        // 匹配不到如实显「自动」
-        if let matched = current.variants.first(where: {
-            $0.url == current.url
-                && $0.playlistText == current.playlistText
-        }), matched.quality > 0 {
-            return "\(matched.quality)P"
-        }
-        return "自动"
+        // build252：当前档显「线路名 · 1080P」
+        // （quality-v 编码归一标准档），无线路名
+        // 回落原画质档；quality=0 按当前地址匹配
+        // 变体（181 口径不变），匹配不到显「自动」
+        qualityRequest.currentQualityLabel
     }
 
     /// 全屏按钮图标（优化轮 ⑲）：当前横屏出「退出
@@ -6036,6 +6072,8 @@ func qualityDisplayOptions(
         current.backupUrls = request.backupUrls
         current.playlistText = request.playlistText
         current.headers = request.headers
+        current.lineName = request.lineName
+        current.siteId = request.siteId
         current.decryptionKeyHex = request.decryptionKeyHex
         return [QualityDisplayOption(
             variant: current,
@@ -6047,21 +6085,39 @@ func qualityDisplayOptions(
     let sorted = request.variants.sorted {
         $0.quality > $1.quality
     }
+    // build252：按归一标准档分组（网飞猫
+    // 1080/1079/1078 同为 1080 档多线，旧版按
+    // 原始 quality 分组永不触发线路标注，菜单
+    // 只剩 1080P/1079P 看不出哪条线）。有线路名
+    // 靠名字区分（超清2 · 1080P），无名才标
+    // 线路N（N 为该档内序号）；标题仍重名
+    // （同名同档两条）同样补线路N 消歧
     var totals: [Int: Int] = [:]
+    var titleTotals: [String: Int] = [:]
     for variant in sorted {
-        totals[variant.quality, default: 0] += 1
+        totals[variant.displayQuality, default: 0] += 1
+        titleTotals[variant.label, default: 0] += 1
     }
     var seen: [Int: Int] = [:]
     return sorted.enumerated().map { index, variant in
+        let tier = variant.displayQuality
+        let line = (seen[tier] ?? 0) + 1
+        seen[tier] = line
         var title = variant.label
-        if (totals[variant.quality] ?? 0) > 1 {
-            let line = (seen[variant.quality] ?? 0) + 1
-            seen[variant.quality] = line
+        let unnamed = variant.lineName
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+        if (totals[tier] ?? 0) > 1,
+           unnamed || (titleTotals[title] ?? 0) > 1 {
             title = "\(variant.label) · 线路\(line)"
         }
-        let isCurrent = variant.quality == request.quality
-            && variant.url == request.url
+        // 当前变体按本体匹配：切备用线路认领新
+        // 变体后 quality 随之换，但旧请求 quality
+        // 可能还停在旧档，地址本体才是真值
+        let isCurrent = variant.url == request.url
             && variant.playlistText == request.playlistText
+            && (variant.url != nil
+                || variant.quality == request.quality)
         let rawKey = variant.url?.absoluteString
             ?? variant.playlistText ?? ""
         return QualityDisplayOption(

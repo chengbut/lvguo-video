@@ -298,6 +298,13 @@ class ModuleEngine(
         // 宿主此前从未传，force 只绕宿主缓存、模块 10 分钟
         // 缓存原样返回死主机计划，日记 #694）
         forceRefresh: Boolean = false,
+        // 504 播放反馈契约：失败变体的 siteId/纯线路名随
+        // forceRefresh 一并回传，模块据此记线路健康账、
+        // 本次排行降权坏线。只在 forceRefresh 时写 task，
+        // 非空才写（源未给 siteId 不写空串盖模块判断）；
+        // 普通取流绝不带，避免误记健康账。
+        failedSiteId: String = "",
+        failedLineName: String = "",
     ): MediaPlan {
         // 376 task 顶层补齐标识：爱优腾 parseTask 只读
         // 顶层 videoUrl/sourceId/platform/pageUrl，旧版
@@ -319,6 +326,12 @@ class ModuleEngine(
                 if (forceRefresh) {
                     put("forceRefresh", true)
                     put("playbackFailed", true)
+                    if (failedSiteId.isNotBlank()) {
+                        put("failedSiteId", failedSiteId)
+                    }
+                    if (failedLineName.isNotBlank()) {
+                        put("failedLineName", failedLineName)
+                    }
                 }
             }
         val result = call(

@@ -498,6 +498,8 @@ struct HistoryView: View {
                     playlistText: variant.playlistText.isEmpty
                         ? nil : variant.playlistText,
                     headers: variant.headers,
+                    lineName: variant.lineName,
+                    siteId: variant.siteId,
                     decryptionKeyHex:
                         variant.decryptionKeyHex)
             }
@@ -512,6 +514,8 @@ struct HistoryView: View {
             startPosition: start,
             variants: variants,
             quality: plan.quality,
+            lineName: plan.lineName,
+            siteId: plan.siteId,
             sourceId: provider.manifest.id,
             platformId: platformId,
             expectedDuration: Double(plan.durationMs) / 1000,
@@ -653,14 +657,23 @@ struct HistoryView: View {
         start: Double, entry: StationHistoryEntry,
         session: PlaybackSession,
         box: CapturedBox? = nil,
-        allowLocalStream: Bool = true
+        allowLocalStream: Bool = true,
+        feedback: (forceRefresh: Bool,
+                   failedSiteId: String,
+                   failedLineName: String)? = nil
     ) async -> (PlaybackRequest?, Bool) {
         guard chapters.indices.contains(index)
         else { return (nil, false) }
         do {
             let plan = try await provider.resolveMedia(
                 drama: drama, chapter: chapters[index],
-                index: index, total: chapters.count)
+                index: index, total: chapters.count,
+                forceRefresh: feedback?.forceRefresh
+                    ?? false,
+                failedSiteId: feedback?.failedSiteId
+                    ?? "",
+                failedLineName: feedback?.failedLineName
+                    ?? "")
             if let locked = plan.lockedInfo {
                 session.lastLockedEpisode = locked
                 session.lastError = "该集已锁定"
@@ -841,7 +854,9 @@ struct HistoryView: View {
                     index: session.index,
                     start: box.latestPosition,
                     entry: entry, session: session,
-                    box: box)
+                    box: box,
+                    feedback: session
+                        .consumeRecoveryFeedback())
             if presentedWeb {
                 box.webFallbackPresented = true
                 DiaryStore.shared.add(

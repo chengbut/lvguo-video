@@ -202,6 +202,16 @@ data class UiChapter(
 @Immutable
 data class UiVariant(
     val id: String = "", val label: String = "", val url: String = "",
+    /**
+     * 504 线路健康反馈契约：源变体 siteId 与纯线路名
+     * lineName 透传（label 是显示名，可能已拼「线路名 ·
+     * 1080P」；lineName 保持源原名）。恢复链重取址时把
+     * 失败变体的这两项回传模块记健康账降权；源未给
+     * siteId 时为空。落盘只经 CatalogCache 流池清洗
+     * 字段（非凭据，可存），其余不落盘。
+     */
+    val siteId: String = "",
+    val lineName: String = "",
     val headers: Map<String, String> = emptyMap(), val isDefault: Boolean = false,
     /** CENC 解密密钥 hex（只在内存流转，不落盘不进日志；空 = 无加密）。 */
     val decryptionKeyHex: String = "",

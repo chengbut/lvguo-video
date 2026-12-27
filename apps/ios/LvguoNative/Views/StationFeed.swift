@@ -291,6 +291,8 @@ enum StationPlaybackFactory {
                 playlistText: variant.playlistText.isEmpty
                     ? nil : variant.playlistText,
                 headers: variant.headers,
+                lineName: variant.lineName,
+                siteId: variant.siteId,
                 decryptionKeyHex: variant.decryptionKeyHex
             )
         }
@@ -303,6 +305,8 @@ enum StationPlaybackFactory {
             startPosition: start,
             variants: variants,
             quality: plan.quality,
+            lineName: plan.lineName,
+            siteId: plan.siteId,
             sourceId: provider.manifest.id,
             platformId: platformId,
             expectedDuration: Double(plan.durationMs) / 1000,
@@ -427,9 +431,11 @@ enum StationPlaybackFactory {
             await switchTo(session, index)
         }
         session.onRefresh = { session in
+            // 恢复重取址消费失败反馈（build252）
             await resolveRequest(
                 provider: provider, drama: drama, chapters: chapters,
-                index: session.index, startPosition: 0, session: session
+                index: session.index, startPosition: 0, session: session,
+                feedback: session.consumeRecoveryFeedback()
             )
         }
         // 相邻集预解析（修复轮 25）：只取址存缓存，
@@ -535,7 +541,10 @@ enum StationPlaybackFactory {
     static func resolveRequest(
         provider: ModuleProvider, drama: DramaItem,
         chapters: [ChapterItem], index: Int,
-        startPosition: Double, session: PlaybackSession
+        startPosition: Double, session: PlaybackSession,
+        feedback: (forceRefresh: Bool,
+                   failedSiteId: String,
+                   failedLineName: String)? = nil
     ) async -> PlaybackRequest? {
         guard chapters.indices.contains(index) else { return nil }
         do {
@@ -543,7 +552,13 @@ enum StationPlaybackFactory {
                 drama: drama,
                 chapter: chapters[index],
                 index: index,
-                total: chapters.count
+                total: chapters.count,
+                forceRefresh: feedback?.forceRefresh
+                    ?? false,
+                failedSiteId: feedback?.failedSiteId
+                    ?? "",
+                failedLineName: feedback?.failedLineName
+                    ?? ""
             )
             guard let request = requestFromPlan(
                 plan,
@@ -1846,8 +1861,13 @@ final class FeedShadowBox: ObservableObject {
                 await self?.advanceEpisode(session: session)
             }
         }
-        engine.onRecover = { _, _ in
-            await session.onRefresh?(session)
+        engine.onRecover = { [weak self] _, _ in
+            // 播放反馈契约（build252）：推荐流恢复
+            // 重取址同样记失败线路，取址闭包消费
+            if let current = self?.engine.currentRequest {
+                session.noteRecoveryFailure(current)
+            }
+            return await session.onRefresh?(session)
         }
     }
 

@@ -2029,8 +2029,10 @@ fun LvguoApp(
                             onNeedVariants = {
                                 resolveEpisodeTvAware(req.drama, it)
                             },
-                            onRecoverResolve = {
-                                appState.resolveForRecovery(req.drama, it)
+                            onRecoverResolve = { idx, siteId, lineName ->
+                                appState.resolveForRecovery(
+                                    req.drama, idx, siteId, lineName,
+                                )
                             },
                             onPrefetchNeighbors = {
                                 appState.prefetchNeighbors(

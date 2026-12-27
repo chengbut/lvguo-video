@@ -267,6 +267,10 @@ object CatalogCache {
             UiVariant(
                 id = v.id,
                 label = v.label,
+                // 504 siteId/纯线路名随流池走（非凭据）：
+                // 冷启动 feed 变体失败反馈不丢线路标识
+                siteId = v.siteId,
+                lineName = v.lineName,
                 url = v.url,
                 headers = v.headers.filterKeys { name ->
                     name.lowercase() !in SENSITIVE_HEADERS
@@ -343,6 +347,10 @@ object CatalogCache {
                         UiVariant(
                             id = ModuleJson.str(v.opt("id")),
                             label = ModuleJson.str(v.opt("label")),
+                            // 504 老缓存无此二字段时为空，
+                            // 失败反馈只回传线路名兜底
+                            siteId = ModuleJson.str(v.opt("siteId")),
+                            lineName = ModuleJson.str(v.opt("lineName")),
                             url = url,
                             headers = headers,
                             isDefault = ModuleJson.bool(v.opt("isDefault")),
@@ -444,6 +452,8 @@ object CatalogCache {
                                                 JSONObject()
                                                     .put("id", v.id)
                                                     .put("label", v.label)
+                                                    .put("siteId", v.siteId)
+                                                    .put("lineName", v.lineName)
                                                     .put("url", v.url)
                                                     .put(
                                                         "headers",

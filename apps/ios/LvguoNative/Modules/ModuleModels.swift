@@ -509,6 +509,18 @@ struct MediaCredentials {
 /// 就地展开（变体缺凭据时回落到外层凭据，同 Go/Dart）。
 struct MediaVariant {
     var quality: Int = 0
+    /// 线路名（build252，网飞猫 ncat variant 的
+    /// lineName「超清2/极速蓝光/IK」）：清晰度菜单
+    /// 靠它区分同档多线；无名源（红果等）为空，
+    /// 显示回落原画质档。只认变体自身
+    /// lineName/label/name，同址缺名才回落外层
+    /// lineName/label——外层 name 多是剧名，绝不
+    /// 套到每条线路上（安卓 Models 同口径）
+    var lineName: String = ""
+    /// 线路 id（ncat variant 的 siteId，如 dujia1）：
+    /// 恢复链重取址时经 task.failedSiteId 回传
+    /// 模块做线路健康排行；无此字段的源为空
+    var siteId: String = ""
     var bitrate: Int64 = 0
     var width: Int = 0
     var height: Int = 0
@@ -2459,6 +2471,11 @@ struct MediaPlan {
     var backupUrls: [String] = []
     /// 所选变体自带的 CENC 密钥（hex；红线同 MediaVariant）
     var decryptionKeyHex: String = ""
+    /// 所选变体的线路名/id（build252）：组装播放
+    /// 请求时透传为当前线路，工具栏当前档与恢复
+    /// 链失败反馈都认它
+    var lineName: String = ""
+    var siteId: String = ""
     var variants: [MediaVariant] = []
     /// 锁集信息（DOUYIN_LOCKED）：有值即该集被锁，
     /// 播放路径零弹窗、只简短提示，不装载本计划
@@ -2540,6 +2557,52 @@ struct MediaPlan {
         variant.width = JSON.dictInt(source["width"])
         variant.height = JSON.dictInt(source["height"])
         variant.url = JSON.dictString(source["url"])
+        // 线路名/id（build252）：只认变体自身
+        // lineName/label/name（name 仅 variants[]
+        // 条目认——fallback 非空才算条目；外层计划
+        // 本体的 name 多是剧名，不套线路），同址
+        // 变体缺名才回落外层 lineName/label；
+        // siteId 同口径（异址不套外层 id，免得
+        // 失败反馈把账记到别的线路头上）
+        func lineText(_ value: Any?, limit: Int) -> String {
+            let text = JSON.dictString(value)
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            guard !text.isEmpty, text.count <= limit,
+                  !text.contains("\n"),
+                  !text.contains("<"), !text.contains(">")
+            else { return "" }
+            return text
+        }
+        let sameAsOuter = !variant.url.isEmpty
+            && fallback != nil
+            && variant.url
+                == JSON.dictString(fallback?["url"])
+        let ownNameKeys = fallback == nil
+            ? ["lineName", "label"]
+            : ["lineName", "label", "name"]
+        for key in ownNameKeys {
+            variant.lineName = lineText(dict[key], limit: 32)
+            if !variant.lineName.isEmpty { break }
+        }
+        if variant.lineName.isEmpty, sameAsOuter {
+            for key in ["lineName", "label"] {
+                variant.lineName = lineText(
+                    fallback?[key], limit: 32)
+                if !variant.lineName.isEmpty { break }
+            }
+        }
+        variant.siteId = lineText(dict["siteId"], limit: 64)
+        if variant.siteId.contains(" ") {
+            variant.siteId = ""
+        }
+        if variant.siteId.isEmpty, sameAsOuter {
+            variant.siteId = lineText(
+                fallback?["siteId"], limit: 64)
+            if variant.siteId.contains(" ") {
+                variant.siteId = ""
+            }
+        }
         // 备用线路：只认 http/https、去空去重、上限
         // 8 条（防模块塞超大数组）；与主地址相同的丢弃
         var seenBackup = Set<String>()
@@ -2697,6 +2760,8 @@ struct MediaPlan {
             plan.qualities = []
         }
         plan.quality = effective.quality
+        plan.lineName = effective.lineName
+        plan.siteId = effective.siteId
         plan.durationMs = effective.durationMs
         plan.headers = effective.headers
         plan.decryptionKeyHex = effective.decryptionKeyHex

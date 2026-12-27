@@ -35,11 +35,46 @@ struct PlaybackVariant {
     var backupUrls: [URL] = []
     var playlistText: String? = nil
     var headers: [String: String] = [:]
+    /// 线路名（build252，模块 variant 的 lineName）：
+    /// 同档多线靠它区分（超清2/极速蓝光/IK）；
+    /// 无名源为空，显示回落原画质档不回归。
+    /// 声明序在 headers 后：三处 requestFromPlan
+    /// 成员初始化器按此序传参
+    var lineName: String = ""
+    /// 线路 id（模块 variant 的 siteId）：恢复链
+    /// 重取址经 task.failedSiteId 回传模块
+    var siteId: String = ""
     /// 该变体自带的 CENC 密钥（hex；只在内存流转，
     /// 绝不进日记/失败页，口径见 MediaVariant）
     var decryptionKeyHex: String = ""
 
-    var label: String { quality > 0 ? "\(quality)P" : "默认" }
+    /// 显示画质归一标准档（build252，安卓同口径）：
+    /// 网飞猫用 quality-v 编码线路优先级
+    /// （1080/1079/1078 同为 1080 档），离标准档
+    /// ±10 内归一，菜单不再显 1079P 这种假档；
+    /// 非标准名义值（如 900）原样保留不硬归
+    var displayQuality: Int {
+        let tiers = [360, 480, 540, 720, 1080, 1440, 2160]
+        return tiers.first { abs($0 - quality) <= 10 }
+            ?? quality
+    }
+
+    /// 清晰度显示名（build252）：有线路名显
+    /// 「线路名 · 1080P」（名字已含画质数字不
+    /// 重复拼），无名回落原「1080P/默认」
+    var label: String {
+        let name = lineName.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if name.isEmpty {
+            return quality > 0
+                ? "\(displayQuality)P" : "默认"
+        }
+        if quality >= 100,
+           !name.contains(String(quality)) {
+            return "\(name) · \(displayQuality)P"
+        }
+        return name
+    }
 
     var isPlayable: Bool { url != nil || playlistText != nil }
 }
@@ -62,6 +97,12 @@ struct PlaybackRequest {
     var variants: [PlaybackVariant] = []
     /// 当前画质（variants 里对应项的 quality；0 = 自动/默认）
     var quality: Int = 0
+    /// 当前所选变体的线路名/id（build252）：工具栏
+    /// 当前档显示与恢复链失败反馈认它；withVariant
+    /// 随变体一并换，switchedToBackup 切到某变体
+    /// 地址时认领该变体身份
+    var lineName: String = ""
+    var siteId: String = ""
     /// 本地文件（下载目录里的文件）：失败文案与「改为在线播放」按本地处理
     var isLocal: Bool = false
     /// 来源模块 id（站源播放时有值）：资源代理按它取单独代理设置
@@ -111,8 +152,54 @@ struct PlaybackRequest {
         copy.playlistText = variant.playlistText
         copy.headers = variant.headers
         copy.quality = variant.quality
+        copy.lineName = variant.lineName
+        copy.siteId = variant.siteId
         copy.decryptionKeyHex = variant.decryptionKeyHex
         return copy
+    }
+
+    /// 当前实际所选变体（build252）：先按地址/
+    /// 列表文本本体匹配（切备用线路后 quality
+    /// 可能还停在旧档，本体才是真值），匹配不到
+    /// 再按 quality 找；都没有回 nil，调用方回落
+    /// 请求自带 lineName/siteId
+    var currentVariant: PlaybackVariant? {
+        if let hit = variants.first(where: {
+            $0.url != nil && $0.url == url
+                && $0.playlistText == playlistText
+        }) {
+            return hit
+        }
+        return variants.first {
+            $0.quality == quality
+                && $0.playlistText == playlistText
+                && $0.url == url
+        }
+    }
+
+    /// 当前档显示名（build252）：认当前变体
+    /// label，无变体时按请求自带线路名拼，
+    /// 都没有回落原画质档/自动
+    var currentQualityLabel: String {
+        if let variant = currentVariant {
+            // 0 档无名变体工具栏显「自动」（181
+            // 口径），不显变体菜单的「默认」
+            if variant.quality <= 0,
+               variant.lineName.trimmingCharacters(
+                   in: .whitespacesAndNewlines).isEmpty {
+                return "自动"
+            }
+            return variant.label
+        }
+        let name = lineName.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if quality > 0 {
+            var probe = PlaybackVariant()
+            probe.quality = quality
+            probe.lineName = name
+            return probe.label
+        }
+        return name.isEmpty ? "自动" : name
     }
 }
 
@@ -646,6 +733,21 @@ extension PlaybackRequest {
             remaining.append(original)
         }
         switched.backupUrls = remaining
+        // 切到的备用地址若正是某变体本体（网飞猫
+        // 主变体 backupUrls 挂的是其余线路地址），
+        // 认领该变体的画质/线路名/id：菜单选中态、
+        // 工具栏当前档与失败反馈都按新线路算；
+        // 同档双 CDN 备用不在变体表里，不命中、
+        // 身份不变（红果等源行为与此前一致）
+        if let hit = variants.first(where: {
+            $0.url == backup
+        }) {
+            switched.quality = hit.quality
+            switched.lineName = hit.lineName
+            switched.siteId = hit.siteId
+            switched.decryptionKeyHex =
+                hit.decryptionKeyHex
+        }
         return switched
     }
 

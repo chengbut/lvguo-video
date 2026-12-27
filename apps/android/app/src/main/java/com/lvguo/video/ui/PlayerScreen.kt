@@ -254,7 +254,12 @@ fun PlayerScreen(
     onBack: () -> Unit = {},
     onChapterChange: (Int) -> Unit = {},
     onNeedVariants: (chapterIndex: Int) -> Unit = {},
-    onRecoverResolve: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
+    // 504 恢复重取址带失败变体 siteId/纯线路名回传模块
+    // 记线路健康账降权；首播/无失败变体时传空串。
+    onRecoverResolve: suspend (
+        chapterIndex: Int, failedSiteId: String,
+        failedLineName: String,
+    ) -> List<UiVariant> = { _, _, _ -> emptyList() },
     onPrefetchNeighbors: (chapterIndex: Int) -> Unit = {},
     onSpeedChange: (Float) -> Unit = {},
     onProgress: (chapterIndex: Int, positionMs: Long, durationMs: Long) -> Unit = { _, _, _ -> },
@@ -513,6 +518,14 @@ fun PlayerScreen(
     var reresolveUsed by remember { mutableIntStateOf(0) }
     var excludedUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
     var deadHosts by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // 504 本会话坏线集（siteId 优先、纯线路名兜底）：
+    // excludedUrls 只认 URL，重取址换新签名 URL 的同线
+    // 会被当新线再选；坏线记入后选线只作降权偏好（有
+    // 异线可选才避开，全同线时照旧可选，不把唯一线
+    // 判死）。切集/手动重试随 resetRecoveryBudget 清。
+    var failedSiteKeys by remember {
+        mutableStateOf<Set<String>>(emptySet())
+    }
     var hostFailCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     // 375 首帧后停滞按主机记账（日记#358 同主机同位置
     // 五代重演）：二次停滞判死主机换线，不被首帧清零
@@ -1266,6 +1279,7 @@ fun PlayerScreen(
         stallHostCounts = emptyMap(); highWaterPosMs = 0L
         shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
         excludedUrls = emptySet(); deadHosts = emptySet(); hostFailCounts = emptyMap()
+        failedSiteKeys = emptySet()
         mpvFallbackUrls = emptySet()
         recovering = false; recoveryText = ""; recoveryInFlight = false
     }
@@ -1415,6 +1429,11 @@ fun PlayerScreen(
         loadTick++
     }
 
+    // 504 线路标识键：siteId 优先，源未给时用纯线路名；
+    // 都没有返回空（不参与坏线降权，照旧按 URL/主机判）。
+    fun siteKeyOf(v: UiVariant): String =
+        v.siteId.trim().ifEmpty { v.lineName.trim() }
+
     fun chooseVariant(
         candidates: List<UiVariant>, currentUrl: String,
     ): UiVariant? {
@@ -1423,13 +1442,21 @@ fun PlayerScreen(
         // 旧实现按 quality 重排、把门控结论全丢了，实测把播放切到
         // 探针已判 403 的变体（日记 09:35）。这里尊重入列顺序，
         // 且探针明确不可达（probeReachable=false）的绝不选。
+        // 504 坏线降权只作同序偏好：异主机+非坏线 > 异主机
+        // （同线备用 CDN 仍优先于同主机异线）> 非坏线 > 首条；
+        // 每档内保持入列顺序，全同线时不判死唯一线。
         val usable = candidates.filter {
             it.url.isNotBlank() && it.url !in excludedUrls &&
                 hostOf(it.url) !in deadHosts &&
                 it.probeReachable != false
         }
         if (usable.isEmpty()) return null
-        return usable.firstOrNull { hostOf(it.url) != currentHost }
+        fun freshLine(v: UiVariant): Boolean =
+            siteKeyOf(v).let { it.isEmpty() || it !in failedSiteKeys }
+        return usable.firstOrNull {
+            hostOf(it.url) != currentHost && freshLine(it)
+        } ?: usable.firstOrNull { hostOf(it.url) != currentHost }
+            ?: usable.firstOrNull { freshLine(it) }
             ?: usable.firstOrNull()
     }
 
@@ -1574,6 +1601,17 @@ fun PlayerScreen(
                 }
             }
         }
+        // 504 坏线记账（本会话降权 + 重取址回传模块）：
+        // 首帧前失败/403/5xx/首帧后停滞都算这条线坏；
+        // 本地内核错误不记（同主机账口径）。只降权不判
+        // 死：唯一线仍可选（见 chooseVariant）。
+        if (failedVariant != null && !isLocalError &&
+            (!firstFrameSeen || is403 || is5xx ||
+                reason.startsWith("position_stalled"))
+        ) {
+            siteKeyOf(failedVariant).takeIf { it.isNotEmpty() }
+                ?.let { failedSiteKeys = failedSiteKeys + it }
+        }
         // 首帧前失败的变体记入排除集；同主机 ≥2 或实播 403 整台判死
         if (!firstFrameSeen && failedVariant != null && !isLocalError) {
             excludedUrls = excludedUrls + failedVariant.url
@@ -1631,7 +1669,7 @@ fun PlayerScreen(
                     formatConfirmUsed = true
                     recoveryText = "正在重新获取播放地址确认"
                     val resolved = withTimeoutOrNull(20_000L) {
-                        runCatching { onRecoverResolve(recoveryChapter) }.getOrNull()
+                        runCatching { onRecoverResolve(recoveryChapter, failedVariant?.siteId.orEmpty(), failedVariant?.lineName.orEmpty()) }.getOrNull()
                     }
                     if (stale()) break
                     val chosen = resolved?.firstOrNull { it.isDefault }
@@ -1670,7 +1708,20 @@ fun PlayerScreen(
                     !firstFrameSeen &&
                     request.variantsChapterIndex == chapterIndex
                 ) {
+                    // 504 异主机备线中优先非坏线（同线备用
+                    // CDN 次之），档内保持 variants 顺序
                     request.variants.firstOrNull {
+                        it.url != variant?.url &&
+                            hostOf(it.url) != hostOf(variant?.url ?: "") &&
+                            it.url !in excludedUrls &&
+                            hostOf(it.url) !in deadHosts &&
+                            it.probeReachable != false &&
+                            it.isPlayable &&
+                            siteKeyOf(it).let { key ->
+                                key.isEmpty() ||
+                                    key !in failedSiteKeys
+                            }
+                    } ?: request.variants.firstOrNull {
                         it.url != variant?.url &&
                             hostOf(it.url) != hostOf(variant?.url ?: "") &&
                             it.url !in excludedUrls &&
@@ -1718,7 +1769,18 @@ fun PlayerScreen(
                         hostOf(currentUrl) in deadHosts) &&
                     request.variantsChapterIndex == chapterIndex
                 ) {
+                    // 504 异主机中优先非坏线，档内保序；
+                    // 无非坏线异主机才退同线备用 CDN
                     request.variants.firstOrNull {
+                        hostOf(it.url) != hostOf(currentUrl) &&
+                            it.url !in excludedUrls &&
+                            hostOf(it.url) !in deadHosts &&
+                            it.probeReachable != false &&
+                            siteKeyOf(it).let { key ->
+                                key.isEmpty() ||
+                                    key !in failedSiteKeys
+                            }
+                    } ?: request.variants.firstOrNull {
                         hostOf(it.url) != hostOf(currentUrl) &&
                             it.url !in excludedUrls &&
                             hostOf(it.url) !in deadHosts &&
@@ -1741,7 +1803,7 @@ fun PlayerScreen(
                     break
                 }
                 val resolved = withTimeoutOrNull(20_000L) {
-                    runCatching { onRecoverResolve(recoveryChapter) }.getOrNull()
+                    runCatching { onRecoverResolve(recoveryChapter, failedVariant?.siteId.orEmpty(), failedVariant?.lineName.orEmpty()) }.getOrNull()
                 }
                 if (stale()) break
                 if (resolved.isNullOrEmpty()) {
@@ -1751,9 +1813,26 @@ fun PlayerScreen(
                 refreshes++
                 val defaultResolved =
                     resolved.firstOrNull { it.isDefault }
+                // 504 模块降权后默认仍是本会话坏线（换新
+                // 签名 URL 绕过 excludedUrls）且有非坏线
+                // 可选时，宿主再轮换避开；全同线不轮换，
+                // 照旧用默认（唯一线不判死）
                 val needRotate = defaultResolved != null &&
                     (defaultResolved.url in excludedUrls ||
-                        hostOf(defaultResolved.url) in deadHosts)
+                        hostOf(defaultResolved.url) in deadHosts ||
+                        (siteKeyOf(defaultResolved).let { key ->
+                            key.isNotEmpty() &&
+                                key in failedSiteKeys
+                        } && resolved.any {
+                            it.isPlayable &&
+                                it.url !in excludedUrls &&
+                                hostOf(it.url) !in deadHosts &&
+                                it.probeReachable != false &&
+                                siteKeyOf(it).let { key ->
+                                    key.isEmpty() ||
+                                        key !in failedSiteKeys
+                                }
+                        }))
                 val chosen = if (needRotate) {
                     chooseVariant(resolved, currentUrl)
                 } else {
@@ -1777,7 +1856,7 @@ fun PlayerScreen(
                             "（轮换无变体可换，经模块重新取址换新计划）"
                     )
                     val again = withTimeoutOrNull(20_000L) {
-                        runCatching { onRecoverResolve(recoveryChapter) }.getOrNull()
+                        runCatching { onRecoverResolve(recoveryChapter, failedVariant?.siteId.orEmpty(), failedVariant?.lineName.orEmpty()) }.getOrNull()
                     }
                     if (stale()) break
                     val againChosen = again?.let { chooseVariant(it, currentUrl) }
@@ -1945,7 +2024,9 @@ fun PlayerScreen(
             val resolved = withTimeoutOrNull(
                 if (isTv) 20_000L else 32_000L,
             ) {
-                runCatching { onRecoverResolve(chapterIndex) }
+                runCatching {
+                    onRecoverResolve(chapterIndex, "", "")
+                }
                     .onFailure { lastResolveError = it.message ?: "" }
                     .getOrNull()
             }
@@ -3944,7 +4025,7 @@ fun PlayerScreen(
                                 scope.launch {
                                     val resolved = withTimeoutOrNull(20_000L) {
                                         runCatching {
-                                            onRecoverResolve(chapterIndex)
+                                            onRecoverResolve(chapterIndex, variant?.siteId.orEmpty(), variant?.lineName.orEmpty())
                                         }.getOrNull()
                                     }
                                     val chosen = resolved
@@ -3976,7 +4057,7 @@ fun PlayerScreen(
                                     scope.launch {
                                         val resolved = withTimeoutOrNull(20_000L) {
                                             runCatching {
-                                                onRecoverResolve(chapterIndex)
+                                                onRecoverResolve(chapterIndex, variant?.siteId.orEmpty(), variant?.lineName.orEmpty())
                                             }.getOrNull()
                                         }
                                         val chosen = resolved

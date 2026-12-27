@@ -410,9 +410,12 @@ struct ModuleProvider {
     /// 播放/弹幕共用的 task 结构（Go Task）：
     /// dramaId / dramaTitle / chapter / index / total
     static func mediaTask(
-        drama: DramaItem, chapter: ChapterItem, index: Int, total: Int
+        drama: DramaItem, chapter: ChapterItem, index: Int, total: Int,
+        forceRefresh: Bool = false,
+        failedSiteId: String = "",
+        failedLineName: String = ""
     ) -> [String: Any] {
-        [
+        var task: [String: Any] = [
             "dramaId": drama.id,
             "dramaTitle": drama.title,
             "chapter": chapter.raw,
@@ -421,15 +424,39 @@ struct ModuleProvider {
             "outPath": "",
             "releaseStatus": ""
         ]
+        // 播放反馈契约（build252，安卓 491 同口径）：
+        // 恢复链重取址带 forceRefresh/playbackFailed
+        // 让模块清自身取流缓存（此前 iOS 从未传，
+        // 模块缓存原样回死计划）；当前失败变体的
+        // siteId/lineName 经 failedSiteId/
+        // failedLineName 回传，模块据此做线路健康
+        // 排行。首播/切集/预解析不带，防误伤缓存
+        if forceRefresh {
+            task["forceRefresh"] = true
+            task["playbackFailed"] = true
+        }
+        if !failedSiteId.isEmpty {
+            task["failedSiteId"] = failedSiteId
+        }
+        if !failedLineName.isEmpty {
+            task["failedLineName"] = failedLineName
+        }
+        return task
     }
 
     /// resolveMedia(task) → 播放计划（Go moduleResolveMedia + nativePlan）
     /// task 字段与 Go Task 一致：dramaId / dramaTitle / chapter / index / total。
     func resolveMedia(
-        drama: DramaItem, chapter: ChapterItem, index: Int, total: Int
+        drama: DramaItem, chapter: ChapterItem, index: Int, total: Int,
+        forceRefresh: Bool = false,
+        failedSiteId: String = "",
+        failedLineName: String = ""
     ) async throws -> MediaPlan {
         let task = Self.mediaTask(
-            drama: drama, chapter: chapter, index: index, total: total
+            drama: drama, chapter: chapter, index: index, total: total,
+            forceRefresh: forceRefresh,
+            failedSiteId: failedSiteId,
+            failedLineName: failedLineName
         )
         let result = try await pool.call("resolveMedia", arguments: [task])
         guard let media = result as? [String: Any] else {

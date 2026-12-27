@@ -6917,6 +6917,11 @@ class AppState(context: Context) {
         // 491 恢复链专用：透传模块清自身取流缓存重取，
         // feed force/revalidate 不带（不烧官方请求）
         forceModuleRefresh: Boolean = false,
+        // 504 播放反馈契约：失败变体 siteId/纯线路名只随
+        // 恢复链 force 重取透传模块记健康账（见
+        // ModuleEngine.resolveMedia），其余入口恒空。
+        failedSiteId: String = "",
+        failedLineName: String = "",
     ): List<UiVariant> {
         val key = "${drama.id}#$chapterIndex"
         if (!force) variantCache[key]?.let { (cached, storedAt) ->
@@ -6995,6 +7000,8 @@ class AppState(context: Context) {
                                 resolveVariantsBlocking(
                                     drama, chapterIndex, chapters, probe,
                                     forceModuleRefresh = forceModuleRefresh,
+                                    failedSiteId = failedSiteId,
+                                    failedLineName = failedLineName,
                                     totalOverride = if (seed != null &&
                                         chaptersRaw[drama.id] == null
                                     ) drama.totalEpisodes else 0,
@@ -7032,6 +7039,8 @@ class AppState(context: Context) {
                                     drama, chapterIndex,
                                     detailChapters, probe,
                                     forceModuleRefresh = forceModuleRefresh,
+                                    failedSiteId = failedSiteId,
+                                    failedLineName = failedLineName,
                                 )
                             }
                         }
@@ -7147,6 +7156,9 @@ class AppState(context: Context) {
         probe: Boolean = true,
         totalOverride: Int = 0,
         forceModuleRefresh: Boolean = false,
+        // 504 失败变体标识透传（口径见 resolveVariants）
+        failedSiteId: String = "",
+        failedLineName: String = "",
     ): List<UiVariant> {
         val chapter = chapters.getOrNull(chapterIndex)
             ?: throw ModuleException("这一集不存在")
@@ -7157,7 +7169,7 @@ class AppState(context: Context) {
             title = drama.title, desc = drama.desc, coverURL = drama.coverUrl,
             totalEpisodes = drama.totalEpisodes,
         )
-        val plan = engine.resolveMedia(raw, chapter, chapterIndex, totalOverride.takeIf { it > 0 } ?: chapters.size, forceRefresh = forceModuleRefresh)
+        val plan = engine.resolveMedia(raw, chapter, chapterIndex, totalOverride.takeIf { it > 0 } ?: chapters.size, forceRefresh = forceModuleRefresh, failedSiteId = failedSiteId, failedLineName = failedLineName)
         // 376 网页播放优先（用户改口径）：绿果内官方
         // 网页无感播放，不拉起官方 App；external 只兜底
         plan.web?.let { web ->
@@ -7292,6 +7304,12 @@ class AppState(context: Context) {
                     }
                     else -> variant.label
                 },
+                // 504 siteId/纯线路名透传：label 已拼画质
+                // 显示，lineName 保持源原名供失败反馈与
+                // 本会话坏线识别；手机/TV 同一构造点，
+                // 清晰度菜单同显「线路名 · 画质」。
+                siteId = variant.siteId,
+                lineName = variant.lineName.ifBlank { variant.label },
                 url = variant.url,
                 headers = variant.headers,
                 isDefault = isDefault,
@@ -7674,7 +7692,16 @@ class AppState(context: Context) {
      * 恢复链专用取址：force 重取、20 秒硬超时由调用侧 withTimeout 包裹；
      * 成功后发布到播放页状态。失败抛异常给恢复链消耗 attempt。
      */
-    suspend fun resolveForRecovery(drama: UiDrama, chapterIndex: Int): List<UiVariant> {
+    suspend fun resolveForRecovery(
+        drama: UiDrama, chapterIndex: Int,
+        // 504 失败变体标识（PlayerScreen 恢复链传入）：
+        // 首播无失败变体时为空，force 重取时透传模块
+        // 记线路健康账降权。注意首播单链先等
+        // needVariants 结果成功即返回、不 force，此时
+        // 不回传（还没真失败重取，不误记账）。
+        failedSiteId: String = "",
+        failedLineName: String = "",
+    ): List<UiVariant> {
         // TV 首播单链：PlayerScreen 首播同时回调
         // onNeedVariants（resolveForPlayer 非 force 链）与
         // 本函数（force 链），旧版双路并发、force 摘表另
@@ -7738,6 +7765,8 @@ class AppState(context: Context) {
         val variants = resolveVariants(
             drama, chapterIndex, force = true, priority = 0,
             forceModuleRefresh = true,
+            failedSiteId = failedSiteId,
+            failedLineName = failedLineName,
             // TV force 链同样不烧同步探针（对齐手机）
             probe = false,
             timeoutMs = if (tvDevice) {
