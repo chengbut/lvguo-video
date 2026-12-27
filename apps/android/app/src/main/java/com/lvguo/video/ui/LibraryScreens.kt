@@ -197,8 +197,12 @@ data class UiSettings(
     val videoFit: String = "auto", // auto/stretch/crop/fitWidth/fitHeight/original/4:3/16:9
     val autoAdvance: Boolean = true,
     val diaryUploadEnabled: Boolean = false,
-    /** TV 首页布局：true 网格 / false 行式（我的设置里调整） */
+    /** TV 首页布局：true 网格 / false 行式（旧键兼容，
+     *  新口径 tvHomeLayout 三档，写时同步本键） */
     val tvHomeGrid: Boolean = true,
+    /** TV 首页布局三档：cattv 沉浸（CatTV 第一段，默认）/
+     *  grid 网格 / rows 行式（外观可调保留）。 */
+    val tvHomeLayout: String = "cattv",
     /** TV 外观（我的设置里调整，遥控可达、即时生效）：
      *  主题 dark 深色 / light 浅色，默认深色。 */
     val tvThemeMode: String = "dark",
@@ -5209,7 +5213,10 @@ fun MineScreen(
             subtitle = if (isTv) {
                 (if (settings.tvThemeMode == "light") "浅色" else "深色") +
                     " · 首页" +
-                    (if (settings.tvHomeGrid) "网格" else "行式") +
+                    (when (settings.tvHomeLayout) {
+                        "grid" -> "网格"; "rows" -> "行式"
+                        else -> "沉浸"
+                    }) +
                     " · 字号" + when {
                         settings.tvFontScale < 0.95f -> "小"
                         settings.tvFontScale < 1.075f -> "标准"
@@ -5290,11 +5297,20 @@ fun MineScreen(
                 onSettingsChange(settings.copy(followSystemColor = it))
             }
             if (isTv) ChoiceRow(
-                "首页布局", if (settings.tvHomeGrid) "网格" else "行式",
-                listOf("grid" to "网格", "rows" to "行式"),
+                "首页布局", when (settings.tvHomeLayout) {
+                    "grid" -> "网格"; "rows" -> "行式"
+                    else -> "沉浸"
+                },
+                listOf(
+                    "cattv" to "沉浸", "grid" to "网格",
+                    "rows" to "行式",
+                ),
             ) {
                 onSettingsChange(
-                    settings.copy(tvHomeGrid = it == "grid"),
+                    settings.copy(
+                        tvHomeLayout = it,
+                        tvHomeGrid = it != "rows",
+                    ),
                 )
             }
             if (isTv) ChoiceRow(
@@ -5344,7 +5360,7 @@ fun MineScreen(
                 )
             }
             if (isTv) SwitchRow(
-                "沉浸式背景", "焦点海报做全屏背景，停稳才换图",
+                "沉浸式背景", "焦点封面做全屏背景，停稳才换图",
                 settings.tvImmersiveBackdrop,
             ) {
                 onSettingsChange(

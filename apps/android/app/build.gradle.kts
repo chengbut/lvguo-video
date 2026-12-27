@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10116 // TV清晰度线路名与手机同显+播放反馈契约(siteId/lineName透传,恢复回传failedSiteId/failedLineName,坏线降权),TV焦点逻辑不动 // TV焦点卡顿/源验证超时/历史没焦点/导航切换卡:历史移焦不写页面状态整页重组+导航停住700ms焦点自动进内容首项(历史首卡可见白框)+切页去整页转场层与沉浸背景全屏淡入+源状态验证TV低优先15s封顶不占池堵详情取流+账号状态刷新错峰;手机版本号不动
-            versionName = "1.0.0.17"
+            versionCode = 10117 // CatTV第一段TV首页沉浸(全屏背景900ms防抖384直达+左下标题简介+分类胶囊+16:9横卡行6.5张+继续观看进度行,沉浸/网格/行式三档外观可调,沉浸背景开关落盘),手机不动 // TV清晰度线路名与手机同显+播放反馈契约(siteId/lineName透传,恢复回传failedSiteId/failedLineName,坏线降权),TV焦点逻辑不动 // TV焦点卡顿/源验证超时/历史没焦点/导航切换卡:历史移焦不写页面状态整页重组+导航停住700ms焦点自动进内容首项(历史首卡可见白框)+切页去整页转场层与沉浸背景全屏淡入+源状态验证TV低优先15s封顶不占池堵详情取流+账号状态刷新错峰;手机版本号不动
+            versionName = "1.0.0.18"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

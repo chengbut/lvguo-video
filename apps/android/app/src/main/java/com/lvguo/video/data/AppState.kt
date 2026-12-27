@@ -8386,6 +8386,16 @@ class AppState(context: Context) {
         settingsStore.put("autoAdvance", next.autoAdvance)
         settingsStore.put("diaryUploadEnabled", next.diaryUploadEnabled)
         settingsStore.put("tvHomeGrid", next.tvHomeGrid)
+        settingsStore.put(
+            "tvHomeLayout",
+            next.tvHomeLayout.takeIf {
+                it in listOf("cattv", "grid", "rows")
+            } ?: "cattv",
+        )
+        // 沉浸背景开关此前只存内存不落盘，重启即回默认开
+        settingsStore.put(
+            "tvImmersiveBackdrop", next.tvImmersiveBackdrop,
+        )
         // TV 外观四键：写前收口到合法档位，脏值不落盘
         settingsStore.put(
             "tvThemeMode",
@@ -8679,6 +8689,18 @@ class AppState(context: Context) {
             "diaryUploadEnabled", tvDevice,
         ),
         tvHomeGrid = settingsStore.getBoolean("tvHomeGrid", true),
+        // 新键缺失时迁移：旧版选行式（tvHomeGrid=false）
+        // 保留行式，其余进 CatTV 沉浸新默认
+        tvHomeLayout = settingsStore
+            .getString("tvHomeLayout", "")
+            .takeIf { it in listOf("cattv", "grid", "rows") }
+            ?: if (settingsStore.getBoolean("tvHomeGrid", true)) {
+                "cattv"
+            } else {
+                "rows"
+            },
+        tvImmersiveBackdrop = settingsStore
+            .getBoolean("tvImmersiveBackdrop", true),
         tvThemeMode = settingsStore.getString("tvThemeMode", "dark")
             .takeIf { it == "light" } ?: "dark",
         // 字号读入吸附到四档，旧值/脏值不带出任意倍率

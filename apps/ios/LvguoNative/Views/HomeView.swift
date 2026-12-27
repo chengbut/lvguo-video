@@ -7,6 +7,9 @@ struct HomeView: View {
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var blurState: CoverBlurState
     @EnvironmentObject private var tabSelection: TabSelectionStore
+    /// CatTV 历史观看横卡数据源（build253）：只读
+    /// 本机历史表，有真播放记录才出横卡区
+    @EnvironmentObject private var historyStore: HistoryStore
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion)
     private var reduceMotion
@@ -59,6 +62,30 @@ struct HomeView: View {
     }
 
     private var homeGridRowSpacing: CGFloat { 18 }
+
+    /// 推荐区列（build253 CatTV）：手机竖屏竖卡
+    /// 网格自适应最小 104（大字体 128，与原竖卡
+    /// 网格同口径，约三列）；横屏/大布局保持横版
+    /// 大卡列（homeGridColumns，含横卡列数设置）
+    private func recommendColumns(
+        catTV: Bool
+    ) -> [GridItem] {
+        if catTV {
+            return [GridItem(
+                .adaptive(
+                    minimum: dynamicTypeSize
+                        >= .accessibility1 ? 128 : 104),
+                spacing: 12)]
+        }
+        return homeGridColumns
+    }
+
+    /// CatTV 区块横向边距：竖屏全宽滚动区内各
+    /// 区块自带 16（Hero 全出血不带）；非 CatTV
+    /// 外层已统一 16+安全区，区块不再叠加
+    private func sectionPad(_ catTV: Bool) -> CGFloat {
+        catTV ? 16 : 0
+    }
 
     /// 网格封面降采样像素（build251）：手机横版卡
     /// 384、大布局横卡 540，与显示尺寸对齐；格子
@@ -142,6 +169,10 @@ struct HomeView: View {
     @State private var showResources = false
     /// 改动5：下滑后显示回顶部悬浮钮
     @State private var showBackToTop = false
+    /// CatTV 竖屏页头实底态（build253）：Hero 区内
+    /// 白字压图+顶部暗角，滚过 Hero 后切实底材质
+    /// +主色字，防白字落白底看不见
+    @State private var headerSolid = false
     /// 首页根视图是否可见（navSuspended 兜底自愈
     /// 判定用）：推入子页/切标签时 onDisappear 置
     /// 假，回到根视图 onAppear 置真
@@ -532,33 +563,69 @@ struct HomeView: View {
     }
 
     /// 网格首页（build248 自 body 拆出：body
-    /// 表达式过大在旧 Xcode 类型检查超时）
+    /// 表达式过大在旧 Xcode 类型检查超时）。
+    /// build253 CatTV：手机竖屏（isWideHome 且
+    /// 高>=宽）走沉浸 Hero 布局——滚动区全宽、
+    /// Hero 出血到状态栏下、页头悬浮压图（滚过
+    /// Hero 切实底）；横屏/大布局保持原流内页头
+    /// +横版大卡。方向与安全区每帧读
+    /// GeometryReader 实测值，不静态缓存，旋转
+    /// 即时重排不跳不挤
     @ViewBuilder
     private func gridHome(
         provider: ModuleProvider?
     ) -> some View {
-                    ScrollViewReader { scrollProxy in
-                    ZStack(alignment: .bottomTrailing) {
+        GeometryReader { geo in
+            let portrait = geo.size.height >= geo.size.width
+            let catTV = isWideHome && portrait
+            // Hero 高：屏高约 55%（预览合同 04 顶部
+            // 沉浸区占比），保底 380 不挤标题简介、
+            // 封顶 560 防大屏手机 Hero 占满首屏
+            let heroHeight = min(
+                max(geo.size.height * 0.55, 380), 560)
+            // Hero 是否真上屏（开关+条目数+无错误
+            // 横幅顶在上方）：决定页头白字压图还是
+            // 实底、内容顶部是否给悬浮页头让位
+            let catTVHeroShown = catTV
+                && settings.homeHeroCarousel
+                && items.count >= 2 && errorText == nil
+                && !loading
+            ScrollViewReader { scrollProxy in
+                ZStack(alignment: .bottomTrailing) {
                     VStack(alignment: .leading, spacing: 0) {
-                        headerRow(
-                            provider: provider,
-                            scrollProxy: scrollProxy
-                        )
-                        .padding(.horizontal, 16)
-                        // 改动2：标题行上移贴近状态栏，安全区内留2pt不重叠
-                        .padding(.top, 2)
-                        .padding(.bottom, 4)
+                        if !catTV {
+                            headerRow(
+                                provider: provider,
+                                scrollProxy: scrollProxy
+                            )
+                            .padding(.horizontal, 16)
+                            // 改动2：标题行上移贴近状态栏，安全区内留2pt不重叠
+                            .padding(.top, 2)
+                            .padding(.bottom, 4)
+                        }
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
                                 // 回顶部锚点必须在滚动内容内
                                 // 首项（旧版挂在滚动区外的
                                 // 页头上，scrollTo 滚不动）
                                 Color.clear
-                                    .frame(height: 1)
+                                    .frame(
+                                        height: catTV
+                                            && !catTVHeroShown
+                                            ? 110 : 1)
                                     .id("homeTop")
-                                stationContent(provider: provider)
+                                stationContent(
+                                    provider: provider,
+                                    catTV: catTV,
+                                    heroHeight: heroHeight)
                             }
-                            .padding(.horizontal, 16)
+                            // CatTV 竖屏滚动区全宽，区块
+                            // 自带边距、Hero 全出血；其余
+                            // 模式统一 16（安全区由系统
+                            // 布局先行内缩，横屏左右不压
+                            // 刘海/圆角）
+                            .padding(
+                                .horizontal, catTV ? 0 : 16)
                             .padding(.bottom, 16)
                             // build251 名称先显：骨架→内容不再
                             // 整块淡入，条目一到名称立即上屏，
@@ -581,6 +648,32 @@ struct HomeView: View {
                                     showBackToTop = show
                                 }
                             }
+                            // 页头实底切换点：滚到 Hero
+                            // 底部上方 96pt（页头高约
+                            // 72+间距）即切实底，标题不
+                            // 落在 Hero 与正文交界的
+                            // 半明半暗带上
+                            let solid = y > heroHeight - 96
+                            if solid != headerSolid {
+                                withAnimation(GlassAnim.fade) {
+                                    headerSolid = solid
+                                }
+                            }
+                        }
+                        // CatTV Hero 出血到状态栏下
+                        // （沉浸）；只忽略顶部，左右/
+                        // 底部安全区与底栏避让不变
+                        .ignoresSafeArea(
+                            .container,
+                            edges: catTV
+                                ? Edge.Set.top : Edge.Set())
+                    }
+                    .overlay(alignment: .top) {
+                        if catTV {
+                            catTVHeader(
+                                provider: provider,
+                                solid: headerSolid
+                                    || !catTVHeroShown)
                         }
                     }
                     // 回到最顶部（老板定版）：与底栏搜索
@@ -620,8 +713,84 @@ struct HomeView: View {
                         .padding(.bottom, 12)
                         .transition(.opacity.combined(with: .scale(scale: 0.8)))
                     }
-                    }
-                    }
+                }
+            }
+        }
+    }
+
+    /// CatTV 竖屏悬浮页头（build253，预览合同
+    /// 04）：源名大标题+分类名副标题靠左，榜单/
+    /// 站源纯图标玻璃圆钮同排靠右（既有定规，
+    /// floating 形态）；Hero 区内白字+顶部暗角
+    /// 渐变保可读，滚过 Hero 切实底材质+主色字。
+    /// 顶部留白读 GeometryReader 安全区实测值，
+    /// 随方向/机型实时算不缓存
+    private func catTVHeader(
+        provider: ModuleProvider?, solid: Bool
+    ) -> some View {
+        HStack(alignment: .center, spacing: 5) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(currentSourceName)
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(
+                        solid ? Color.primary : .white)
+                    .shadow(
+                        color: solid
+                            ? .clear : .black.opacity(0.35),
+                        radius: 6, y: 1)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                if let categoryName = categories.first(where: {
+                    $0.id == selectedCategory
+                })?.name, categoryName != currentSourceName {
+                    Text(categoryName)
+                        .font(.system(size: 13))
+                        .foregroundStyle(
+                            solid
+                                ? Color.secondary
+                                : .white.opacity(0.85))
+                        .shadow(
+                            color: solid
+                                ? .clear
+                                : .black.opacity(0.35),
+                            radius: 6, y: 1)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 8)
+            stationHeaderActions(
+                floating: true, provider: provider
+            )
+            .fixedSize()
+        }
+        .padding(.horizontal, 16)
+        // 页头本体已在安全区内布局（系统随方向
+        // 实时内缩，不静态缓存安全区值），顶部
+        // 只留 2pt 贴近状态栏；实底/暗角背景另
+        // 行出血到状态栏下
+        .padding(.top, 2)
+        .padding(.bottom, 8)
+        .background {
+            if solid {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .ignoresSafeArea(
+                        .container, edges: [.top])
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.38),
+                        Color.clear,
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea(.container, edges: [.top])
+                .allowsHitTesting(false)
+            }
+        }
+        .animation(GlassAnim.fade, value: solid)
     }
 
     /// 悬浮页头：当前模块名胶囊 + 站源侧按钮（眼睛 /
@@ -852,13 +1021,27 @@ struct HomeView: View {
     /// 点海报进详情走官方 zoom 共享动效；网格
     /// 内容与功能原样保留在下方
     @ViewBuilder
-    private func heroCarousel(provider: ModuleProvider) -> some View {
+    private func heroCarousel(
+        provider: ModuleProvider,
+        catTV: Bool = false,
+        catTVHeight: CGFloat = 0
+    ) -> some View {
         let heroItems = Array(items.prefix(10))
         // 轮播大卡开关（改动11，默认开）：关时整块
         // 不出，网格改从第一条全量展示（见网格 ForEach）
         if settings.homeHeroCarousel, heroItems.count >= 2 {
             Group {
-                if isWideHome {
+                if catTV {
+                    // CatTV 沉浸 Hero（build253）：全宽
+                    // 出血、屏高约 55%，封面放大裁切+
+                    // 暗角，标题/评分/简介左下（只显
+                    // 源实际返回字段，不假造横图/logo/
+                    // 多评分，TMDB 二期再说）
+                    heroScroll(
+                        provider: provider,
+                        heroItems: heroItems, catTV: true)
+                        .frame(height: catTVHeight)
+                } else if isWideHome {
                     heroScroll(provider: provider, heroItems: heroItems)
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 } else {
@@ -866,13 +1049,14 @@ struct HomeView: View {
                         .frame(height: heroHeight)
                 }
             }
-            // 榜单/站源已回标题行右侧（老板定版），
-            // 不再悬浮压轮播图
+            // 榜单/站源在页头右侧（CatTV 竖屏悬浮
+            // 页头同排靠右），不压轮播图本体
         }
     }
 
     private func heroScroll(
-        provider: ModuleProvider, heroItems: [DramaItem]
+        provider: ModuleProvider, heroItems: [DramaItem],
+        catTV: Bool = false
     ) -> some View {
         GeometryReader { geo in
             ZStack(alignment: .bottomTrailing) {
@@ -884,7 +1068,8 @@ struct HomeView: View {
                             heroCard(
                                 provider: provider, item: item,
                                 width: heroCardWidth(geo.size.width),
-                                height: heroCardHeight(geo.size)
+                                height: heroCardHeight(geo.size),
+                                catTV: catTV
                             )
                             .id(item.id)
                         }
@@ -987,8 +1172,11 @@ struct HomeView: View {
 
     private func heroCard(
         provider: ModuleProvider, item: DramaItem,
-        width: CGFloat, height: CGFloat
+        width: CGFloat, height: CGFloat,
+        catTV: Bool = false
     ) -> some View {
+        // CatTV 全出血无圆角；其余保持原圆角
+        let radius: CGFloat = catTV ? 0 : heroCornerRadius
         NavigationLink {
             DramaDetailView(
                 provider: provider,
@@ -1014,25 +1202,35 @@ struct HomeView: View {
                         source: provider.manifest.id,
                         explore: true
                     )
+                // CatTV 暗角：底部加深托标题简介、
+                // 顶部轻压托悬浮页头，中段透封面；
+                // 非 CatTV 保持原底部渐变
                 LinearGradient(
-                    colors: [
-                        .clear,
-                        Color.black.opacity(0.72),
-                    ],
-                    startPoint: .center,
+                    colors: catTV
+                        ? [
+                            Color.black.opacity(0.32),
+                            .clear,
+                            Color.black.opacity(0.55),
+                            Color.black.opacity(0.85),
+                        ]
+                        : [
+                            .clear,
+                            Color.black.opacity(0.72),
+                        ],
+                    startPoint: catTV ? .top : .center,
                     endPoint: .bottom
                 )
-                heroText(item: item)
+                heroText(item: item, catTV: catTV)
             }
             .frame(width: width, height: height)
             .clipShape(
-                RoundedRectangle(cornerRadius: heroCornerRadius))
+                RoundedRectangle(cornerRadius: radius))
             .matchedTransitionSource(
                 id: "hero-" + item.id,
                 in: heroNamespace
             )
             .contentShape(
-                RoundedRectangle(cornerRadius: heroCornerRadius))
+                RoundedRectangle(cornerRadius: radius))
         }
         .buttonStyle(CardPressButtonStyle())
         .simultaneousGesture(
@@ -1051,7 +1249,13 @@ struct HomeView: View {
     /// 海报压图文字：手机横版标题 20 粗、简介
     /// 15 单行（与安卓 459 同口径），右侧给轮播
     /// 点留位；大布局保持原 headline/caption2
-    private func heroText(item: DramaItem) -> some View {
+    @ViewBuilder
+    private func heroText(
+        item: DramaItem, catTV: Bool = false
+    ) -> some View {
+        if catTV {
+            catTVHeroText(item: item)
+        } else {
         VStack(alignment: .leading, spacing: 6) {
             Text(item.title)
                 .font(isWideHome
@@ -1075,11 +1279,253 @@ struct HomeView: View {
         }
         .padding(12)
         .padding(.trailing, isWideHome ? 64 : 0)
+        }
+    }
+
+    /// CatTV Hero 左下文字（build253，预览合同
+    /// 04）：大标题、年份·集数·类型一行、评分
+    /// 胶囊（源给 ratingText 才显，单评分不冒充
+    /// TMDB/豆瓣多评分）、简介两行；字段全空的
+    /// 行整行不出，不假造
+    private func catTVHeroText(item: DramaItem) -> some View {
+        let meta = [
+            item.year,
+            item.totalEpisodes > 0
+                ? "共\(item.totalEpisodes)集" : "",
+            item.typeName,
+        ].filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(item.title)
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .shadow(
+                    color: .black.opacity(0.4),
+                    radius: 8, y: 2)
+            if !meta.isEmpty {
+                Text(meta)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+            }
+            if !item.ratingText.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "star.fill")
+                    Text(item.ratingText)
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 28)
+                .background(
+                    Color.black.opacity(0.42),
+                    in: Capsule())
+            }
+            if !item.desc.isEmpty {
+                Text(item.desc)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .lineLimit(2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        // 底部留 34 给轮播点行，文字不压点
+        .padding(.bottom, 34)
+    }
+
+    /// CatTV 历史观看横卡（build253，预览合同
+    /// 04）：有真播放记录才出整区；横卡 16:9
+    /// 封面+进度条（时长/位置都有才显进度）、
+    /// 标题、继续看·第N集；点按进详情续播。
+    /// 只取最近 30 条过滤源可用后取 10，不全表
+    /// 扫 provider 拖渲染
+    @ViewBuilder
+    private func catTVHistorySection() -> some View {
+        let entries = Array(
+            historyStore.entries.prefix(30).filter {
+                $0.hasPlaybackRecord
+                    && !$0.title.isEmpty
+                    && store.provider(for: $0.source) != nil
+            }.prefix(10))
+        if !entries.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("历史观看")
+                    .font(.system(size: 20, weight: .bold))
+                    .padding(.horizontal, 16)
+                ScrollView(
+                    .horizontal, showsIndicators: false
+                ) {
+                    LazyHStack(
+                        alignment: .top, spacing: 12
+                    ) {
+                        ForEach(entries) { entry in
+                            if let provider = store.provider(
+                                for: entry.source
+                            ) {
+                                NavigationLink {
+                                    DramaDetailView(
+                                        provider: provider,
+                                        item: entry.dramaItem)
+                                } label: {
+                                    catTVHistoryCard(entry)
+                                }
+                                .buttonStyle(
+                                    CardPressButtonStyle())
+                                .simultaneousGesture(
+                                    TapGesture().onEnded {
+                                        Haptics.tap()
+                                    })
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .onAppear {
+                // 横卡封面预取（磁盘缓存秒显口径
+                // 与网格一致，384 桶）
+                CoverImageCache.prefetch(
+                    urls: entries.compactMap {
+                        CoverURL.make($0.coverURL)
+                    },
+                    maxPixelSize: 384)
+            }
+        }
+    }
+
+    private func catTVHistoryCard(
+        _ entry: StationHistoryEntry
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            CoverFrame(
+                coverURL: entry.coverURL,
+                cornerRadius: 12,
+                maxPixelSize: 384,
+                aspectRatio: 16.0 / 9.0)
+                .coverBlur(
+                    source: entry.source, explore: true)
+                .overlay(alignment: .bottom) {
+                    // 进度条只认真实位置/时长，
+                    // 缺任一不画假进度
+                    if entry.duration > 1,
+                       entry.position > 0 {
+                        GeometryReader { bar in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(.white.opacity(0.35))
+                                Capsule()
+                                    .fill(.white)
+                                    .frame(
+                                        width: bar.size.width
+                                            * CGFloat(min(
+                                                entry.position
+                                                    / entry.duration,
+                                                1)))
+                            }
+                        }
+                        .frame(height: 3)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 6)
+                    }
+                }
+            Text(entry.title)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Text(entry.finished
+                ? "已看完"
+                : "继续看 · 第\(entry.episodeNumber)集")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(width: 172, alignment: .leading)
+    }
+
+    /// CatTV 全部分类（build253，预览合同 04）：
+    /// 分类横卡（源只给 id+name，无分类封面数
+    /// 据不假造海报卡，实体底+名称+选中描边）；
+    /// 点按切分类与原胶囊条同路 selectCategory，
+    /// 选中项自动滚到可见区
+    @ViewBuilder
+    private func catTVCategorySection() -> some View {
+        if !categories.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("全部分类")
+                    .font(.system(size: 20, weight: .bold))
+                    .padding(.horizontal, 16)
+                ScrollViewReader { chipProxy in
+                    ScrollView(
+                        .horizontal, showsIndicators: false
+                    ) {
+                        LazyHStack(spacing: 12) {
+                            ForEach(categories) { category in
+                                Button {
+                                    selectCategory(category.id)
+                                } label: {
+                                    Text(category.name)
+                                        .font(.system(
+                                            size: 16,
+                                            weight: selectedCategory
+                                                == category.id
+                                                ? .semibold
+                                                : .regular))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(
+                                            .center)
+                                        .padding(.horizontal, 10)
+                                        .frame(
+                                            width: 132,
+                                            height: 76)
+                                        .background(
+                                            selectedCategory
+                                                == category.id
+                                                ? Color.primary
+                                                    .opacity(0.16)
+                                                : Color.primary
+                                                    .opacity(0.06),
+                                            in: RoundedRectangle(
+                                                cornerRadius: 16))
+                                        .overlay {
+                                            if selectedCategory
+                                                == category.id {
+                                                RoundedRectangle(
+                                                    cornerRadius: 16)
+                                                    .stroke(
+                                                        Color.primary
+                                                            .opacity(0.35),
+                                                        lineWidth: 1)
+                                            }
+                                        }
+                                        .contentShape(
+                                            RoundedRectangle(
+                                                cornerRadius: 16))
+                                }
+                                .buttonStyle(.plain)
+                                .id(category.id)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                    .onChange(of: selectedCategory) { _, newId in
+                        withAnimation(GlassAnim.select) {
+                            chipProxy.scrollTo(
+                                newId, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @ViewBuilder
     private func stationContent(
-        provider: ModuleProvider?
+        provider: ModuleProvider?,
+        catTV: Bool = false,
+        heroHeight: CGFloat = 0
     ) -> some View {
         if store.currentModule == nil {
             // 空状态统一到 ContentUnavailableView（修复轮 15，UI-2）
@@ -1090,8 +1536,12 @@ struct HomeView: View {
             )
             .frame(maxWidth: .infinity)
             .padding(.vertical, 24)
+            .padding(.horizontal, sectionPad(catTV))
         } else {
-            if !categories.isEmpty {
+            // CatTV 竖屏分类改 Hero 下「全部分类」
+            // 横卡区（见 catTVCategorySection），
+            // 顶部胶囊条只留横屏/大布局
+            if !catTV, !categories.isEmpty {
               // 分类胶囊条（176：分类名+查看全部已
               // 并入页头第一排，这里只留胶囊条）
               ScrollViewReader { chipProxy in
@@ -1155,18 +1605,23 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
                 .glassEffect(.regular.tint(.red.opacity(0.08)), in: RoundedRectangle(cornerRadius: 16))
+                .padding(.horizontal, sectionPad(catTV))
             }
 
             if loading && items.isEmpty {
                 // 骨架占位（修复轮 17）：无缓存冷启动时
                 // 显示格子骨架，不再整屏只有一个转圈
+                // CatTV 竖屏骨架与竖卡网格同形
+                // （2:3 自适应列），骨架→竖卡不跳版；
+                // 其余保持横版骨架
                 HomeSkeletonGrid(
                         minimumWidth: gridMinimumWidth,
-                        wide: true,
+                        wide: !catTV,
                         // 手机固定列数与真实网格同设置；
-                        // 大布局传 0 走自适应横卡列宽
-                        wideColumns: isWideHome
+                        // 大布局/CatTV 传 0 走自适应列宽
+                        wideColumns: isWideHome && !catTV
                             ? settings.homeWideCardColumns : 0)
+                    .padding(.horizontal, sectionPad(catTV))
                     .transition(.opacity)
             } else if items.isEmpty && errorText == nil && !loading {
                 ContentUnavailableView(
@@ -1176,9 +1631,29 @@ struct HomeView: View {
                 )
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
+                .padding(.horizontal, sectionPad(catTV))
                 .transition(.opacity)
             } else if let provider {
-                heroCarousel(provider: provider)
+                // CatTV 顺序（预览合同 04）：沉浸
+                // Hero → 历史观看横卡 → 全部分类 →
+                // 推荐竖卡网格；横屏/大布局原顺序
+                heroCarousel(
+                    provider: provider, catTV: catTV,
+                    catTVHeight: heroHeight)
+                    // 抵消锚点 1 + 区块间距 16，Hero
+                    // 真出血到屏顶；无 Hero 时不抵消，
+                    // 顶部让位由锚点高度承担
+                    .padding(
+                        .top,
+                        catTV
+                            && settings.homeHeroCarousel
+                            && items.count >= 2
+                            && errorText == nil
+                            ? -17 : 0)
+                if catTV {
+                    catTVHistorySection()
+                    catTVCategorySection()
+                }
                 if isWideHome {
                     // 内容块标题（236 参考图）：横版海报
                     // 下大标题，与安卓 459「推荐」20 粗同口径
@@ -1188,13 +1663,15 @@ struct HomeView: View {
                             maxWidth: .infinity,
                             alignment: .leading)
                         .padding(.top, 2)
+                        .padding(
+                            .horizontal, sectionPad(catTV))
                 }
                 // 网格不再重复海报横滚的前 10 条：
                 // 旧版同 10 条出现两遍挤首屏、封面
                 // 双份加载。海报不足 2 条或轮播大卡
                 // 关闭（改动11）时网格全量
                 LazyVGrid(
-                    columns: homeGridColumns,
+                    columns: recommendColumns(catTV: catTV),
                     spacing: homeGridRowSpacing
                 ) {
                     // 不带下标枚举：旧版每帧 Array(enumerated())
@@ -1222,8 +1699,11 @@ struct HomeView: View {
                                 // 改动4：网格封面384降采样秒显（原540解码慢）；
                                 // 大布局横卡更宽，升 540 保清晰
                                 coverPixelSize: gridCoverPixelSize,
-                                // 封面统一 16:9 横版大卡
-                                wide: true
+                                // CatTV 竖屏推荐竖卡 2:3
+                                // （名称先显、骨架只占封面
+                                // 位、预取 36 张同桶不变）；
+                                // 横屏/大布局 16:9 横版大卡
+                                wide: !catTV
                             )
                             .equatable()
                             .matchedTransitionSource(
@@ -1284,6 +1764,7 @@ struct HomeView: View {
                         }
                 )
                 .id("homeGrid")
+                .padding(.horizontal, sectionPad(catTV))
                 if hasMore {
                     if loadingMore {
                         // 加载中只显一排骨架格续上网格，
@@ -1291,16 +1772,19 @@ struct HomeView: View {
                         // 原话：不能第一时间显示齐全、
                         // 老是转圈）
                         LazyVGrid(
-                            columns: homeGridColumns,
+                            columns: recommendColumns(
+                                catTV: catTV),
                             spacing: homeGridRowSpacing
                         ) {
                             ForEach(
                                 0..<4,
                                 id: \.self
                             ) { _ in
-                                HomeSkeletonCell(wide: true)
+                                HomeSkeletonCell(wide: !catTV)
                             }
                         }
+                        .padding(
+                            .horizontal, sectionPad(catTV))
                         .opacity(0.6)
                     } else if let loadMoreErrorText {
                         VStack(alignment: .leading, spacing: 8) {
@@ -1317,6 +1801,8 @@ struct HomeView: View {
                         }
                         .frame(maxWidth: .infinity,
                                alignment: .leading)
+                        .padding(
+                            .horizontal, sectionPad(catTV))
                     } else {
                         Button {
                             Haptics.tap()
@@ -1332,6 +1818,8 @@ struct HomeView: View {
                         }
                         .glassEffect(.regular, in: Capsule())
                         .contentShape(Capsule())
+                        .padding(
+                            .horizontal, sectionPad(catTV))
                     }
                 }
             }

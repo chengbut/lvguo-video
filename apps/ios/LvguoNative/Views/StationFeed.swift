@@ -2748,18 +2748,23 @@ private struct FeedCellView: View {
     /// window（与播放页 windowSafeInsets 同源：本视图
     /// 链整体 ignoresSafeArea，SwiftUI 安全区恒为 0
     /// 不可用）；取不到窗口回落 34
-    // 安全区底边距进程内只算一次：引擎每 0.5 秒发布
-    // 进度触发格子 body 重算，旧版每次都遍历
-    // connectedScenes 查窗口，纯浪费主线程
-    private static let cachedBottomInset: CGFloat = {
+    // 安全区底边距随方向实时算（build253 横屏
+    // 导航栏修）：旧版进程内静态缓存只算一次，
+    // 竖屏首算 34+62 后旋转横屏仍用竖屏值，信息
+    // 区避让与横屏底栏对不上、布局跳/挤。现每次
+    // body 读 key window 当前 safeAreaInsets
+    // （横屏底安全区与竖屏不同），旋转即时跟随；
+    // 遍历 connectedScenes 只发生在可见格子
+    // body 重算时，量级远小于封面解码，不再为
+    // 微优化牺牲方向正确性
+    private var feedBottomInset: CGFloat {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive }
             ?? scenes.first
         let bottom = scene?.keyWindow?.safeAreaInsets.bottom ?? 34
         return bottom + 62
-    }()
-    private var feedBottomInset: CGFloat { Self.cachedBottomInset }
+    }
 
     /// 画面填充：竖屏内容裁切铺满（红果式全屏观感），
     /// 横屏内容等比适配不裁切；尺寸未知前按竖屏处理

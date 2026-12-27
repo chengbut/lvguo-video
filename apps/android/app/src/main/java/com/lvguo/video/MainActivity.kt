@@ -2339,6 +2339,32 @@ fun LvguoApp(
                             initialMode = appState.homeMode,
                             shortVideoMode = appState.shortVideoMode,
                             tvHomeGrid = settings.tvHomeGrid,
+                            tvHomeLayout = settings.tvHomeLayout,
+                            // CatTV 继续观看：现有历史当前源
+                            // 隔离、未看完有进度才进，最多 20；
+                            // 无历史空表首页不占位
+                            continueItems = remember(
+                                appState.historyItems,
+                                appState.currentSourceId, isTv,
+                            ) {
+                                if (!isTv) {
+                                    emptyList()
+                                } else {
+                                    appState.historyItems
+                                        .filter {
+                                            it.source ==
+                                                appState
+                                                    .currentSourceId &&
+                                                !it.finished &&
+                                                it.positionMs > 0
+                                        }
+                                        .distinctBy { it.drama.id }
+                                        .take(20)
+                                }
+                            },
+                            onContinueDrama = { item ->
+                                playHistory(item)
+                            },
                             // TV tvOS 行式墙：继续观看/收藏行
                             // TV 切源隔离：只显示当前源的历史/收藏，
                             // 无源标记旧数据不混入（与历史页口径一致）

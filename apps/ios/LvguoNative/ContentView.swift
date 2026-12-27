@@ -119,7 +119,17 @@ struct ContentView: View {
                     TabSelectionStore.mine,
                     TabSelectionStore.search],
                 selected: tabSelection.selected,
-                onSwitch: { tabSelection.selected = $0 }
+                onSwitch: { tabSelection.selected = $0 },
+                // 横竖旋转后底栏外观/窗口底色按新
+                // 方向重应用（build253）：系统液态
+                // 玻璃胶囊定高、左胶囊+右搜索正圆、
+                // 左右安全区均由系统随方向实时布局，
+                // 宿主只重刷自己叠加的外观与缩放，
+                // 不缓存旧方向尺寸
+                onRotate: {
+                    applyCompactTabBarAppearance()
+                    applyWindowBackground()
+                }
             )
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
@@ -200,12 +210,14 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
     var visibleTags: [Int]
     var selected: Int
     var onSwitch: (Int) -> Void
+    var onRotate: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> InstallerVC {
         let vc = InstallerVC()
         vc.visibleTags = visibleTags
         vc.selected = selected
         vc.onSwitch = onSwitch
+        vc.onRotate = onRotate
         return vc
     }
 
@@ -214,6 +226,7 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
         vc.visibleTags = visibleTags
         vc.selected = selected
         vc.onSwitch = onSwitch
+        vc.onRotate = onRotate
         vc.installIfNeeded()
         // 点按/横滑切换：选中按钮弹性缩放，外框不动
         if selectionChanged { vc.animateSelectionScale() }
@@ -224,12 +237,57 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
         var visibleTags: [Int] = []
         var selected = 0
         var onSwitch: ((Int) -> Void)?
+        var onRotate: (() -> Void)?
         private var panGesture: UIPanGestureRecognizer?
         private weak var installedOn: UITabBar?
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             installIfNeeded()
+        }
+
+        /// 横竖旋转（build253 横屏导航栏修）：系统
+        /// 底栏随方向实时重排（定高胶囊/搜索正圆/
+        /// 左右安全区系统管），宿主叠加的按钮缩放
+        /// transform 与外观要在转场中/后按新布局
+        /// 重应用——旧版只在选中变化时刷缩放，旋转
+        /// 后按钮缩放停在旧方向帧上、底栏显挤/跳。
+        /// 转场 alongside 先归位防中途拉伸，completion
+        /// 再确认安装+缩放+外观全按新方向落定
+        override func viewWillTransition(
+            to size: CGSize,
+            with coordinator: UIViewControllerTransitionCoordinator
+        ) {
+            super.viewWillTransition(to: size, with: coordinator)
+            coordinator.animate(
+                alongsideTransition: { [weak self] _ in
+                    self?.applyScales(
+                        progress: 0, animated: false)
+                },
+                completion: { [weak self] _ in
+                    guard let self else { return }
+                    self.installIfNeeded()
+                    self.applyScales(
+                        progress: 0, animated: false)
+                    self.onRotate?()
+                }
+            )
+        }
+
+        /// 尺寸类变化（分屏/横竖切换的另一信号）：
+        /// 与 viewWillTransition 同口径重刷缩放，
+        /// 防只变 trait 不走转场时底栏停旧态
+        override func traitCollectionDidChange(
+            _ previousTraitCollection: UITraitCollection?
+        ) {
+            super.traitCollectionDidChange(
+                previousTraitCollection)
+            if previousTraitCollection?.horizontalSizeClass
+                != traitCollection.horizontalSizeClass
+                || previousTraitCollection?.verticalSizeClass
+                    != traitCollection.verticalSizeClass {
+                applyScales(progress: 0, animated: false)
+            }
         }
 
         func installIfNeeded() {

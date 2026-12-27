@@ -5,9 +5,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.PixelCopy
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -50,6 +48,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lvguo.video.data.DiaryStore
@@ -63,18 +62,34 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 
 /**
- * TV 界面层重制地基（官方 Compose for TV ImmersiveList 口径）：
- * 焦点海报做全屏沉浸背景。卡片获焦只上报封面 URL（写一个
- * State，不重组网格）；背景层 350ms 防抖后才取图，长按连移
- * 不逐格解码；单张图交叉淡入 450ms，图到位才换层（不露
- * 占位灰面）；降采样 1/12 放大即毛玻璃，不跑逐帧模糊滤镜。
- * 播放/源/同步底座不动，本文件只管界面层。
+ * TV 沉浸背景 + CatTV 第一段左下标题区（学版式不抄代码）：
+ * 焦点卡只上报剧目（写 State，不重组网格）；背景停稳 900ms
+ * 才取 384 档封面放大直达换图，无双层交叉淡入、无 alpha
+ * 动画，遥控连移零解码。封面不模糊，左/下暗角渐变托文字
+ * （浅色主题反向压白）。横图/logo/多评分不假造：源给什么
+ * 显什么，评分/年份/类型/简介有才显。
  */
 object TvImmersiveBackdrop {
     var focusedCoverUrl by mutableStateOf("")
         private set
+    var focusedDrama by mutableStateOf<UiDrama?>(null)
+        private set
+
+    fun report(drama: UiDrama) {
+        if (drama.coverUrl.isNotBlank() &&
+            drama.coverUrl != focusedCoverUrl
+        ) {
+            focusedCoverUrl = drama.coverUrl
+        }
+        if (focusedDrama?.id != drama.id) {
+            focusedDrama = drama
+        }
+    }
 
     fun report(url: String) {
+        // 历史/收藏等页只报封面：清剧目，首页 hero 回退
+        // 当前分类首条并由种子 effect 重报背景，不串页
+        focusedDrama = null
         if (url.isNotBlank() && url != focusedCoverUrl) {
             focusedCoverUrl = url
         }
@@ -86,35 +101,21 @@ fun TvImmersiveBackground(enabled: Boolean, dark: Boolean) {
     val reported = TvImmersiveBackdrop.focusedCoverUrl
     var current by remember { mutableStateOf<Bitmap?>(null) }
     var currentUrl by remember { mutableStateOf("") }
-    val fade = remember { Animatable(1f) }
     LaunchedEffect(reported, enabled) {
         if (!enabled || reported.isBlank() ||
             reported == currentUrl
         ) {
             return@LaunchedEffect
         }
-        // 防抖：10115 焦点停稳 900ms 才取图（连移/切页
-        // 中途停顿不触发全屏背景换图抢 GPU），长按连移
-        // 零解码；换图直达不淡入（见下）
+        // 防抖 900ms：连移/切页中途停顿不换大图抢 GPU，
+        // 停稳才取 384 档低清图（全屏放大+暗角足够）
         delay(900)
-        val loaded = CoverLoader.load(reported, 384) ?: return@LaunchedEffect
-        val blurred = withContext(Dispatchers.Default) {
-            runCatching {
-                Bitmap.createScaledBitmap(
-                    loaded,
-                    (loaded.width / 12).coerceAtLeast(1),
-                    (loaded.height / 12).coerceAtLeast(1),
-                    true,
-                )
-            }.getOrNull() ?: loaded
-        }
-        // 10115 直达换图：旧版全屏双层交叉淡入 220ms
-        // +整层 alpha 300ms，低端电视 GPU 每帧全屏
-        // 混合，焦点移动/切页同帧抢预算极卡。背景已
-        // 压暗 62-78%，直达换图观感差异小，跟手优先
-        current = blurred
+        val loaded = CoverLoader.load(reported, 384)
+            ?: return@LaunchedEffect
+        // 直达换图无淡入：全屏 alpha 混合是低端电视
+        // 焦点移动同帧掉帧大头，背景已压暗角差异小
+        current = loaded
         currentUrl = reported
-        fade.snapTo(1f)
     }
     if (!enabled || current == null) return
     Box(Modifier.fillMaxSize()) {
@@ -124,25 +125,110 @@ fun TvImmersiveBackground(enabled: Boolean, dark: Boolean) {
                 contentScale = ContentScale.Crop,
             )
         }
-        // 压暗/压亮衬底保文字可读：深色压黑蓝、浅色压白，
-        // 底部再加深一档托住网格标题
+        // 暗角渐变：左压深托标题简介、下压深托胶囊横卡，
+        // 右上留画面；浅色主题压白保深字可读
+        val shade = if (dark) Color(0xFF05070B) else Color.White
         Box(
             Modifier.fillMaxSize().background(
-                Brush.verticalGradient(
-                    if (dark) {
-                        listOf(
-                            Color(0xFF0B0F16).copy(alpha = 0.62f),
-                            Color(0xFF0B0F16).copy(alpha = 0.78f),
-                        )
-                    } else {
-                        listOf(
-                            Color.White.copy(alpha = 0.72f),
-                            Color.White.copy(alpha = 0.86f),
-                        )
-                    },
+                Brush.horizontalGradient(
+                    0f to shade.copy(alpha = if (dark) 0.82f else 0.88f),
+                    0.55f to shade.copy(alpha = if (dark) 0.38f else 0.45f),
+                    1f to shade.copy(alpha = if (dark) 0.08f else 0.12f),
                 ),
             ),
         )
+        Box(
+            Modifier.fillMaxSize().background(
+                Brush.verticalGradient(
+                    0f to shade.copy(alpha = if (dark) 0.28f else 0.30f),
+                    0.45f to Color.Transparent,
+                    1f to shade.copy(alpha = if (dark) 0.88f else 0.92f),
+                ),
+            ),
+        )
+    }
+}
+
+/**
+ * CatTV 左下标题区：读焦点剧目（独立作用域，移焦只重组
+ * 本块不重组横卡行）；焦点剧不在当前分类/继续观看里
+ * （切分类/冷启动）回退当前分类首条。compactHeight 为
+ * 可用高度档：矮屏先收简介、再收元信息，标题常显不压行。
+ */
+@Composable
+fun TvCatTvHero(
+    items: List<UiDrama>,
+    continueDramas: List<UiDrama>,
+    availableHeightDp: Float,
+) {
+    val focused = TvImmersiveBackdrop.focusedDrama
+    val drama = focused?.takeIf { f ->
+        items.any { it.id == f.id } ||
+            continueDramas.any { it.id == f.id }
+    } ?: items.firstOrNull() ?: return
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val onVariant = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        Modifier.widthIn(max = 580.dp)
+            .padding(start = 8.dp, end = 24.dp, bottom = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            drama.title.ifBlank { "短剧" },
+            fontSize = if (availableHeightDp < 120f) 32.sp else 42.sp,
+            lineHeight = if (availableHeightDp < 120f) 38.sp else 48.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            color = onSurface,
+        )
+        if (availableHeightDp >= 70f) {
+            // 元信息只显源给的：年份/集数/类型标签，
+            // 不合成「全N集」、不编类型
+            val meta = listOf(
+                drama.year,
+                if (drama.totalEpisodes > 0) {
+                    "共${drama.totalEpisodes}集"
+                } else {
+                    ""
+                },
+                drama.tags.filter { it.isNotBlank() }
+                    .take(2).joinToString(" / "),
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+            if (meta.isNotBlank() || drama.score.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (drama.score.isNotBlank()) {
+                        // 单评分胶囊：源给的评分原样显，
+                        // 不标来源品牌、不假造多评分
+                        Text(
+                            "评分 ${drama.score}",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.background,
+                            modifier = Modifier
+                                .background(onSurface, RoundedCornerShape(50))
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (meta.isNotBlank()) {
+                        Text(
+                            meta, fontSize = 16.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = onVariant,
+                        )
+                    }
+                }
+            }
+        }
+        if (availableHeightDp >= 140f && drama.desc.isNotBlank()) {
+            Text(
+                drama.desc, fontSize = 16.sp, lineHeight = 23.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                color = onVariant,
+            )
+        }
     }
 }
 
