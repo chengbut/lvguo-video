@@ -82,13 +82,13 @@
     },
     {
       "id": "tencent",
-      "name": "tencent",
-      "version": "1.1.16",
-      "description": "腾讯源1.1.16:登录/播放/请求身份统一桌面UA131,quality()对齐txp DOM档位,ckVip假名改na;含1.1.15全部。不绕DRM/权益。device-unverified。",
+      "name": "腾讯视频",
+      "version": "1.1.17",
+      "description": "腾讯源1.1.17 cKey测试版:getinfo带离线cKey(encryptVer=7.1)+tm+appver,固定指纹,defn封顶fhd,diag带ckKey标记。含1.1.16全部。device-unverified待真机验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "63b0c6951b41eb786a1211e124f5939ce9c396325f300c0c09dd83468a0cab99",
-      "size": 139957
+      "sha256": "19f750cc6be37cf6e9fa6377795bd2bb47eafc60aceaa650fa4b34b0bd2d2dd5",
+      "size": 141563
     },
     {
       "id": "iqiyi",
