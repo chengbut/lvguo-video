@@ -487,14 +487,26 @@ final class DownloadManager: ObservableObject {
         var chosenHeaders = plan.headers
         var chosenKeyHex = plan.decryptionKeyHex
         if let wanted = downloadPreferences?.quality, wanted != 0 {
+            // 按归一标准档选（build255 网飞猫）：
+            // 线路 quality 是 q-v 编码，旧版按编
+            // 码比会在指定 720 时选到末位线；
+            // 同档多线认源序首条（极速蓝光）
             let usable = plan.variants.filter { !$0.url.isEmpty }
-            if let exact = usable.first(where: { $0.quality == wanted }) {
-                chosenURL = exact.url
-                chosenHeaders = exact.headers
-                chosenKeyHex = exact.decryptionKeyHex
-            } else if !usable.isEmpty {
-                let sorted = usable.sorted { $0.quality < $1.quality }
-                let pick = sorted.last { $0.quality <= wanted } ?? sorted[0]
+            let belowTier = usable.filter {
+                $0.displayQuality > 0
+                    && $0.displayQuality < wanted
+            }.map(\.displayQuality).max()
+            let aboveTier = usable.filter {
+                $0.displayQuality > 0
+            }.map(\.displayQuality).min()
+            let pick = usable.first {
+                $0.displayQuality == wanted
+            } ?? belowTier.flatMap { tier in
+                usable.first { $0.displayQuality == tier }
+            } ?? aboveTier.flatMap { tier in
+                usable.first { $0.displayQuality == tier }
+            }
+            if let pick {
                 chosenURL = pick.url
                 chosenHeaders = pick.headers
                 chosenKeyHex = pick.decryptionKeyHex

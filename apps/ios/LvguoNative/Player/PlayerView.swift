@@ -1168,21 +1168,54 @@ final class PlaybackSession {
     var pendingFailedSiteId: String = ""
     var pendingFailedLineName: String = ""
     var pendingForceRefresh: Bool = false
+    /// 待报失败线路队列（build255 网飞猫）：
+    /// 卡顿切线连败多条时逐条排队，每次重取址
+    /// 经 task.failedSiteId 报一条给源记健康账
+    /// ——旧版只留最后一条，先失败的坏线源永
+    /// 远学不到、健康排行降不了它的权
+    var pendingFailedQueue:
+        [(siteId: String, lineName: String)] = []
+    /// 本会话已失败线路 id 集（build255）：恢复
+    /// 链本地换变体时排除，不反复选坏线；全线
+    /// 都失败过则本地无可选、走重取址由源按
+    /// 健康降权后顺序给线（保可播）
+    var failedSiteIdsThisSession: Set<String> = []
 
     /// 记一次恢复失败反馈（当前请求认领的线路）
     func noteRecoveryFailure(_ request: PlaybackRequest) {
         let variant = request.currentVariant
-        pendingFailedSiteId = variant?.siteId
-            ?? request.siteId
-        pendingFailedLineName = variant?.lineName
+        let siteId = variant?.siteId ?? request.siteId
+        let lineName = variant?.lineName
             ?? request.lineName
+        pendingFailedSiteId = siteId
+        pendingFailedLineName = lineName
         pendingForceRefresh = true
+        if !siteId.isEmpty {
+            failedSiteIdsThisSession.insert(siteId)
+            if !pendingFailedQueue.contains(
+                where: { $0.siteId == siteId }) {
+                pendingFailedQueue.append(
+                    (siteId: siteId, lineName: lineName))
+            }
+        }
     }
 
-    /// 消费恢复失败反馈（取走即清，一次一用）
+    /// 消费恢复失败反馈（队列逐条取，一次一用；
+    /// 队列还有剩余时 forceRefresh 保持真，
+    /// 下一轮重取址继续报下一条坏线）
     func consumeRecoveryFeedback()
         -> (forceRefresh: Bool, failedSiteId: String,
             failedLineName: String) {
+        if !pendingFailedQueue.isEmpty {
+            let head = pendingFailedQueue.removeFirst()
+            pendingFailedSiteId =
+                pendingFailedQueue.first?.siteId ?? ""
+            pendingFailedLineName =
+                pendingFailedQueue.first?.lineName ?? ""
+            pendingForceRefresh =
+                !pendingFailedQueue.isEmpty
+            return (true, head.siteId, head.lineName)
+        }
         defer {
             pendingForceRefresh = false
             pendingFailedSiteId = ""
@@ -3303,14 +3336,32 @@ struct PlayerPage: View {
         let targetQuality = settings.defaultQuality
         if targetQuality > 0, !qualityManuallyChosen,
            !result.isLocal, result.variants.count > 1 {
+            // 按归一标准档选（build255 网飞猫）：
+            // 线路 quality 是 q-v 编码（1080/1079
+            // 同为 1080 档），旧版按编码值比，
+            // 默认 720/480 时选到编码最小的末位
+            // 线（IK）顶掉极速蓝光。同档多线认源
+            // 序首条（健康排行顺序），不重排
             let playable = result.variants.filter(\.isPlayable)
+            let belowTier = playable.filter {
+                $0.displayQuality > 0
+                    && $0.displayQuality < targetQuality
+            }.map(\.displayQuality).max()
+            let aboveTier = playable.filter {
+                $0.displayQuality > 0
+            }.map(\.displayQuality).min()
+            // 当前线已是目标档就不切（卡顿已切到
+            // 超清2 时不因默认档把极速蓝光选回）
             let chosen = playable.first {
-                $0.quality == targetQuality
-            } ?? playable.filter {
-                $0.quality > 0 && $0.quality < targetQuality
-            }.max { $0.quality < $1.quality }
-                ?? playable.filter { $0.quality > 0 }
-                    .min { $0.quality < $1.quality }
+                $0.url == result.url
+                    && $0.displayQuality == targetQuality
+            } ?? playable.first {
+                $0.displayQuality == targetQuality
+            } ?? belowTier.flatMap { tier in
+                playable.first { $0.displayQuality == tier }
+            } ?? aboveTier.flatMap { tier in
+                playable.first { $0.displayQuality == tier }
+            }
             if let chosen,
                chosen.quality != result.quality
                    || chosen.url != result.url {
@@ -3374,10 +3425,29 @@ struct PlayerPage: View {
         // 本页 currentRequest 还是旧主地址
         let current = engine.currentRequest ?? activeRequest
         if attempt > 3 {
+            // 先记失败反馈（build255）：本地换变体
+            // 也算这条线失败，入队待报源健康账、
+            // 入本会话失败集防反复选；旧版只在
+            // 重取址路径记，本地换线失败的坏线
+            // 源学不到、下一轮还可能被选回
+            session.noteRecoveryFailure(current)
             let currentHost = current.url?.host ?? ""
+            // 线路编码源（网飞猫 siteId）：按
+            // variants 源序（健康排行）取下一条
+            // 未失败线，同主机下一线不跳过
+            // （超清2 与极速蓝光同流异节点）；
+            // 普通源维持异主机优先原口径
+            let lineCoded = current.variants.contains {
+                !$0.siteId.isEmpty
+            }
             if let alternative = current.variants.first(where: {
                 $0.quality != current.quality && $0.isPlayable
-                    && ($0.url?.host ?? "") != currentHost
+                    && $0.url != current.url
+                    && (lineCoded
+                        || ($0.url?.host ?? "") != currentHost)
+                    && ($0.siteId.isEmpty
+                        || !session.failedSiteIdsThisSession
+                            .contains($0.siteId))
                     && !Host403MemoryStore.isBlocked(
                         host: $0.url?.host
                     )
@@ -6082,9 +6152,18 @@ func qualityDisplayOptions(
             id: "current#\(request.quality)"
         )]
     }
-    let sorted = request.variants.sorted {
-        $0.quality > $1.quality
+    // 线路编码源（build255 网飞猫 siteId）：
+    // 菜单按 variants 源序（健康排行，极速蓝光
+    // /超清2/蓝光10/大陆专用/HN/IK 实际名），
+    // 不按 quality 编码重排；普通源画质降序
+    let lineCoded = request.variants.contains {
+        !$0.siteId.isEmpty
     }
+    let sorted = lineCoded
+        ? request.variants
+        : request.variants.sorted {
+            $0.quality > $1.quality
+        }
     // build252：按归一标准档分组（网飞猫
     // 1080/1079/1078 同为 1080 档多线，旧版按
     // 原始 quality 分组永不触发线路标注，菜单

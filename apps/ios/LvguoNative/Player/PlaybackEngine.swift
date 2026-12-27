@@ -12895,14 +12895,26 @@ final class PlaybackEngine: ObservableObject {
         }
         let pool = liveHostCandidates.isEmpty
             ? poolCandidates : liveHostCandidates
-        let ordered = pool.sorted { a, b in
-            let qa = a.variant?.quality ?? 0
-            let qb = b.variant?.quality ?? 0
-            return qa != qb ? qa > qb : a.number < b.number
+        // 线路编码源（build255 网飞猫 siteId）：
+        // 按 variants 源序（健康排行）改选，
+        // 不按 quality 编码重排、不跳同主机下
+        // 一线；普通源画质降序+异主机优先原样
+        let lineCoded = request.variants.contains {
+            !$0.siteId.isEmpty
         }
-        guard let pick = ordered.first(where: {
-            ($0.url?.host ?? "") != failedHost
-        }) ?? ordered.first, let variant = pick.variant else {
+        let ordered = lineCoded
+            ? pool.sorted { $0.number < $1.number }
+            : pool.sorted { a, b in
+                let qa = a.variant?.quality ?? 0
+                let qb = b.variant?.quality ?? 0
+                return qa != qb ? qa > qb : a.number < b.number
+            }
+        let pick = lineCoded
+            ? ordered.first
+            : ordered.first(where: {
+                ($0.url?.host ?? "") != failedHost
+            }) ?? ordered.first
+        guard let pick, let variant = pick.variant else {
             DiaryStore.shared.add("恢复链换变体：无剩余变体可换")
             return (request, false, true)
         }
@@ -12976,10 +12988,30 @@ final class PlaybackEngine: ObservableObject {
                 && !chainExcludedHosts.contains(host)
                 && !Host403MemoryStore.isBlocked(host: host)
         }
-        let ordered = usable.filter { ($0.host ?? "") != currentHost }
-            + usable.filter { ($0.host ?? "") == currentHost }
+        // 线路编码源（build255 网飞猫 siteId）：
+        // 备用顺序即 variants 健康排行，严格按
+        // 序切线，同主机下一线（超清2）不被异
+        // 主机后线插队；普通源异主机优先原口径
+        let lineCoded = current.variants.contains {
+            !$0.siteId.isEmpty
+        }
+        let ordered = lineCoded
+            ? usable
+            : usable.filter { ($0.host ?? "") != currentHost }
+                + usable.filter {
+                    ($0.host ?? "") == currentHost
+                }
         guard let backup = ordered.first else { return nil }
         chainTriedBackupURLs.insert(backup.absoluteString)
+        // 切走的当前线记入已试（build255）：
+        // switchedToBackup 把原地址排到备用队
+        // 尾，出首帧后卡顿的坏线不在排除集里，
+        // 旧版备线切完一圈会把坏线再选回来；
+        // 本链内不反复选（新播放链重置清空）
+        if let currentURL = current.url {
+            chainTriedBackupURLs.insert(
+                currentURL.absoluteString)
+        }
         let backupHost = backup.host ?? ""
         DiaryStore.shared.add(
             "恢复链：切同画质备用线路（\(current.quality)P，"

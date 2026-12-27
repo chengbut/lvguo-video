@@ -63,6 +63,15 @@ struct HomeView: View {
 
     private var homeGridRowSpacing: CGFloat { 18 }
 
+    /// 强制网格竖卡（build255 网飞猫）：源声明
+    /// 只网格（continuousFeed=false）时首页不
+    /// 走推荐流、网格恒 2:3 竖卡——横屏/大布局
+    /// 也不回落 16:9 横版大卡。只盖呈现不改
+    /// 用户的展示设置，切走即恢复原设置
+    private var forceVerticalGrid: Bool {
+        store.currentModule?.manifest?.gridOnlyHome == true
+    }
+
     /// 推荐区列（build253 CatTV）：手机竖屏竖卡
     /// 网格自适应最小 104（大字体 128，与原竖卡
     /// 网格同口径，约三列）；横屏/大布局保持横版
@@ -1190,7 +1199,12 @@ struct HomeView: View {
                     .overlay {
                         CoverImageView(
                             url: CoverURL.make(item.coverURL),
-                            maxPixelSize: 540
+                            // CatTV Hero 全宽放大封面
+                            // （网飞猫 PIC_CDN 竖版封面
+                            // 裁切暗角）：取 720 桶，
+                            // 540 档全宽屏放大偏糊；
+                            // 非 CatTV 保持 540
+                            maxPixelSize: catTV ? 720 : 540
                         )
                         .frame(
                             maxWidth: .infinity,
@@ -1615,11 +1629,19 @@ struct HomeView: View {
                 // （2:3 自适应列），骨架→竖卡不跳版；
                 // 其余保持横版骨架
                 HomeSkeletonGrid(
-                        minimumWidth: gridMinimumWidth,
-                        wide: !catTV,
+                        // 强制竖卡（网飞猫）骨架同竖卡
+                        // 列宽 104/128，不用横卡列宽
+                        minimumWidth: catTV
+                            || forceVerticalGrid
+                            ? (dynamicTypeSize
+                                >= .accessibility1
+                                ? 128 : 104)
+                            : gridMinimumWidth,
+                        wide: !catTV && !forceVerticalGrid,
                         // 手机固定列数与真实网格同设置；
                         // 大布局/CatTV 传 0 走自适应列宽
                         wideColumns: isWideHome && !catTV
+                            && !forceVerticalGrid
                             ? settings.homeWideCardColumns : 0)
                     .padding(.horizontal, sectionPad(catTV))
                     .transition(.opacity)
@@ -1671,7 +1693,8 @@ struct HomeView: View {
                 // 双份加载。海报不足 2 条或轮播大卡
                 // 关闭（改动11）时网格全量
                 LazyVGrid(
-                    columns: recommendColumns(catTV: catTV),
+                    columns: recommendColumns(
+                        catTV: catTV || forceVerticalGrid),
                     spacing: homeGridRowSpacing
                 ) {
                     // 不带下标枚举：旧版每帧 Array(enumerated())
@@ -1702,8 +1725,10 @@ struct HomeView: View {
                                 // CatTV 竖屏推荐竖卡 2:3
                                 // （名称先显、骨架只占封面
                                 // 位、预取 36 张同桶不变）；
-                                // 横屏/大布局 16:9 横版大卡
+                                // 横屏/大布局 16:9 横版大卡；
+                                // 网飞猫强制竖卡全方向 2:3
                                 wide: !catTV
+                                    && !forceVerticalGrid
                             )
                             .equatable()
                             .matchedTransitionSource(
@@ -1773,14 +1798,17 @@ struct HomeView: View {
                         // 老是转圈）
                         LazyVGrid(
                             columns: recommendColumns(
-                                catTV: catTV),
+                                catTV: catTV
+                                    || forceVerticalGrid),
                             spacing: homeGridRowSpacing
                         ) {
                             ForEach(
                                 0..<4,
                                 id: \.self
                             ) { _ in
-                                HomeSkeletonCell(wide: !catTV)
+                                HomeSkeletonCell(
+                                    wide: !catTV
+                                        && !forceVerticalGrid)
                             }
                         }
                         .padding(

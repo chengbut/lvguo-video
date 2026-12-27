@@ -260,12 +260,19 @@ struct DramaItem: Identifiable, Equatable {
             item.durationText = JSON.dictString(dict[key])
             if !item.durationText.isEmpty { break }
         }
+        // 评分（build255 网飞猫 score）：源实际给
+        // 才显、无不显不编；空白与零值形态
+        // （0/0.0/0.00）都算没给，不拿假分占位
         for key in ["ratingText", "rating", "score",
                     "doubanScore"] {
-            item.ratingText = JSON.dictString(dict[key])
-            if !item.ratingText.isEmpty,
-               item.ratingText != "0",
-               item.ratingText != "0.0" { break }
+            let text = JSON.dictString(dict[key])
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            if !text.isEmpty,
+               !(Double(text).map { $0 <= 0 } ?? false) {
+                item.ratingText = text
+                break
+            }
             item.ratingText = ""
         }
         for key in ["tags", "tagList", "labels"] {
@@ -540,6 +547,17 @@ struct MediaVariant {
     var decryptionKeyHex: String = ""
 
     var isPlayable: Bool { !url.isEmpty || !playlistText.isEmpty }
+
+    /// 显示画质归一标准档（build255，与
+    /// PlaybackVariant.displayQuality 同口径）：
+    /// 网飞猫 quality 以 q-v 编码线路优先级
+    /// （1080/1079/1078 同为 1080 档），按档
+    /// 选流/下载认归一档，不认编码值本身
+    var displayQuality: Int {
+        let tiers = [360, 480, 540, 720, 1080, 1440, 2160]
+        return tiers.first { abs($0 - quality) <= 10 }
+            ?? quality
+    }
 }
 
 /// 固定设备指纹（爱优腾 1.1.6 deviceFingerprint）：
@@ -2698,7 +2716,19 @@ struct MediaPlan {
             }
         }
         let playable = plan.variants.filter(\.isPlayable)
-        let chosen = best(playable)
+        // 线路编码源（build255 网飞猫）：variants
+        // 带 siteId 时顺序即源的线路优先级
+        // （静态 rank+健康降权，极速蓝光第一、
+        // 坏线降权后以源返回顺序为准），quality
+        // 只是 q-v 优先级编码。宿主不按画质重排
+        // 把超清2 等后线顶到前面，默认选源序首条
+        // 可播线；无 siteId 的普通源维持最高画质
+        // 优先（红果等行为不变）
+        let lineCoded = playable.contains {
+            !$0.siteId.isEmpty
+        }
+        let chosen = lineCoded
+            ? playable.first : best(playable)
         let outer = variant(from: media, fallback: nil)
         let effective = chosen ?? outer
         // qualities 只留可播唯一正档：不可播/0 档/
@@ -2714,9 +2744,16 @@ struct MediaPlan {
         // 不降画质也不必重新问模块取流
         var seenBackup = Set<String>()
         var backups: [String] = []
-        let sameQualityUrls = playable
-            .filter { $0.quality == effective.quality }
-            .map(\.url)
+        // 线路编码源（网飞猫）：其余线路按源序
+        // 全挂备用（源已挂 backupUrls 时去重后
+        // 同序），卡顿切线严格按 variants 顺序；
+        // 普通源只并同档备用（原口径）
+        let sameQualityUrls = lineCoded
+            ? playable.filter { $0.url != effective.url }
+                .map(\.url)
+            : playable
+                .filter { $0.quality == effective.quality }
+                .map(\.url)
         for candidate in effective.backupUrls + sameQualityUrls {
             let text = candidate.trimmingCharacters(
                 in: .whitespacesAndNewlines)
