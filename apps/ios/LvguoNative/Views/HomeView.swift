@@ -1177,7 +1177,7 @@ struct HomeView: View {
     ) -> some View {
         // CatTV 全出血无圆角；其余保持原圆角
         let radius: CGFloat = catTV ? 0 : heroCornerRadius
-        NavigationLink {
+        return NavigationLink {
             DramaDetailView(
                 provider: provider,
                 item: item,

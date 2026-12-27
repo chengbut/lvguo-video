@@ -2816,6 +2816,7 @@ fun HomeScreen(
                     BoxWithConstraints(
                         Modifier.weight(1f).fillMaxWidth(),
                     ) {
+                        val heroAvailHeightDp = maxHeight.value
                         when {
                             showRankings -> RankingsContent()
                             !hasModule && items.isEmpty() &&
@@ -2872,7 +2873,7 @@ fun HomeScreen(
                                             it.drama
                                         },
                                     availableHeightDp =
-                                        maxHeight.value,
+                                        heroAvailHeightDp,
                                 )
                             }
                         }
