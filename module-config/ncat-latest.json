@@ -1,1 +1,12 @@
-{"id": "ncat", "name": "绿果影视", "version": "1.0.10", "sha256": "eda544441597244d74000ae079eaa21b80f51b6a73d08fae260dd96bebf0591f", "size": 12967, "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip", "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip", "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat-1.0.10.zip", "released_at": "2026-12-27T13:43:00Z", "note": "1.0.10 原网飞猫改名绿果影视(id仍ncat);高质量多线:极速蓝光>超清>蓝光10>大陆专用>HN>IK,详情预热取流零请求,backupUrls全挂自适应切线保可播。真机未验。"}
+{
+  "id": "ncat",
+  "name": "网飞猫",
+  "version": "1.0.12",
+  "sha256": "a5336bcdf6edbbc2de032fb595c82f6448716bfd9db59a58f0a8948f52791b96",
+  "size": 14442,
+  "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
+  "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat-1.0.12.zip",
+  "released_at": "2026-12-27T15:23:08Z",
+  "note": "1.0.12 显示名由绿果影视改回网飞猫(id仍ncat,收藏/历史不丢);线路逻辑不变,含1.0.11健康排行/清晰度线路名与1.0.10多线自适应保可播。真机未验。"
+}
