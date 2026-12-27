@@ -713,6 +713,30 @@ enum LocalStreamPlayback {
         // 对本地流生效，红果等原生源的 403 掷骰
         // 子等待节奏不受影响
         request.isLocalStreamAttempt = true
+        // 源声明软件内核（腾讯 1.1.20 起 kernel=software/
+        // preferSoftwareKernel/forceSoftwareDecode，老板定）：
+        // 系统内核接腾讯 http/IP mp4 涓流转圈黑屏，声明在场
+        // 直接软解起播，不等失败恢复链
+        let kernelDeclared =
+            JSON.dictString(data["kernel"]) == "software"
+            || JSON.dictString(data["playerKernel"]) == "software"
+            || LocalStreamContract.boolValue(
+                data["preferSoftwareKernel"])
+            || LocalStreamContract.boolValue(
+                data["forceSoftwareDecode"])
+            || streams.contains {
+                JSON.dictString($0["kernel"]) == "software"
+                    || LocalStreamContract.boolValue(
+                        $0["preferSoftwareKernel"])
+                    || LocalStreamContract.boolValue(
+                        $0["forceSoftwareDecode"])
+            }
+        if kernelDeclared {
+            request.forceSoftwareDecode = true
+            DiaryStore.shared.add(
+                "localStream源声明软件内核，软解起播 平台="
+                    + accountId)
+        }
         let prepared = request.applyingHost403Preference(
             logContext: "localStream起播")
         // 涓流记忆把关（227 腾讯）：同平台同形
