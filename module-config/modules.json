@@ -62,13 +62,13 @@
     },
     {
       "id": "ncat",
-      "name": "绿果影视",
-      "version": "1.0.10",
-      "description": "1.0.10 改名绿果影视(id仍ncat);极速蓝光>超清>蓝光10>大陆专用>HN>IK多线自适应保可播;网格-only/不登官方;真机未验",
+      "name": "网飞猫",
+      "version": "1.0.12",
+      "description": "1.0.12 显示名由绿果影视改回网飞猫(id仍ncat,收藏/历史不丢);含健康排行/清晰度线路名与多线自适应保可播;网格-only/不登官方;真机未验",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
-      "sha256": "eda544441597244d74000ae079eaa21b80f51b6a73d08fae260dd96bebf0591f",
-      "size": 12967
+      "sha256": "a5336bcdf6edbbc2de032fb595c82f6448716bfd9db59a58f0a8948f52791b96",
+      "size": 14442
     },
     {
       "id": "adult3",
