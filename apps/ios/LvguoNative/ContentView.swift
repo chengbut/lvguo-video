@@ -642,12 +642,20 @@ private struct WholeInterfaceTabSwipeInstaller:
         }
 
         func install(from view: UIView) {
-            guard let window = view.window
-                ?? UIApplication.shared.connectedScenes
-                    .compactMap { $0 as? UIWindowScene }
-                    .flatMap { $0.windows }
-                    .first(where: { $0.isKeyWindow })
-            else { return }
+            var window = view.window
+            if window == nil {
+                for scene in UIApplication.shared
+                    .connectedScenes {
+                    guard let scene = scene as? UIWindowScene
+                    else { continue }
+                    if let key = scene.windows.first(
+                        where: { $0.isKeyWindow }) {
+                        window = key
+                        break
+                    }
+                }
+            }
+            guard let window else { return }
             guard installedWindow !== window else { return }
             installedWindow = window
             let pan = UIPanGestureRecognizer(
