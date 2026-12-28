@@ -98,6 +98,8 @@ struct DramaDetailView: View {
     /// 启动）与内嵌网页播放（爱优腾）共用一个
     /// fullScreenCover，见 DetailLaunch 注释
     @State private var detailLaunch: DetailLaunch?
+    /// 258 退出播放白屏：背景 drawingGroup 光栅层被全屏播放盖住后不重绘，关页 bump 强制重建背景
+    @State private var coverRefreshToken = 0
     /// 最近一次网页播放目标：关页时若源标记需重登，
     /// 把页内新登录会话回传源（onDismiss 时
     /// detailLaunch 已置空，靠这里留一份）
@@ -351,6 +353,7 @@ struct DramaDetailView: View {
             }
             .ignoresSafeArea()
             .drawingGroup()
+            .id(coverRefreshToken)
         }
         .zoomDestination(
             namespace: zoomNamespace, sourceID: zoomSourceID
@@ -491,7 +494,11 @@ struct DramaDetailView: View {
         // 反应的主嫌疑，见 DetailLaunch）
         .fullScreenCover(
             item: $detailLaunch,
-            onDismiss: { reportWebSessionIfNeeded() }
+            onDismiss: {
+                coverRefreshToken += 1
+                DiaryStore.shared.add("退出播放回详情：背景强制重绘 token=\(coverRefreshToken)")
+                reportWebSessionIfNeeded()
+            }
         ) { launch in
             switch launch {
             case .player(let player):
