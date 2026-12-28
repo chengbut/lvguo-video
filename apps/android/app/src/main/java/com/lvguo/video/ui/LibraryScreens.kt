@@ -3921,6 +3921,11 @@ fun MineScreen(
         expandedSection = when (category) {
             "账号" -> "绿果账号"
             "诊断" -> "我的系统"
+            // 10120 共用：左栏聚焦只滚动定位右栏卡，
+            // 不展开弹窗——穿越左栏去外观/播放时不被
+            // 弹窗拦截（同资源项口径）；确认键才打开
+            // 勾选页（见左栏 clickable 共用分支）
+            "共用" -> null
             else -> category
         }
         val target = if (category == "账号") {
@@ -3970,7 +3975,8 @@ fun MineScreen(
                 ),
             )
             listOf(
-                "账号", "资源", "外观", "播放", "存储", "诊断",
+                "账号", "资源", "共用", "外观", "播放",
+                "存储", "诊断",
             ).forEach { category ->
                 val selected = category == tvMineCategory
                 Box(
@@ -4000,6 +4006,11 @@ fun MineScreen(
                         .clickable {
                             if (category == "资源") {
                                 onOpenResources()
+                            } else if (category == "共用") {
+                                // 10120 确认打开共用勾选页；
+                                // 页内整行开关遥控确认切换
+                                selectTvCategory(category)
+                                expandedSection = "共用历史"
                             } else {
                                 selectTvCategory(category)
                             }
@@ -5021,6 +5032,7 @@ fun MineScreen(
         // 进度（同剧规范化标题合并），未勾选严格隔离；
         // 取消勾选只拆分显示不删记录，重新勾选恢复。
         MineEntryCard(
+            modifier = tvCardOffsetModifier("共用"),
             kind = "appearance", title = "共用历史与收藏",
             subtitle = if (settings.sharedHistorySources.isEmpty()) {
                 "未勾选，各源历史与收藏严格隔离"
