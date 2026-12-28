@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# build260 publish retrigger
+# build261 publish
 # iOS 244: fetch successful build-ios run artifacts (ubuntu, no mac queue),
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="d4269e2d0ffb6272a06e9cb8fb94a2840d9c4fb5"; EXPECT_BUILD="260"
+REPO="${REPO:?}"; HEAD_SHA="70a3d508f29ae2b6ad5bffce3da238c65d0b79e1"; EXPECT_BUILD="261"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
