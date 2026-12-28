@@ -659,7 +659,7 @@ private struct WholeInterfaceTabSwipeInstaller:
             guard let window else { return }
             guard installedWindow !== window else { return }
             installedWindow = window
-            let pan = UIPanGestureRecognizer(
+            let pan = HorizontalOnlyPanGestureRecognizer(
                 target: self, action: #selector(handle(_:)))
             pan.delegate = self
             pan.cancelsTouchesInView = false
@@ -737,5 +737,38 @@ private struct WholeInterfaceTabSwipeInstaller:
         ) -> Bool {
             true
         }
+    }
+}
+
+/// 只认横向的 pan（build260 修上下切集回归）：
+/// 窗口 pan 与推荐流 ScrollView 的 pan 互斥，
+/// 普通 pan 一识别就让纵向滚动判失败。移动超
+/// 10pt 且纵向占优时自判失败，把手势还给
+/// ScrollView 上下切集；横向明确占优才继续。
+private final class HorizontalOnlyPanGestureRecognizer:
+    UIPanGestureRecognizer {
+    private var startLocation: CGPoint?
+    override func touchesBegan(
+        _ touches: Set<UITouch>, with event: UIEvent) {
+        startLocation = touches.first?.location(in: view)
+        super.touchesBegan(touches, with: event)
+    }
+    override func touchesMoved(
+        _ touches: Set<UITouch>, with event: UIEvent) {
+        if state == .possible,
+           let start = startLocation,
+           let now = touches.first?.location(in: view) {
+            let dx = abs(now.x - start.x)
+            let dy = abs(now.y - start.y)
+            if max(dx, dy) > 10, dy >= dx {
+                state = .failed
+                return
+            }
+        }
+        super.touchesMoved(touches, with: event)
+    }
+    override func reset() {
+        startLocation = nil
+        super.reset()
     }
 }

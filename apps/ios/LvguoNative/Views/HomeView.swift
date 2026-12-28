@@ -1625,7 +1625,7 @@ struct HomeView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
-                .glassEffect(.clear.tint(.red.opacity(0.05)), in: RoundedRectangle(cornerRadius: 16))
+                .glassEffect(.clear.tint(.red.opacity(0.03)), in: RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal, sectionPad(catTV))
             }
 

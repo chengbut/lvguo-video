@@ -3002,7 +3002,7 @@ private struct FeedCellView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(.white.opacity(0.14), in: Capsule())
+                .background(.white.opacity(0.08), in: Capsule())
                 // 视觉胶囊不变，命中高扩到 44
                 .frame(minHeight: 44)
                 .contentShape(Capsule())
@@ -3120,6 +3120,8 @@ private struct FeedCellView: View {
         }
         .onChange(of: isActive) { _, active in
             if active {
+                DiaryStore.shared.add(
+                    "上下切集：推荐流切到《\(item.title)》")
                 // 接管量化起点（2.2.6 线 1）：成为当前
                 // 条的这一刻记下，影子接管日记据此算
                 // 「滑过去多久画面动起来」
