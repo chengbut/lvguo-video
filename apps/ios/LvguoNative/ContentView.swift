@@ -693,7 +693,7 @@ private struct WholeInterfaceTabSwipeInstaller:
             shouldReceive touch: UITouch
         ) -> Bool {
             guard let window = gestureRecognizer.view
-            else { return false }
+                as? UIWindow else { return false }
             startPoint = touch.location(in: window)
             if startPoint.x < 28 { return false }
             if startPoint.y > window.bounds.height - 100 {
