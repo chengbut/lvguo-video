@@ -31,6 +31,9 @@ struct ContentView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var settingsStore: SettingsStore
     @StateObject private var tabSelection: TabSelectionStore
+    /// 页签跟手位移（build261）：左右滑拖动中整页
+    /// 跟手偏移（阻尼 0.35），松手弹簧吸附
+    @State private var tabDragOffset: CGFloat = 0
 
     /// initialTab 只在启动时由 App 传入一次（见
     /// TabSelectionStore.init 的注释）；运行中切页
@@ -101,6 +104,7 @@ struct ContentView: View {
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
+        .offset(x: tabDragOffset)
         .environmentObject(tabSelection)
         // build259 老板定：整体界面左右滑动切换
         // 导航栏页签（全屏横滑，左滑下一页签、
@@ -115,7 +119,24 @@ struct ContentView: View {
                     TabSelectionStore.mine,
                     TabSelectionStore.search],
                 selected: tabSelection.selected,
-                onSwitch: { tabSelection.selected = $0 }
+                onSwitch: { tag in
+                    withAnimation(.spring(
+                        response: 0.38,
+                        dampingFraction: 0.86)) {
+                        tabSelection.selected = tag
+                        tabDragOffset = 0
+                    }
+                },
+                onDrag: { dx in
+                    tabDragOffset = dx * 0.35
+                },
+                onDragEnd: {
+                    withAnimation(.spring(
+                        response: 0.38,
+                        dampingFraction: 0.86)) {
+                        tabDragOffset = 0
+                    }
+                }
             )
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
@@ -611,6 +632,8 @@ private struct WholeInterfaceTabSwipeInstaller:
     var visibleTags: [Int]
     var selected: Int
     var onSwitch: (Int) -> Void
+    var onDrag: (CGFloat) -> Void = { _ in }
+    var onDragEnd: () -> Void = {}
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -667,20 +690,40 @@ private struct WholeInterfaceTabSwipeInstaller:
         }
 
         @objc private func handle(_ pan: UIPanGestureRecognizer) {
-            guard pan.state == .ended,
-                  let window = pan.view as? UIWindow
+            guard let window = pan.view as? UIWindow
             else { return }
+            // 跟手动效（build261）：横向占优才报位移，
+            // 纵向滚动不跟手；松手弹簧吸附回位
+            if pan.state == .changed {
+                let t = pan.translation(in: window)
+                if abs(t.x) > abs(t.y) * 1.5 {
+                    parent.onDrag(t.x)
+                }
+                return
+            }
+            if pan.state == .cancelled
+                || pan.state == .failed {
+                parent.onDragEnd()
+                return
+            }
+            guard pan.state == .ended else { return }
             let t = pan.translation(in: window)
             guard abs(t.x) >= 70,
                   abs(t.x) > abs(t.y) * 1.5,
                   startPoint.x >= 28,
                   startPoint.y < window.bounds.height - 100
-            else { return }
+            else {
+                parent.onDragEnd()
+                return
+            }
             let tags = parent.visibleTags
             guard let index = tags.firstIndex(
                 of: parent.selected) else { return }
             let next = t.x < 0 ? index + 1 : index - 1
-            guard tags.indices.contains(next) else { return }
+            guard tags.indices.contains(next) else {
+                parent.onDragEnd()
+                return
+            }
             DiaryStore.shared.add(
                 "左右滑切页签：整体界面\(t.x < 0 ? "左" : "右")滑"
                     + "切到页签 \(tags[next])"

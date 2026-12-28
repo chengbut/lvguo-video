@@ -2695,7 +2695,6 @@ private struct FeedCellView: View {
     /// 长按快进（build259）：触发中标记+序贯手势
     /// 已跟踪，松手/滑走恢复常速
     @State private var boostActive = false
-    @State private var boostPressTracked = false
     /// 画面区点按暂停/播放的中央闪现图标（修复轮 28）
     @State private var flashSymbol: String?
     @State private var flashGeneration = 0
@@ -3087,21 +3086,18 @@ private struct FeedCellView: View {
         // 手势，长按 0.45 秒触发倍速、松手恢复；
         // simultaneous 不仲裁点按暂停与上下滑切条
         // （移动超 12pt 长按自动失效，滑动优先）
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45,
-                             maximumDistance: 12)
-                .sequenced(before: DragGesture(
-                    minimumDistance: 0, coordinateSpace: .local))
-                .onChanged { value in
-                    if case .second = value, !boostPressTracked {
-                        boostPressTracked = true
-                        beginFeedBoost()
-                    }
-                }
-                .onEnded { _ in
-                    boostPressTracked = false
-                    endFeedBoost()
-                }
+        // build261 真凶修复：259 的序贯 DragGesture
+        // (minimumDistance:0) 挂在格子上抢分页
+        // ScrollView 的纵向 pan，上下切集消失；260
+        // 改窗口 pan 没治到它。改 UIKit 长按旁观：
+        // cancelsTouches=false+simultaneous，移动
+        // 超 12pt 自行失效，纵向滚动最高优先。
+        .background(
+            FeedBoostLongPressInstaller(
+                onBegan: { beginFeedBoost() },
+                onEnded: { endFeedBoost() }
+            )
+            .allowsHitTesting(false)
         )
         .onChange(of: box.endedOpenToken) { _, _ in
             // 播完自动进播放界面（build259）
@@ -3826,5 +3822,66 @@ private struct MarqueeText: View {
         ) {
             offset = distance
         }
+    }
+}
+
+/// 长按快进旁观手势（build261）：UILongPress 挂
+/// 格子宿主视图，只旁观不拦截——cancelsTouches
+/// =false、与一切手势 simultaneous、allowable
+/// Movement=12（滑动即失效），分页 ScrollView
+/// 上下切集不受任何影响。
+private struct FeedBoostLongPressInstaller:
+    UIViewRepresentable {
+    var onBegan: () -> Void
+    var onEnded: () -> Void
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView(frame: .zero)
+        v.isUserInteractionEnabled = false
+        DispatchQueue.main.async {
+            context.coordinator.install(from: v)
+        }
+        return v
+    }
+    func updateUIView(_ v: UIView, context: Context) {
+        context.coordinator.parent = self
+        DispatchQueue.main.async {
+            context.coordinator.install(from: v)
+        }
+    }
+    final class Coordinator: NSObject,
+        UIGestureRecognizerDelegate {
+        var parent: FeedBoostLongPressInstaller
+        private weak var installedOn: UIView?
+        init(parent: FeedBoostLongPressInstaller) {
+            self.parent = parent
+        }
+        func install(from view: UIView) {
+            guard let host = view.superview,
+                  installedOn !== host else { return }
+            installedOn = host
+            let lp = UILongPressGestureRecognizer(
+                target: self, action: #selector(handle(_:)))
+            lp.minimumPressDuration = 0.45
+            lp.allowableMovement = 12
+            lp.cancelsTouchesInView = false
+            lp.delegate = self
+            host.addGestureRecognizer(lp)
+        }
+        @objc private func handle(
+            _ lp: UILongPressGestureRecognizer) {
+            switch lp.state {
+            case .began: parent.onBegan()
+            case .ended, .cancelled, .failed:
+                parent.onEnded()
+            default: break
+            }
+        }
+        func gestureRecognizer(
+            _ g: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other:
+                UIGestureRecognizer) -> Bool { true }
     }
 }
