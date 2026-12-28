@@ -1148,10 +1148,16 @@ fun LvguoApp(
         // 已缓存直接用，未缓存按总集数合成占位选集立即进
         // 播放页，取流在播放页内完成，不先跳详情等加载。
         fun playHistory(item: UiHistoryItem) {
-            val cached = appState.chaptersFor(item.drama.id)
+            // 507 共用源起播选优：健康明显更优的勾选
+            // 共用源同剧条目顶替起播，集号/进度不变
+            val drama = appState.preferredSharedDrama(
+                item.drama, item.chapterIndex,
+            )
+            val cached = appState.chaptersFor(drama.id)
             // 283 占位选集封顶，脏数据大集数防 OOM 闪退
             val count = maxOf(
                 cached.size, item.totalEpisodes,
+                drama.totalEpisodes,
                 item.chapterIndex.coerceAtMost(1999) + 1, 1,
             ).coerceAtMost(2000)
             val chapters = cached.ifEmpty {
@@ -1162,7 +1168,7 @@ fun LvguoApp(
             val index = item.chapterIndex
                 .coerceIn(0, chapters.lastIndex)
             play(
-                item.drama, chapters, index,
+                drama, chapters, index,
                 if (item.finished) 0L else item.positionMs,
             )
         }

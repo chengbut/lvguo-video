@@ -196,6 +196,8 @@ class AppState(context: Context) {
         get() = if (tvDevice) 25_000L else 9_000L
     private val moduleStore = ModuleStore(appContext)
     private val historyStore = HistoryStore(appContext)
+    /** 507 共用源健康记账（起播选优一期）。 */
+    private val sourceHealth = SourceHealthStore(appContext)
     private val settingsStore = SettingsStore(appContext)
     private val downloadStore = DownloadStore(appContext)
     private val accountProfiles = java.util.concurrent.ConcurrentHashMap<String, AccountProfile>()
@@ -7069,6 +7071,14 @@ class AppState(context: Context) {
                     throw ModuleException("取流超时（${timeoutMs / 1000}秒）")
                 }
                 variantCache[key] = variants to System.currentTimeMillis()
+                sourceHealth.record(
+                    drama.source.ifEmpty {
+                        moduleStore.currentSourceId
+                    },
+                    ok = true,
+                    latencyMs = System.currentTimeMillis() -
+                        startedAt,
+                )
                 DiaryStore.add(
                     "取流耗时：《${drama.title}》第${chapterIndex + 1}集 " +
                         "${System.currentTimeMillis() - startedAt}ms " +
@@ -7097,6 +7107,11 @@ class AppState(context: Context) {
                 }
             }
         }
+        sourceHealth.record(
+            drama.source.ifEmpty { moduleStore.currentSourceId },
+            ok = false,
+            latencyMs = System.currentTimeMillis() - startedAt,
+        )
         throw lastError ?: ModuleException("取流失败")
     }
 
@@ -8257,6 +8272,46 @@ class AppState(context: Context) {
                 SharedLibrary.normalizeTitle(it.drama.title) ==
                 key
         }
+    }
+
+    /**
+     * 507 共用源自适应起播选优（一期）：当前源在
+     * 勾选集且同键共用源有原始条目时，比较健康分
+     * （取流成功率+速度记账）；异源明显更优（高
+     * 15 分且本源低于 70）才换源起播，进度走合并
+     * 最大值续播。未勾选源永不参与。详情页选集属
+     * 原源、卡顿中途跨源切备线为二期，本期只在
+     * 历史/收藏继续播入口选优（选集可合成占位）。
+     */
+    fun preferredSharedDrama(
+        drama: UiDrama, chapterIndex: Int,
+    ): UiDrama {
+        val source = drama.source.ifEmpty {
+            moduleStore.currentSourceId
+        }
+        val shared = settings.sharedHistorySources
+        if (source !in shared) return drama
+        val key = SharedLibrary.normalizeTitle(drama.title)
+        if (key.isEmpty()) return drama
+        val currentScore = sourceHealth.score(source)
+        if (currentScore >= 70) return drama
+        val best = historyStore.entries
+            .filter {
+                it.source in shared && it.source != source &&
+                    it.resolvedSharedKey == key &&
+                    (it.totalEpisodes == 0 ||
+                        it.totalEpisodes > chapterIndex)
+            }
+            .maxByOrNull { sourceHealth.score(it.source) }
+            ?: return drama
+        val bestScore = sourceHealth.score(best.source)
+        if (bestScore < currentScore + 15) return drama
+        DiaryStore.add(
+            "共用源起播选优：《${drama.title}》$source" +
+                "(健康$currentScore)→${best.source}" +
+                "(健康$bestScore)，进度共用续播",
+        )
+        return best.toDramaItem().toUi(watched = true)
     }
 
     /** 506 共用口径星标：同键勾选源任一收藏即收藏。 */

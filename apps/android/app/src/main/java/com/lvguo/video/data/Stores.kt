@@ -719,6 +719,75 @@ class HistoryStore(context: Context) {
 }
 
 /**
+ * 507 共用源健康记账（一期）：按源记取流成功/失败
+ * 与耗时均值，落盘跨重启；分数 0-100（成功率 70 +
+ * 速度 30，无数据中性 50）。只用于勾选共用源之间
+ * 起播选优，不串未勾选源；卡顿跨源切备线为二期。
+ */
+class SourceHealthStore(context: Context) {
+    private val prefs = context.applicationContext
+        .getSharedPreferences("lvguo_data", Context.MODE_PRIVATE)
+
+    @Synchronized
+    fun record(source: String, ok: Boolean, latencyMs: Long) {
+        if (source.isEmpty()) return
+        val root = load()
+        val item = root.optJSONObject(source) ?: JSONObject()
+        var okCount = item.optInt("ok")
+        var failCount = item.optInt("fail")
+        // 计数衰减：旧账不永久压住已恢复的源
+        if (okCount + failCount >= 50) {
+            okCount /= 2
+            failCount /= 2
+        }
+        if (ok) okCount++ else failCount++
+        val prevLat = item.optLong("lat")
+        val lat = if (ok && latencyMs > 0) {
+            if (prevLat > 0) (prevLat * 3 + latencyMs) / 4
+            else latencyMs
+        } else {
+            prevLat
+        }
+        item.put("ok", okCount)
+        item.put("fail", failCount)
+        item.put("lat", lat)
+        item.put("last", System.currentTimeMillis())
+        root.put(source, item)
+        prefs.edit().putString(KEY, root.toString()).apply()
+    }
+
+    @Synchronized
+    fun score(source: String): Int {
+        val item = load().optJSONObject(source) ?: return 50
+        val ok = item.optInt("ok")
+        val fail = item.optInt("fail")
+        if (ok + fail == 0) return 50
+        val rate = ok * 70 / (ok + fail)
+        val lat = item.optLong("lat")
+        val speed = when {
+            lat <= 0L -> 15
+            lat <= 2_000L -> 30
+            lat >= 15_000L -> 0
+            else -> (30 * (15_000L - lat) / 13_000L).toInt()
+        }
+        return (rate + speed).coerceIn(0, 100)
+    }
+
+    private fun load(): JSONObject {
+        val text = prefs.getString(KEY, null) ?: return JSONObject()
+        return try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            JSONObject()
+        }
+    }
+
+    private companion object {
+        const val KEY = "source_health"
+    }
+}
+
+/**
  * 应用设置：SharedPreferences + JSON 对象，键名与 iOS/Flutter LocalStore 对齐
  * （themeMode / pureBlack / themeColor / displayMode / historyTab /
  * blurCoversButton / blurAllCovers / launchOnFavorites / quality 等）。
