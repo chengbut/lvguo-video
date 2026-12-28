@@ -3,7 +3,7 @@
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="e4e041920cce4e6b6711efa39b058a7d2207025f"; EXPECT_BUILD="256"
+REPO="${REPO:?}"; HEAD_SHA="6d7d151b5ffb00106c7e7ec0a9662647110a46fd"; EXPECT_BUILD="258"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
@@ -45,7 +45,7 @@ entry={
  "buildVersion":str(expect),
  "date":datetime.date.today().isoformat(),
  "downloadURL":"https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
- "localizedDescription":f"1.0.0({expect})：CatTV竖版+网飞猫适配+横屏导航栏+宿主接口版本2(支持api1和2)+清晰度线路名健康排行。真机未验",
+ "localizedDescription":f"1.0.0({expect})：腾讯源软件内核声明软解起播+退出播放详情白屏修复。真机未验",
  "size":size,"version":"1.0.0"}
 for fn,prefix in [('altstore-source.json',''),('altstore-source-cn.json','https://gh-proxy.com/')]:
     d=json.load(open(fn)); vs=d['apps'][0]['versions']
