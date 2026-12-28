@@ -458,11 +458,29 @@ struct ModuleProvider {
             failedSiteId: failedSiteId,
             failedLineName: failedLineName
         )
-        let result = try await pool.call("resolveMedia", arguments: [task])
-        guard let media = result as? [String: Any] else {
-            throw ModuleError.bridge("模块播放结果格式无效")
+        // build262 共用源健康记账（一期）：取流
+        // 成功率+耗时按源落盘，供勾选源起播选优；
+        // 锁集/external 是源已响应算成功，无可播
+        // 地址算失败。记账不影响取流结果
+        let startedAt = Date()
+        do {
+            let result = try await pool.call("resolveMedia", arguments: [task])
+            guard let media = result as? [String: Any] else {
+                throw ModuleError.bridge("模块播放结果格式无效")
+            }
+            let plan = MediaPlan.parse(media)
+            SourceHealthStore.record(
+                source: manifest.id,
+                ok: plan.isPlayable || plan.external != nil
+                    || plan.lockedInfo != nil,
+                latencyMs: Date().timeIntervalSince(startedAt) * 1000)
+            return plan
+        } catch {
+            SourceHealthStore.record(
+                source: manifest.id, ok: false,
+                latencyMs: Date().timeIntervalSince(startedAt) * 1000)
+            throw error
         }
-        return MediaPlan.parse(media)
     }
 
     /// account(command, payload) → 账号命令。timeout

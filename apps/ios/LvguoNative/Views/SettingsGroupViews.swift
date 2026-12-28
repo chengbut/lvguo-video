@@ -648,6 +648,50 @@ struct HomeRecommendSettingsView: View {
                     disabled: !appearance.blurCoversButton
                 )
             }
+            // build262 共用历史与收藏多选（默认网飞猫
+            // +大师兄）：勾选源之间合并历史/收藏/进度，
+            // 未勾选严格隔离；取消不删记录、全取消不
+            // 回弹；18+ 源不进勾选列表保隔离红线
+            GlassSettingsCard {
+                ValueSettingsRow(
+                    title: "共用历史与收藏",
+                    subtitle: settings.sharedHistorySources.isEmpty
+                        ? "未勾选，各源历史与收藏严格隔离"
+                        : "已勾选 \(settings.sharedHistorySources.count) 个源，勾选源之间共用；取消勾选不会删除记录")
+                let shareable = moduleStore.modules.filter {
+                    $0.isUsable && $0.manifest?.adult != true
+                }
+                if shareable.isEmpty {
+                    SettingsNote(
+                        text: "暂无已安装站源，默认勾选网飞猫与大师兄影视，装好后生效。")
+                }
+                ForEach(shareable, id: \.id) { module in
+                    SettingsRowDivider()
+                    SwitchSettingsRow(
+                        title: module.name.isEmpty
+                            ? module.id : module.name,
+                        subtitle: settings.sharedHistorySources
+                            .contains(module.id)
+                            ? "已共用：与其它勾选源合并显示"
+                            : "未共用：历史与收藏只在本源显示",
+                        isOn: Binding(
+                            get: {
+                                settings.sharedHistorySources
+                                    .contains(module.id)
+                            },
+                            set: { checked in
+                                var next = Set(
+                                    settings.sharedHistorySources)
+                                if checked {
+                                    next.insert(module.id)
+                                } else {
+                                    next.remove(module.id)
+                                }
+                                settings.sharedHistorySources =
+                                    Array(next).sorted()
+                            }))
+                }
+            }
             SettingsNote(
                 text: "这些偏好保存在本机，改完立即生效；打开应用时显示收藏页在下次启动时生效。首页呈现按当前源分别保存，切源后各源记各自的选择。"
             )

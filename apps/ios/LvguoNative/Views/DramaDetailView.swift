@@ -212,12 +212,23 @@ struct DramaDetailView: View {
     }
 
     private var historyEntry: StationHistoryEntry? {
-        historyStore.entry(forDramaId: displayDrama.id)
+        // build262 共用口径：本源无条目时同键勾选
+        // 源合并条目（进度已取最大）也可续播
+        let drama = displayDrama
+        return historyStore.bestProgressEntry(
+            dramaId: drama.id, title: drama.title,
+            source: drama.source.isEmpty
+                ? provider.manifest.id : drama.source)
     }
 
-    /// 是否已收藏（修复轮 27）
+    /// 是否已收藏（修复轮 27；build262 共用口径：
+    /// 同键勾选源任一收藏即收藏）
     private var isFavorite: Bool {
-        historyEntry?.favorite ?? false
+        let drama = displayDrama
+        return historyStore.isFavoriteShared(
+            dramaId: drama.id, title: drama.title,
+            source: drama.source.isEmpty
+                ? provider.manifest.id : drama.source)
     }
 
     /// 底部 toast 统一入口：序号递增保证同文案
@@ -232,7 +243,21 @@ struct DramaDetailView: View {
     /// 收藏时按源回的目标值 set，当前星标已是
     /// 目标值就不动，避免回调把星标翻反
     private func applyFavorite(drama: DramaItem, target: Bool) {
-        if let entry = historyStore.entry(forDramaId: drama.id) {
+        let source = drama.source.isEmpty
+            ? provider.manifest.id : drama.source
+        if !target {
+            // build262 取消收藏跨勾选源逐条摘标记+
+            // 墓碑；本源无条目（只共用源收藏）也能
+            // 清干净不回弹
+            if let entry = historyStore.entry(
+                forDramaId: drama.id) {
+                historyStore.setFavorite(
+                    dramaId: entry.dramaId, favorite: false)
+            }
+            historyStore.setFavoriteSharedByTitle(
+                title: drama.title, source: source,
+                favorite: false)
+        } else if let entry = historyStore.entry(forDramaId: drama.id) {
             if entry.favorite != target {
                 historyStore.setFavorite(
                     dramaId: entry.dramaId, favorite: target
@@ -258,8 +283,7 @@ struct DramaDetailView: View {
         // 先捕获当前条目再算目标值：星标只翻
         // 点按那一刻的剧，不受后续切季影响
         let drama = displayDrama
-        let current = historyStore.entry(
-            forDramaId: drama.id)?.favorite ?? false
+        let current = isFavorite
         applyFavorite(drama: drama, target: !current)
     }
 

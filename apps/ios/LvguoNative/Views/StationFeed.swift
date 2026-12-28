@@ -1322,7 +1322,12 @@ final class FeedShadowBox: ObservableObject {
             } ?? StationPlaybackFactory.resumeIndex(
                 chapters: detail.chapters,
                 entry: self.context.historyStore
-                    .entry(forDramaId: detail.drama.id)
+                    .bestProgressEntry(
+                        dramaId: detail.drama.id,
+                        title: detail.drama.title,
+                        source: detail.drama.source.isEmpty
+                            ? provider.manifest.id
+                            : detail.drama.source)
             )
             self.drama = detail.drama
             self.chapters = detail.chapters
@@ -1360,7 +1365,10 @@ final class FeedShadowBox: ObservableObject {
         // 梯子且与续播目标一致时，不拉 detail 直接
         // 取址装载；详情改播后后台拉、升级选集会话
         let previewEntry = context.historyStore
-            .entry(forDramaId: item.id)
+            .bestProgressEntry(
+                dramaId: item.id, title: item.title,
+                source: item.source.isEmpty
+                    ? provider.manifest.id : item.source)
         if let chapter = StationPlaybackFactory
             .usablePreviewChapter(item: item, entry: previewEntry) {
             let outcome = await attemptPreviewActivation(
@@ -1382,7 +1390,10 @@ final class FeedShadowBox: ObservableObject {
         guard generation == activationGeneration else { return .deferred }
         drama = detail.drama
         chapters = detail.chapters
-        let entry = context.historyStore.entry(forDramaId: drama.id)
+        let entry = context.historyStore.bestProgressEntry(
+            dramaId: drama.id, title: drama.title,
+            source: drama.source.isEmpty
+                ? provider.manifest.id : drama.source)
         let index = StationPlaybackFactory.resumeIndex(
             chapters: chapters, entry: entry
         )
@@ -1530,7 +1541,10 @@ final class FeedShadowBox: ObservableObject {
     @MainActor
     private func loadShadowFromCaches(generation: Int) async {
         let provider = context.provider
-        let entry = context.historyStore.entry(forDramaId: item.id)
+        let entry = context.historyStore.bestProgressEntry(
+            dramaId: item.id, title: item.title,
+            source: item.source.isEmpty
+                ? provider.manifest.id : item.source)
         // 内嵌梯子（抖音 1.0.8）：影子预开也不等
         // 详情，预解析走内嵌集、会话先单集，激活
         // 后后台升级完整选集（同正式激活口径）
@@ -1900,9 +1914,12 @@ final class FeedShadowBox: ObservableObject {
     @MainActor
     func syncFromHistory() {
         guard let session,
-              let entry = context.historyStore.entry(
-                forDramaId: drama.id
-              )
+              let entry = context.historyStore
+                  .bestProgressEntry(
+                      dramaId: drama.id, title: drama.title,
+                      source: drama.source.isEmpty
+                          ? context.provider.manifest.id
+                          : drama.source)
         else { return }
         let historyIndex = StationPlaybackFactory.resumeIndex(
             chapters: chapters, entry: entry
@@ -2120,6 +2137,12 @@ struct StationFeedView: View {
             }
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: $activeId)
+            // build262 停稳导航栏出现
+            .onScrollPhaseChange { _, phase in
+                if phase == .idle {
+                    tabSelection.tabBarExpanded = true
+                }
+            }
             // 下拉刷新换批（抖音 1.0.15）：第一条处
             // 下拉触发，seen=池内 id/sourceId 双写 +
             // 已看记录（最近优先），源绕缓存换一批
@@ -2189,6 +2212,7 @@ struct StationFeedView: View {
             pauseAllFeedEngines()
         }
         .onChange(of: activeId) { _, newId in
+            tabSelection.tabBarExpanded = true
             if let newId { FeedSeenStore.markSeen(newId) }
             // 首帧闸未放行时滑条也不启动预取/影子
             // （当前条自己起播优先，撤盖后统一补）
@@ -2346,7 +2370,11 @@ struct StationFeedView: View {
                 resolveCache.prefetch(
                     item: ahead, provider: provider,
                     detailCache: detailCache,
-                    entry: historyStore.entry(forDramaId: ahead.id),
+                    entry: historyStore.bestProgressEntry(
+                        dramaId: ahead.id, title: ahead.title,
+                        source: ahead.source.isEmpty
+                            ? provider.manifest.id
+                            : ahead.source),
                     warmFull: offset == 1
                 )
             }
@@ -2718,6 +2746,16 @@ private struct FeedCellView: View {
     /// coverWaitGeneration 作废旧轮询，coverShownAt
     /// 记盖图起始时刻供撤除日记算耗时
     @State private var coverLifted = false
+    /// build262 流内弹幕（本源优先/自动适配）
+    @EnvironmentObject private var danmakuPreferences:
+        DanmakuPreferencesStore
+    @StateObject private var danmakuController =
+        DanmakuController()
+    @State private var danmakuLoadedKey = ""
+    /// build262 推荐流灵动岛：只要播放就上岛
+    @StateObject private var activityManager =
+        PlaybackActivityManager()
+    @State private var islandKey = ""
     @State private var coverWaitGeneration = 0
     @State private var coverShownAt: Date?
     init(
@@ -3050,6 +3088,31 @@ private struct FeedCellView: View {
                     .padding(.top, 90)
                     .allowsHitTesting(false)
             }
+            // build262 流内弹幕渲染（偏好真生效，
+            // 与播放页快捷设置同一份同步）
+            if isActive, started {
+                DanmakuOverlay(
+                    engine: engine,
+                    controller: danmakuController)
+                    .frame(
+                        width: cellSize.width,
+                        height: cellSize.height)
+                    .allowsHitTesting(false)
+            }
+            // build262 暂停暂停键常驻
+            if isActive, started, engine.isPaused,
+               !gate.suspended, !showPlayer,
+               session != nil {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 40, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .padding(20)
+                    .background(.black.opacity(0.35), in: Circle())
+                    .frame(
+                        width: cellSize.width,
+                        height: cellSize.height)
+                    .allowsHitTesting(false)
+            }
             if let flashSymbol {
                 Image(systemName: flashSymbol)
                     .font(.system(size: 40, weight: .semibold))
@@ -3099,6 +3162,43 @@ private struct FeedCellView: View {
             )
             .allowsHitTesting(false)
         )
+        .onChange(of: engine.isPlaying) { _, playing in
+            syncFeedIsland(playing: playing)
+            loadFeedDanmakuIfNeeded()
+        }
+        .onChange(of: engine.currentTime) { _, _ in
+            loadFeedDanmakuIfNeeded()
+            if !islandKey.isEmpty {
+                activityManager.update(
+                    isPlaying: engine.isPlaying,
+                    elapsed: engine.currentTime,
+                    duration: engine.duration,
+                    episodeLabel: islandEpisodeLabel)
+            }
+        }
+        .onChange(of: showPlayer) { _, shown in
+            if shown {
+                activityManager.end()
+                islandKey = ""
+            } else if engine.isPlaying {
+                syncFeedIsland(playing: true)
+            }
+        }
+        .onChange(of: gate.suspended) { _, suspended in
+            if suspended, !islandKey.isEmpty {
+                activityManager.update(
+                    isPlaying: false,
+                    elapsed: engine.currentTime,
+                    duration: engine.duration,
+                    episodeLabel: islandEpisodeLabel)
+            }
+        }
+        .onDisappear {
+            if !islandKey.isEmpty {
+                activityManager.end()
+                islandKey = ""
+            }
+        }
         .onChange(of: box.endedOpenToken) { _, _ in
             // 播完自动进播放界面（build259）
             guard isActive, !showPlayer, !gate.suspended
@@ -3126,6 +3226,10 @@ private struct FeedCellView: View {
                     Task { await activateIfNeeded() }
                 }
             } else {
+                if !islandKey.isEmpty {
+                    activityManager.end()
+                    islandKey = ""
+                }
                 // 滑走：在途激活作废（代次自增，旧任务
                 // 在 await 后自会收手，其 defer 也随之
                 // 失效——激活/解析标记在这里一并复位）；
@@ -3250,6 +3354,63 @@ private struct FeedCellView: View {
         max(80, cellSize.width - 72)
     }
 
+    private var islandEpisodeLabel: String {
+        if let label = currentEpisodeLabel, !label.isEmpty {
+            return label.hasPrefix("第")
+                ? label : "第 \(label) 集"
+        }
+        return ""
+    }
+
+    /// build262 推荐流上岛：只要真在播放就 begin，
+    /// 暂停 update 暂停态，滑走/进全屏 end
+    private func syncFeedIsland(playing: Bool) {
+        guard isActive, started, !showPlayer,
+              session != nil else { return }
+        let key = drama.id + "|" + islandEpisodeLabel
+        if playing {
+            if islandKey != key {
+                activityManager.attach(engine: engine)
+                activityManager.begin(
+                    title: drama.title,
+                    episodeLabel: islandEpisodeLabel)
+                islandKey = key
+                DiaryStore.shared.add(
+                    "推荐流灵动岛：播放上岛《\(drama.title)》"
+                        + islandEpisodeLabel)
+            }
+            activityManager.update(
+                isPlaying: true,
+                elapsed: engine.currentTime,
+                duration: engine.duration,
+                episodeLabel: islandEpisodeLabel)
+        } else if !islandKey.isEmpty {
+            activityManager.update(
+                isPlaying: false,
+                elapsed: engine.currentTime,
+                duration: engine.duration,
+                episodeLabel: islandEpisodeLabel)
+        }
+    }
+
+    /// build262 流内弹幕加载：当前条起播后按集
+    /// 加载（本源优先、无/空自动适配），切集重载
+    private func loadFeedDanmakuIfNeeded() {
+        guard isActive, started, let session else { return }
+        let label = currentEpisodeLabel ?? ""
+        let episode = Int(label) ?? session.index + 1
+        let key = drama.id + "|" + String(episode)
+        guard key != danmakuLoadedKey else { return }
+        danmakuLoadedKey = key
+        danmakuController.load(
+            provider: session.danmakuProvider,
+            task: session.danmakuTask(for: session.index),
+            preferences: danmakuPreferences,
+            auto: DanmakuController.AutoContext(
+                title: drama.title, episode: episode,
+                localDuration: engine.duration))
+    }
+
     /// 信息区点按：直接进播放器模式（全屏播放页）；
     /// 失败态点按先重试激活
     private func handleInfoTap() {
@@ -3371,7 +3532,7 @@ private struct FeedCellView: View {
         }
         Haptics.tap()
         engine.togglePlayPause()
-        flash(engine.isPaused ? "pause.fill" : "play.fill")
+        if !engine.isPaused { flash("play.fill") }
         DiaryStore.shared.add(
             "推荐流\(engine.isPaused ? "暂停" : "继续播放")："
                 + "《\(item.title)》点按切换"

@@ -648,9 +648,23 @@ struct HomeView: View {
                             else { return }
                             await refreshHomeManually()
                         }
+                        .onScrollPhaseChange { _, phase in
+                            // build262 停稳导航栏出现
+                            if phase == .idle {
+                                tabSelection.tabBarExpanded = true
+                            }
+                        }
                         .onScrollGeometryChange(for: CGFloat.self) {
                             $0.contentOffset.y
-                        } action: { _, y in
+                        } action: { oldY, y in
+                            // build262 下滑（内容上移/手指
+                            // 下滑）导航栏出现；上滑浏览
+                            // 才允许收起
+                            if y < oldY - 8 {
+                                tabSelection.tabBarExpanded = true
+                            } else if y > oldY + 24, y > 120 {
+                                tabSelection.tabBarExpanded = false
+                            }
                             let show = y > 600
                             if show != showBackToTop {
                                 withAnimation(GlassAnim.fade) {
@@ -1364,8 +1378,14 @@ struct HomeView: View {
     /// 扫 provider 拖渲染
     @ViewBuilder
     private func catTVHistorySection() -> some View {
+        // build262 首页网格与历史/收藏同口径：勾选
+        // 源合并显示、未勾选异源严格隔离不串源
         let entries = Array(
-            historyStore.entries.prefix(30).filter {
+            SharedLibrary.mergeForDisplay(
+                historyStore.entries,
+                currentSource: store.currentSourceId,
+                shared: Set(settings.sharedHistorySources)
+            ).filter {
                 $0.hasPlaybackRecord
                     && !$0.title.isEmpty
                     && store.provider(for: $0.source) != nil

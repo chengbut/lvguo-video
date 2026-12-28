@@ -7,6 +7,11 @@ import UIKit
 /// onDisappear，这是唯一可靠信号）。只有推荐流读它
 final class TabSelectionStore: ObservableObject {
     @Published var selected: Int
+    /// 导航栏展开态（build262 老板定）：下滑/停稳
+    /// 导航栏出现（展开不收起），上滑浏览才允许
+    /// 系统下滑收起。首页网格/历史/推荐流滚动
+    /// 信号写它，ContentView 据此切 minimize 行为
+    @Published var tabBarExpanded = true
     static let home = 0
     static let history = 1
     static let favorites = 2
@@ -103,7 +108,9 @@ struct ContentView: View {
                 }
             }
         }
-        .tabBarMinimizeBehavior(.onScrollDown)
+        .tabBarMinimizeBehavior(
+            tabSelection.tabBarExpanded
+                ? .never : .onScrollDown)
         .offset(x: tabDragOffset)
         .environmentObject(tabSelection)
         // build259 老板定：整体界面左右滑动切换

@@ -3312,17 +3312,28 @@ struct PlayerPage: View {
         scheduleDeferredResumeCheck()
     }
 
-    /// 弹幕加载：会话带弹幕数据源（模块声明能力）才取；
-    /// 取不到数据时渲染层保持空（与原版一致）
+    /// 弹幕加载（build262）：本源声明弹幕能力先取
+    /// 本源；无能力/为空走自动适配（剧名+集号
+    /// match→comment，匹配不准不显示）。全程
+    /// 日记留痕，服务未通如实记不崩
     private func loadDanmaku() {
         danmakuController.reset()
-        guard let session, let provider = session.danmakuProvider,
-              let task = session.danmakuTask(for: session.index) else {
-            return
-        }
+        guard let session else { return }
+        let label = session.episodeLabels.indices
+            .contains(session.index)
+            ? session.episodeLabels[session.index] : ""
+        let episode = Int(label) ?? session.index + 1
+        let expected = (currentRequest ?? request)
+            .expectedDuration
         danmakuController.load(
-            provider: provider, task: task,
-            preferences: danmakuPreferences
+            provider: session.danmakuProvider,
+            task: session.danmakuTask(for: session.index),
+            preferences: danmakuPreferences,
+            auto: DanmakuController.AutoContext(
+                title: session.displayTitle,
+                episode: episode,
+                localDuration: engine.duration > 60
+                    ? engine.duration : expected)
         )
     }
 
@@ -6402,7 +6413,7 @@ struct PlaybackSettingsSheet: View {
                             )
                             .contentShape(Rectangle())
                     }
-                    Text("弹幕仅在站源模块声明弹幕能力且返回数据时显示")
+                    Text("本源有弹幕先用本源；没有时自动适配到自部署弹幕服务匹配（需在弹幕设置填 TOKEN），匹配不准不显示")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

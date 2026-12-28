@@ -348,6 +348,24 @@ final class SettingsStore: ObservableObject {
         didSet { save() }
     }
 
+    /// 共用历史与收藏勾选源（build262，与安卓506
+    /// 同口径）：键缺失默认网飞猫+大师兄；键存在
+    /// （含空数组）以用户显式选择为准，取消全部
+    /// 不回弹默认。取消勾选只拆分显示不删记录。
+    /// 18+ 源不进勾选列表（设置页过滤），此处只存 id
+    @Published var sharedHistorySources: [String] {
+        didSet {
+            save()
+            if !loading {
+                onSharedHistorySourcesChange?(
+                    Set(sharedHistorySources))
+            }
+        }
+    }
+    /// 勾选变更回调（App 装配注入 HistoryStore+
+    /// 日记留痕）；loading 期不触发
+    var onSharedHistorySourcesChange: ((Set<String>) -> Void)?
+
     /// 本次会话是否已输对 18+ 密码（改动17）：
     /// 只在内存，杀进程重开必须重新输，不落盘；
     /// 站源页关开关即清回 false 立即隐藏
@@ -527,6 +545,15 @@ final class SettingsStore: ObservableObject {
         adultBiometricEnabled =
             dict["adultBiometricEnabled"] == nil
             ? true : JSON.dictBool(dict["adultBiometricEnabled"])
+        if dict["sharedHistorySources"] == nil {
+            sharedHistorySources =
+                Array(SharedLibrary.defaultSources).sorted()
+        } else {
+            sharedHistorySources = Array(Set(
+                JSON.dictStringArray(
+                    dict["sharedHistorySources"])
+                    .filter { !$0.isEmpty })).sorted()
+        }
         loading = false
     }
 
@@ -569,6 +596,7 @@ final class SettingsStore: ObservableObject {
             "adultPasswordRecord": adultPasswordRecord,
             "preferredSourceId": preferredSourceId,
             "adultBiometricEnabled": adultBiometricEnabled,
+            "sharedHistorySources": sharedHistorySources,
         ]
         AppData.writeJSON(dict, to: file)
     }
@@ -726,6 +754,16 @@ struct StationHistoryEntry: Identifiable {
     /// nil = 旧数据未记，按无闩锁处理（仍有
     /// updatedAt 新旧守门）
     var ownSyncedAt: Date?
+    /// 共用合并键（build262，只增字段旧版忽略）：
+    /// 规范化标题；空=旧条目，读时按标题现算，
+    /// 原始条目/源内ID保留不改
+    var sharedKey: String = ""
+
+    var resolvedSharedKey: String {
+        sharedKey.isEmpty
+            ? SharedLibrary.normalizeTitle(title)
+            : sharedKey
+    }
 
     var id: String { dramaId }
     var finished: Bool { duration > 1 && position >= duration - 1 }
@@ -754,6 +792,7 @@ struct StationHistoryEntry: Identifiable {
             "furthestPosition": furthestPosition,
             "hasPlaybackRecord": hasPlaybackRecord,
             "ownSynced": ownSynced,
+            "sharedKey": resolvedSharedKey,
         ]
         if let ownSyncedAt {
             dict["ownSyncedAt"] =
@@ -799,6 +838,7 @@ struct StationHistoryEntry: Identifiable {
             "accountId": platform,
             "awemeId": videoId,
             "videoId": videoId,
+            "sharedKey": resolvedSharedKey,
         ]
     }
 
@@ -829,6 +869,7 @@ struct StationHistoryEntry: Identifiable {
         entry.ownSynced = JSON.dictBool(dict["ownSynced"])
         entry.ownSyncedAt =
             AppData.parseISODate(dict["ownSyncedAt"])
+        entry.sharedKey = JSON.dictString(dict["sharedKey"])
         entry.updatedAt = AppData.parseISODate(dict["updatedAt"]) ?? Date(timeIntervalSince1970: 0)
         return entry
     }
@@ -1148,9 +1189,306 @@ enum ModuleHistorySync {
     }
 }
 
+
+/// 共用历史与收藏统一口径（build262，与安卓506
+/// SharedLibrary 逐项一致）：同一剧=规范化标题
+/// 合并键（去空格/标点/季集后缀），保留各源原始
+/// 条目与源内ID；只有当前源与条目源同在勾选集
+/// 才跨源可见，未勾选源绝不串入当前源（首页
+/// 网格/历史/收藏三处同此过滤）；同键合并显示
+/// 一条（最新更新、进度只进取最大、任一收藏即
+/// 收藏），展示条目优先当前源原始条目（点开在
+/// 本源播），无当前源条目才用最新共用源条目。
+/// 取消勾选只改可见范围，原始条目不删，重新
+/// 勾选即恢复合并；全取消不回弹默认。
+enum SharedLibrary {
+    static let defaultSources: Set<String> = ["ncat", "dsxys"]
+
+    static func normalizeTitle(_ title: String) -> String {
+        var text = title.trimmingCharacters(
+            in: .whitespaces).lowercased()
+        for _ in 0..<3 {
+            var stripped = text
+            while let last = stripped.last,
+                  " ·:：-—_()（）[]【】".contains(last) {
+                stripped.removeLast()
+            }
+            stripped = stripped.replacingOccurrences(
+                of: "(第[0-9一二三四五六七八九十百]+[季部集]|"
+                    + "season\\s*[0-9]+|s[0-9]{1,2}(e[0-9]+)?)$",
+                with: "", options: [.regularExpression, .caseInsensitive])
+            if stripped == text { break }
+            text = stripped
+        }
+        return String(text.unicodeScalars.filter {
+            CharacterSet.alphanumerics.contains($0)
+        })
+    }
+
+    static func isVisible(
+        entrySource: String, currentSource: String,
+        shared: Set<String>
+    ) -> Bool {
+        if currentSource.isEmpty { return true }
+        guard !entrySource.isEmpty else { return false }
+        return entrySource == currentSource
+            || (shared.contains(currentSource)
+                && shared.contains(entrySource))
+    }
+
+    static func mergeForDisplay(
+        _ entries: [StationHistoryEntry],
+        currentSource: String, shared: Set<String>
+    ) -> [StationHistoryEntry] {
+        let visible = entries.map { $0.canonicalized() }
+            .filter {
+                isVisible(
+                    entrySource: $0.source,
+                    currentSource: currentSource,
+                    shared: shared)
+            }
+        var groups: [String: [StationHistoryEntry]] = [:]
+        var order: [String] = []
+        for entry in visible {
+            let key: String
+            if shared.contains(currentSource),
+               shared.contains(entry.source),
+               !entry.resolvedSharedKey.isEmpty {
+                key = "shared:" + entry.resolvedSharedKey
+            } else {
+                key = "own:" + entry.dramaId
+            }
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(entry)
+        }
+        return order.compactMap { groups[$0] }.map { group in
+            guard group.count > 1 else { return group[0] }
+            let latest = group.max {
+                $0.updatedAt < $1.updatedAt }!
+            let progress = group.max {
+                ($0.episodeIndex, $0.position)
+                    < ($1.episodeIndex, $1.position) }!
+            let furthest = group.max {
+                ($0.furthestEpisodeIndex, $0.furthestPosition)
+                    < ($1.furthestEpisodeIndex,
+                       $1.furthestPosition) }!
+            var base = group.filter {
+                $0.source == currentSource
+            }.max { $0.updatedAt < $1.updatedAt } ?? latest
+            if !latest.title.isEmpty { base.title = latest.title }
+            if !latest.coverURL.isEmpty {
+                base.coverURL = latest.coverURL
+            }
+            base.totalEpisodes = max(
+                base.totalEpisodes,
+                group.map(\.totalEpisodes).max() ?? 0)
+            base.episodeIndex = progress.episodeIndex
+            base.episodeLabel = progress.episodeLabel
+            base.position = progress.position
+            base.duration = max(
+                progress.duration,
+                group.map(\.duration).max() ?? 0)
+            base.furthestEpisodeIndex =
+                furthest.furthestEpisodeIndex
+            base.furthestPosition = furthest.furthestPosition
+            base.hasPlaybackRecord = group.contains {
+                $0.hasPlaybackRecord }
+            base.updatedAt = latest.updatedAt
+            base.favorite = group.contains { $0.favorite }
+            base.favoriteUpdatedAt = group.compactMap(
+                \.favoriteUpdatedAt).max()
+            base.sharedKey = base.resolvedSharedKey
+            return base
+        }.sorted { $0.updatedAt > $1.updatedAt }
+    }
+}
+
+/// 共用源健康记账（build262 一期，与安卓507同
+/// 口径）：按源记取流成功/失败与耗时均值，落盘
+/// 跨重启；分数0-100（成功率70+速度30，无数据
+/// 中性50）。只用于勾选共用源之间起播选优，
+/// 不串未勾选源；卡顿跨源切备线为二期。
+enum SourceHealthStore {
+    private static let key = "lvguo.sourceHealth.v1"
+    private static let lock = NSLock()
+
+    static func record(
+        source: String, ok: Bool, latencyMs: Double
+    ) {
+        guard !source.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var root = loadLocked()
+        var item = root[source] as? [String: Any] ?? [:]
+        var okCount = JSON.dictInt(item["ok"])
+        var failCount = JSON.dictInt(item["fail"])
+        if okCount + failCount >= 50 {
+            okCount /= 2; failCount /= 2
+        }
+        if ok { okCount += 1 } else { failCount += 1 }
+        let prevLat = (item["lat"] as? NSNumber)?.doubleValue ?? 0
+        let lat = ok && latencyMs > 0
+            ? (prevLat > 0
+                ? (prevLat * 3 + latencyMs) / 4 : latencyMs)
+            : prevLat
+        item["ok"] = okCount
+        item["fail"] = failCount
+        item["lat"] = lat
+        item["last"] = Date().timeIntervalSince1970
+        root[source] = item
+        if let data = try? JSONSerialization.data(
+            withJSONObject: root),
+           let text = String(data: data, encoding: .utf8) {
+            UserDefaults.standard.set(text, forKey: key)
+        }
+    }
+
+    static func score(_ source: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        guard let item = loadLocked()[source]
+            as? [String: Any] else { return 50 }
+        let ok = JSON.dictInt(item["ok"])
+        let fail = JSON.dictInt(item["fail"])
+        guard ok + fail > 0 else { return 50 }
+        let rate = ok * 70 / (ok + fail)
+        let lat = (item["lat"] as? NSNumber)?.doubleValue ?? 0
+        let speed: Int
+        if lat <= 0 { speed = 15 }
+        else if lat <= 2000 { speed = 30 }
+        else if lat >= 15000 { speed = 0 }
+        else { speed = Int(30 * (15000 - lat) / 13000) }
+        return min(max(rate + speed, 0), 100)
+    }
+
+    private static func loadLocked() -> [String: Any] {
+        guard let text = UserDefaults.standard.string(
+            forKey: key),
+              let data = text.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any]
+        else { return [:] }
+        return dict
+    }
+}
+
 @MainActor
 final class HistoryStore: ObservableObject {
     @Published private(set) var entries: [StationHistoryEntry] = []
+
+    /// 共用源勾选集（build262，App 装配注入/更新）：
+    /// 删除与取消收藏墓碑只在勾选源之间跨源传播
+    var sharedSources: Set<String> =
+        SharedLibrary.defaultSources
+
+    /// 与 entry 同合并键且同在勾选集的原始条目（含自身）
+    func sharedCounterparts(
+        _ entry: StationHistoryEntry
+    ) -> [StationHistoryEntry] {
+        let entry = entry.canonicalized()
+        guard sharedSources.contains(entry.source),
+              !entry.resolvedSharedKey.isEmpty
+        else { return [entry] }
+        let peers = entries.map { $0.canonicalized() }.filter {
+            sharedSources.contains($0.source)
+                && $0.resolvedSharedKey
+                    == entry.resolvedSharedKey
+        }
+        return peers.isEmpty ? [entry] : peers
+    }
+
+    /// 共用口径收藏判定：本源无条目时同键共用源
+    /// 任一收藏即收藏（详情星标与收藏页一致）
+    func isFavoriteShared(
+        dramaId: String, title: String, source: String
+    ) -> Bool {
+        if entry(forDramaId: dramaId)?.favorite == true {
+            return true
+        }
+        guard sharedSources.contains(source) else {
+            return false
+        }
+        let key = SharedLibrary.normalizeTitle(title)
+        guard !key.isEmpty else { return false }
+        return entries.contains {
+            let e = $0.canonicalized()
+            return e.favorite
+                && sharedSources.contains(e.source)
+                && e.resolvedSharedKey == key
+        }
+    }
+
+    /// 共用口径最佳进度条目：本源与同键共用源取
+    /// 集号/位置最大者（进度只进），续播不回退；
+    /// 收藏标记按共用口径并入
+    func bestProgressEntry(
+        dramaId: String, title: String, source: String
+    ) -> StationHistoryEntry? {
+        let own = entry(forDramaId: dramaId)
+        guard sharedSources.contains(source) else {
+            return own
+        }
+        var key = SharedLibrary.normalizeTitle(title)
+        if key.isEmpty { key = own?.resolvedSharedKey ?? "" }
+        guard !key.isEmpty else { return own }
+        let pool = entries.map { $0.canonicalized() }.filter {
+            sharedSources.contains($0.source)
+                && $0.resolvedSharedKey == key
+        }
+        guard var best = pool.max(by: {
+            ($0.episodeIndex, $0.position)
+                < ($1.episodeIndex, $1.position)
+        }) else { return own }
+        if pool.contains(where: { $0.favorite }) {
+            best.favorite = true
+        }
+        return best
+    }
+
+    /// 按标题取消/设置共用收藏：同键勾选源条目
+    /// 逐条摘标记+逐条收藏墓碑（本源无条目也能
+    /// 清共用源，取消不回弹）
+    func setFavoriteSharedByTitle(
+        title: String, source: String, favorite: Bool
+    ) {
+        guard sharedSources.contains(source) else { return }
+        let key = SharedLibrary.normalizeTitle(title)
+        guard !key.isEmpty else { return }
+        for entry in entries.map({ $0.canonicalized() })
+        where sharedSources.contains(entry.source)
+            && entry.resolvedSharedKey == key {
+            setFavorite(
+                dramaId: entry.dramaId, favorite: favorite)
+        }
+    }
+
+    /// 重新观看/收藏即复活：同键勾选源墓碑一并清，
+    /// 否则合并显示会被异源旧墓碑盖住。只清本账号
+    /// /未归属墓碑，不动其他账号
+    private var clearedTombstoneIds: Set<String> = []
+
+    private func clearTombstones(
+        for entry: StationHistoryEntry
+    ) {
+        // 同一条目本会话只清一次：record 每5秒回写，
+        // 不反复读墓碑表
+        let selfId = entry.canonicalized().dramaId
+        guard !clearedTombstoneIds.contains(selfId)
+        else { return }
+        clearedTombstoneIds.insert(selfId)
+        let ids = Set(sharedCounterparts(entry).map(\.dramaId)
+            + [selfId])
+        var state = OwnSyncState.load(
+            dataDirectory: dataDirectory)
+        let username = OwnAccountStore.shared.state.username
+        let before = state.tombstones.count
+        state.tombstones.removeAll {
+            ids.contains($0.dramaId)
+                && ($0.account.isEmpty
+                    || $0.account == username)
+        }
+        if state.tombstones.count != before {
+            state.save(dataDirectory: dataDirectory)
+        }
+    }
 
     private let file: URL
     private let dataDirectory: URL
@@ -1259,7 +1597,12 @@ final class HistoryStore: ObservableObject {
         entry.normalizeLegacySource()
         entry.normalizePlatform()
         entry.hasPlaybackRecord = true
+        clearTombstones(for: entry)
         let old = entries.first { $0.dramaId == entry.dramaId }
+        if sharedCounterparts(entry).contains(
+            where: { $0.favorite }) {
+            entry.favorite = true
+        }
         if let old {
             if old.favorite { entry.favorite = true }
             if entry.favoriteUpdatedAt == nil {
@@ -1663,6 +2006,22 @@ final class HistoryStore: ObservableObject {
     /// 收藏开关（修复轮 27）：条目不存在时无操作（收
     /// 藏建立在历史之上，没有历史就没有可收藏的条目）
     func setFavorite(dramaId: String, favorite: Bool) {
+        setFavoriteOne(dramaId: dramaId, favorite: favorite)
+        // build262 收藏/取消跨勾选源传播：同键条目
+        // 逐条同步标记与收藏墓碑，合并显示不自相
+        // 矛盾；未勾选源条目不动
+        guard let entry = entry(forDramaId: dramaId)
+        else { return }
+        for peer in sharedCounterparts(entry)
+        where peer.dramaId != entry.dramaId {
+            setFavoriteOne(
+                dramaId: peer.dramaId, favorite: favorite)
+        }
+    }
+
+    private func setFavoriteOne(
+        dramaId: String, favorite: Bool
+    ) {
         let dramaId = ModuleManifest
             .canonicalDramaId(dramaId)
         guard let index = entries.firstIndex(where: { $0.dramaId == dramaId })
@@ -1696,6 +2055,7 @@ final class HistoryStore: ObservableObject {
         entry.normalizeLegacySource()
         entry.normalizeSourceId()
         entry.normalizePlatform()
+        clearTombstones(for: entry)
         entry.favorite = true
         entry.favoriteUpdatedAt = Date()
         // 新收藏的条目受保护（2.2.22 A2）：截断只挤
@@ -1707,14 +2067,7 @@ final class HistoryStore: ObservableObject {
     }
 
     func remove(dramaId: String) {
-        let dramaId = ModuleManifest
-            .canonicalDramaId(dramaId)
-        entries.removeAll { $0.dramaId == dramaId }
-        save()
-        OwnSyncCoordinator.shared.noteDeleted(
-            dramaIds: [dramaId],
-            dataDirectory: dataDirectory)
-        onDelete?([dramaId])
+        removeMany(dramaIds: [dramaId])
     }
 
     /// 批量删除：一次落盘 + 一次墓碑落盘，不逐
@@ -1726,9 +2079,21 @@ final class HistoryStore: ObservableObject {
         recordTombstone: Bool = true
     ) {
         guard !dramaIds.isEmpty else { return }
-        let dramaIds = Set(dramaIds.map {
+        // build262 删除合并条目=删同键全部勾选源
+        // 原始条目，逐条墓碑跨源传播；未勾选源
+        // 同名条目保留。远端墓碑（recordTombstone
+        // =false）同此展开，防换源复活
+        var expanded = Set(dramaIds.map {
             ModuleManifest.canonicalDramaId($0)
         })
+        for dramaId in Array(expanded) {
+            guard let entry = entry(forDramaId: dramaId)
+            else { continue }
+            for peer in sharedCounterparts(entry) {
+                expanded.insert(peer.dramaId)
+            }
+        }
+        let dramaIds = expanded
         entries.removeAll { dramaIds.contains($0.dramaId) }
         save()
         if recordTombstone {
@@ -1748,8 +2113,25 @@ final class HistoryStore: ObservableObject {
     @discardableResult
     func applySyncedFavorite(
         dramaId: String, favorite: Bool, at date: Date,
-        template: StationHistoryEntry?
+        template: StationHistoryEntry?,
+        propagateShared: Bool = true
     ) -> Bool {
+        // build262 远端取消收藏跨勾选源传播：同键
+        // 共用源条目按同一收藏时间戳逐条应用
+        // （各自新旧守门，更新的本地收藏不被旧
+        // 墓碑误杀），防换源复活
+        defer {
+            if propagateShared, !favorite,
+               let entry = entry(forDramaId: dramaId) {
+                for peer in sharedCounterparts(entry)
+                where peer.dramaId != entry.dramaId {
+                    _ = applySyncedFavorite(
+                        dramaId: peer.dramaId,
+                        favorite: false, at: date,
+                        template: nil, propagateShared: false)
+                }
+            }
+        }
         if let index = entries.firstIndex(
             where: { $0.dramaId == dramaId }) {
             let known = entries[index].favoriteUpdatedAt

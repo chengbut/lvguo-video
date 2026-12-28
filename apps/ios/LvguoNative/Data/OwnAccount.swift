@@ -248,6 +248,10 @@ struct OwnSyncRecord {
     var durationMs: Int64
     var deleted: Bool
     var updatedAtMs: Int64
+    /// build262 共用合并键（只增字段，旧端/旧
+    /// 服务端忽略；原始 source/dramaId 不变，
+    /// 账号总账仍逐源记）
+    var sharedKey: String = ""
 
     /// 发送前自校验（镜像服务端静默跳过规则）：
     /// 非法记录不发，免得无限重试还以为同步了
@@ -274,6 +278,9 @@ struct OwnSyncRecord {
             "durationMs": durationMs,
             "deleted": deleted,
             "updatedAt": updatedAtMs,
+            "sharedKey": sharedKey.isEmpty
+                ? SharedLibrary.normalizeTitle(title)
+                : sharedKey,
         ]
     }
 
@@ -293,7 +300,14 @@ struct OwnSyncRecord {
             positionMs: JSON.dictInt64(dict["positionMs"]),
             durationMs: JSON.dictInt64(dict["durationMs"]),
             deleted: JSON.dictBool(dict["deleted"]),
-            updatedAtMs: JSON.dictInt64(dict["updatedAt"])
+            updatedAtMs: JSON.dictInt64(dict["updatedAt"]),
+            sharedKey: {
+                let key = JSON.dictString(dict["sharedKey"])
+                return key.isEmpty
+                    ? SharedLibrary.normalizeTitle(
+                        JSON.dictString(dict["title"]))
+                    : key
+            }()
         ).normalized()
     }
 
@@ -874,6 +888,7 @@ final class OwnAccountStore: ObservableObject {
             entry.position = Double(watch.positionMs) / 1000
             entry.duration = Double(watch.durationMs) / 1000
             entry.favorite = false
+            entry.sharedKey = watch.sharedKey
             entry.hasPlaybackRecord = true
             entry.favoriteFromModule = false
             entry.updatedAt = Date(
@@ -898,6 +913,7 @@ final class OwnAccountStore: ObservableObject {
             template.sourceId = progress.dramaId
             template.title = progress.title
             template.coverURL = progress.cover
+            template.sharedKey = progress.sharedKey
             template.updatedAt = Date(
                 timeIntervalSince1970:
                     Double(progress.updatedAtMs) / 1000)
@@ -926,6 +942,7 @@ final class OwnAccountStore: ObservableObject {
             template.sourceId = favorite.dramaId
             template.title = favorite.title
             template.coverURL = favorite.cover
+            template.sharedKey = favorite.sharedKey
             let changed = historyStore.applySyncedFavorite(
                 dramaId: key,
                 favorite: !favorite.deleted,
@@ -965,7 +982,8 @@ final class OwnAccountStore: ObservableObject {
                 positionMs: Int64(entry.position * 1000),
                 durationMs: Int64(entry.duration * 1000),
                 deleted: false,
-                updatedAtMs: updatedMs)
+                updatedAtMs: updatedMs,
+                sharedKey: entry.resolvedSharedKey)
             // 零进度条目不发 history（只收藏未看/
             // 取消收藏后的空壳都会污染其他设备继续
             // 观看），收藏状态只走 favorite 记录
@@ -993,7 +1011,8 @@ final class OwnAccountStore: ObservableObject {
                         entry.furthestPosition * 1000),
                     durationMs: Int64(entry.duration * 1000),
                     deleted: false,
-                    updatedAtMs: updatedMs)
+                    updatedAtMs: updatedMs,
+                    sharedKey: entry.resolvedSharedKey)
                 if progress.isSendable {
                     records.append(progress)
                 }
@@ -1014,7 +1033,8 @@ final class OwnAccountStore: ObservableObject {
                     // 顶新、盖掉别处的取消收藏
                     updatedAtMs: Int64(
                         (entry.favoriteUpdatedAt ?? entry.updatedAt)
-                            .timeIntervalSince1970 * 1000))
+                            .timeIntervalSince1970 * 1000),
+                    sharedKey: entry.resolvedSharedKey)
                 if favorite.isSendable {
                     records.append(favorite)
                 } else {
@@ -1135,7 +1155,8 @@ final class OwnAccountStore: ObservableObject {
             title: entry.title, cover: entry.coverURL,
             positionMs: Int64(entry.position * 1000),
             durationMs: Int64(entry.duration * 1000),
-            deleted: false, updatedAtMs: updatedMs))
+            deleted: false, updatedAtMs: updatedMs,
+            sharedKey: entry.resolvedSharedKey))
         if entry.furthestPosition > 0
             || entry.furthestEpisodeIndex > 0 {
             enqueue(OwnSyncRecord(
@@ -1145,7 +1166,8 @@ final class OwnAccountStore: ObservableObject {
                 title: entry.title, cover: entry.coverURL,
                 positionMs: Int64(entry.furthestPosition * 1000),
                 durationMs: Int64(entry.duration * 1000),
-                deleted: false, updatedAtMs: updatedMs))
+                deleted: false, updatedAtMs: updatedMs,
+                sharedKey: entry.resolvedSharedKey))
         }
     }
 
@@ -1162,7 +1184,8 @@ final class OwnAccountStore: ObservableObject {
             deleted: !entry.favorite,
             updatedAtMs: Int64(
                 (entry.favoriteUpdatedAt ?? entry.updatedAt)
-                    .timeIntervalSince1970 * 1000)))
+                    .timeIntervalSince1970 * 1000),
+            sharedKey: entry.resolvedSharedKey))
         if entry.favorite {
             state.syncedFavoriteIds = Array(
                 Set(state.syncedFavoriteIds + [entry.dramaId]))

@@ -181,7 +181,23 @@ struct LvguoNativeApp: App {
             }
         }
         _historyStore = StateObject(wrappedValue: history)
-        _settingsStore = StateObject(wrappedValue: SettingsStore(dataDirectory: dataDirectory))
+        let settings = SettingsStore(dataDirectory: dataDirectory)
+        // build262 共用勾选集注入历史仓（墓碑传播
+        // 范围）+变更日记留痕；展示层读 settings
+        // 现值合并，取消勾选拆分不删、全取消不回弹
+        history.sharedSources =
+            Set(settings.sharedHistorySources)
+        settings.onSharedHistorySourcesChange = {
+            [weak history] shared in
+            history?.sharedSources = shared
+            DiaryStore.shared.add(
+                "共用历史与收藏勾选变更："
+                    + (shared.isEmpty
+                        ? "（无，全部隔离）"
+                        : shared.sorted().joined(separator: ","))
+                    + "；未勾选源历史不串入当前源首页/历史/收藏")
+        }
+        _settingsStore = StateObject(wrappedValue: settings)
         _adultGateActive = State(
             initialValue: modules.currentModule?
                 .manifest?.adult == true

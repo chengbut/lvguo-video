@@ -19,6 +19,28 @@ final class DanmakuPreferencesStore: ObservableObject {
 @Published var speed: Double { didSet { save()}}
 @Published var merge: String { didSet { save()}}
 @Published var words: [String] { didSet { save()}}
+/// 密度（build262）：0.1–1 同屏弹幕比例，
+/// 渲染层按稳定哈希抽稀+同屏上限真生效
+@Published var density: Double { didSet { save()}}
+/// 自动适配（build262）：当前源无弹幕/为空时
+/// 按剧名+季集调自部署 danmu 服务 match→comment
+@Published var autoEnabled: Bool { didSet { save()}}
+/// 服务地址预填老板自部署（可改）；TOKEN 留空
+/// 本机存储（UserDefaults，不进 danmaku.json
+/// 备份、不进同步、不进公开仓），设置里手填
+@Published var autoServiceURL: String { didSet { save()}}
+@Published var autoToken: String {
+didSet {
+UserDefaults.standard.set(
+autoToken, forKey: Self.autoTokenKey)
+}
+}
+/// 时间偏移秒（build262，可调±，自动弹幕生效）
+@Published var autoOffsetSeconds: Double { didSet { save()}}
+
+static let autoTokenKey = "lvguo.danmaku.autoToken"
+static let defaultAutoServiceURL =
+"https://lvguo-sync.go.altare.global/danmu"
 
 private let file: URL
 private var loading = true
@@ -74,6 +96,22 @@ let storedMerge = JSON.dictString(source["danmakuMerge"])
 merge = Self.merges.contains { $0.0 == storedMerge}
 ? storedMerge: "ten"
 words = Array(JSON.dictStringArray(source["danmakuWords"]).prefix(60))
+density = Self.clamp(
+Self.double(source["danmakuDensity"], fallback: 1), 0.1...1.0
+)
+autoEnabled = source["danmakuAutoEnabled"] == nil
+? true: JSON.dictBool(source["danmakuAutoEnabled"])
+let storedService = JSON.dictString(
+source["danmakuAutoServiceURL"])
+.trimmingCharacters(in: .whitespaces)
+autoServiceURL = storedService.isEmpty
+? Self.defaultAutoServiceURL: storedService
+autoToken = UserDefaults.standard.string(
+forKey: Self.autoTokenKey) ?? ""
+autoOffsetSeconds = Self.clamp(
+Self.double(source["danmakuAutoOffset"], fallback: 0),
+-120...120
+)
 loading = false
 if AppData.readJSONDictionary(file) == nil, dict != nil {
 save()
@@ -116,6 +154,10 @@ AppData.writeJSON([
 "danmakuSpeed": speed,
 "danmakuMerge": merge,
 "danmakuWords": words,
+"danmakuDensity": density,
+"danmakuAutoEnabled": autoEnabled,
+"danmakuAutoServiceURL": autoServiceURL,
+"danmakuAutoOffset": autoOffsetSeconds,
 ], to: file)
 }
 }
@@ -191,9 +233,18 @@ private var processTask: Task<Void, Never>?
 /// 整集弹幕总量上限（批次 D 缓存上限）
 private static let maxItems = 20000
 
+/// 自动适配上下文（build262）：剧名+集号+本地
+/// 时长（预期/实测，0=未知不做时长校验）
+struct AutoContext {
+var title: String
+var episode: Int
+var localDuration: Double = 0
+}
+
 func load(
-provider: ModuleProvider, task: [String: Any],
-preferences: DanmakuPreferencesStore
+provider: ModuleProvider?, task: [String: Any]?,
+preferences: DanmakuPreferencesStore,
+auto: AutoContext? = nil
 ) {
 loadTask?.cancel()
 processTask?.cancel()
@@ -202,8 +253,9 @@ version += 1
 loaded = false
 loadTask = Task { [weak self] in
 guard let self else { return}
-guard let ids = await provider.danmakuIDs(task: task) else {
-self.loaded = true
+guard let provider, let task,
+let ids = await provider.danmakuIDs(task: task) else {
+await self.loadAuto(auto, preferences: preferences)
 return
 }
 var collected: [DanmakuItem] = []
@@ -232,11 +284,54 @@ let processed = await Task.detached(priority: .userInitiated) {
     Self.process(collected, words: words, mergeSeconds: mergeSeconds)
 }.value
 if Task.isCancelled { return }
+if collected.isEmpty {
+await self.loadAuto(auto, preferences: preferences)
+return
+}
+DiaryStore.shared.add(
+"弹幕加载：本源 \(collected.count) 条"
++ (auto.map { "《\($0.title)》第\($0.episode)集" } ?? ""))
 self.rawItems = collected
 self.items = processed
 self.version += 1
 self.loaded = true
 }
+}
+
+/// 自动适配加载（build262）：服务未通/未填
+/// TOKEN/匹配不准一律如实日记留痕、不崩、
+/// 不显示错弹幕；成功条目同样过屏蔽/合并
+private func loadAuto(
+_ auto: AutoContext?,
+preferences: DanmakuPreferencesStore
+) async {
+guard let auto, !auto.title.isEmpty, auto.episode > 0
+else {
+loaded = true
+return
+}
+let fetched = await DanmakuAutoService.fetch(
+title: auto.title, episode: auto.episode,
+localDuration: auto.localDuration,
+preferences: preferences)
+if Task.isCancelled { return }
+guard let fetched, !fetched.isEmpty else {
+rawItems = []
+items = []
+version += 1
+loaded = true
+return
+}
+let words = preferences.words
+let mergeSeconds = preferences.mergeSeconds
+let processed = await Task.detached(priority: .userInitiated) {
+Self.process(fetched, words: words, mergeSeconds: mergeSeconds)
+}.value
+if Task.isCancelled { return }
+rawItems = fetched
+items = processed
+version += 1
+loaded = true
 }
 
 func reset() {
@@ -579,9 +674,21 @@ while low < high {
 // 分配，缓存算好后下一帧切回全集口径
 var laneStates = Array(repeating: LaneState(), count: count)
 var entries: [VisibleEntry] = []
+let densityCap = max(5, Int(80 * preferences.density))
 for index in low..<items.count {
     let item = items[index]
     if Double(item.timeMS) > nowMS { break }
+    // 密度抽稀（build262）：稳定哈希决定去留，
+    // 同一条弹幕每帧判定一致不闪烁
+    if preferences.density < 1 {
+        var hash: UInt64 = 1469598103934665603
+        for byte in item.id.utf8 {
+            hash = (hash ^ UInt64(byte)) &* 1099511628211
+        }
+        if Double(hash % 1000) / 1000 >= preferences.density {
+            continue
+        }
+    }
     let age = (nowMS - Double(item.timeMS)) / 1000
     let textWidth = Self.textWidth(
         item.displayText, scale: preferences.scale
@@ -603,7 +710,7 @@ for index in low..<items.count {
         - progress * (size.width + textWidth)
     let y = laneHeight * (Double(lane) + 0.5)
     entries.append(VisibleEntry(index: index, item: item, x: x, y: y))
-    if entries.count >= 80 { break }
+    if entries.count >= densityCap { break }
 }
 return entries
 }
@@ -670,6 +777,35 @@ options: DanmakuPreferencesStore.coverages
 .map { ($0.0, $0.1)},
 selection: $preferences.coverage
 )
+section("密度")
+sliderRow(
+"弹幕密度", subtitle: "同屏弹幕多少，调低更清爽",
+value: $preferences.density, range: 0.1...1.0, step: 0.1
+) { "\(Int(($0 * 100).rounded()))%"}
+section("自动适配")
+Toggle(isOn: $preferences.autoEnabled) {
+VStack(alignment:.leading, spacing: 2) {
+Text("弹幕自动适配")
+Text("当前源没有弹幕时，按剧名和集数到自部署弹幕服务匹配；匹配不准不显示，不会串剧")
+.font(.caption)
+.foregroundStyle(.secondary)
+}
+}
+Text("服务地址已预填自部署弹幕服务。TOKEN 需手动填入，只保存在本机，不进同步、不进备份；没填 TOKEN 时自动适配不工作并在日记留痕。")
+.font(.footnote)
+.foregroundStyle(.secondary)
+TextField("服务地址", text: $preferences.autoServiceURL)
+.textInputAutocapitalization(.never)
+.autocorrectionDisabled()
+.keyboardType(.URL)
+SecureField("TOKEN（本机保存）", text: $preferences.autoToken)
+.textInputAutocapitalization(.never)
+.autocorrectionDisabled()
+sliderRow(
+"时间偏移", subtitle: "自动弹幕整体提前/延后，正数延后",
+value: $preferences.autoOffsetSeconds,
+range: -30...30, step: 0.5
+) { String(format: "%+.1f 秒", $0)}
 section("屏蔽词")
 Text(
 preferences.words.isEmpty
@@ -883,4 +1019,369 @@ draft.append(word)
 input = ""
 error = nil
 }
+}
+
+
+// MARK: - 弹幕自动适配服务（build262）
+
+/// 自部署 danmu 服务客户端：POST
+/// {服务}/{TOKEN}/api/v2/match {fileName} →
+/// GET .../comment/{episodeId}?format=json&
+/// duration=true。匹配阈值90不准不显示；
+/// 时长偏差>3%线性缩放（比例离谱放弃）；
+/// 偏移可调；匹配缓存18天、失败负缓存1天；
+/// 全程日记留痕，服务未通如实记、不崩。
+/// TOKEN 只拼进请求路径，绝不进日记/日志。
+enum DanmakuAutoService {
+    private static let cacheKey = "lvguo.danmaku.autoCache.v1"
+    private static let lock = NSLock()
+
+    @MainActor
+    static func fetch(
+        title: String, episode: Int,
+        localDuration: Double,
+        preferences: DanmakuPreferencesStore
+    ) async -> [DanmakuItem]? {
+        let label = "《\(title)》第\(episode)集"
+        guard preferences.enabled else {
+            DiaryStore.shared.add(
+                "弹幕自动适配跳过：弹幕开关关 \(label)")
+            return nil
+        }
+        guard preferences.autoEnabled else {
+            DiaryStore.shared.add(
+                "弹幕自动适配跳过：自动适配开关关 \(label)")
+            return nil
+        }
+        let token = preferences.autoToken
+            .trimmingCharacters(in: .whitespaces)
+        guard !token.isEmpty else {
+            DiaryStore.shared.add(
+                "弹幕自动适配未启用：TOKEN 未填（设置-播放设置-弹幕设置里填，本机保存）\(label)")
+            return nil
+        }
+        let base = preferences.autoServiceURL
+            .trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(
+                in: CharacterSet(charactersIn: "/"))
+        guard let baseURL = URL(string: base),
+              baseURL.scheme == "https"
+                || baseURL.scheme == "http" else {
+            DiaryStore.shared.add(
+                "弹幕自动适配失败：服务地址无效 \(label)")
+            return nil
+        }
+        let season = seasonNumber(in: title) ?? 1
+        let cacheId = SharedLibrary.normalizeTitle(title)
+            + "|S\(season)E\(episode)"
+        // 匹配缓存：正18天/负1天
+        if let cached = readCache(cacheId) {
+            if cached.negative {
+                DiaryStore.shared.add(
+                    "弹幕自动适配负缓存命中（1天内不重试）\(label)")
+                return nil
+            }
+            DiaryStore.shared.add(
+                "弹幕自动适配匹配缓存命中：\(cached.animeTitle) \(cached.episodeTitle) \(label)")
+            return await fetchComments(
+                baseURL: baseURL, token: token,
+                episodeId: cached.episodeId,
+                animeTitle: cached.animeTitle,
+                episodeTitle: cached.episodeTitle,
+                label: label, localDuration: localDuration,
+                offset: preferences.autoOffsetSeconds)
+        }
+        // match
+        let fileName = "\(title) S\(pad(season))E\(pad(episode))"
+        let matchURL = baseURL
+            .appendingPathComponent(token)
+            .appendingPathComponent("api/v2/match")
+        var request = URLRequest(url: matchURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 25
+        request.setValue(
+            "application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(
+            withJSONObject: ["fileName": fileName])
+        let matchDict: [String: Any]
+        do {
+            let (data, response) = try await URLSession.shared
+                .data(for: request)
+            let code = (response as? HTTPURLResponse)?
+                .statusCode ?? 0
+            guard code == 200,
+                  let dict = try? JSONSerialization.jsonObject(
+                      with: data) as? [String: Any] else {
+                DiaryStore.shared.add(
+                    "弹幕自动适配服务未通：match HTTP \(code) \(label)")
+                writeCache(cacheId, negative: true)
+                return nil
+            }
+            matchDict = dict
+        } catch {
+            DiaryStore.shared.add(
+                "弹幕自动适配服务未通：match \(error.localizedDescription) \(label)")
+            writeCache(cacheId, negative: true)
+            return nil
+        }
+        let matches = matchDict["matches"] as? [[String: Any]] ?? []
+        guard JSON.dictBool(matchDict["isMatched"]),
+              let match = matches.first else {
+            DiaryStore.shared.add(
+                "弹幕自动适配无匹配：\(label)（负缓存1天）")
+            writeCache(cacheId, negative: true)
+            return nil
+        }
+        let animeTitle = JSON.dictString(match["animeTitle"])
+        let episodeTitle = JSON.dictString(match["episodeTitle"])
+        let episodeId = JSON.dictInt64(match["episodeId"])
+        guard episodeId > 0 else {
+            DiaryStore.shared.add(
+                "弹幕自动适配放弃：匹配无 episodeId \(label)")
+            writeCache(cacheId, negative: true)
+            return nil
+        }
+        let score = matchScore(
+            queryTitle: title, querySeason: seasonNumber(in: title),
+            queryEpisode: episode,
+            animeTitle: animeTitle, episodeTitle: episodeTitle)
+        guard score >= 90 else {
+            DiaryStore.shared.add(
+                "弹幕自动适配放弃：匹配分\(score)<90不准不显示 候选「\(animeTitle) \(episodeTitle)」\(label)（负缓存1天）")
+            writeCache(cacheId, negative: true)
+            return nil
+        }
+        DiaryStore.shared.add(
+            "弹幕自动适配匹配命中：\(animeTitle) \(episodeTitle) 分\(score) \(label)")
+        writeCache(
+            cacheId, negative: false, episodeId: episodeId,
+            animeTitle: animeTitle, episodeTitle: episodeTitle)
+        return await fetchComments(
+            baseURL: baseURL, token: token,
+            episodeId: episodeId, animeTitle: animeTitle,
+            episodeTitle: episodeTitle, label: label,
+            localDuration: localDuration,
+            offset: preferences.autoOffsetSeconds)
+    }
+
+    @MainActor
+    private static func fetchComments(
+        baseURL: URL, token: String, episodeId: Int64,
+        animeTitle: String, episodeTitle: String,
+        label: String, localDuration: Double, offset: Double
+    ) async -> [DanmakuItem]? {
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent(token)
+                .appendingPathComponent(
+                    "api/v2/comment/\(episodeId)"),
+            resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "duration", value: "true"),
+        ]
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 25
+        do {
+            let (data, response) = try await URLSession.shared
+                .data(for: request)
+            let code = (response as? HTTPURLResponse)?
+                .statusCode ?? 0
+            guard code == 200,
+                  let dict = try? JSONSerialization.jsonObject(
+                      with: data) as? [String: Any],
+                  let comments = dict["comments"]
+                      as? [[String: Any]] else {
+                DiaryStore.shared.add(
+                    "弹幕自动适配服务未通：comment HTTP \(code) \(label)")
+                return nil
+            }
+            let remoteDuration = (dict["videoDuration"]
+                as? NSNumber)?.doubleValue ?? 0
+            // 时长对齐：偏差>3%线性缩放，比例离谱放弃
+            var scale = 1.0
+            var alignNote = "时长未校验"
+            if localDuration > 60, remoteDuration > 60 {
+                let ratio = localDuration / remoteDuration
+                let deviation = abs(ratio - 1)
+                if deviation > 0.03 {
+                    guard ratio > 0.5, ratio < 2 else {
+                        DiaryStore.shared.add(
+                            "弹幕自动适配放弃：时长偏差过大 本地\(Int(localDuration))秒/弹幕源\(Int(remoteDuration))秒 \(label)")
+                        return nil
+                    }
+                    scale = ratio
+                    alignNote = "时长偏差\(Int(deviation * 100))%已缩放"
+                } else {
+                    alignNote = "时长偏差\(Int(deviation * 100))%内"
+                }
+            }
+            var items: [DanmakuItem] = []
+            items.reserveCapacity(min(comments.count, 20000))
+            for (index, comment) in comments.enumerated() {
+                guard items.count < 20000 else { break }
+                let text = JSON.dictString(comment["m"])
+                    .trimmingCharacters(in: .whitespaces)
+                guard !text.isEmpty else { continue }
+                let p = JSON.dictString(comment["p"])
+                let seconds = Double(
+                    p.split(separator: ",").first ?? "") ?? -1
+                guard seconds >= 0 else { continue }
+                let adjusted = seconds * scale + offset
+                guard adjusted >= 0 else { continue }
+                items.append(DanmakuItem(
+                    id: "auto-\(episodeId)-\(index)",
+                    text: String(text.prefix(120)),
+                    timeMS: Int64(adjusted * 1000)))
+            }
+            DiaryStore.shared.add(
+                "弹幕自动适配加载：\(animeTitle) \(episodeTitle) \(items.count)条 \(alignNote) 偏移\(String(format: "%+.1f", offset))秒 \(label)")
+            return items.isEmpty ? nil : items
+        } catch {
+            DiaryStore.shared.add(
+                "弹幕自动适配服务未通：comment \(error.localizedDescription) \(label)")
+            return nil
+        }
+    }
+
+    /// 匹配打分（原型口径）：规范化全等100/包含70，
+    /// 季一致+10不一致-40，集号一致+5不一致-50，
+    /// 特别篇/番外/预告候选-60。阈值90
+    static func matchScore(
+        queryTitle: String, querySeason: Int?,
+        queryEpisode: Int, animeTitle: String,
+        episodeTitle: String
+    ) -> Int {
+        let q = SharedLibrary.normalizeTitle(queryTitle)
+        let c = SharedLibrary.normalizeTitle(animeTitle)
+        guard !q.isEmpty, !c.isEmpty else { return 0 }
+        var score = q == c ? 100
+            : (c.contains(q) || q.contains(c) ? 70 : 0)
+        if let querySeason,
+           let candSeason = seasonNumber(in: animeTitle) {
+            score += querySeason == candSeason ? 10 : -40
+        }
+        if let candEpisode = episodeNumber(in: episodeTitle) {
+            score += candEpisode == queryEpisode ? 5 : -50
+        }
+        let special = ["特别篇", "番外", "ova", "oad", "预告", "花絮"]
+        let candLower = animeTitle.lowercased()
+        let queryLower = queryTitle.lowercased()
+        if special.contains(where: { candLower.contains($0) }),
+           !special.contains(where: { queryLower.contains($0) }) {
+            score -= 60
+        }
+        return score
+    }
+
+    static func seasonNumber(in title: String) -> Int? {
+        if let range = title.range(
+            of: "第([0-9]+)[季部]",
+            options: .regularExpression) {
+            let digits = title[range].filter { $0.isNumber }
+            return Int(digits)
+        }
+        let chinese: [Character: Int] = [
+            "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+            "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+        ]
+        if let range = title.range(
+            of: "第([一二三四五六七八九十])[季部]",
+            options: .regularExpression) {
+            return title[range].compactMap { chinese[$0] }.first
+        }
+        if let range = title.lowercased().range(
+            of: "season\\s*([0-9]+)|s([0-9]{1,2})e[0-9]+",
+            options: .regularExpression) {
+            let digits = title.lowercased()[range]
+                .filter { $0.isNumber }
+            return Int(digits)
+        }
+        return nil
+    }
+
+    static func episodeNumber(in text: String) -> Int? {
+        if let range = text.range(
+            of: "第\\s*([0-9]+)\\s*[集话話]",
+            options: .regularExpression) {
+            return Int(text[range].filter { $0.isNumber })
+        }
+        if let range = text.lowercased().range(
+            of: "e([0-9]{1,4})\\b",
+            options: .regularExpression) {
+            return Int(
+                text.lowercased()[range].filter { $0.isNumber })
+        }
+        return nil
+    }
+
+    private static func pad(_ value: Int) -> String {
+        value < 10 ? "0\(value)" : "\(value)"
+    }
+
+    private struct CacheEntry {
+        var negative: Bool
+        var episodeId: Int64 = 0
+        var animeTitle: String = ""
+        var episodeTitle: String = ""
+    }
+
+    private static func readCache(_ id: String) -> CacheEntry? {
+        lock.lock(); defer { lock.unlock() }
+        guard let dict = loadCacheLocked()[id]
+            as? [String: Any] else { return nil }
+        let at = (dict["at"] as? NSNumber)?.doubleValue ?? 0
+        let negative = JSON.dictBool(dict["negative"])
+        let ttl: Double = negative
+            ? 86_400 : 18 * 86_400
+        guard Date().timeIntervalSince1970 - at < ttl
+        else { return nil }
+        return CacheEntry(
+            negative: negative,
+            episodeId: JSON.dictInt64(dict["episodeId"]),
+            animeTitle: JSON.dictString(dict["animeTitle"]),
+            episodeTitle: JSON.dictString(dict["episodeTitle"]))
+    }
+
+    private static func writeCache(
+        _ id: String, negative: Bool, episodeId: Int64 = 0,
+        animeTitle: String = "", episodeTitle: String = ""
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        var root = loadCacheLocked()
+        // 封顶防膨胀：超500条清最旧一半
+        if root.count > 500 {
+            let sorted = root.sorted {
+                (($0.value as? [String: Any])?["at"]
+                    as? NSNumber)?.doubleValue ?? 0
+                    < (($1.value as? [String: Any])?["at"]
+                        as? NSNumber)?.doubleValue ?? 0
+            }
+            for (key, _) in sorted.prefix(root.count / 2) {
+                root.removeValue(forKey: key)
+            }
+        }
+        root[id] = [
+            "negative": negative,
+            "episodeId": episodeId,
+            "animeTitle": animeTitle,
+            "episodeTitle": episodeTitle,
+            "at": Date().timeIntervalSince1970,
+        ]
+        if let data = try? JSONSerialization.data(
+            withJSONObject: root),
+           let text = String(data: data, encoding: .utf8) {
+            UserDefaults.standard.set(text, forKey: cacheKey)
+        }
+    }
+
+    private static func loadCacheLocked() -> [String: Any] {
+        guard let text = UserDefaults.standard.string(
+            forKey: cacheKey),
+              let data = text.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(
+                  with: data) as? [String: Any]
+        else { return [:] }
+        return dict
+    }
 }

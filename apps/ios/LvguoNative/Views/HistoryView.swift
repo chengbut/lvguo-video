@@ -32,6 +32,7 @@ struct HistoryView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var tabSelection: TabSelectionStore
     @State private var notice: String?
     /// toast 序号：同文案连点重新呈现/计时
     @State private var noticeSeq = 0
@@ -249,9 +250,13 @@ struct HistoryView: View {
     private func matches(
         _ entry: StationHistoryEntry, keyword: String
     ) -> Bool {
-        if !moduleStore.currentSourceId.isEmpty,
-           entry.canonicalized().source
-               != moduleStore.currentSourceId {
+        // build262 隔离：未勾选共用的异源历史绝不
+        // 串入；勾选源之间才合并可见（首页网格/
+        // 历史/收藏三处同口径，visible 已合并）
+        if !SharedLibrary.isVisible(
+            entrySource: entry.canonicalized().source,
+            currentSource: moduleStore.currentSourceId,
+            shared: Set(settings.sharedHistorySources)) {
             return false
         }
         // 收藏过滤（2.2.21）：锁定模式只显示收藏，
@@ -319,11 +324,14 @@ struct HistoryView: View {
             // 网格封面预取全排在它后面
             CoverImageCache.prefetch(
                 urls: Array(
-                    historyStore.entries.lazy.filter {
-                        (moduleStore.currentSourceId.isEmpty
-                            || $0.canonicalized().source
-                                == moduleStore.currentSourceId)
-                            && (!favoritesOnly || $0.favorite)
+                    SharedLibrary.mergeForDisplay(
+                        historyStore.entries,
+                        currentSource:
+                            moduleStore.currentSourceId,
+                        shared: Set(
+                            settings.sharedHistorySources)
+                    ).lazy.filter {
+                        !favoritesOnly || $0.favorite
                     }.compactMap { CoverURL.make($0.coverURL) }
                         .prefix(42)
                 )
@@ -371,7 +379,11 @@ struct HistoryView: View {
     private var stationGrid: some View {
         let keyword = query
             .trimmingCharacters(in: .whitespaces).lowercased()
-        let visible = historyStore.entries.filter {
+        let visible = SharedLibrary.mergeForDisplay(
+            historyStore.entries,
+            currentSource: moduleStore.currentSourceId,
+            shared: Set(settings.sharedHistorySources)
+        ).filter {
             matches($0, keyword: keyword)
         }
         if visible.isEmpty {
@@ -383,8 +395,12 @@ struct HistoryView: View {
                 )
             } else if !historyStore.entries.contains(
                 where: {
-                    $0.canonicalized().source
-                        == moduleStore.currentSourceId
+                    SharedLibrary.isVisible(
+                        entrySource: $0.canonicalized().source,
+                        currentSource:
+                            moduleStore.currentSourceId,
+                        shared: Set(
+                            settings.sharedHistorySources))
                 }
             ) {
                 ContentUnavailableView(
@@ -457,6 +473,12 @@ struct HistoryView: View {
                 }
                 .padding(.horizontal)
                 .padding(.bottom, 16)
+            }
+            // build262 停稳导航栏出现
+            .onScrollPhaseChange { _, phase in
+                if phase == .idle {
+                    tabSelection.tabBarExpanded = true
+                }
             }
             // 切源回顶（2.3.1）：源一切换即重建滚动容器、回到顶部
             .id("history-station-\(moduleStore.currentSourceId)")
@@ -926,7 +948,55 @@ struct HistoryView: View {
     private func resumeStation(_ rawEntry: StationHistoryEntry) {
         // 续播路由归一（193）：旧 triple 条目
         // 单源已装时走单源详情/播放，不回 triple
-        let entry = rawEntry.canonicalized()
+        var entry = rawEntry.canonicalized()
+        // build262 共用源自适应起播选优（一期）：
+        // 当前源在勾选集且同键共用源有原始条目时
+        // 比较健康分（取流成功率+速度记账）；异源
+        // 明显更优（高15分且本源低于70）才换源
+        // 起播，集号/进度走合并最大值续播。未勾选
+        // 源永不参与；详情选集属原源、卡顿中途
+        // 跨源切备线为二期
+        let shared = Set(settings.sharedHistorySources)
+        if shared.contains(entry.source) {
+            let currentScore = SourceHealthStore.score(
+                entry.source)
+            if currentScore < 70,
+               let best = historyStore
+                   .sharedCounterparts(entry)
+                   .filter({
+                       $0.source != entry.source
+                           && moduleStore.provider(
+                               for: $0.source) != nil
+                           && ($0.totalEpisodes == 0
+                               || $0.totalEpisodes
+                                   > entry.episodeIndex)
+                   })
+                   .max(by: {
+                       SourceHealthStore.score($0.source)
+                           < SourceHealthStore.score($1.source)
+                   }) {
+                let bestScore = SourceHealthStore.score(
+                    best.source)
+                if bestScore >= currentScore + 15 {
+                    DiaryStore.shared.add(
+                        "共用源起播选优：《\(entry.title)》"
+                            + "\(entry.source)(健康\(currentScore))"
+                            + "→\(best.source)(健康\(bestScore))，"
+                            + "进度共用续播")
+                    var swapped = best
+                    swapped.episodeIndex = entry.episodeIndex
+                    swapped.episodeLabel = entry.episodeLabel
+                    swapped.position = entry.position
+                    swapped.duration = max(
+                        entry.duration, best.duration)
+                    swapped.totalEpisodes = max(
+                        entry.totalEpisodes,
+                        best.totalEpisodes)
+                    swapped.favorite = entry.favorite
+                    entry = swapped
+                }
+            }
+        }
         // 已有续播在途时点别的条目给提示：旧版
         // 静默吞掉，看起来像按钮没反应
         guard resumingStationId == nil else {
