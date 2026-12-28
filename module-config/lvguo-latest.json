@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.38",
+  "version": "4.0.39",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.38.zip",
-  "sha256": "62a9e0cd4a3d6fdac7f7ede3563a81ee1103e3985d781d8776bfaea2149696d0",
-  "size": 303229,
-  "released_at": "2026-12-24T11:26:53.739909+00:00",
-  "note": "4.0.38首路成功即播(老板批准):任一路先拿到最高档1080立即返回,不等后续路补低档,缺档记missingTiers下次取流再补(同步运行时无真后台);取流缓存10分钟同集重进秒开(缺档结果2分钟,受地址expiresAt-10s封顶,过期不复用),播放失败可clearMediaCache/reportPlaybackFailure清缓存或forceRefresh/playbackFailed重取;总预算13.5s→10s,每路封顶4/3/2.5/2.5s失败快速落下一路。全档尽量补齐/缺档能播/账号隔离匿名/单套画像/空包不扇出不判下架不变。离线单测含耗时断言过,真机未验。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.39.zip",
+  "sha256": "07422c7cf37b16f1ae932e5928b491dd5295011eb0f8d66f1893b437edd04144",
+  "size": 305069,
+  "released_at": "2026-12-28T13:50:29.898577+00:00",
+  "note": "4.0.39模块标准审计整改:缓存分级列表18min/详情15min(播放链标准30min与同集取流10min红线冲突保留10min);动态题材分类现抓;「全部」/all走默认分类真人剧;403立刻停+熔断不换设备/换路/换域连刷,多路遇403/429停扇出已有档照常播。官方App已至7.5.1(iOS 2026-12-25/26),整套画像/Medusa字段未知不盲升,保留7.4.7.32画像。账号隔离匿名/空包不扇出/五档默认最高不变。离线模拟测试过,真机未验。"
 }

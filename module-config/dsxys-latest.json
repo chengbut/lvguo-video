@@ -1,12 +1,1 @@
-{
-  "id": "dsxys",
-  "name": "大师兄影视",
-  "version": "1.0.0",
-  "sha256": "d3da1e484afd6b3a2c89f1cbfa9de670c34bb23d33fd9dd4c934ed9373f7267e",
-  "size": 12064,
-  "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys.zip",
-  "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys-1.0.0.zip",
-  "released_at": "2026-12-27T18:57:53Z",
-  "note": "1.0.0 新接入：逆向大师兄影视官方安卓包4.5.2，AppV7协议，网格分类(电影/剧集/综艺/动漫/短剧/AI漫剧/少儿)/搜索/详情/多线路取流，免登录。离线仿真14/14、联网7/7，真机未验。"
-}
+{"id":"dsxys","mirror_url":"https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys.zip","name":"大师兄影视","note":"1.0.1 按模块标准优化：缓存分级列表18m/详情15m/播放链30m、动态分类现抓、「全部」走默认分类(电影)、403/429立刻停并落盘熔断5分钟、API主机自学习记18天(6小时复用/失效冷却10分钟换线/全失效重抓引导页)。接口核查：官方安卓包仍4.5.2，AppV7引导页/RSA/nav/video_list/search/video_detail/parse_api结构无变化，首线可为MP4直链(腾讯video CDN)已补hosts。离线18/18、联网7/7，真机未验。只打包未发布。","released_at":"2026-12-28T13:50:50Z","sha256":"94755ce4bf9eb126bb8a509834c5530e81aa226e1d04dd1fc01a9f8ee1ffbffc","size":13520,"url":"https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys.zip","version":"1.0.1","version_url":"https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys-1.0.1.zip"}
