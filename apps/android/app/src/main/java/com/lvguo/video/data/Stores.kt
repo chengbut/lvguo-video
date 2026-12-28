@@ -158,7 +158,7 @@ object SharedLibrary {
 
     private val seasonSuffix = Regex(
         "(第[0-9一二三四五六七八九十百]+[季部]|" +
-            "season\s*[0-9]+|s[0-9]{1,2}(e[0-9]+)?|" +
+            """season\s*[0-9]+|s[0-9]{1,2}(e[0-9]+)?|""" +
             "第[0-9一二三四五六七八九十百]+集)$",
         RegexOption.IGNORE_CASE,
     )
@@ -168,7 +168,7 @@ object SharedLibrary {
         // 季/集后缀可能叠加（第2季 第3集），剥到稳定
         repeat(3) {
             val stripped = text.replace(
-                Regex("[\s·:：\-—_()（）\[\]【】]+$"), "",
+                Regex("""[\s·:：\-—_()（）\[\]【】]+$"""), "",
             ).replace(seasonSuffix, "")
             if (stripped == text) return@repeat
             text = stripped
