@@ -709,7 +709,7 @@ struct HomeView: View {
                                     size: 20, weight: .semibold))
                                 .frame(width: 56, height: 56)
                                 .glassEffect(
-                                    .regular.interactive(),
+                                    .clear.interactive(),
                                     in: Circle())
                                 .shadow(
                                     color: .black.opacity(0.18),
@@ -819,14 +819,19 @@ struct HomeView: View {
                     .padding(.horizontal, 4)
                     .frame(height: 36)
             } else {
-                // 当前模块名字胶囊：与右侧按钮同高（36）。
-                // 纯展示不带 .interactive()，不冒充可点
+                // build259 老板定：首页左上角纯文字，
+                // 去玻璃胶囊底，只留文字标题（白字+
+                // 投影压画面保可读，与短视频模式同
+                // 口径）；位置/高度不变，不压状态栏、
+                // 与右侧榜单/站源同排
                 Text(currentSourceName)
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45),
+                            radius: 4, y: 1)
                     .lineLimit(1)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 4)
                     .frame(height: 36)
-                    .glassEffect(.regular, in: Capsule())
             }
             Spacer()
             stationHeaderActions(floating: true, provider: provider)
@@ -835,6 +840,8 @@ struct HomeView: View {
         .padding(.top, 4)
     }
 
+    /// build259 老板定：首页液态玻璃更透明，页头
+    /// 圆钮/回顶/加载更多玻璃 regular→clear。
     /// 页头按钮（封面模糊眼睛 + 榜单 + 站源）：悬浮
     /// 页头与流内页头共用。floating 决定外观——修复
     /// 轮 21 前悬浮时图标直接落整块容器玻璃上，容器
@@ -871,14 +878,14 @@ struct HomeView: View {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
                             .frame(width: 36, height: 36)
-                            .glassEffect(.regular.interactive(), in: Circle())
+                            .glassEffect(.clear.interactive(), in: Circle())
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
                             .frame(width: 38, height: 38)
-                            .glassEffect(.regular.interactive(), in: Circle())
+                            .glassEffect(.clear.interactive(), in: Circle())
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     }
@@ -909,7 +916,7 @@ struct HomeView: View {
                         Image(systemName: "chart.bar.fill")
                             .font(.system(size: 17, weight: .semibold))
                             .frame(width: 36, height: 36)
-                            .glassEffect(.regular.interactive(), in: Circle())
+                            .glassEffect(.clear.interactive(), in: Circle())
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else {
@@ -919,7 +926,7 @@ struct HomeView: View {
                             .font(.system(size: 17, weight: .semibold))
                             .frame(width: 38, height: 38)
                             .glassEffect(
-                                .regular.interactive(), in: Circle())
+                                .clear.interactive(), in: Circle())
                             .shadow(
                                 color: .black.opacity(0.16),
                                 radius: 10, y: 3)
@@ -958,14 +965,14 @@ struct HomeView: View {
                     Image(systemName: "square.stack.3d.up.fill")
                         .font(.system(size: 17, weight: .semibold))
                         .frame(width: 36, height: 36)
-                        .glassEffect(.regular.interactive(), in: Circle())
+                        .glassEffect(.clear.interactive(), in: Circle())
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 } else {
                     Image(systemName: "square.stack.3d.up.fill")
                         .font(.system(size: 17, weight: .semibold))
                         .frame(width: 38, height: 38)
-                        .glassEffect(.regular.interactive(), in: Circle())
+                        .glassEffect(.clear.interactive(), in: Circle())
                         .shadow(
                             color: .black.opacity(0.16),
                             radius: 10, y: 3)
@@ -1618,7 +1625,7 @@ struct HomeView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
-                .glassEffect(.regular.tint(.red.opacity(0.08)), in: RoundedRectangle(cornerRadius: 16))
+                .glassEffect(.clear.tint(.red.opacity(0.05)), in: RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal, sectionPad(catTV))
             }
 
@@ -1844,7 +1851,7 @@ struct HomeView: View {
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .contentShape(Capsule())
                         }
-                        .glassEffect(.regular, in: Capsule())
+                        .glassEffect(.clear, in: Capsule())
                         .contentShape(Capsule())
                         .padding(
                             .horizontal, sectionPad(catTV))

@@ -1132,6 +1132,10 @@ final class FeedShadowBox: ObservableObject {
     @Published var started = false
     @Published var resolving = false
     @Published var failed = false
+    /// 播完进播放界面令牌（build259 老板定）：当前
+    /// 集播完/到片尾不连播下一集、不切下一个视频，
+    /// 自增令牌通知格子自动打开播放界面续播
+    @Published var endedOpenToken = 0
     /// 当前会话是内嵌集单集会话（抖音 1.0.8 首播
     /// 直用梯子）：详情后台到货后升级为完整选集
     /// 会话，升级只做一次
@@ -1822,14 +1826,14 @@ final class FeedShadowBox: ObservableObject {
                 && settings.rememberedSpeed > 0
                 ? settings.rememberedSpeed : settings.speed
         )
-        engine.outroThreshold = settings.autoAdvance
-            ? Double(settings.skipOutroSeconds) : 0
+        // build259：推荐流只播 1 集真播完才进播放
+        // 界面，片尾阈值在流内关闭，不提前跳走
+        engine.outroThreshold = 0
         // 闭包快照（2.2.16 编译修复）：onEnded/
         // onOutroReached 是非隔离闭包，不许在闭包内
         // 读 @MainActor 的 settings——接线时先把开关
         // 读成本地值（与 outroThreshold 同口径，接线
         // 时刻为准），闭包只捕获这个 Bool
-        let autoAdvanceEnabled = settings.autoAdvance
         engine.onProgress = { [weak self] position, duration in
             // 影子隔离（2.2.6 线 1）：待命期间的进度回
             // 调不许落历史——接管后才算正式播放
@@ -1845,21 +1849,18 @@ final class FeedShadowBox: ObservableObject {
                 session.onProgress?(session, position, duration)
             }
         }
+        // build259 老板定：推荐流只播 1 集，播完/到
+        // 片尾不连播下一集、不切下一个视频，自动进
+        // 播放界面续播（格子监听 endedOpenToken 开
+        // 全屏播放页，同会话同集同进度）。影子隔离
+        // 不变：待命条目不许自己触发
         engine.onEnded = { [weak self] in
-            // 影子隔离（2.2.6 线 1）：待命条目不许在影
-            // 子引擎里自己连播下一集
-            guard let self, autoAdvanceEnabled,
-                  !self.shadowEngaged else { return }
-            Task { [weak self] in
-                await self?.advanceEpisode(session: session)
-            }
+            guard let self, !self.shadowEngaged else { return }
+            self.requestOpenPlayerAfterEnd(reason: "播完")
         }
         engine.onOutroReached = { [weak self] in
-            guard let self, autoAdvanceEnabled,
-                  !self.shadowEngaged else { return }
-            Task { [weak self] in
-                await self?.advanceEpisode(session: session)
-            }
+            guard let self, !self.shadowEngaged else { return }
+            self.requestOpenPlayerAfterEnd(reason: "到片尾")
         }
         engine.onRecover = { [weak self] _, _ in
             // 播放反馈契约（build252）：推荐流恢复
@@ -1871,17 +1872,16 @@ final class FeedShadowBox: ObservableObject {
         }
     }
 
-    private func advanceEpisode(session: PlaybackSession) async {
-        // 闸门挂起不连播（离开首页声音还在响）：片
-        // 尾/播完回调与闸门暂停竞态时，旧版照样装
-        // 载下一集 autoplay，人在其他页签声音继
-        // 续、集数还往后走。挂起时直接收手，回首
-        // 页续播走既有激活路径
-        guard !context.gate.suspended else { return }
-        guard let request = await session.onNext?(session)
-        else { return }
-        guard !context.gate.suspended else { return }
-        engine.load(request, autoplay: true, isSwitch: true)
+    /// 播完进播放界面（build259）：只对当前条生效，
+    /// 闸门挂起（离开首页）不弹页；令牌自增由格子
+    /// 打开全屏播放页续播
+    private func requestOpenPlayerAfterEnd(reason: String) {
+        guard isActiveItem, !context.gate.suspended else { return }
+        DiaryStore.shared.add(
+            "推荐流播完进播放界面：《\(item.title)》\(reason)，"
+                + "不连播下一集，自动打开播放界面续播"
+        )
+        endedOpenToken += 1
     }
 
     /// 跳过片头（与全屏页 effectiveRequest 一致）
@@ -2692,6 +2692,10 @@ private struct FeedCellView: View {
     /// 迟到不许误杀滑回后新发起的等待、不误报失败
     @State private var openingGeneration = 0
     @State private var shortSheetWasPlaying = false
+    /// 长按快进（build259）：触发中标记+序贯手势
+    /// 已跟踪，松手/滑走恢复常速
+    @State private var boostActive = false
+    @State private var boostPressTracked = false
     /// 画面区点按暂停/播放的中央闪现图标（修复轮 28）
     @State private var flashSymbol: String?
     @State private var flashGeneration = 0
@@ -2998,7 +3002,7 @@ private struct FeedCellView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(.white.opacity(0.22), in: Capsule())
+                .background(.white.opacity(0.14), in: Capsule())
                 // 视觉胶囊不变，命中高扩到 44
                 .frame(minHeight: 44)
                 .contentShape(Capsule())
@@ -3034,6 +3038,19 @@ private struct FeedCellView: View {
                         }
                     })
             }
+            if boostActive {
+                Text("\(Int(box.context.settings.boostSpeed))x 快进中")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .frame(width: cellSize.width,
+                           height: cellSize.height,
+                           alignment: .top)
+                    .padding(.top, 90)
+                    .allowsHitTesting(false)
+            }
             if let flashSymbol {
                 Image(systemName: flashSymbol)
                     .font(.system(size: 40, weight: .semibold))
@@ -3066,6 +3083,32 @@ private struct FeedCellView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture { handleSurfaceTap() }
+        // 长按快进（build259）：与播放页同口径序贯
+        // 手势，长按 0.45 秒触发倍速、松手恢复；
+        // simultaneous 不仲裁点按暂停与上下滑切条
+        // （移动超 12pt 长按自动失效，滑动优先）
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45,
+                             maximumDistance: 12)
+                .sequenced(before: DragGesture(
+                    minimumDistance: 0, coordinateSpace: .local))
+                .onChanged { value in
+                    if case .second = value, !boostPressTracked {
+                        boostPressTracked = true
+                        beginFeedBoost()
+                    }
+                }
+                .onEnded { _ in
+                    boostPressTracked = false
+                    endFeedBoost()
+                }
+        )
+        .onChange(of: box.endedOpenToken) { _, _ in
+            // 播完自动进播放界面（build259）
+            guard isActive, !showPlayer, !gate.suspended
+            else { return }
+            openPlayerDirectly()
+        }
         .onAppear {
             // 2.2.15：影子预热改由父级按 activeIndex
             // 调度（A3），格子出现不再自发预热；盒子
@@ -3114,6 +3157,7 @@ private struct FeedCellView: View {
                         }
                     }
                 }
+                endFeedBoost()
                 engine.pause()
                 // 旧条资源释放（修复轮 37）：pause 即停
                 // 软件内核解码推进 / 系统内核的继续取
@@ -3308,24 +3352,17 @@ private struct FeedCellView: View {
         }
     }
 
-    /// 画面区点按：短剧直进播放器模式（见
-    /// openPlayerDirectly）；短视频模式保持抖音式
-    /// 点按暂停/播放+中央闪现图标，不串短剧播放
-    /// 器（集数/选集不该出现在短视频里）；
+    /// 画面区点按（build259 老板定）：首页推荐流
+    /// 点按暂停/再点继续（短剧与短视频同口径），
+    /// 中央闪现图标反馈；进播放界面改走底部信息
+    /// 胶囊点按（handleInfoTap）与播完自动进入。
     /// 失败态点按重试激活
     private func handleSurfaceTap() {
-        if !shortVideoMode {
-            openPlayerDirectly()
-            return
-        }
         if failed {
             started = false
             Task { await activateIfNeeded() }
             return
         }
-        // 还没起播/会话没备好：震动 + 等待闪现，
-        // 没激活的顺手触发激活（pending 执行），
-        // 不再静默吞掉这次点按
         guard started, session != nil else {
             Haptics.tap()
             flash("hourglass")
@@ -3336,12 +3373,34 @@ private struct FeedCellView: View {
         }
         Haptics.tap()
         engine.togglePlayPause()
-        // 按意图闪，与 PlaybackEngine.togglePlayPause
-        // 新口径一致（按 intentToPlay 分流、isPaused =
-        // !intentToPlay）：缓冲中 isPlaying 为假但意图
-        // 在播，点按是暂停意图，须闪暂停图标；旧版按
-        // isPlaying 判会闪成播放图标、与实际动作反着
         flash(engine.isPaused ? "pause.fill" : "play.fill")
+        DiaryStore.shared.add(
+            "推荐流\(engine.isPaused ? "暂停" : "继续播放")："
+                + "《\(item.title)》点按切换"
+        )
+    }
+
+    /// 长按快进开始（build259）：沿用播放页开关与
+    /// 倍速设置，未就绪/暂停中不触发
+    private func beginFeedBoost() {
+        let settings = box.context.settings
+        guard settings.longPressBoostEnabled, isActive,
+              started, engine.phase == .ready,
+              !engine.isPaused, !showPlayer else { return }
+        boostActive = true
+        Haptics.selection()
+        engine.applyTransientRate(Float(settings.boostSpeed))
+        DiaryStore.shared.add(
+            "推荐流长按快进：《\(item.title)》"
+                + "\(Int(settings.boostSpeed))x，松手恢复"
+        )
+    }
+
+    /// 长按快进结束：恢复常速（只在真正触发过时）
+    private func endFeedBoost() {
+        guard boostActive else { return }
+        boostActive = false
+        engine.applyTransientRate(engine.playbackRate)
     }
 
     /// 首帧上屏证据（修复轮 37）：软件内核查渲染视
@@ -3694,7 +3753,13 @@ private struct FeedCellView: View {
         // 转场期间两圈同屏即双圈
         openingFull = false
         engine.pause()
-        let position = engine.currentTime
+        // 播完自动进入时进度在片尾：回退 1 秒内，
+        // 播放页续播同集并由其连播逻辑接后续，
+        // 不拿片尾位置取址
+        let rawPosition = engine.currentTime
+        let position = engine.duration > 2
+            ? min(rawPosition, engine.duration - 1)
+            : rawPosition
         let index = session.index
         fullRequest = PlaybackRequest(
             url: nil,

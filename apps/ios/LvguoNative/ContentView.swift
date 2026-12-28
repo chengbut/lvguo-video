@@ -102,6 +102,24 @@ struct ContentView: View {
         }
         .tabBarMinimizeBehavior(.onScrollDown)
         .environmentObject(tabSelection)
+        // build259 老板定：整体界面左右滑动切换
+        // 导航栏页签（全屏横滑，左滑下一页签、
+        // 右滑上一页签）；左边缘 28pt 让给系统
+        // 返回，底栏区仍走原底栏横滑，横向滚动
+        // 容器（分类胶囊行等）与推入子页不触发
+        .background(
+            WholeInterfaceTabSwipeInstaller(
+                visibleTags: [TabSelectionStore.home,
+                    TabSelectionStore.favorites,
+                    TabSelectionStore.history,
+                    TabSelectionStore.mine,
+                    TabSelectionStore.search],
+                selected: tabSelection.selected,
+                onSwitch: { tabSelection.selected = $0 }
+            )
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        )
         .nativeSwipeBack()
         // 底部导航栏左右滑切换相邻页签（用户定）：
         // 手势只挂在系统底栏上，不碰内容区滑动，
@@ -576,5 +594,139 @@ private final class TabBarPanGestureRecognizer:
     override func reset() {
         startLocation = nil
         super.reset()
+    }
+}
+
+
+/// 整体界面左右滑切页签（build259）：pan 挂窗口，
+/// 与内容手势 simultaneous 只旁观——横向占优且
+/// 位移满 70pt 才在松手切相邻页签，上下滑（推荐
+/// 流）不受影响。守卫：左边缘 28pt 让系统返回；
+/// 底栏区让原底栏横滑防双切；有模态页（播放页/
+/// 站源页）不切；推入子页（导航栈深于根）不切，
+/// 详情页手势优先；触摸落在横向可滚容器里不切。
+private struct WholeInterfaceTabSwipeInstaller:
+    UIViewRepresentable {
+    var visibleTags: [Int]
+    var selected: Int
+    var onSwitch: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        DispatchQueue.main.async {
+            context.coordinator.install(from: view)
+        }
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.parent = self
+        DispatchQueue.main.async {
+            context.coordinator.install(from: view)
+        }
+    }
+
+    final class Coordinator: NSObject,
+        UIGestureRecognizerDelegate {
+        var parent: WholeInterfaceTabSwipeInstaller
+        private weak var installedWindow: UIWindow?
+        private var startPoint: CGPoint = .zero
+
+        init(parent: WholeInterfaceTabSwipeInstaller) {
+            self.parent = parent
+        }
+
+        func install(from view: UIView) {
+            guard let window = view.window
+                ?? UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .flatMap { $0.windows }
+                    .first(where: { $0.isKeyWindow })
+            else { return }
+            guard installedWindow !== window else { return }
+            installedWindow = window
+            let pan = UIPanGestureRecognizer(
+                target: self, action: #selector(handle(_:)))
+            pan.delegate = self
+            pan.cancelsTouchesInView = false
+            window.addGestureRecognizer(pan)
+        }
+
+        @objc private func handle(_ pan: UIPanGestureRecognizer) {
+            guard pan.state == .ended,
+                  let window = pan.view as? UIWindow
+            else { return }
+            let t = pan.translation(in: window)
+            guard abs(t.x) >= 70,
+                  abs(t.x) > abs(t.y) * 1.5,
+                  startPoint.x >= 28,
+                  startPoint.y < window.bounds.height - 100
+            else { return }
+            let tags = parent.visibleTags
+            guard let index = tags.firstIndex(
+                of: parent.selected) else { return }
+            let next = t.x < 0 ? index + 1 : index - 1
+            guard tags.indices.contains(next) else { return }
+            DiaryStore.shared.add(
+                "左右滑切页签：整体界面\(t.x < 0 ? "左" : "右")滑"
+                    + "切到页签 \(tags[next])"
+            )
+            parent.onSwitch(tags[next])
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldReceive touch: UITouch
+        ) -> Bool {
+            guard let window = gestureRecognizer.view
+            else { return false }
+            startPoint = touch.location(in: window)
+            if startPoint.x < 28 { return false }
+            if startPoint.y > window.bounds.height - 100 {
+                return false
+            }
+            // 模态页（播放/站源/弹窗）开着不切页签
+            if window.rootViewController?
+                .presentedViewController != nil {
+                return false
+            }
+            // 推入子页不切：任一导航栈深于根即让行
+            var stack: [UIViewController] = [
+                window.rootViewController
+            ].compactMap { $0 }
+            while let vc = stack.popLast() {
+                if let nav = vc as? UINavigationController,
+                   nav.viewControllers.count > 1 {
+                    return false
+                }
+                stack.append(contentsOf: vc.children)
+            }
+            // 横向可滚容器（分类行等）内不切
+            var view = touch.view
+            while let current = view {
+                if let scroll = current as? UIScrollView,
+                   scroll.contentSize.width
+                       > scroll.bounds.width + 10,
+                   scroll.contentSize.height
+                       <= scroll.bounds.height + 10 {
+                    return false
+                }
+                view = current.superview
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other:
+                UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
     }
 }
