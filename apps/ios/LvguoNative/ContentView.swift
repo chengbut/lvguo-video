@@ -598,7 +598,8 @@ private final class TabBarPanGestureRecognizer:
 }
 
 
-/// 整体界面左右滑切页签（build259）：pan 挂窗口，
+/// 整体界面左右滑切页签（build259）：pan 挂窗口
+/// （构建重试：上轮 macos 双 runner 取消），
 /// 与内容手势 simultaneous 只旁观——横向占优且
 /// 位移满 70pt 才在松手切相邻页签，上下滑（推荐
 /// 流）不受影响。守卫：左边缘 28pt 让系统返回；
