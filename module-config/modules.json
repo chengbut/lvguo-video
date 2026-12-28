@@ -5,10 +5,10 @@
       "description": "绿果视频 4.0.38 首路即播提速",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "07422c7cf37b16f1ae932e5928b491dd5295011eb0f8d66f1893b437edd04144",
-      "size": 305069,
+      "sha256": "62a9e0cd4a3d6fdac7f7ede3563a81ee1103e3985d781d8776bfaea2149696d0",
+      "size": 303229,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.39"
+      "version": "4.0.38"
     },
     {
       "adult": true,
@@ -63,12 +63,12 @@
     {
       "id": "ncat",
       "name": "网飞猫",
-      "version": "1.0.12",
+      "version": "1.0.13",
       "description": "1.0.12 显示名由绿果影视改回网飞猫(id仍ncat,收藏/历史不丢);含健康排行/清晰度线路名与多线自适应保可播;网格-only/不登官方;真机未验",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
-      "sha256": "a5336bcdf6edbbc2de032fb595c82f6448716bfd9db59a58f0a8948f52791b96",
-      "size": 14442
+      "sha256": "eb6319fcfab9fa17b94a54d1484e682bf7a00da5c7692b49add10c5046013e80",
+      "size": 18164
     },
     {
       "id": "adult3",
