@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - 弹幕偏好（build262 密度/自动适配）
+// MARK: - 弹幕偏好（build262 密度/自动适配/重试）
 
 /// 弹幕偏好：字段、默认值与取值范围与 Flutter
 /// PlaybackPreferences 的 danmaku 一组逐项一致，落盘
