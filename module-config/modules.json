@@ -63,12 +63,12 @@
     {
       "id": "ncat",
       "name": "网飞猫",
-      "version": "1.0.13",
-      "description": "1.0.12 显示名由绿果影视改回网飞猫(id仍ncat,收藏/历史不丢);含健康排行/清晰度线路名与多线自适应保可播;网格-only/不登官方;真机未验",
+      "version": "1.0.14",
+      "description": "网飞猫源 1.0.14：封面修复（旧封面CDN vres.jzxjlj.com空响应已死，换现行域 vres.crw279.com，旧域URL自动改写、缓存键升v2弃死图）+含1.0.13全部（403熔断/缓存18/15/30/全部默认分类/晚高峰异族换线/通用线兜底，默认序极速蓝光>超清>蓝光10>大陆专用>HN>IK不变）。网格-only、不登官方、无跨源兜底。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
-      "sha256": "eb6319fcfab9fa17b94a54d1484e682bf7a00da5c7692b49add10c5046013e80",
-      "size": 18164
+      "sha256": "309be2835d720c7b89101500e84f4e25e10693f680524b23e8b802342238cdad",
+      "size": 18294
     },
     {
       "id": "adult3",
