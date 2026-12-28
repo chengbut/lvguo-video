@@ -3,7 +3,7 @@
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="512405263dcb8728774c5ff618b2a4fcd30e0d7b"; EXPECT_BUILD="259"
+REPO="${REPO:?}"; HEAD_SHA="47756e4994cede65888b9d5625aa9c38e564d351"; EXPECT_BUILD="259"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
