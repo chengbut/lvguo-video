@@ -1374,8 +1374,10 @@ class AppState(context: Context) {
     /** 432 影院续播：同集历史位置秒，异集不串。 */
     fun webResumeSec(): Int {
         val drama = webPlayDrama ?: return 0
-        val old = historyStore.entryFor(drama.id)
-            ?: return 0
+        val old = historyStore.bestProgressEntry(
+            drama.id, drama.title,
+            drama.source.ifEmpty { moduleStore.currentSourceId },
+        ) ?: return 0
         return if (old.episodeIndex == webPlayChapter) {
             old.position.toInt()
         } else {
@@ -7479,7 +7481,12 @@ class AppState(context: Context) {
         // 423 点集即记：不等首帧/10 秒 tick，历史先
         // 落当前集（同集续播位保留），排同步推总账本
         run {
-            val old = historyStore.entryFor(drama.id)
+            val old = historyStore.bestProgressEntry(
+                drama.id, drama.title,
+                drama.source.ifEmpty {
+                    moduleStore.currentSourceId
+                },
+            )
             val pos = if (old != null &&
                 old.episodeIndex == chapterIndex
             ) {
@@ -8105,7 +8112,10 @@ class AppState(context: Context) {
         if (!settings.recordHistory) return
         // 423 进度只前进：点回旧集的 0 位不顶掉已看
         // 到的更后集进度
-        val existing = historyStore.entryFor(drama.id)
+        val existing = historyStore.bestProgressEntry(
+            drama.id, drama.title,
+            drama.source.ifEmpty { moduleStore.currentSourceId },
+        )
         if (existing != null && positionMs == 0L &&
             existing.episodeIndex > chapterIndex
         ) {
@@ -8195,8 +8205,17 @@ class AppState(context: Context) {
     }
 
     fun toggleFavorite(drama: UiDrama) {
-        if (historyStore.isFavorite(drama.id)) {
+        if (isFavorite(drama)) {
+            // 506 取消收藏跨勾选源逐条摘标记+墓碑；
+            // 本源无条目（只共用源收藏）也能清干净
             historyStore.setFavorite(drama.id, false, touch = true)
+            historyStore.setFavoriteSharedByTitle(
+                drama.title,
+                drama.source.ifEmpty {
+                    moduleStore.currentSourceId
+                },
+                favorite = false,
+            )
         } else {
             historyStore.favoriteEntry(
                 HistoryEntry(
@@ -8218,6 +8237,34 @@ class AppState(context: Context) {
     }
 
     fun isFavorite(dramaId: String): Boolean = historyStore.isFavorite(dramaId)
+
+    /** 506 详情续播条目：本源条目优先，无本源条目
+     *  时同键勾选源合并条目（进度已取最大）也可续。 */
+    fun historyItemFor(drama: UiDrama): UiHistoryItem? {
+        historyItems.firstOrNull {
+            it.drama.id == drama.id
+        }?.let { return it }
+        val source = drama.source.ifEmpty {
+            moduleStore.currentSourceId
+        }
+        if (source !in settings.sharedHistorySources) {
+            return null
+        }
+        val key = SharedLibrary.normalizeTitle(drama.title)
+        if (key.isEmpty()) return null
+        return historyItems.firstOrNull {
+            it.source in settings.sharedHistorySources &&
+                SharedLibrary.normalizeTitle(it.drama.title) ==
+                key
+        }
+    }
+
+    /** 506 共用口径星标：同键勾选源任一收藏即收藏。 */
+    fun isFavorite(drama: UiDrama): Boolean =
+        historyStore.isFavoriteShared(
+            drama.id, drama.title,
+            drama.source.ifEmpty { moduleStore.currentSourceId },
+        )
 
     fun deleteHistory(item: UiHistoryItem) =
         deleteHistoryItems(listOf(item))
@@ -8280,11 +8327,21 @@ class AppState(context: Context) {
         // 374 显式发布作废待发防抖，防 600ms 内重复全表发布
         publishHistoryJob?.cancel()
         publishHistoryJob = null
+        // 506 共用口径发布：勾选集以落盘设置为准注入
+        // store（墓碑传播范围），展示只发当前源可见且
+        // 同键合并后的一条——首页网格/历史/收藏三处
+        // 共用同一份 historyItems，未勾选异源绝不串入，
+        // 勾选源换源可见。原始条目全量保留在 store，
+        // 同步/删除仍按原始条目逐条走。
+        historyStore.sharedSources =
+            settingsStore.sharedHistorySources
         val moduleNames = moduleStore.modules
             .associate { it.id to it.name }
-        historyItems = historyStore.entries
-            .sortedByDescending { it.updatedAt }
-            .map { entry ->
+        historyItems = SharedLibrary.mergeForDisplay(
+            historyStore.entries,
+            moduleStore.currentSourceId,
+            settingsStore.sharedHistorySources,
+        ).map { entry ->
             UiHistoryItem(
                 drama = entry.toDramaItem().toUi(watched = true),
                 chapterTitle = if (entry.episodeLabel.isNotEmpty()) {
@@ -8327,9 +8384,8 @@ class AppState(context: Context) {
                 finished = entry.finished,
             )
         }
-        favorites = historyStore.favorites.map {
-            it.toDramaItem().toUi(watched = true)
-        }
+        favorites = historyItems.filter { it.favorite }
+            .map { it.drama }
     }
 
     fun toggleHistoryFavorite(item: UiHistoryItem) {
@@ -8515,6 +8571,23 @@ class AppState(context: Context) {
         settingsStore.put("showQualityBadge", next.showQualityBadge)
         settingsStore.put("preferredSourceId", next.preferredSourceId)
         settingsStore.put("adultGateEnabled", next.adultGateEnabled)
+        // 506 共用勾选变更：落盘+注入 store+立即重发
+        // 合并视图（勾选合并/取消拆分，条目不删）+日记留痕
+        if (settingsStore.sharedHistorySources !=
+            next.sharedHistorySources
+        ) {
+            DiaryStore.add(
+                "共用历史与收藏勾选变更：" +
+                    next.sharedHistorySources
+                        .sorted().joinToString(",")
+                        .ifEmpty { "（无，全部隔离）" } +
+                    "；未勾选源历史不串入当前源首页/历史/收藏",
+            )
+        }
+        settingsStore.sharedHistorySources =
+            next.sharedHistorySources
+        historyStore.sharedSources = next.sharedHistorySources
+        publishHistory()
         applyVolumeBalance(next.volumeBalance)
         downloadStore.wifiOnly = next.downloadWifiOnly
         downloadStore.maxConcurrent = next.downloadConcurrency
@@ -8825,6 +8898,7 @@ class AppState(context: Context) {
         showQualityBadge = settingsStore.getBoolean("showQualityBadge", true),
         preferredSourceId = settingsStore.getString("preferredSourceId", ""),
         adultGateEnabled = settingsStore.getBoolean("adultGateEnabled"),
+        sharedHistorySources = settingsStore.sharedHistorySources,
         versionText = APP_VERSION,
         )
     }
@@ -9449,6 +9523,8 @@ class AppState(context: Context) {
         scope.launch {
             withContext(Dispatchers.IO) { moduleStore.setCurrent(module.id) }
             publishModules()
+            // 506 切源重发历史合并视图：可见范围随当前源变
+            publishHistory()
             if (tvDevice) {
                 // TV 预热新源引擎实例池（同冷启动口径）：
                 // JS 加载与 categories 并行，首播 resolve

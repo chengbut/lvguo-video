@@ -271,6 +271,9 @@ data class UiSettings(
     val showQualityBadge: Boolean = true,
     val preferredSourceId: String = "",
     val adultGateEnabled: Boolean = false,
+    /** 506 共用历史与收藏勾选源（默认网飞猫+大师兄）。 */
+    val sharedHistorySources: Set<String> =
+        setOf("ncat", "dsxys"),
 )
 
 /** iOS 截图同款浅灰大卡底色（亮 #E9E9EE 量级、暗提一档保层次）。 */
@@ -755,6 +758,8 @@ fun HistoryScreen(
     onSyncHistory: (() -> Unit)? = null,
     favoritesOnly: Boolean = false,
     currentSourceId: String = "",
+    /** 506 共用勾选集：与首页网格/收藏页同口径过滤。 */
+    sharedSources: Set<String> = setOf("ncat", "dsxys"),
     onToggleFavorite: (UiHistoryItem) -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
@@ -826,9 +831,14 @@ fun HistoryScreen(
     // 多时主线程掉帧、焦点移动发涩；输入不变不重算
     val shown = remember(
         items, currentSourceId, favoritesOnly, keyword,
+        sharedSources,
     ) {
         items.filter { item ->
-        (currentSourceId.isEmpty() || item.source == currentSourceId) &&
+        // 506 隔离：未勾选共用的异源历史绝不串入；
+        // 勾选源之间才合并可见（三处显示同口径）
+        com.lvguo.video.data.SharedLibrary.isVisible(
+            item.source, currentSourceId, sharedSources,
+        ) &&
             (!favoritesOnly || item.favorite) &&
             (keyword.isEmpty() ||
                 item.drama.title.lowercase().contains(keyword) ||
@@ -1641,6 +1651,7 @@ fun LibraryScreen(
     onUnfavoriteBatch: (List<UiHistoryItem>) -> Unit = {},
     onSyncHistory: (() -> Unit)? = null,
     currentSourceId: String = "",
+    sharedSources: Set<String> = setOf("ncat", "dsxys"),
     onToggleFavorite: (UiHistoryItem) -> Unit = {},
 ) {
     Column(Modifier.fillMaxSize()) {
@@ -1667,6 +1678,7 @@ fun LibraryScreen(
                 onSyncHistory = if (favorites) null else onSyncHistory,
                 favoritesOnly = favorites,
                 currentSourceId = currentSourceId,
+                sharedSources = sharedSources,
                 onToggleFavorite = onToggleFavorite,
             )
         }
@@ -5003,6 +5015,69 @@ fun MineScreen(
             }
             SwitchRow("下拉换一批", "下拉刷新换一批推荐", settings.pullRefreshBatch) {
                 onSettingsChange(settings.copy(pullRefreshBatch = it))
+            }
+        }
+        // 506 共用历史与收藏：勾选源之间合并历史/收藏/
+        // 进度（同剧规范化标题合并），未勾选严格隔离；
+        // 取消勾选只拆分显示不删记录，重新勾选恢复。
+        MineEntryCard(
+            kind = "appearance", title = "共用历史与收藏",
+            subtitle = if (settings.sharedHistorySources.isEmpty()) {
+                "未勾选，各源历史与收藏严格隔离"
+            } else {
+                "已勾选 " + settings.sharedHistorySources.size +
+                    " 个源，勾选源之间共用"
+            },
+            expanded = expandedSection == "共用历史",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "共用历史") null else "共用历史"
+            },
+        ) {
+            SectionTitle("勾选共用的源（可多选）")
+            Text(
+                "勾选的源之间共用历史与收藏（含进度），换源可见同剧记录；" +
+                    "未勾选的源严格隔离。取消勾选不会删除记录。",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(
+                    horizontal = 20.dp, vertical = 4.dp,
+                ),
+            )
+            if (modules.isEmpty()) {
+                Text(
+                    "暂无已安装站源，默认勾选网飞猫与大师兄影视，装好后生效。",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                    modifier = Modifier.padding(
+                        horizontal = 20.dp, vertical = 4.dp,
+                    ),
+                )
+            }
+            // 18+ 源不进共用列表，保持 18+ 隔离红线
+            modules.filter { !it.adult }.forEach { module ->
+                SwitchRow(
+                    module.name.ifEmpty { module.id },
+                    if (module.id in settings.sharedHistorySources) {
+                        "已共用：与其它勾选源合并显示"
+                    } else {
+                        "未共用：历史与收藏只在本源显示"
+                    },
+                    module.id in settings.sharedHistorySources,
+                ) { checked ->
+                    onSettingsChange(
+                        settings.copy(
+                            sharedHistorySources = if (checked) {
+                                settings.sharedHistorySources +
+                                    module.id
+                            } else {
+                                settings.sharedHistorySources -
+                                    module.id
+                            },
+                        ),
+                    )
+                }
             }
         }
         MineEntryCard(

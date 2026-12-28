@@ -53,6 +53,9 @@ data class SyncHistoryRecord(
     val favorite: Boolean = false,
     val updatedAt: Long = 0L,
     val deleted: Boolean = false,
+    /** 506 共用合并键（只增字段，旧端/旧服务端忽略；
+     *  原始 source/dramaId 不变，账号总账仍逐源记）。 */
+    val sharedKey: String = "",
 ) {
     /** 合并键：源隔离，同源同剧才互相覆盖。 */
     val key: String
@@ -77,6 +80,7 @@ data class SyncHistoryRecord(
                 duration = entry.duration,
                 favorite = entry.favorite,
                 updatedAt = entry.updatedAt,
+                sharedKey = entry.resolvedSharedKey,
             )
     }
 }
@@ -185,6 +189,8 @@ object LvguoSyncMerge {
                 // 423 收藏新者胜：取 winner 值，OR 合并
                 // 会让取消收藏永远传不过来
                 favorite = winner.favorite,
+                sharedKey = winner.sharedKey
+                    .ifEmpty { loser.sharedKey },
                 updatedAt = maxOf(
                     winner.updatedAt, loser.updatedAt,
                 ),
@@ -779,6 +785,7 @@ class LvguoSyncClient(context: Context) {
                         (finiteSeconds(e.duration) * 1000).toLong(),
                     )
                     .put("deleted", false)
+                    .put("sharedKey", e.resolvedSharedKey)
                     .put("updatedAt", e.updatedAt),
             )
             out.add(
@@ -790,6 +797,7 @@ class LvguoSyncClient(context: Context) {
                     .put("title", e.title)
                     .put("cover", e.coverURL)
                     .put("deleted", !e.favorite)
+                    .put("sharedKey", e.resolvedSharedKey)
                     .put("updatedAt", e.updatedAt),
             )
         }
@@ -954,6 +962,12 @@ class LvguoSyncClient(context: Context) {
                             duration = r.optLong("durationMs") / 1000.0,
                             updatedAt = r.optLong("updatedAt"),
                             deleted = r.optBoolean("deleted"),
+                            sharedKey = r.optString("sharedKey")
+                                .ifEmpty {
+                                    SharedLibrary.normalizeTitle(
+                                        r.optString("title"),
+                                    )
+                                },
                         )
                         val cur = remoteByKey[key]
                         if (cur == null ||
@@ -1106,6 +1120,9 @@ class LvguoSyncClient(context: Context) {
                         duration = it.duration,
                         updatedAt = it.updatedAt,
                         favorite = it.favorite,
+                        sharedKey = it.sharedKey.ifEmpty {
+                            SharedLibrary.normalizeTitle(it.title)
+                        },
                     )
                 },
             )

@@ -35,7 +35,14 @@ data class HistoryEntry(
     val updatedAt: Long = System.currentTimeMillis(),
     /** 收藏标记随条目落盘；进度回写（HistoryStore.record）必须保留，不许覆盖掉。 */
     val favorite: Boolean = false,
+    /** 506 共用合并键（规范化标题，只增字段旧版忽略）；
+     *  空=旧条目，读时按标题现算，原始条目/源内ID保留。 */
+    val sharedKey: String = "",
 ) {
+    val resolvedSharedKey: String
+        get() = sharedKey.ifEmpty {
+            SharedLibrary.normalizeTitle(title)
+        }
     val id: String get() = dramaId
     val finished: Boolean get() = duration > 1 && position >= duration - 1
     val episodeNumber: Int get() = episodeLabel.toIntOrNull() ?: episodeIndex + 1
@@ -47,8 +54,10 @@ data class HistoryEntry(
             if (colon < 0) dramaId else dramaId.substring(colon + 1)
         }
 
-    fun normalized(): HistoryEntry =
-        if (sourceId.isEmpty()) copy(sourceId = resolvedSourceId) else this
+    fun normalized(): HistoryEntry = copy(
+        sourceId = resolvedSourceId,
+        sharedKey = resolvedSharedKey,
+    )
 
     fun toDramaItem(): DramaItem = DramaItem(
         id = dramaId,
@@ -72,6 +81,7 @@ data class HistoryEntry(
         .put("duration", finiteSeconds(duration))
         .put("updatedAt", isoString(updatedAt))
         .put("favorite", favorite)
+        .put("sharedKey", resolvedSharedKey)
 
     companion object {
         fun fromJSON(dict: JSONObject): HistoryEntry? {
@@ -90,6 +100,7 @@ data class HistoryEntry(
                 duration = doubleValue(dict.opt("duration")),
                 updatedAt = parseIso(dict.opt("updatedAt")) ?: 0L,
                 favorite = ModuleJson.bool(dict.opt("favorite")),
+                sharedKey = ModuleJson.str(dict.opt("sharedKey")),
             )
         }
 
@@ -131,6 +142,106 @@ data class HistoryEntry(
 }
 
 /**
+ * 506 共用历史与收藏统一口径（三端一致）：
+ * 同一剧=规范化标题合并键（去空格/标点/季集后缀），
+ * 保留各源原始条目与源内ID；只有当前源与条目源
+ * 同在勾选集才跨源可见，未勾选源绝不串入当前源
+ * （首页网格/历史/收藏三处同此过滤，修 505 前手机
+ * 首页收藏行不按源过滤串源 bug）；同键合并显示一条
+ * （最新更新、进度只进取最大、任一收藏即收藏），
+ * 展示条目优先当前源原始条目（点开在本源播），
+ * 无当前源条目才用最新共用源条目。取消勾选只改
+ * 可见范围，原始条目不删，重新勾选即恢复合并。
+ */
+object SharedLibrary {
+    val DEFAULT_SOURCES: Set<String> = setOf("ncat", "dsxys")
+
+    private val seasonSuffix = Regex(
+        "(第[0-9一二三四五六七八九十百]+[季部]|" +
+            "season\s*[0-9]+|s[0-9]{1,2}(e[0-9]+)?|" +
+            "第[0-9一二三四五六七八九十百]+集)$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun normalizeTitle(title: String): String {
+        var text = title.trim().lowercase()
+        // 季/集后缀可能叠加（第2季 第3集），剥到稳定
+        repeat(3) {
+            val stripped = text.replace(
+                Regex("[\s·:：\-—_()（）\[\]【】]+$"), "",
+            ).replace(seasonSuffix, "")
+            if (stripped == text) return@repeat
+            text = stripped
+        }
+        return text.filter { it.isLetterOrDigit() }
+    }
+
+    /** 条目在当前源下是否可见：同源恒可见；异源仅
+     *  当前源与条目源同在勾选集才可见。 */
+    fun isVisible(
+        entrySource: String, currentSource: String,
+        shared: Set<String>,
+    ): Boolean = entrySource.isNotEmpty() &&
+        currentSource.isNotEmpty() &&
+        (entrySource == currentSource ||
+            (currentSource in shared && entrySource in shared))
+
+    fun mergeForDisplay(
+        entries: List<HistoryEntry>, currentSource: String,
+        shared: Set<String>,
+    ): List<HistoryEntry> {
+        val visible = entries.filter {
+            isVisible(it.source, currentSource, shared)
+        }
+        val groups = LinkedHashMap<String, MutableList<HistoryEntry>>()
+        for (entry in visible) {
+            val key = if (currentSource in shared &&
+                entry.source in shared &&
+                entry.resolvedSharedKey.isNotEmpty()
+            ) {
+                "shared:" + entry.resolvedSharedKey
+            } else {
+                "own:" + entry.dramaId
+            }
+            groups.getOrPut(key) { ArrayList() }.add(entry)
+        }
+        return groups.values.map { group ->
+            if (group.size == 1) {
+                group[0]
+            } else {
+                val latest = group.maxByOrNull { it.updatedAt }!!
+                val progress = group.maxWithOrNull(
+                    compareBy<HistoryEntry> { it.episodeIndex }
+                        .thenBy { it.position },
+                )!!
+                val base = group.filter {
+                    it.source == currentSource
+                }.maxByOrNull { it.updatedAt } ?: latest
+                base.copy(
+                    title = latest.title.ifEmpty { base.title },
+                    coverURL = latest.coverURL
+                        .ifEmpty { base.coverURL },
+                    totalEpisodes = maxOf(
+                        base.totalEpisodes,
+                        group.maxOf { it.totalEpisodes },
+                    ),
+                    episodeIndex = progress.episodeIndex,
+                    episodeLabel = progress.episodeLabel,
+                    position = progress.position,
+                    duration = maxOf(
+                        progress.duration,
+                        group.maxOf { it.duration },
+                    ),
+                    updatedAt = latest.updatedAt,
+                    favorite = group.any { it.favorite },
+                    sharedKey = base.resolvedSharedKey,
+                )
+            }
+        }.sortedByDescending { it.updatedAt }
+    }
+}
+
+/**
  * 历史/收藏存储：SharedPreferences + JSON 数组（对齐 iOS HistoryStore）。
  * 收藏是历史条目的标记位（favorites 为过滤视图），上限 1000 条（342：云端 489 条，300 会截断丢历史），
  * 截断时优先保护收藏条目。方法线程安全，可在任意线程调用。
@@ -138,6 +249,79 @@ data class HistoryEntry(
 class HistoryStore(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** 506 共用源勾选集（AppState 注入/更新）：删除与
+     *  取消收藏墓碑只在勾选源之间跨源传播。 */
+    @Volatile var sharedSources: Set<String> =
+        SharedLibrary.DEFAULT_SOURCES
+
+    /** 与 entry 同合并键且同在勾选集的原始条目（含自身）。 */
+    private fun sharedCounterparts(
+        entry: HistoryEntry,
+    ): List<HistoryEntry> {
+        if (entry.source !in sharedSources ||
+            entry.resolvedSharedKey.isEmpty()
+        ) {
+            return listOf(entry)
+        }
+        return entries.filter {
+            it.source in sharedSources &&
+                it.resolvedSharedKey == entry.resolvedSharedKey
+        }.ifEmpty { listOf(entry) }
+    }
+
+    /** 共用口径收藏判定：本源无条目时同键共用源任一
+     *  收藏即收藏（详情页星标与收藏页一致）。 */
+    fun isFavoriteShared(
+        dramaId: String, title: String, source: String,
+    ): Boolean {
+        if (isFavorite(dramaId)) return true
+        if (source !in sharedSources) return false
+        val key = SharedLibrary.normalizeTitle(title)
+        if (key.isEmpty()) return false
+        return entries.any {
+            it.favorite && it.source in sharedSources &&
+                it.resolvedSharedKey == key
+        }
+    }
+
+    /** 共用口径最佳进度条目：本源与同键共用源取
+     *  集号/位置最大者（进度只进），续播不回退。 */
+    fun bestProgressEntry(
+        dramaId: String, title: String, source: String,
+    ): HistoryEntry? {
+        val own = entryFor(dramaId)
+        if (source !in sharedSources) return own
+        val key = SharedLibrary.normalizeTitle(title)
+            .ifEmpty { own?.resolvedSharedKey ?: "" }
+        if (key.isEmpty()) return own
+        val pool = entries.filter {
+            it.source in sharedSources &&
+                it.resolvedSharedKey == key
+        }
+        if (pool.isEmpty()) return own
+        return pool.maxWithOrNull(
+            compareBy<HistoryEntry> { it.episodeIndex }
+                .thenBy { it.position },
+        ) ?: own
+    }
+
+    /** 按标题取消/设置共用收藏：同键勾选源条目逐条
+     *  摘标记+逐条收藏墓碑（本源无条目也能清共用源）。 */
+    @Synchronized
+    fun setFavoriteSharedByTitle(
+        title: String, source: String, favorite: Boolean,
+    ) {
+        if (source !in sharedSources) return
+        val key = SharedLibrary.normalizeTitle(title)
+        if (key.isEmpty()) return
+        entries.filter {
+            it.source in sharedSources &&
+                it.resolvedSharedKey == key
+        }.forEach {
+            setFavorite(it.dramaId, favorite, touch = true)
+        }
+    }
 
     @Volatile var entries: List<HistoryEntry> = load()
         private set
@@ -163,19 +347,49 @@ class HistoryStore(context: Context) {
     @Synchronized
     fun record(entry: HistoryEntry) {
         var next = entry.normalized()
-        if (tombstones.containsKey(next.dramaId)) {
-            tombstones = tombstones - next.dramaId
+        // 506 重新观看即复活：同键勾选源墓碑一并清，
+        // 否则合并显示会被异源旧墓碑盖住
+        val reviveIds = sharedCounterparts(next)
+            .map { it.dramaId }.toSet() + next.dramaId
+        if (tombstones.keys.any { it in reviveIds }) {
+            tombstones = tombstones - reviveIds
             saveTombstones()
         }
         val old = entryFor(next.dramaId)
-        if (old != null && old.favorite) next = next.copy(favorite = true)
+        if ((old != null && old.favorite) ||
+            sharedCounterparts(next).any { it.favorite }
+        ) {
+            next = next.copy(favorite = true)
+        }
         val rest = entries.filter { it.dramaId != next.dramaId }
         entries = capped(listOf(next) + rest)
         save()
     }
 
+    /** 506 收藏/取消收藏跨勾选源传播：同键条目逐条
+     *  同步标记与收藏墓碑，合并显示不自相矛盾；
+     *  未勾选源条目不动。同步合并路径（touch=false）
+     *  只落本条，远端逐条记录自会逐条到达。 */
     @Synchronized
     fun setFavorite(
+        dramaId: String, favorite: Boolean,
+        touch: Boolean = false, at: Long = 0L,
+    ) {
+        setFavoriteOne(dramaId, favorite, touch, at)
+        if (touch) {
+            val entry = entryFor(dramaId) ?: return
+            sharedCounterparts(entry)
+                .filter { it.dramaId != dramaId }
+                .forEach {
+                    setFavoriteOne(
+                        it.dramaId, favorite, touch = true,
+                    )
+                }
+        }
+    }
+
+    @Synchronized
+    private fun setFavoriteOne(
         dramaId: String, favorite: Boolean,
         touch: Boolean = false, at: Long = 0L,
     ) {
@@ -220,13 +434,14 @@ class HistoryStore(context: Context) {
     /** 收藏一条尚不在历史里的剧（详情页收藏）：建条目并置收藏。 */
     @Synchronized
     fun favoriteEntry(entry: HistoryEntry) {
-        if (favoriteTombstones.containsKey(entry.dramaId)) {
-            favoriteTombstones =
-                favoriteTombstones - entry.dramaId
+        val reviveIds = sharedCounterparts(entry.normalized())
+            .map { it.dramaId }.toSet() + entry.dramaId
+        if (favoriteTombstones.keys.any { it in reviveIds }) {
+            favoriteTombstones = favoriteTombstones - reviveIds
             saveFavoriteTombstones()
         }
-        if (tombstones.containsKey(entry.dramaId)) {
-            tombstones = tombstones - entry.dramaId
+        if (tombstones.keys.any { it in reviveIds }) {
+            tombstones = tombstones - reviveIds
             saveTombstones()
         }
         if (entryFor(entry.dramaId) != null) {
@@ -268,6 +483,25 @@ class HistoryStore(context: Context) {
         history: Map<String, Long>,
         favorite: Map<String, Long>,
     ) {
+        // 506 远端墓碑跨勾选源传播：墓碑命中的本地
+        // 条目同键共用源条目一并墓碑（同刻），防换源
+        // 复活；未勾选源不传播。收藏墓碑同理。
+        fun expand(
+            tombs: Map<String, Long>,
+        ): Map<String, Long> {
+            val out = tombs.toMutableMap()
+            for ((id, at) in tombs) {
+                val entry = entryFor(id) ?: continue
+                for (peer in sharedCounterparts(entry)) {
+                    if (at > (out[peer.dramaId] ?: 0L)) {
+                        out[peer.dramaId] = at
+                    }
+                }
+            }
+            return out
+        }
+        val history = expand(history)
+        val favorite = expand(favorite)
         var changed = false
         val nextTombs = tombstones.toMutableMap()
         for ((id, at) in history) {
@@ -315,7 +549,17 @@ class HistoryStore(context: Context) {
      *  历史/收藏不要一键清空，只单个/多选勾选删。 */
     @Synchronized
     fun removeMany(dramaIds: Collection<String>) {
-        val ids = dramaIds.distinct().filter { it.isNotEmpty() }
+        // 506 删除合并条目=删同键全部勾选源原始条目，
+        // 逐条墓碑跨源传播；未勾选源同名条目保留。
+        val expanded = LinkedHashSet<String>()
+        for (id in dramaIds) {
+            expanded.add(id)
+            val entry = entryFor(id) ?: continue
+            sharedCounterparts(entry).forEach {
+                expanded.add(it.dramaId)
+            }
+        }
+        val ids = expanded.filter { it.isNotEmpty() }
         if (ids.isEmpty()) return
         val base = System.currentTimeMillis()
         entries = entries.filter { it.dramaId !in ids }
@@ -587,6 +831,36 @@ class SettingsStore(context: Context) {
     var quality: Int
         get() = getInt("quality", 0)
         set(value) = put("quality", value)
+
+    /** 506 共用历史与收藏勾选源：键缺失=默认
+     *  ncat+dsxys；键存在（含空数组）=用户显式选择，
+     *  取消全部勾选不回弹默认。取消勾选不删条目。 */
+    var sharedHistorySources: Set<String>
+        get() {
+            val raw = synchronized(this) {
+                dict.opt("sharedHistorySources")
+            } ?: return SharedLibrary.DEFAULT_SOURCES
+            val array = when (raw) {
+                is JSONArray -> raw
+                is String -> try {
+                    JSONArray(raw)
+                } catch (e: Exception) {
+                    return SharedLibrary.DEFAULT_SOURCES
+                }
+                else -> return SharedLibrary.DEFAULT_SOURCES
+            }
+            val out = LinkedHashSet<String>()
+            for (i in 0 until array.length()) {
+                ModuleJson.str(array.opt(i))
+                    .takeIf { it.isNotEmpty() }?.let { out.add(it) }
+            }
+            return out
+        }
+        set(value) {
+            val array = JSONArray()
+            value.forEach { array.put(it) }
+            putValue("sharedHistorySources", array.toString())
+        }
 
     /** 每模块首页展示：moduleId -> "feed"/"grid"
      *  （缺省 feed；网飞猫 ncat 缺省 grid，用户手动

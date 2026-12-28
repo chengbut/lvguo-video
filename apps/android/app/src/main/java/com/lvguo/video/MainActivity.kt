@@ -1995,7 +1995,7 @@ fun LvguoApp(
                             onError = { reason ->
                                 appState.notePlaybackFailure(reason)
                             },
-                            isFavorite = appState.isFavorite(req.drama.id),
+                            isFavorite = appState.isFavorite(req.drama),
                             onBack = {
                                 if (exitingKey == null) {
                                     exitingKey =
@@ -2167,8 +2167,7 @@ fun LvguoApp(
                         // 边界形成蓝边色阶；手机保持原样
                         Modifier.fillMaxSize(),
                     ) {
-                        val last = appState.historyItems
-                            .firstOrNull { it.drama.id == detail.id }
+                        val last = appState.historyItemFor(detail)
                         // 286 小窗正播本剧时详情同步以小窗
                         // 实时集号/进度为准（历史 5 秒一记
                         // 且小窗期不记，必 stale）；高亮、
@@ -2201,7 +2200,7 @@ fun LvguoApp(
                             },
                             chapters = chapters,
                             loading = appState.detailLoading,
-                            isFavorite = appState.isFavorite(detail.id),
+                            isFavorite = appState.isFavorite(detail),
                             lastChapterIndex = miniHere?.chapterIndex
                                 ?: last?.chapterIndex ?: -1,
                             lastPositionMs = miniHere?.positionMs
@@ -2352,9 +2351,15 @@ fun LvguoApp(
                                 } else {
                                     appState.historyItems
                                         .filter {
-                                            it.source ==
-                                                appState
-                                                    .currentSourceId &&
+                                            com.lvguo.video.data
+                                                .SharedLibrary
+                                                .isVisible(
+                                                    it.source,
+                                                    appState
+                                                        .currentSourceId,
+                                                    appState.settings
+                                                        .sharedHistorySources,
+                                                ) &&
                                                 !it.finished &&
                                                 it.positionMs > 0
                                         }
@@ -2371,12 +2376,28 @@ fun LvguoApp(
                             favoriteDramas = remember(
                                 appState.historyItems,
                                 appState.currentSourceId, isTv,
+                                appState.settings
+                                    .sharedHistorySources,
                             ) {
+                                // 506 修串源 bug：旧版手机
+                                // (!isTv) 不按源过滤，全源
+                                // 收藏串进首页网格/行式；
+                                // 现与历史/收藏页同口径——
+                                // 同源或同在勾选集才可见
+                                // (historyItems 已合并过滤，
+                                // 此处再守一层防回归)
                                 appState.historyItems
                                     .filter {
-                                        it.favorite && (!isTv ||
-                                            it.source ==
-                                            appState.currentSourceId)
+                                        it.favorite &&
+                                            com.lvguo.video.data
+                                                .SharedLibrary
+                                                .isVisible(
+                                                    it.source,
+                                                    appState
+                                                        .currentSourceId,
+                                                    appState.settings
+                                                        .sharedHistorySources,
+                                                )
                                     }
                                     .map { it.drama }
                                     .distinctBy { it.id }
@@ -2588,6 +2609,8 @@ fun LvguoApp(
                                 },
                             currentSourceId = appState.modules
                                 .firstOrNull { it.isCurrent }?.id ?: "",
+                            sharedSources = appState.settings
+                                .sharedHistorySources,
                             onToggleFavorite = {
                                 appState.toggleHistoryFavorite(it)
                             },
@@ -2607,6 +2630,8 @@ fun LvguoApp(
                                 favoritesOnly = true,
                                 currentSourceId = appState.modules
                                     .firstOrNull { it.isCurrent }?.id ?: "",
+                                sharedSources = appState.settings
+                                    .sharedHistorySources,
                                 onToggleFavorite = {
                                     appState.toggleHistoryFavorite(it)
                                 },
@@ -2639,6 +2664,8 @@ fun LvguoApp(
                                     },
                                 currentSourceId = appState.modules
                                     .firstOrNull { it.isCurrent }?.id ?: "",
+                                sharedSources = appState.settings
+                                    .sharedHistorySources,
                                 onToggleFavorite = {
                                     appState.toggleHistoryFavorite(it)
                                 },
