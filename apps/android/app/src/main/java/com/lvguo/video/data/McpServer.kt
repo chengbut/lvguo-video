@@ -402,6 +402,11 @@ object McpServer {
                 JSONObject(),
             ))
             .put(tool(
+                "lvguo_layout_snapshot",
+                "布局快照只读：屏幕尺寸/形态/版本，发布前自查挤压",
+                JSONObject(),
+            ))
+            .put(tool(
                 "lvguo_home_mode_set",
                 "首页形态：feed 推荐流 / grid 网格（按源存）",
                 JSONObject()
@@ -435,6 +440,20 @@ object McpServer {
                     .put("device", deviceJson())
             }
             "lvguo_device" -> deviceJson()
+            "lvguo_layout_snapshot" -> {
+                val dm = appContext?.resources?.displayMetrics
+                val cfg = appContext?.resources?.configuration
+                JSONObject()
+                    .put("version", versionProvider())
+                    .put("platform", platformProvider())
+                    .put("screenWidthDp", cfg?.screenWidthDp ?: 0)
+                    .put("screenHeightDp", cfg?.screenHeightDp ?: 0)
+                    .put("densityDpi", dm?.densityDpi ?: 0)
+                    .put("widthPx", dm?.widthPixels ?: 0)
+                    .put("heightPx", dm?.heightPixels ?: 0)
+                    .put("homeLayout", "tv-preview-v4-grid5")
+                    .put("device", deviceJson())
+            }
             "lvguo_history" -> {
                 val limit = args.optInt("limit", 50)
                     .coerceIn(1, 200)
