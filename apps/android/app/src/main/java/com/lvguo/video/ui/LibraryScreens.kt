@@ -201,8 +201,7 @@ data class UiSettings(
     /** TV 首页布局：true 网格 / false 行式（旧键兼容，
      *  新口径 tvHomeLayout 三档，写时同步本键） */
     val tvHomeGrid: Boolean = true,
-    /** TV 首页布局三档：cattv 沉浸（CatTV 第一段，默认）/
-     *  grid 网格 / rows 行式（外观可调保留）。 */
+    /** TV 首页布局：grid 网格 / rows 行式。 */
     val tvHomeLayout: String = "grid",
     /** TV 外观（我的设置里调整，遥控可达、即时生效）：
      *  主题 dark 深色 / light 浅色，默认深色。 */
@@ -213,9 +212,6 @@ data class UiSettings(
     val tvGridDensity: String = "standard",
     /** TV 画质角标开关（播放器渲染由播放线接，此处只存设置）。 */
     val tvShowQualityBadge: Boolean = false,
-    /** TV 沉浸式背景：焦点海报全屏衬底（防抖+单图交叉淡入，
-     *  默认开；卡顿可在外观关）。 */
-    val tvImmersiveBackdrop: Boolean = false,
     val diaryUploadRepo: String = "chengbut/lvguo-diary",
     val danmakuEnabled: Boolean = true,
     val danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
@@ -560,11 +556,6 @@ private fun PosterGridCell(
                     tvFocusedState.value = it.hasFocus
                     if (it.hasFocus) {
                         onFocusGained()
-                        // 沉浸背景上报焦点海报（只写 State，
-                        // 背景层防抖取图，不重组网格）
-                        coverUrl?.let { url ->
-                            TvImmersiveBackdrop.report(url)
-                        }
                     }
                 }
             } else {

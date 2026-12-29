@@ -3191,7 +3191,6 @@ class AppState(context: Context) {
             .put("tvDevice", tvDevice)
             .put("tvHomeLayout", st.tvHomeLayout)
             .put("tvHomeGrid", st.tvHomeGrid)
-            .put("tvImmersiveBackdrop", st.tvImmersiveBackdrop)
             .put("tvThemeMode", st.tvThemeMode)
             .put("tvFontScale", st.tvFontScale.toDouble())
             .put("tvGridDensity", st.tvGridDensity)
@@ -3293,8 +3292,6 @@ class AppState(context: Context) {
                     } ?: next.tvHomeLayout)
                 "tvHomeGrid" -> next.copy(
                     tvHomeGrid = patch.optBoolean(key))
-                "tvImmersiveBackdrop" -> next.copy(
-                    tvImmersiveBackdrop = patch.optBoolean(key))
                 "tvThemeMode" -> next.copy(tvThemeMode =
                     if (patch.optString(key) == "light") "light"
                     else "dark")
@@ -3342,7 +3339,7 @@ class AppState(context: Context) {
         "danmakuEnabled", "volumeBalance", "sleepTimerMin",
         "downloadWifiOnly", "downloadConcurrency",
         "downloadQuality", "pushEnabled", "tvHomeLayout",
-        "tvHomeGrid", "tvImmersiveBackdrop", "tvThemeMode",
+        "tvHomeGrid", "tvThemeMode",
         "tvFontScale", "tvGridDensity", "tvShowQualityBadge",
     )
 
@@ -8986,10 +8983,6 @@ class AppState(context: Context) {
                 it in listOf("grid", "rows")
             } ?: "grid",
         )
-        // 沉浸背景开关此前只存内存不落盘，重启即回默认开
-        settingsStore.put(
-            "tvImmersiveBackdrop", next.tvImmersiveBackdrop,
-        )
         // TV 外观四键：写前收口到合法档位，脏值不落盘
         settingsStore.put(
             "tvThemeMode",
@@ -9324,9 +9317,7 @@ class AppState(context: Context) {
                 if (settingsStore.getString("tvHomeLayout", "") != migrated) {
                     settingsStore.put("tvHomeLayout", migrated)
                 }
-                settingsStore.put("tvImmersiveBackdrop", false)
             },
-        tvImmersiveBackdrop = false,
         tvThemeMode = settingsStore.getString("tvThemeMode", "dark")
             .takeIf { it == "light" } ?: "dark",
         // 字号读入吸附到四档，旧值/脏值不带出任意倍率

@@ -496,7 +496,7 @@ fun DramaCard(
     variableRatio: Boolean = false,
     /** 459 首页横版大卡（主人参考图）：手机 16:9 两列，TV/其它页不变。 */
     wide: Boolean = false,
-    /** CatTV 第一段 TV 横卡：16:9 封面裁切（源封面放大
+    /** TV 横卡：16:9 封面裁切（源封面放大
      *  裁切，不假造横图），标题一行、集数角标、进度条。 */
     tvLandscape: Boolean = false,
     modifier: Modifier = Modifier,
@@ -535,11 +535,6 @@ fun DramaCard(
                 // 整卡只感知焦点状态，片名/副标题在框外
                 Modifier.onFocusChanged {
                     tvFocusedState.value = it.hasFocus
-                    if (it.hasFocus) {
-                        // 沉浸背景上报焦点海报（只写 State，
-                        // 背景层防抖取图，不重组网格）
-                        TvImmersiveBackdrop.report(drama)
-                    }
                 }
             } else {
                 Modifier.tvFocusHighlight(RoundedCornerShape(14.dp))
@@ -1202,14 +1197,9 @@ fun HomeScreen(
     searchSuggestions: List<String> = emptyList(),
     onQueryChange: (String) -> Unit = {},
     shortVideoMode: Boolean = false,
-    /** TV 首页布局设置（我的设置）：true 网格 / false 行式 */
-    tvHomeGrid: Boolean = true,
-    /** TV 行式墙收藏行（现有数据，不新增请求）。 */
-    favoriteDramas: List<UiDrama> = emptyList(),
-    /** TV 首页布局三档 cattv/grid/rows（外观设置）。 */
+    /** TV 首页布局 grid/rows（外观设置）。 */
     tvHomeLayout: String = "grid",
-    /** CatTV 继续观看行（现有历史数据，当前源隔离；
-     *  空表不占位，不新增请求）。 */
+    /** TV 继续观看行（账号同步历史，空表不占位）。 */
     continueItems: List<UiHistoryItem> = emptyList(),
     onContinueDrama: (UiHistoryItem) -> Unit = {},
     onShortVideoAction: (UiDrama, String, String, (String) -> Unit) -> Unit =
@@ -1417,14 +1407,8 @@ fun HomeScreen(
     // TV 首页（用户 2026-12-16）：不要大海报 hero、不要
     // 继续观看行，分类行下直接网格推荐（默认网格，页头
     // 钮可切行式墙）；点分类同样落网格浏览
-    val tvBrowseGrid = tvHomeLayout == "grid" ||
-        (tvHomeLayout !in listOf("cattv", "rows") && tvHomeGrid)
-    // CatTV 第一段外壳：分类胶囊恒在横卡行上方（加载/
-    // 空态/榜单都不挪位，遥控焦点不因切分类丢失）；
-    // 短视频/搜索走各自全屏形态不进外壳
-    // 10123 原版首页封死沉浸壳：存量/同步带回 cattv
-    // 也不进 CatTV，恒原网格/行式
-    val tvCatTvShell = false
+    val tvBrowseGrid = tvHomeLayout != "rows"
+    // TV 减负：无沉浸壳，恒原网格/行式
     val tvRowsState = remember { HomeGridStateCache.rows() }
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
     BackHandler(enabled = searching) { searching = false; onSearchClosed() }
@@ -1889,7 +1873,7 @@ fun HomeScreen(
         }
         @Composable
         fun RankingsContent() {
-        // 榜单内容抽本地函数：CatTV 外壳（胶囊在下）与
+        // 榜单内容抽本地函数：
         // 网格/行式形态共用同一份，不复制两套榜单逻辑
         when {
             rankingLoading && rankingItems.isEmpty() -> Column(
@@ -2992,272 +2976,6 @@ fun HomeScreen(
                     )
                 }
             }
-        } else if (tvCatTvShell) {
-            // CatTV 第一段（老板批准，预览图合同 01-tv-home）：
-            // 全屏沉浸背景（MainActivity 衬底，900ms 防抖
-            // 384 档直达换图）+ 左下标题简介 + 分类胶囊 +
-            // 16:9 横卡行；分类由当前源决定不跨源混排，
-            // 继续观看只用现有历史（无历史不占位），
-            // 不新增逐条扇出请求、不拖慢分类/详情。
-            // 详情全屏海报是第二段，本批不做
-            val catTvItems = remember(items) {
-                items.distinctBy { it.id }
-            }
-            val catTvRowState = remember(
-                sourceId, selectedCategoryId,
-            ) {
-                androidx.compose.foundation.lazy.LazyListState()
-            }
-            val continueRowState = remember(sourceId) {
-                androidx.compose.foundation.lazy.LazyListState()
-            }
-            // 冷启动/切分类种子：焦点剧不在当前表时 hero 与
-            // 背景先落当前分类首条（背景仍走 900ms 防抖），
-            // 焦点在卡上时不抢（分页追加首条不变也不触发）
-            LaunchedEffect(
-                sourceId, selectedCategoryId,
-                catTvItems.firstOrNull()?.id,
-            ) {
-                val first = catTvItems.firstOrNull()
-                    ?: return@LaunchedEffect
-                val focused = TvImmersiveBackdrop.focusedDrama
-                if (focused == null ||
-                    (catTvItems.none { it.id == focused.id } &&
-                        continueItems.none {
-                            it.drama.id == focused.id
-                        })
-                ) {
-                    TvImmersiveBackdrop.report(first)
-                }
-            }
-            // 横卡行分页+预取：末位可见进尾部 7 张就拉下一页
-            // （本地修复未发版：去掉旧 size>14 下限，首屏
-            // 少量条目也自动续拉填满，同网格口径），预取后 12 张封面
-            // 320 档与卡解码同档；单收集器不逐格挂 effect
-            LaunchedEffect(
-                catTvItems.size, hasMore, loading, warning,
-            ) {
-                snapshotFlow {
-                    catTvRowState.layoutInfo.visibleItemsInfo
-                        .lastOrNull()?.index ?: -1
-                }.collect { lastVisible ->
-                    if (lastVisible >= 0) {
-                        val from = lastVisible + 1
-                        val to = minOf(
-                            catTvItems.size, from + 12,
-                        )
-                        if (from < to) {
-                            CoverLoader.prefetch(
-                                catTvItems.subList(from, to)
-                                    .map { it.coverUrl },
-                                maxPixelSize = 320,
-                            )
-                        }
-                    }
-                    if (hasMore && !loading &&
-                        catTvItems.isNotEmpty() &&
-                        !warning.startsWith("加载更多失败") &&
-                        lastVisible >= catTvItems.size - 7
-                    ) {
-                        onLoadMore()
-                    }
-                }
-            }
-            BoxWithConstraints(Modifier.fillMaxSize()) {
-                // 横卡一行 6-7 张（标准档露 6.5 张，半张
-                // 提示可横滚）；密度档紧凑 7.5/大卡 5.5，
-                // 外观可调保留。焦点白框瞬时+放大 1.07
-                // 无发光走 DramaCard 既有 tvCoverFocus
-                val visibleCards =
-                    when (LocalTvGridDensity.current) {
-                        "compact" -> 7.5f
-                        "large" -> 5.5f
-                        else -> 6.5f
-                    }
-                val cardWidth = (
-                    (maxWidth.value - 16f - 14f * 6) /
-                        visibleCards
-                    ).dp
-                Column(Modifier.fillMaxSize()) {
-                    BoxWithConstraints(
-                        Modifier.weight(1f).fillMaxWidth(),
-                    ) {
-                        val heroAvailHeightDp = maxHeight.value
-                        when {
-                            showRankings -> RankingsContent()
-                            !hasModule && items.isEmpty() &&
-                                !loading -> EmptyState(
-                                "还没有可用的站源模块",
-                                "去资源页", onOpenResources,
-                                description =
-                                    "去「资源」页安装一个模块。",
-                                actionModifier = Modifier
-                                    .tvInitialFocusOnce(
-                                        homeInitialFocusGuard,
-                                    ),
-                            )
-                            loading && items.isEmpty() -> Column(
-                                Modifier.fillMaxSize(),
-                                horizontalAlignment =
-                                    Alignment.CenterHorizontally,
-                                verticalArrangement =
-                                    Arrangement.Center,
-                            ) {
-                                if (!pullSpinnerVisible) {
-                                    CircularProgressIndicator()
-                                    Spacer(Modifier.height(12.dp))
-                                }
-                                Text(
-                                    "正在加载…", fontSize = 14.sp,
-                                    color = MaterialTheme
-                                        .colorScheme
-                                        .onSurfaceVariant,
-                                )
-                            }
-                            items.isEmpty() -> EmptyState(
-                                "这个分类暂时没有内容",
-                                "刷新", {
-                                    homeInitialFocusGuard
-                                        .consumed = false
-                                    onRefresh()
-                                },
-                                description = "换个分类看看。",
-                                actionModifier = Modifier
-                                    .tvInitialFocusOnce(
-                                        homeInitialFocusGuard,
-                                    ),
-                            )
-                            else -> Box(
-                                Modifier.fillMaxSize(),
-                                contentAlignment =
-                                    Alignment.BottomStart,
-                            ) {
-                                TvCatTvHero(
-                                    items = catTvItems,
-                                    continueDramas =
-                                        continueItems.map {
-                                            it.drama
-                                        },
-                                    availableHeightDp =
-                                        heroAvailHeightDp,
-                                )
-                            }
-                        }
-                    }
-                    // 分类胶囊恒在横卡行上方（当前源分类
-                    // 原样原序+榜单去重，HomeChips 同口径）
-                    HomeChips()
-                    if (!showRankings && items.isNotEmpty()) {
-                        if (continueItems.isNotEmpty()) {
-                            Text(
-                                "继续观看", fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme
-                                    .colorScheme.onSurface,
-                                modifier = Modifier
-                                    .padding(start = 8.dp),
-                            )
-                            LazyRow(
-                                state = continueRowState,
-                                contentPadding = PaddingValues(
-                                    horizontal = 8.dp,
-                                    vertical = 6.dp,
-                                ),
-                                horizontalArrangement =
-                                    Arrangement.spacedBy(14.dp),
-                            ) {
-                                lazyItemsIndexed(
-                                    continueItems,
-                                    key = { _, it ->
-                                        "continue:" + it.drama.id
-                                    },
-                                ) { index, item ->
-                                    DramaCard(
-                                        item.drama,
-                                        progress = if (
-                                            item.durationMs > 0
-                                        ) {
-                                            item.positionMs
-                                                .toFloat() /
-                                                item.durationMs
-                                        } else {
-                                            0f
-                                        },
-                                        blurCover = blurCovers,
-                                        tvLandscape = true,
-                                        modifier = Modifier
-                                            .width(cardWidth)
-                                            .then(
-                                                when {
-                                                    item.drama.id ==
-                                                        restoreFocusId ->
-                                                        Modifier
-                                                            .tvInitialFocusOnce(
-                                                                restoreFocusGuard,
-                                                            )
-                                                    index == 0 ->
-                                                        Modifier
-                                                            .tvInitialFocusOnce(
-                                                                homeInitialFocusGuard,
-                                                            )
-                                                    else -> Modifier
-                                                },
-                                            ),
-                                    ) {
-                                        HomeGridStateCache
-                                            .lastOpenedId =
-                                            item.drama.id
-                                        HomeGridStateCache
-                                            .restorePending = true
-                                        onContinueDrama(item)
-                                    }
-                                }
-                            }
-                        }
-                        LazyRow(
-                            state = catTvRowState,
-                            contentPadding = PaddingValues(
-                                horizontal = 8.dp,
-                                vertical = 6.dp,
-                            ),
-                            horizontalArrangement =
-                                Arrangement.spacedBy(14.dp),
-                        ) {
-                            lazyItemsIndexed(
-                                catTvItems,
-                                key = { _, d -> d.id },
-                            ) { index, drama ->
-                                DramaCard(
-                                    drama,
-                                    blurCover = blurCovers,
-                                    tvLandscape = true,
-                                    modifier = Modifier
-                                        .width(cardWidth)
-                                        .then(
-                                            when {
-                                                drama.id ==
-                                                    restoreFocusId ->
-                                                    Modifier
-                                                        .tvInitialFocusOnce(
-                                                            restoreFocusGuard,
-                                                        )
-                                                continueItems
-                                                    .isEmpty() &&
-                                                    index == 0 ->
-                                                    Modifier
-                                                        .tvInitialFocusOnce(
-                                                            homeInitialFocusGuard,
-                                                        )
-                                                else -> Modifier
-                                            },
-                                        ),
-                                ) { openCard(drama, index) }
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                    }
-                }
-            }
         } else if (isTv && !tvBrowseGrid && !showRankings &&
             items.isNotEmpty() && hasModule
         ) {
@@ -3342,10 +3060,7 @@ fun HomeScreen(
                 val tvRows = mutableListOf<
                     Pair<String, @Composable () -> Unit>,
                 >()
-                // 初始焦点只给第一个非空行的首卡：
-                // 收藏行在场归收藏行，否则归推荐行
                 // TV 减负删收藏行（数据/同步不动，手机收藏页不变）
-                val favoritesRowShown = false
                 tvRows += rowItems(
                     if (shortVideoMode) {
                         "短视频推荐"
@@ -3355,7 +3070,7 @@ fun HomeScreen(
                         }?.name?.let { "$it · 推荐" } ?: "推荐"
                     },
                     items,
-                    initialFocusFirst = !favoritesRowShown,
+                    initialFocusFirst = true,
                 ) { drama, index -> openCard(drama, index) }
                 items(tvRows, key = { it.first }) { row -> row.second() }
             }

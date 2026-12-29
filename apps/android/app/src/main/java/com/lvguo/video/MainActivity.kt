@@ -138,7 +138,6 @@ import com.lvguo.video.ui.LocalIsTv
 import com.lvguo.video.ui.LocalGridDensity
 import com.lvguo.video.ui.LocalTvGridDensity
 import com.lvguo.video.ui.LoginWebViewScreen
-import com.lvguo.video.ui.TvImmersiveBackground
 import com.lvguo.video.ui.WebPlaybackScreen
 import com.lvguo.video.ui.SmsLoginDialog
 import com.lvguo.video.ui.MineScreen
@@ -693,39 +692,9 @@ fun LvguoApp(
     var searchActive by remember { mutableStateOf(false) }
     var tabBeforeSearch by remember { mutableStateOf(Tab.HOME) }
     var searchViaBottomBar by remember { mutableStateOf(false) }
-    // TV 顶栏焦点：常驻 FocusRequester 只挂当前选中 tab
-    // （顶栏随子页进出组合，requester 本体记在根组合不
-    // 随顶栏销毁）。冷启动请求成功获焦才置 done，不再
-    // 600ms 计时假装完成（请求失败/600ms 内进子页都会
-    // 把 done 烧掉、回来焦点落空）；子页（详情/资源/
-    // 诊断/登录/播放/网页）全关返回时递增 nonce 归还
-    // 选中 tab，迷你窗关闭同走 nonce。请求 effect 见
-    // tvTopBarVisible 处，只在顶栏可见时发，不与子页
-    // 初始焦点竞态（子页还开着时顶栏不可见、不请求）
-    val tvTabFocusRequester = remember { FocusRequester() }
-    // 选中 tab 真获焦闩锁：requestFocus 不抛异常≠已
-    // 获焦（静默落空），冷启动请求以实测获焦为准重试
-    var tvTabGranted by remember { mutableStateOf(false) }
-    var tvTabFocusNonce by remember { mutableStateOf(0) }
-    // 已处理到的 nonce（初值 -1 让冷启动 nonce=0 也
-    // 处理一次）；顶栏显隐翻转（短视频全屏进出）重跑
-    // effect 时靠它挡住重复抢焦
-    var tvTabFocusHandledNonce by remember { mutableStateOf(-1) }
+    // TV 减负无导航栏：焦点直接落首页内容
     var tvSubPageWasOpen by remember { mutableStateOf(false) }
-    // TV 顶栏获焦即切页（用户要求：焦点移到哪切到哪，
-    // 不用按确认）：获焦后 100ms 防抖再切，连按左右快速
-    // 扫过中间 tab 时只切最后停住的那个，不逐页挂载重
-    // 页面卡帧；停住约一帧多即切，跟手不迟滞。holder 是
-    // 普通字段非 snapshot 状态，焦点移动不触发根重组。
-    // 切页同时关 TvNavFocusGate，防新页 tvInitialFocus 把
-    // 焦点抢进内容区、导航栏没法继续左右移
     val tvNavScope = rememberCoroutineScope()
-    val tvNavFocusHolder = remember {
-        object {
-            var focusedTab: Tab? = null
-            var switchJob: Job? = null
-        }
-    }
     // TV 原生播放器选集（爱优腾等网页源）：新集流只能经
     // 网页截流，每选一集就跳网页重截。防抖合并：350ms 内
     // 连选/同集双回调（onChapterChange+onNeedVariants）
@@ -1482,98 +1451,22 @@ fun LvguoApp(
         val tvShortFullscreen = isTv && homeFeedOverlay &&
             appState.shortVideoMode && tab == Tab.HOME &&
             detailDrama == null && playRequest == null && login == null
-        // TV 顶栏可见口径抽一份：渲染与焦点归还共用，
-        // 防两处条件漂移（顶栏藏着还请求 tab 焦点，
-        // 或顶栏回来了却不归还）
-        // TV 减负删顶部导航栏（收藏页删、历史进首页、
-        // 设置右上角齿轮）：顶栏恒不显，焦点落首页内容
-        val tvTopBarVisible = false
-        // 子页全关才算「返回」：登录盖在资源页上、网页
-        // 盖在详情上、播放退回详情时下层子页还在，
-        // tvSubPageOpen 不翻假，不抢下层子页的焦点；
-        // 详情/播放退出动画期间 detailDrama/playRequest
-        // 仍非空，动画完真关页才翻假请求，顶栏同帧
-        // 已回组合，无竞态
+        // TV 减负删顶部导航栏：子页全关返回首页时解抢焦闸，
+        // 焦点由首页初始焦点守卫落继续观看/网格首卡
         val tvSubPageOpen = detailDrama != null ||
             showResources || showDiagnostics ||
             login != null || playRequest != null ||
             appState.webPlayRequest != null
         LaunchedEffect(isTv, tvSubPageOpen) {
-            if (!isTv) {
-                // 界面模式切回手机再切 TV 时重新请一次
-                // 冷启动焦点，不被旧 handled 挡住
-                tvTabFocusHandledNonce = -1
-                return@LaunchedEffect
-            }
+            if (!isTv) return@LaunchedEffect
             if (tvSubPageOpen) {
                 tvSubPageWasOpen = true
             } else if (tvSubPageWasOpen) {
                 tvSubPageWasOpen = false
-                // 单路仲裁：先关抢焦闸再递 nonce，下层页
-                // tvInitialFocus 同帧重挂也不许与顶栏归还
-                // 双路抢焦；闸在归还 effect 收尾时按需解除
-                TvNavFocusGate.suppress()
-                tvTabFocusNonce++
-            }
-        }
-        // 冷启动（nonce=0 且未 done）与返回/关迷你窗
-        // （nonce 递增）共用一条请求：顶栏可见才发，
-        // requestFocus 查返回值，false 延帧重试 3 次；
-        // 成功才置 done。切 tab 不改 nonce/done，不抢焦。
-        // 返回短视频全屏时顶栏不可见、effect 不发，
-        // 焦点归 feed 自管，不与之竞态
-        LaunchedEffect(isTv, tvTopBarVisible, tvTabFocusNonce) {
-            if (!isTv || !tvTopBarVisible) {
-                return@LaunchedEffect
-            }
-            if (tvTabFocusNonce == tvTabFocusHandledNonce) {
-                return@LaunchedEffect
-            }
-            // 先认领再请求：顶栏显隐翻转/关迷你窗同刻
-            // 递增不重开第二路重试循环，归还只走这一路
-            tvTabFocusHandledNonce = tvTabFocusNonce
-            TvNavFocusGate.suppress()
-            // 冷启动唯一落点：没真获焦就重试到实测
-            // 获焦，不以 isSuccess 假判；顶栏与下层页
-            // 同帧回组合，6 次约 0.4s 足够，旧版 11 次
-            // 1.1s 与内容初始焦点对抢太久
-            tvTabGranted = false
-            var attempt = 0
-            try {
-                while (attempt <= 5 && !tvTabGranted) {
-                    runCatching {
-                        tvTabFocusRequester.requestFocus()
-                    }
-                    attempt++
-                    if (!tvTabGranted && attempt <= 5) delay(80)
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // 中途顶栏隐藏被取消：撤销认领+解闸，
-                // 顶栏回来续请，不把这次归还烧掉
-                tvTabFocusHandledNonce = -1
-                if (tvNavFocusHolder.focusedTab == null) {
-                    TvNavFocusGate.clear()
-                }
-                throw e
-            }
-            // 焦点没落导航栏才解闸（落了则由失焦回调解，
-            // 同获焦切页口径）；耗尽不无限抢，下次子页
-            // 返回 nonce 递增再请
-            if (tvNavFocusHolder.focusedTab == null) {
                 TvNavFocusGate.clear()
             }
         }
         Box(Modifier.fillMaxSize().then(if (isTv) Modifier.tvGradientBackground(dark) else Modifier.background(scheme.background))) {
-          // TV 沉浸式背景：焦点海报全屏衬底（浏览页才显，
-          // 子页/播放/短视频全屏淡出）；静态玻璃顶栏浮其上
-          if (isTv) {
-              TvImmersiveBackground(
-                  // 原 TV 首页（网格/行式）不挂全屏沉浸
-                  // 背景：省一层全屏合成与换图，焦点更跟手
-                  enabled = false,
-                  dark = dark,
-              )
-          }
           Column(
             Modifier.fillMaxSize().padding(
                 // overscan 覆盖登录页（完成钮不贴边被裁），
@@ -1592,235 +1485,6 @@ fun LvguoApp(
             // TV 顶部导航：与手机端同款悬浮胶囊液态玻璃
             // （整条胶囊容器 glassSurface dense 实体面 +
             // 悬浮阴影，顶部居中），选中项实心胶囊随深浅翻；
-            // 焦点另走对比色框（选中胶囊上反色框、未选中
-            // onSurface 框）+ 放大，与选中态一眼分开。冷启动初始
-            // 焦点落选中项。子页（详情/资源/诊断/网页播放）
-            // 藏顶部导航，焦点只在子页内，BACK 退子页。
-            // 导航占布局高度（不悬浮压内容），overscan
-            // 边距由外层 Column 统一给（48/32）
-            if (tvTopBarVisible) {
-                Row(
-                    Modifier.fillMaxWidth().zIndex(2f)
-                        .padding(top = 2.dp, bottom = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    // 左侧源名：与导航栏平齐同排，液态玻璃
-                    // 胶囊（仅首页显示，其余页占位保导航居中）
-                    Box(Modifier.weight(1f)) {
-                        if (tab == Tab.HOME &&
-                            appState.currentSourceName.isNotBlank()
-                        ) {
-                            Box(
-                                Modifier
-                                    // TV 无大阴影：16dp 软阴影在
-                                    // 焦点缩放/内容滚动时整条
-                                    // 重绘，低端盒子掉帧；实体
-                                    // 玻璃面+描边定边足够
-                                    .glassSurface(
-                                        RoundedCornerShape(50),
-                                        dense = true,
-                                    )
-                                    .padding(
-                                        horizontal = 22.dp,
-                                        vertical = 16.dp,
-                                    ),
-                            ) {
-                                Text(
-                                    appState.currentSourceName,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    color = scheme.onSurface,
-                                )
-                            }
-                        }
-                    }
-                    Row(
-                        Modifier
-                            // 同上：导航胶囊去 16dp 阴影
-                            .glassSurface(
-                                RoundedCornerShape(50), dense = true,
-                            )
-                            .padding(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement =
-                            Arrangement.spacedBy(2.dp),
-                    ) {
-                        visibleTabs.forEach { t ->
-                            val selected = tab == t
-                            // TV 顶栏颜色硬切（定版 0ms）：旧版
-                            // 180ms animateColorAsState 在大作用
-                            // 域逐帧重组，获焦切页与焦点缩放/
-                            // 网格滚动同帧抢预算。选中胶囊随
-                            // 深浅翻：深色白胶囊黑字、浅色黑
-                            // 胶囊白字（onSurface/background）
-                            val pillColor = if (selected) {
-                                scheme.onSurface.copy(alpha = 0.92f)
-                            } else {
-                                Color.Transparent
-                            }
-                            val tabContentColor = if (selected) {
-                                scheme.background
-                            } else {
-                                scheme.onSurface
-                            }
-                            Row(
-                                Modifier
-                                    // 带形 background 代替 clip：
-                                    // clip 在焦点缩放 layer 外会
-                                    // 把放大后的胶囊裁回原框
-                                    .background(
-                                        pillColor,
-                                        RoundedCornerShape(50),
-                                    )
-                                    // 焦点环必须在 background
-                                    // 之后、clickable 之前：
-                                    // 在白底之前画会被选中
-                                    // 白胶囊盖住看不见（黑框
-                                    // 传了也白传）；在 clickable
-                                    // 之前靠 hasFocus 感知子级
-                                    .tvFocusHighlight(
-                                        RoundedCornerShape(50),
-                                        focusedBorderColor = if (selected) {
-                                            scheme.background
-                                        } else {
-                                            scheme.onSurface
-                                        },
-                                        // 冷启动落点强可见：
-                                        // 4dp 粗框+放大 1.12，
-                                        // 与选中白胶囊一眼分开
-                                        focusedScale = 1.15f,
-                                        focusedBorderWidth = 5.dp,
-                                    )
-                                    .onFocusChanged {
-                                        if (it.hasFocus) {
-                                            if (selected) {
-                                                tvTabGranted = true
-                                            }
-                                            // 获焦即切页：抢焦闸
-                                            // 带 700ms 认领，扫描
-                                            // 中不抢、停住后内容
-                                            // 首项认领焦点（历史
-                                            // 首卡白框）；160ms
-                                            // 防抖后焦点还停在
-                                            // 这个 tab 且无子页
-                                            // 才真切，快速扫过只
-                                            // 切最后停住的，不逐
-                                            // 页挂载重页面卡帧
-                                            tvNavFocusHolder
-                                                .focusedTab = t
-                                            TvNavFocusGate
-                                                .suppress(
-                                                    claimDelayMs = 700L,
-                                                )
-                                            tvNavFocusHolder
-                                                .switchJob?.cancel()
-                                            if (t != tab) {
-                                                tvNavFocusHolder
-                                                    .switchJob =
-                                                    tvNavScope.launch {
-                                                        // 10115 防抖 80->160ms：
-                                                        // 遥控连按间隔常在
-                                                        // 100ms 级，80ms 每
-                                                        // 个中间 tab 都挂载
-                                                        // 重页面（历史网格/
-                                                        // 我的整页）极卡；
-                                                        // 焦点框即时移动不
-                                                        // 受影响，停住 160ms
-                                                        // 切页仍跟手
-                                                        delay(160)
-                                                        if (tvNavFocusHolder
-                                                                .focusedTab == t &&
-                                                            tab != t &&
-                                                            detailDrama == null &&
-                                                            playRequest == null &&
-                                                            login == null &&
-                                                            !showResources &&
-                                                            !showDiagnostics &&
-                                                            appState
-                                                                .webPlayRequest == null
-                                                        ) {
-                                                            tab = t
-                                                            detailDrama = null
-                                                            showResources = false
-                                                            showDiagnostics = false
-                                                        }
-                                                    }
-                                            }
-                                        } else if (tvNavFocusHolder
-                                                .focusedTab == t
-                                        ) {
-                                            // 焦点离开导航栏
-                                            // （按下键进内容）：
-                                            // 取消未触发的防抖
-                                            // 切页（防脚下页面
-                                            // 被换掉丢焦），解除
-                                            // 抢焦闸，后续子页/
-                                            // 弹窗初始焦点照常。
-                                            // tab 间互移时旧 tab
-                                            // 失焦事件若后到，
-                                            // focusedTab 已是新
-                                            // tab，不误清
-                                            tvNavFocusHolder
-                                                .focusedTab = null
-                                            tvNavFocusHolder
-                                                .switchJob?.cancel()
-                                            TvNavFocusGate.clear()
-                                        }
-                                    }
-                                    // 常驻 requester 只挂选中
-                                    // tab：冷启动/子页返回/
-                                    // 关迷你窗的归还请求都落
-                                    // 这里（见 tvTopBarVisible
-                                    // 处 effect）
-                                    .then(
-                                        if (selected) {
-                                            Modifier.focusRequester(
-                                                tvTabFocusRequester,
-                                            )
-                                        } else {
-                                            Modifier
-                                        },
-                                    )
-                                    .clickable {
-                                        // 按确认=明确进页：取消
-                                        // 防抖、解除抢焦闸，新页
-                                        // 初始焦点照常落内容区
-                                        // （获焦切页后已在该页时
-                                        // 按确认不重挂载，焦点留
-                                        // 导航栏，按下键进内容）
-                                        tvNavFocusHolder
-                                            .switchJob?.cancel()
-                                        TvNavFocusGate.clear()
-                                        tab = t
-                                        detailDrama = null
-                                        showResources = false
-                                        showDiagnostics = false
-                                    }
-                                    .padding(
-                                        horizontal = 22.dp,
-                                        vertical = 10.dp,
-                                    ),
-                                verticalAlignment =
-                                    Alignment.CenterVertically,
-                                horizontalArrangement =
-                                    Arrangement.spacedBy(8.dp),
-                            ) {
-                                com.lvguo.video.ui.LvIconView(
-                                    t.icon, size = 20.dp,
-                                    tint = tabContentColor,
-                                )
-                                Text(
-                                    t.label, fontSize = 16.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = tabContentColor,
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                }
-            }
             Box(
                 Modifier.weight(1f).fillMaxWidth()
                     // TV 内容区上键回本页导航 tab：顶栏
@@ -1828,15 +1492,6 @@ fun LvguoApp(
                     // 藏着不挂，上键语义不变）；requester
                     // 只挂选中 tab，上键必落本页位置，
                     // 不按几何最近落到别的 tab
-                    .then(
-                        if (tvTopBarVisible) {
-                            Modifier.tvContentExitUpToTab(
-                                tvTabFocusRequester,
-                            )
-                        } else {
-                            Modifier
-                        },
-                    )
                     // 301 播放进出转场底衬黑:淡出不再露近白底白屏
                     .then(
                         if (playRequest != null ||
@@ -2401,9 +2056,8 @@ fun LvguoApp(
                             warning = appState.homeWarning,
                             initialMode = appState.homeMode,
                             shortVideoMode = appState.shortVideoMode,
-                            tvHomeGrid = settings.tvHomeGrid,
                             tvHomeLayout = settings.tvHomeLayout,
-                            // CatTV 继续观看：现有历史当前源
+                            // TV 继续观看：账号同步历史
                             // 隔离、未看完有进度才进，最多 20；
                             // 无历史空表首页不占位
                             continueItems = remember(
@@ -2433,38 +2087,6 @@ fun LvguoApp(
                             },
                             onContinueDrama = { item ->
                                 playHistory(item)
-                            },
-                            // TV tvOS 行式墙：继续观看/收藏行
-                            // TV 切源隔离：只显示当前源的历史/收藏，
-                            // 无源标记旧数据不混入（与历史页口径一致）
-                            favoriteDramas = remember(
-                                appState.historyItems,
-                                appState.currentSourceId, isTv,
-                                appState.settings
-                                    .sharedHistorySources,
-                            ) {
-                                // 506 修串源 bug：旧版手机
-                                // (!isTv) 不按源过滤，全源
-                                // 收藏串进首页网格/行式；
-                                // 现与历史/收藏页同口径——
-                                // 同源或同在勾选集才可见
-                                // (historyItems 已合并过滤，
-                                // 此处再守一层防回归)
-                                appState.historyItems
-                                    .filter {
-                                        it.favorite &&
-                                            com.lvguo.video.data
-                                                .SharedLibrary
-                                                .isVisible(
-                                                    it.source,
-                                                    appState
-                                                        .currentSourceId,
-                                                    appState.settings
-                                                        .sharedHistorySources,
-                                                )
-                                    }
-                                    .map { it.drama }
-                                    .distinctBy { it.id }
                             },
                             onShortVideoAction = { drama, action, extra, cb ->
                                 appState.shortVideoActionJson(
@@ -3076,9 +2698,6 @@ fun LvguoApp(
                                 // 撤卡后归还选中 tab（顶栏
                                 // 可见时；详情上关则等详情
                                 // 返回统一归还，不抢详情）
-                                if (tvTopBarVisible) {
-                                    tvTabFocusNonce++
-                                }
                             },
                             modifier = Modifier.tvFocusHighlight(
                                 RoundedCornerShape(50),
