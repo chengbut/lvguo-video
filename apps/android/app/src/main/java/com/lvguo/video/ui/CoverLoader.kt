@@ -30,8 +30,9 @@ import java.util.UUID
  * App 也不重下）。「清理缓存」连本层一并清（AppState.clearCache 调用
  * clear()，且 cacheDir 本就被整目录清）。
  *
- * 键只用 URL（与 iOS 一致）：先按小尺寸入缓存的图，后续大尺寸请求
- * 直接命中同一张（推荐流传 720、网格传 512，取先到者）。
+ * 内存键 = URL + 尺寸档（见 SIZE_TIERS）：小图不顶替大图、
+ * 大图不塞进网格；磁盘层仍只按 URL 存原图一份，各档从
+ * 同一份原图降采样。
  * 任意屏可直接用：CoverLoader.load(url) / prefetch(urls) / cached(url)。
  */
 object CoverLoader {
@@ -128,22 +129,23 @@ object CoverLoader {
         scope.launch { trimDiskCache() }
     }
 
-    /** 内存命中同步取（命中时调用方不淡入，避免滚动复用反复闪烁）。 */
-    private fun cacheKey(url: String, maxPixelSize: Int): String =
-        when {
-            maxPixelSize > 1080 -> "$url#xl"
-            maxPixelSize > 512 -> "$url#big"
-            else -> url
-        }
-
     /**
-     * 分档取缓存：大图请求（>512，feed/详情/hero）大图
-     * 优先、小图兜底；小图请求（网格 320/512）只取小图
-     * 档——旧版无条件优先 #big，详情看过的大图进网格，
-     * 每格采样大纹理，焦点连移 GPU 跟不上。网格只有大图
-     * 时返回 null，load 会从磁盘原图降采样出小图档入缓存
-     * （一次性解码，之后网格恒小图）。
+     * 尺寸分档（CatTV 对齐）：160 小图/256 模糊衬底/384 详情
+     * 小封面/512 网格/720 横版卡与轮播/960 TV 大卡/1280 详情
+     * 背景/1600 上限。旧三档（<=512 同键、513-1080 同键）
+     * 让 128 小图与 512 网格、720 横卡与 1080 大图互相顶替：
+     * 先到小图后续大图糊、先到大图网格每格采样大纹理。
+     * 现每档独立键，取图选「够大里最小的一档」，没有够大
+     * 的才用最大小档兜底并由 load 补解目标档。
      */
+    private val SIZE_TIERS = listOf(160, 256, 384, 512, 720, 960, 1280, 1600)
+
+    private fun tierOf(maxPixelSize: Int): Int =
+        SIZE_TIERS.firstOrNull { it >= maxPixelSize } ?: SIZE_TIERS.last()
+
+    private fun cacheKey(url: String, maxPixelSize: Int): String =
+        "$url#${tierOf(maxPixelSize)}"
+
     /**
      * 498 磁盘缓存同步秒显（同 iOS build251）：内存未命中时同步读
      * 磁盘层解码小图档并回填内存，刷新/重开网格封面不先灰后显。
@@ -151,49 +153,52 @@ object CoverLoader {
      */
     fun cachedSync(url: String, maxPixelSize: Int = 384): Bitmap? {
         if (url.isBlank() || maxPixelSize > 512) return cached(url, maxPixelSize)
-        cached(url, maxPixelSize)?.let { return it }
-        if (isNegativelyCached(url)) return null
-        val data = diskData(url) ?: return null
-        val bmp = downsampled(data, maxPixelSize) ?: return null
-        memory.put(url, bmp)
+        cached(url, maxPixelSize)?.let {
+            if (maxOf(it.width, it.height) >= maxPixelSize) return it
+        }
+        if (isNegativelyCached(url)) return cached(url, maxPixelSize)
+        val data = diskData(url) ?: return cached(url, maxPixelSize)
+        val bmp = downsampled(data, tierOf(maxPixelSize))
+            ?: return cached(url, maxPixelSize)
+        memory.put(cacheKey(url, maxPixelSize), bmp)
         return bmp
     }
 
-    fun cached(url: String, maxPixelSize: Int = 512): Bitmap? =
-        if (url.isBlank()) {
-            null
-        } else if (maxPixelSize > 1080) {
-            memory.get("$url#xl") ?: memory.get("$url#big")
-                ?: memory.get(url)
-        } else if (maxPixelSize > 512) {
-            memory.get("$url#big") ?: memory.get(url)
-        } else {
-            memory.get(url)
+    /** 分档取缓存：够大里最小一档优先，无够大档用最大小档兜底。 */
+    fun cached(url: String, maxPixelSize: Int = 512): Bitmap? {
+        if (url.isBlank()) return null
+        val tier = tierOf(maxPixelSize)
+        for (size in SIZE_TIERS) {
+            if (size >= tier) {
+                memory.get("$url#$size")?.let { return it }
+            }
         }
+        for (size in SIZE_TIERS.asReversed()) {
+            if (size < tier) {
+                memory.get("$url#$size")?.let { return it }
+            }
+        }
+        return null
+    }
 
     /**
-     * 取图：内存 → 自建磁盘层 → 网络（回填两层）。
-     * maxPixelSize 为解码目标长边像素（网格 512 / 推荐流 720，同 iOS）。
+     * 取图：内存（分档）→ 自建磁盘层 → 网络（回填两层）。
+     * maxPixelSize 为解码目标长边像素，按 SIZE_TIERS 向上取档解码。
      */
     suspend fun load(url: String, maxPixelSize: Int = 512): Bitmap? {
         if (url.isBlank()) return null
-        // 261: 命中小图不满足目标长边时继续走磁盘重解码
-        // 升级（旧版网格 512 入缓存后 feed 720 恒糊）
-        // TV hero 上限 960：1080p 屏海报占半屏足够，
-        // 再大只多解码/GPU 上传成本（聚焦连切卡顿源）
-        val target = maxPixelSize.coerceAtMost(1600)
-        val key = cacheKey(url, target)
-        memory.get(key)?.let {
-            // 大图键只由大图请求写入，命中即已是该档最好结果
-            // （源图本身小于目标时不反复重解码）
-            if (key != url || maxOf(it.width, it.height) >= target) {
-                return it
-            }
+        val target = tierOf(maxPixelSize.coerceAtMost(1600))
+        // 已有够大档直接用；目标档已解过（源图本身小于档位
+        // 时位图长边<档位）也直接用，不反复重解码
+        memory.get(cacheKey(url, target))?.let { return it }
+        cached(url, target)?.let {
+            if (maxOf(it.width, it.height) >= target) return it
         }
         if (isNegativelyCached(url)) {
             // 冷却期内不重试：有已缓存图（哪怕小档）先用它
-            return memory.get(url) ?: memory.get("$url#big")
+            return cached(url, target)
         }
+        val key = cacheKey(url, target)
         val deferred = inFlight.computeIfAbsent(key) {
             scope.async { loadUncached(url, key, target) }
         }
@@ -230,7 +235,7 @@ object CoverLoader {
         maxPixelSize: Int,
     ): Bitmap? {
         // 大图失败回退已缓存小图，详情海报不长期灰占位
-        val fallback = memory.get(url) ?: memory.get("$url#big")
+        val fallback = cached(url, maxPixelSize)
         return try {
             // 磁盘坏数据（错误页/截断图）解码失败必须删掉重下，
             // 旧逻辑先落盘后解码，坏文件永久命中、封面永远灰
@@ -271,9 +276,9 @@ object CoverLoader {
                 return fallback
             }
             negativeCache.remove(url)
-            // 降档成功的小图存小图键，不冒充大图键
+            // 降档成功的小图存 512 档键，不冒充大图键
             val resultKey = if (downgraded) {
-                url
+                cacheKey(url, 512)
             } else {
                 key
             }
@@ -303,10 +308,14 @@ object CoverLoader {
                 urls.asSequence()
                     .filter { it.isNotBlank() }
                     .distinct()
-                    .filter { cached(it, maxPixelSize) == null }
                     .filter {
-                        !inFlight.containsKey(it) &&
-                            !inFlight.containsKey("$it#big")
+                        // 已有小档也要预取补目标档，不只看有没有图
+                        val hit = cached(it, maxPixelSize)
+                        hit == null || maxOf(hit.width, hit.height) <
+                            tierOf(maxPixelSize)
+                    }
+                    .filter {
+                        !inFlight.containsKey(cacheKey(it, maxPixelSize))
                     }
                     .filter { !isNegativelyCached(it) }
                     .filter { it !in prefetchQueued }
@@ -321,9 +330,13 @@ object CoverLoader {
                     prefetchSemaphore.withPermit {
                         // 排队期间可能已被可见加载缓存/在途/判坏，
                         // 执行前复查，不重复占下载与解码名额
-                        if (cached(url, maxPixelSize) == null &&
-                            !inFlight.containsKey(url) &&
-                            !inFlight.containsKey("$url#big") &&
+                        val hit = cached(url, maxPixelSize)
+                        if ((hit == null ||
+                            maxOf(hit.width, hit.height) <
+                            tierOf(maxPixelSize)) &&
+                            !inFlight.containsKey(
+                                cacheKey(url, maxPixelSize),
+                            ) &&
                             !isNegativelyCached(url)
                         ) {
                             load(url, maxPixelSize)

@@ -198,10 +198,9 @@ data class UiSettings(
     val videoFit: String = "auto", // auto/stretch/crop/fitWidth/fitHeight/original/4:3/16:9
     val autoAdvance: Boolean = true,
     val diaryUploadEnabled: Boolean = false,
-    /** TV 首页布局：true 网格 / false 行式（旧键兼容，
-     *  新口径 tvHomeLayout 三档，写时同步本键） */
+    /** 旧 TV 首页布局键：行式已删、恒整体滚动网格，
+     *  字段只留落盘/同步兼容，不再摆开关、不再消费。 */
     val tvHomeGrid: Boolean = true,
-    /** TV 首页布局：grid 网格 / rows 行式。 */
     val tvHomeLayout: String = "grid",
     /** TV 外观（我的设置里调整，遥控可达、即时生效）：
      *  主题 dark 深色 / light 浅色，默认深色。 */
@@ -5488,7 +5487,10 @@ fun MineScreen(
                     settings.copy(skipOutroSec = it.toInt()),
                 )
             }
-            SwitchRow("播放时保持屏幕常亮", "播放中恒常亮；关闭后暂停时允许息屏", settings.keepScreenAwake) {
+            // 常亮/时钟/网速 TV 是假开关（播放器 TV 恒常亮、
+            // 暂停恒清常亮，时钟网速只在手机渲染）已删；
+            // 手机真生效保留
+            if (!isTv) SwitchRow("播放时保持屏幕常亮", "播放中恒常亮；关闭后暂停时允许息屏", settings.keepScreenAwake) {
                 onSettingsChange(settings.copy(keepScreenAwake = it))
             }
             SwitchRow("记录观看历史", "", settings.recordHistory) {
@@ -5549,10 +5551,10 @@ fun MineScreen(
             if (!isTv) SwitchRow("滑动切换集数", "上下滑动切换上一集 / 下一集", settings.swipeEpisodes) {
                 onSettingsChange(settings.copy(swipeEpisodes = it))
             }
-            SwitchRow("显示时钟", "", settings.showClock) {
+            if (!isTv) SwitchRow("显示时钟", "", settings.showClock) {
                 onSettingsChange(settings.copy(showClock = it))
             }
-            SwitchRow("显示网速", "", settings.showSpeedMeter) {
+            if (!isTv) SwitchRow("显示网速", "", settings.showSpeedMeter) {
                 onSettingsChange(settings.copy(showSpeedMeter = it))
             }
             if (!isTv) SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
@@ -5613,17 +5615,12 @@ fun MineScreen(
                 }
             }
         }
-        // TV 外观入口：主题/字号/密度/画质角标/首页布局在此调整
+        // TV 外观入口：主题/字号/密度/画质角标在此调整
         MineEntryCard(
             modifier = tvCardOffsetModifier("外观"),
             kind = "appearance", title = if (isTv) "外观" else "外观设置",
             subtitle = if (isTv) {
                 (if (settings.tvThemeMode == "light") "浅色" else "深色") +
-                    " · 首页" +
-                    (when (settings.tvHomeLayout) {
-                        "grid" -> "网格"; "rows" -> "行式"
-                        else -> "网格"
-                    }) +
                     " · 字号" + when {
                         settings.tvFontScale < 0.95f -> "小"
                         settings.tvFontScale < 1.075f -> "标准"
@@ -5698,22 +5695,8 @@ fun MineScreen(
             if (!isTv) SwitchRow("跟随系统取色", "Android 12+ 跟随壁纸取色", settings.followSystemColor) {
                 onSettingsChange(settings.copy(followSystemColor = it))
             }
-            if (isTv) ChoiceRow(
-                "首页布局", when (settings.tvHomeLayout) {
-                    "grid" -> "网格"; "rows" -> "行式"
-                    else -> "网格"
-                },
-                listOf(
-                    "grid" to "网格", "rows" to "行式",
-                ),
-            ) {
-                onSettingsChange(
-                    settings.copy(
-                        tvHomeLayout = it,
-                        tvHomeGrid = it != "rows",
-                    ),
-                )
-            }
+            // 首页布局行式已删：TV 恒整体滚动网格，
+            // 旧开关改了无任何变化属假开关
             if (isTv) ChoiceRow(
                 "主题",
                 if (settings.tvThemeMode == "light") "浅色" else "深色",
@@ -5760,7 +5743,10 @@ fun MineScreen(
                     settings.copy(tvShowQualityBadge = it),
                 )
             }
-            ChoiceRow("界面模式", when (settings.displayMode) {
+            // 界面模式在真 TV 设备只有自动/电视两档且结果
+            // 相同属假开关已删；手机手动切电视时保留此行
+            // 作切回手机的出口
+            if (!isTvDevice) ChoiceRow("界面模式", when (settings.displayMode) {
                 "television" -> "电视"; "phone" -> "手机"; "pad" -> "平板"
                 else -> "自动识别设备"
             }, if (isTvDevice) {
@@ -5955,21 +5941,6 @@ fun MineScreen(
                 settings.downloadBySource,
             ) {
                 onSettingsChange(settings.copy(downloadBySource = it))
-            }
-            // 手机「我的下载」只在账号卡一处（去重复入口）；
-            // TV 账号卡无下载行，此处保留 TV 入口
-            if (isTv) ValueRow("我的下载", "查看已下载与下载中") { onOpenDownloads() }
-            // 下载完成通知手机只在推送设置一处（去重复入口）；
-            // TV 无推送卡，此处保留 TV 开关
-            if (isTv) SwitchRow("下载完成通知", "下载完成时通知", settings.downloadNotify) {
-                // TV 无推送设置卡：通知门控要求 pushEnabled，
-                // 只切 downloadNotify 永远发不出（假开关）；
-                // 此开关连带总开关，关掉一并关总开关
-                onSettingsChange(
-                    settings.copy(
-                        downloadNotify = it, pushEnabled = it,
-                    ),
-                )
             }
             Text(
                 "加密流（如部分 VIP 内容）不可下载，会如实提示。",
@@ -6258,10 +6229,19 @@ fun MineScreen(
                     "manual" -> "手动代理"
                     else -> "自动"
                 },
-                listOf(
-                    "auto" to "自动", "direct" to "直连",
-                    "manual" to "手动代理",
-                ),
+                // TV 没填过地址时不给「手动代理」选项：
+                // 旧版点了无反应是死路；地址已同步/填过
+                // 时仍可选用
+                if (isTv && settings.proxyUrl.isBlank()) {
+                    listOf(
+                        "auto" to "自动", "direct" to "直连",
+                    )
+                } else {
+                    listOf(
+                        "auto" to "自动", "direct" to "直连",
+                        "manual" to "手动代理",
+                    )
+                },
                 grouped = !isTv,
                 subtitle = if (isTv) {
                     ""
@@ -6286,7 +6266,7 @@ fun MineScreen(
             }
             if (isTv && settings.proxyUrl.isBlank()) {
                 Text(
-                    "手动代理地址请在手机上设置，设置后电视可直接选用。",
+                    "电视上不填代理地址；如需手动代理，先在手机上设置并同步，之后电视可直接选用。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 20.dp),
@@ -6344,10 +6324,22 @@ fun MineScreen(
                             "manual" -> "手动代理"
                             else -> "跟随全局"
                         },
-                        listOf(
-                            "follow" to "跟随全局", "auto" to "自动",
-                            "direct" to "直连", "manual" to "手动代理",
-                        ),
+                        if (isTv && settings.sourceProxyUrls[module.id]
+                                .isNullOrBlank()
+                        ) {
+                            listOf(
+                                "follow" to "跟随全局",
+                                "auto" to "自动",
+                                "direct" to "直连",
+                            )
+                        } else {
+                            listOf(
+                                "follow" to "跟随全局",
+                                "auto" to "自动",
+                                "direct" to "直连",
+                                "manual" to "手动代理",
+                            )
+                        },
                         grouped = !isTv,
                     ) { pick ->
                         when {
@@ -7194,7 +7186,8 @@ private fun InstalledModuleCard(
             // 分段（含强制网格静态行），不重复不冲突。
             // 短视频模式（源声明开关）：紧凑一行小开关，
             // 只标签+开关，不摆说明撑高（同 iOS）
-            if (m.hasShortVideo && !m.forcedGrid) {
+            // TV 短视频已删：资源页不再摆短视频模式开关
+            if (m.hasShortVideo && !m.forcedGrid && !isTvCard) {
                 Row(
                     Modifier
                         .tvFocusHighlight(RoundedCornerShape(12.dp))
@@ -7357,6 +7350,10 @@ private fun AdultPasswordDialog(
     }
     var draft by remember { mutableStateOf("") }
     var newDraft by remember { mutableStateOf("") }
+    // TV 无系统键盘：遥控数字键盘输入（密码建议纯数字；
+    // change 模式点哪个框数字就进哪个框）
+    val isTv = LocalIsTv.current
+    var editNew by remember { mutableStateOf(false) }
     // 输错次数读落盘值：关弹窗/杀进程重开不清零
     var fails by remember {
         mutableStateOf(gate.failedAttempts)
@@ -7477,6 +7474,9 @@ private fun AdultPasswordDialog(
                 }
                 OutlinedTextField(
                     draft, { draft = it },
+                    modifier = Modifier.onFocusChanged {
+                        if (it.isFocused) editNew = false
+                    },
                     placeholder = {
                         Text(
                             if (mode == "change") {
@@ -7512,6 +7512,9 @@ private fun AdultPasswordDialog(
                 if (mode == "change") {
                     OutlinedTextField(
                         newDraft, { newDraft = it },
+                        modifier = Modifier.onFocusChanged {
+                            if (it.isFocused) editNew = true
+                        },
                         placeholder = { Text("新密码（至少 4 位）") },
                         singleLine = true,
                         shape = RoundedCornerShape(18.dp),
@@ -7521,13 +7524,45 @@ private fun AdultPasswordDialog(
                                 .PasswordVisualTransformation(),
                     )
                 }
+                if (isTv) {
+                    Text(
+                        "电视上用遥控数字键输入，密码建议设纯数字。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                    TvNumericKeyboard(
+                        onDigit = { digit ->
+                            if (editNew && mode == "change") {
+                                newDraft += digit
+                            } else {
+                                draft += digit
+                            }
+                        },
+                        onDelete = {
+                            if (editNew && mode == "change") {
+                                newDraft = newDraft.dropLast(1)
+                            } else {
+                                draft = draft.dropLast(1)
+                            }
+                        },
+                        onClear = {
+                            if (editNew && mode == "change") {
+                                newDraft = ""
+                            } else {
+                                draft = ""
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 if (notice.isNotEmpty()) {
                     Text(
                         notice, fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                if (biometricUsable) {
+                if (biometricUsable && !isTv) {
                     TextButton(onClick = {
                         tryBiometric(silent = false)
                     }) { Text("面容 / 指纹解锁") }
@@ -7901,9 +7936,7 @@ fun ResourcesScreen(
                 // 模块名/安装/设为当前（旧版已安装隐藏
                 // 了、仓库却全露，定规只做了一半）；
                 // 开启「显示 18+ 站源」输密码后才显示
-                if (adultCatalog.isNotEmpty() &&
-                    (isTv || adultUnlocked)
-                ) {
+                if (adultCatalog.isNotEmpty() && adultUnlocked) {
                     item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("18+") }
                     items(
                         adultCatalog,
@@ -7918,7 +7951,7 @@ fun ResourcesScreen(
                             onSetCurrent = onSetCurrent,
                         )
                     }
-                } else if (adultCatalog.isNotEmpty() && !isTv) {
+                } else if (adultCatalog.isNotEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Text(
                             "18+ 模块已按默认隐藏。回资源页开启" +
@@ -8064,8 +8097,7 @@ fun ResourcesScreen(
                 it.isCurrent && it.enabled
             }
             val currentHiddenAdult = currentModule != null &&
-                isAdultModule(currentModule) && !isTv &&
-                !adultUnlocked
+                isAdultModule(currentModule) && !adultUnlocked
             val visibleCurrent = currentModule?.takeIf {
                 !currentHiddenAdult
             }
@@ -8075,7 +8107,6 @@ fun ResourcesScreen(
             val adultModules = modules.filter {
                 isAdultModule(it) && it.id != visibleCurrent?.id
             }
-            val hasAdultModules = modules.any { isAdultModule(it) }
             if (currentHiddenAdult) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Text(
@@ -8152,18 +8183,9 @@ fun ResourcesScreen(
                     )
                 }
             }
-            if (hasAdultModules && !isTv && adultUnlocked) {
+            if (adultModules.isNotEmpty() && adultUnlocked) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     ModuleGroupTitle("已安装模块 · 18+")
-                }
-            }
-            if (adultModules.isNotEmpty() &&
-                (isTv || adultUnlocked)
-            ) {
-                if (isTv) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        ModuleGroupTitle("已安装模块 · 18+")
-                    }
                 }
                 items(
                     adultModules,
@@ -8188,7 +8210,9 @@ fun ResourcesScreen(
                     )
                 }
             }
-            if (!isTv) {
+            // 18+ 密码隔离两端同口径：TV 也默认隐藏、
+            // 输密码才显示（旧版 TV 整卡隐藏且 18+ 全露）
+            run {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Column {
                         Text(
@@ -8222,8 +8246,8 @@ fun ResourcesScreen(
                                     adultTick++
                                 }
                             }
-                            AboutDivider()
-                            SwitchRow(
+                            if (!isTv) AboutDivider()
+                            if (!isTv) SwitchRow(
                                 "面容 / 指纹解锁",
                                 "开启后先走系统验证，失败回退密码；设备不支持时自动只用密码",
                                 checked = remember(adultTick) {

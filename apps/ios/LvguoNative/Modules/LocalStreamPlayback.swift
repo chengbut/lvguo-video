@@ -418,7 +418,9 @@ enum LocalStreamPlayback {
         }
         let episode = contract.episode > 0
             ? contract.episode
-            : (Int(chapter.episodeLabel) ?? index + 1)
+            : (HistoryResume.episodeNumber(
+                fromLabel: chapter.episodeLabel)
+                ?? index + 1)
         let expected = contract.expectedDuration > 0
             ? contract.expectedDuration
             : ext.expectedDuration

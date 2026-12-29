@@ -68,6 +68,7 @@ import androidx.compose.foundation.lazy.itemsIndexed as lazyItemsIndexed
 import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridState
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed as staggeredItemsIndexed
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -205,6 +206,10 @@ data class UiDrama(
     val followingAuthor: Boolean = false,
     val contentType: String = "",
     val showEpisodeBar: Boolean = true,
+    /** 源明确完结标记（不按集数/年份猜，完结不挂「新集」）。 */
+    val finished: Boolean = false,
+    /** 源更新口径原文（更新至N集/全N集等），空则按集数推导。 */
+    val remark: String = "",
 )
 
 data class UiChapter(
@@ -344,15 +349,11 @@ fun CoverImage(
     val renderEffectBlur = blur && !isTvCover &&
         android.os.Build.VERSION.SDK_INT >= 31
     val downsampleBlur = blur && !renderEffectBlur
-    // 分档取缓存（只 TV）：网格 320 只取小图档，不把
-    // 详情大图塞进网格采样；TV 大图请求（hero/详情）
-    // 大图优先。手机保持旧口径大图优先，不回归
-    // （详情返回网格不闪占位）
-    val cachedSize = if (isTvCover) {
-        maxPixelSize
-    } else {
-        maxOf(maxPixelSize, 720)
-    }
+    // 分档取缓存（两端同口径）：按本格目标档取图，
+    // 网格不采样详情大图、小图不顶替横版大图；无够大
+    // 档时 CoverLoader 用最大小档兜底先显、load 再补
+    // 目标档，详情返回网格不闪占位
+    val cachedSize = maxPixelSize
     var bitmap by remember(url) {
         mutableStateOf(
             // 498 手机网格磁盘缓存同步秒显（名称先显、骨架只占封面）；
@@ -568,7 +569,12 @@ fun DramaCard(
                 }
             }
             CoverImage(
-                if (isTvLandscape && drama.backdropUrl.isNotBlank()) {
+                // 横版位（TV 横卡/手机宽卡/轮播）backdrop
+                // 横图优先高清；无横图才裁竖封面，短剧竖
+                // 海报上部对齐少裁头（见 alignment）
+                if ((isTvLandscape || isWide) &&
+                    drama.backdropUrl.isNotBlank()
+                ) {
                     drama.backdropUrl
                 } else {
                     drama.coverUrl
@@ -581,10 +587,23 @@ fun DramaCard(
                     )
                     .clip(RoundedCornerShape(coverRadius)),
                 blur = blurCover,
-                // TV 卡宽约 124dp，512 解码是
-                // 显示尺寸 2-3 倍，解码/上传/采样全浪费；320 足够
-                maxPixelSize = if (isTvLandscape) 1080 else if (isTv) 512 else 448,
+                // 分档解码：横版卡 720 档高清（卡宽约
+                // 180dp、电视 2 倍密度约 360px，720 已
+                // 2 倍过采样，再大只多解码/GPU 采样成本）；
+                // TV 竖卡 512、手机竖卡 448
+                maxPixelSize = when {
+                    isTvLandscape || isWide -> 720
+                    isTv -> 512
+                    else -> 448
+                },
                 fade = !isTv,
+                alignment = if ((isTvLandscape || isWide) &&
+                    drama.backdropUrl.isBlank()
+                ) {
+                    Alignment.TopCenter
+                } else {
+                    Alignment.Center
+                },
                 onBitmapRatio = ratioCallback)
             // TV 定版：非焦点海报盖黑 18%（只盖图，标题
             // 常显不压暗，焦点项靠白框+放大+去压暗一眼
@@ -601,8 +620,14 @@ fun DramaCard(
                         }
                     },
             )
-            if ((isWide || isTvLandscape) && drama.totalEpisodes > 0) Text(
-                "共${drama.totalEpisodes}集", fontSize = 12.sp,
+            // 集数角标只手机宽卡（TV 横卡底部副标题已有
+            // 同口径文案，不重复挂两处）；完结显「全N集」
+            if (isWide && drama.totalEpisodes > 0) Text(
+                if (drama.finished) {
+                    "全${drama.totalEpisodes}集"
+                } else {
+                    "共${drama.totalEpisodes}集"
+                }, fontSize = 12.sp,
                 color = Color.White,
                 modifier = Modifier.align(Alignment.BottomEnd)
                     .padding(8.dp)
@@ -658,17 +683,36 @@ fun DramaCard(
             lineHeight = if (isWide) 21.sp else if (isTv) 19.sp else 18.sp,
             color = MaterialTheme.colorScheme.onSurface,
             overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-        val sub = remember(drama.totalEpisodes, drama.score, drama.year, drama.desc, isWide, isTvLandscape) {
+        val sub = remember(drama.totalEpisodes, drama.score, drama.year, drama.desc, drama.finished, drama.remark, isWide, isTvLandscape) {
             if (isTvLandscape) {
                 ""
             } else if (isWide) {
-                drama.desc.ifBlank {
-                    listOf(drama.score, drama.year)
-                        .filter { it.isNotBlank() }.joinToString(" · ")
-                }
+                // 简介与评分同显：评分在前、简介随后，
+                // 无简介时评分/年份/集数口径兜底
+                listOf(
+                    drama.score.takeIf { it.isNotBlank() }
+                        ?.let { "★ $it" } ?: "",
+                    drama.desc.ifBlank {
+                        listOf(
+                            drama.year,
+                            com.lvguo.video.data.DetailText
+                                .episodeBadge(
+                                    drama.finished, drama.remark,
+                                    drama.totalEpisodes,
+                                ),
+                        ).filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                    },
+                ).filter { it.isNotBlank() }.joinToString(" · ")
             } else {
                 listOf(
-                    if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
+                    if (drama.totalEpisodes > 0) {
+                        if (drama.finished) {
+                            "全 ${drama.totalEpisodes} 集"
+                        } else {
+                            "共 ${drama.totalEpisodes} 集"
+                        }
+                    } else "",
                     drama.score, drama.year,
                 ).filter { it.isNotBlank() }.joinToString(" · ")
             }
@@ -915,11 +959,6 @@ private object HomeGridStateCache {
     val grids = mutableMapOf<String, LazyGridState>()
     val rankings = mutableMapOf<String, LazyStaggeredGridState>()
     var searchState: LazyGridState? = null
-    var rowsState: androidx.compose.foundation.lazy.LazyListState? = null
-
-    fun rows(): androidx.compose.foundation.lazy.LazyListState =
-        rowsState ?: androidx.compose.foundation.lazy.LazyListState()
-            .also { rowsState = it }
     var lastOpenedId: String = ""
     var restorePending: Boolean = false
 
@@ -1029,9 +1068,16 @@ private fun HeroCarousel(
                     .clickable { onOpen(drama, page) },
             ) {
                 CoverImage(
-                    drama.coverUrl, drama.title,
-                    Modifier.fillMaxSize(), maxPixelSize = 720,
-                    alignment = Alignment.TopCenter,
+                    // 轮播横版位 backdrop 优先、960 档高清；
+                    // 无横图竖封面上部对齐少裁头
+                    drama.backdropUrl.ifBlank { drama.coverUrl },
+                    drama.title,
+                    Modifier.fillMaxSize(), maxPixelSize = 960,
+                    alignment = if (drama.backdropUrl.isBlank()) {
+                        Alignment.TopCenter
+                    } else {
+                        Alignment.Center
+                    },
                 )
                 Box(
                     Modifier.fillMaxSize().background(
@@ -1111,9 +1157,11 @@ private fun HeroCarousel(
                         val chips = listOf(
                             drama.year,
                             drama.tags.firstOrNull() ?: "",
-                            if (drama.totalEpisodes > 0) {
-                                "共${drama.totalEpisodes}集"
-                            } else "",
+                            com.lvguo.video.data.DetailText
+                                .episodeBadge(
+                                    drama.finished, drama.remark,
+                                    drama.totalEpisodes,
+                                ),
                             if (drama.score.isNotBlank()) {
                                 "★ ${drama.score}"
                             } else "",
@@ -1164,7 +1212,7 @@ private fun HeroCarousel(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     sourceName: String,
@@ -1238,8 +1286,6 @@ fun HomeScreen(
     searchSuggestions: List<String> = emptyList(),
     onQueryChange: (String) -> Unit = {},
     shortVideoMode: Boolean = false,
-    /** TV 首页布局 grid/rows（外观设置）。 */
-    tvHomeLayout: String = "grid",
     /** TV 继续观看行（账号同步历史，空表不占位）。 */
     continueItems: List<UiHistoryItem> = emptyList(),
     onContinueDrama: (UiHistoryItem) -> Unit = {},
@@ -1320,48 +1366,8 @@ fun HomeScreen(
     // 卡只剩约 90dp、标题字小难读，且一屏海报解码量大
     // 滚动更卡；分档后卡变大、字可读、一屏解码更少
     val columns = gridColumns()
-    // TV 行式墙卡宽随密度档：紧凑 112 / 标准 124 / 大卡 140
-    val tvRowCardWidth = when (LocalTvGridDensity.current) {
-        "compact" -> 112.dp
-        "large" -> 140.dp
-        else -> 124.dp
-    }
-    // TV 短视频全屏：网格选片点开进全屏上下切条（用户拍板，
-    // 不藏开关）；null = 网格态。切源/关短视频模式自动退出
-    var tvShortIndex by remember { mutableStateOf<Int?>(null) }
-    // TV 连切节流：遥控连按上下先记目标条，停按 300ms
-    // 才落定切条。中间条不进组合、不触发 FeedPage 取流/
-    // 预载窗口暴增（保护账号、降取流频次）；手机滑动
-    // 口径不动。单按也走这 300ms，换连按不打源站
-    var tvShortPendingIndex by remember {
-        mutableStateOf<Int?>(null)
-    }
-    var tvShortPauseTick by remember { mutableIntStateOf(0) }
-    var tvShortHint by remember { mutableStateOf(true) }
-    LaunchedEffect(tvShortPendingIndex) {
-        val target = tvShortPendingIndex ?: return@LaunchedEffect
-        delay(300)
-        // 停按期间目标没再变才落定；又按了键则本轮
-        // 被新目标重启（LaunchedEffect 按 key 取消重跑）
-        if (tvShortPendingIndex == target &&
-            tvShortIndex != null && items.isNotEmpty()
-        ) {
-            tvShortIndex = target.coerceIn(0, items.lastIndex)
-            tvShortPendingIndex = null
-        }
-    }
-    LaunchedEffect(shortVideoMode, sourceId) {
-        if (!shortVideoMode) {
-            tvShortIndex = null
-            tvShortPendingIndex = null
-        }
-    }
-    LaunchedEffect(sourceId) {
-        tvShortIndex = null
-        tvShortPendingIndex = null
-    }
-    val tvShortOpen = isTv && shortVideoMode &&
-        tvShortIndex != null && items.isNotEmpty() && !searching
+    // TV 短视频/行式墙已删净（CatTV 对齐）：短视频模式
+    // 在 AppState 对 TV 恒关，首页恒整体滚动网格
     // 搜后收键盘（TV）：结果上屏键盘让位，改词再展开
     var tvSearchKeyboardOpen by remember { mutableStateOf(true) }
     // TV 语音搜索：系统语音识别，结果填查询并搜索；无识别服务静默
@@ -1430,13 +1436,7 @@ fun HomeScreen(
         onOpenDrama(drama)
     }
     fun openCard(drama: UiDrama, index: Int) {
-        if (isTv && shortVideoMode) {
-            tvShortHint = true
-            tvShortPendingIndex = null
-            tvShortIndex = index
-        } else {
-            openFromHome(drama)
-        }
+        openFromHome(drama)
     }
     val homeGridState = remember(sourceId, selectedCategoryId) {
         HomeGridStateCache.grid("$sourceId|$selectedCategoryId")
@@ -1448,9 +1448,13 @@ fun HomeScreen(
     // TV 首页（用户 2026-12-16）：不要大海报 hero、不要
     // 继续观看行，分类行下直接网格推荐（默认网格，页头
     // 钮可切行式墙）；点分类同样落网格浏览
-    val tvBrowseGrid = true // 10125 TV 照预览 v4 固定网格，行式残留不进首页
-    // TV 减负：无沉浸壳，恒原网格/行式
-    val tvRowsState = remember { HomeGridStateCache.rows() }
+    // CatTV 对齐：TV 首页整体滚动——页头/继续观看/网格
+    // 同一 LazyVerticalGrid 一起滚，只有分类行吸顶固定
+    // （液态玻璃透明底），继续观看挪到分类行下方，网格
+    // 不再被固定区挤在剩余高度里。榜单/短视频/搜索走
+    // 各自形态不进整体滚动（短视频 TV 已删，见 AppState）。
+    val tvWholeScroll = isTv && !shortVideoMode &&
+        !showRankings && !searching
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
     BackHandler(enabled = searching) { searching = false; onSearchClosed() }
     // 354 首页手势（网格下拉刷新 + 左右滑切类别）：类别/榜单
@@ -1737,7 +1741,7 @@ fun HomeScreen(
         // 一行——左源名胶囊、右搜索圆钮；分类胶囊行（推荐/真人剧
         // 等）流模式不显示（切分类走网格模式/资源页），不占布局
         // 高度。网格/搜索模式恢复流内页头+分类行
-        val feedOverlay = tvShortOpen || (!searching && !showRankings &&
+        val feedOverlay = (!searching && !showRankings &&
             mode == HomeMode.FEED && !isTv && hasModule &&
             items.isNotEmpty())
         val headerButtonSize = if (feedOverlay) 36.dp else 38.dp
@@ -1851,6 +1855,21 @@ fun HomeScreen(
             // 发现 题材…」；354 唯一例外是内容区左右滑切类后
             // 把行滚到新选中项。类别异步上屏回行首、退 feed/
             // 搜索回行首的 effect 在 HomeScreen 顶部。
+            // TV 分类行液态玻璃透明底：吸顶时滚动内容从
+            // 玻璃下透出，胶囊本身仍是原 GlassChip
+            Box(
+                if (isTv) {
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 8.dp)
+                        .glassSurface(
+                            RoundedCornerShape(28.dp),
+                            elevation = 2.dp, dense = true,
+                        )
+                        .padding(vertical = 4.dp)
+                } else {
+                    Modifier
+                },
+            ) {
             LazyRow(
                 state = categoryListState,
                 // TV 末尾留边距：最后一颗胶囊不贴边截断；
@@ -1887,6 +1906,7 @@ fun HomeScreen(
                     }
                 }
             }
+            }
             Spacer(Modifier.height(if (isTv) 4.dp else 8.dp))
         }
         // TV 加载更多失败不压类别行，改底部小条（见下）
@@ -1913,98 +1933,7 @@ fun HomeScreen(
         }
         }
         @Composable
-        fun RankingsContent() {
-        // 榜单内容抽本地函数：
-        // 网格/行式形态共用同一份，不复制两套榜单逻辑
-        when {
-            rankingLoading && rankingItems.isEmpty() -> Column(
-                Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                if (!pullSpinnerVisible) {
-                    CircularProgressIndicator()
-                    Spacer(Modifier.height(12.dp))
-                }
-                Text("正在加载榜单…", fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            // 榜单空态动作钮带首页初始守卫：作第一
-            // 形态上屏时落焦，点胶囊切进来时守卫已
-            // 消费不抢胶囊。点重试/刷新重开守卫，
-            // 加载完首卡（或仍空态钮）接回焦点，
-            // 不丢在骨架/转圈卸载处
-            rankingError.isNotBlank() && rankingItems.isEmpty() ->
-                EmptyState(rankingError, "重试", {
-                    homeInitialFocusGuard.consumed = false
-                    onSelectRankingBoard(selectedRankingBoardId)
-                }, actionModifier = Modifier
-                    .tvInitialFocusOnce(homeInitialFocusGuard))
-            rankingItems.isEmpty() -> EmptyState(
-                "这个榜单暂时没有内容", "刷新", {
-                    homeInitialFocusGuard.consumed = false
-                    onSelectRankingBoard(selectedRankingBoardId)
-                }, actionModifier = Modifier
-                    .tvInitialFocusOnce(homeInitialFocusGuard))
-            else -> LazyVerticalStaggeredGrid(
-                StaggeredGridCells.Fixed(columns), Modifier.fillMaxSize(),
-                state = rankingGridState,
-                contentPadding = PaddingValues(
-                    start = if (isTv) 8.dp else 16.dp,
-                    end = if (isTv) 8.dp else 16.dp,
-                    top = if (isTv) 6.dp else 12.dp,
-                    bottom = if (isTv) 24.dp else 96.dp,
-                ),
-                horizontalArrangement = Arrangement.spacedBy(
-                    if (isTv) 10.dp else 12.dp,
-                ),
-                verticalItemSpacing = if (isTv) 12.dp else 18.dp) {
-                staggeredItemsIndexed(rankingItems, key = { _, it -> it.drama.id }) { index, item ->
-                    LaunchedEffect(index, rankingItems.size, rankingHasMore, rankingLoading) {
-                        if (rankingHasMore && !rankingLoading &&
-                            index >= rankingItems.size - 6) {
-                            onLoadMoreRankings()
-                        }
-                    }
-                    Column {
-                        Text(
-                            if (item.metric.isNotBlank()) {
-                                "第 ${item.rank} 名 · ${item.metric}"
-                            } else {
-                                "第 ${item.rank} 名"
-                            },
-                            fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(bottom = 4.dp),
-                        )
-                        DramaCard(
-                            item.drama, blurCover = blurCovers,
-                            variableRatio = true,
-                            // 榜单首卡带首页初始守卫（与
-                            // 网格/行式共用一只）：点榜单
-                            // 胶囊切进来不抢胶囊，恢复
-                            // 原卡优先且守卫已预消费
-                            modifier = when {
-                                item.drama.id == restoreFocusId ->
-                                    Modifier.tvInitialFocusOnce(
-                                        restoreFocusGuard,
-                                    )
-                                isTv && index == 0 ->
-                                    Modifier.tvInitialFocusOnce(
-                                        homeInitialFocusGuard,
-                                    )
-                                else -> Modifier
-                            },
-                        ) { openFromHome(item.drama) }
-                    }
-                }
-            }
-        }
-        }
-    Box(Modifier.fillMaxSize()) {
-    Column(Modifier.fillMaxSize()) {
-        if (!searching && !feedOverlay) {
-            if (isTv) {
+        fun TvHomeHeader() {
                 // TV 减负（老板批准预览）：无导航栏直达首页；
                 // 左标题，右上角源图标（移动端同款站源叠片
                 // 玻璃圆钮，点开换源）+ 齿轮设置；搜索保留
@@ -2058,6 +1987,9 @@ fun HomeScreen(
                         contentDescription = "设置",
                     ) { onOpenSettings() }
                 }
+        }
+        @Composable
+        fun TvContinueRow() {
                 // 历史进首页：继续观看横排（集号+进度），
                 // 焦点放大+邻块避让同网格口径；无历史不占位
                 if (!shortVideoMode && continueItems.isNotEmpty()) {
@@ -2120,6 +2052,9 @@ fun HomeScreen(
                         }
                     }
                 }
+        }
+        @Composable
+        fun TvLatestTitle() {
                 if (!shortVideoMode && items.isNotEmpty()) {
                     Row(
                         Modifier.padding(start = 16.dp, top = 8.dp),
@@ -2132,13 +2067,122 @@ fun HomeScreen(
                         )
                         Spacer(Modifier.size(12.dp))
                         Text(
-                            "按更新时间 · 新集优先", fontSize = 14.sp,
+                            "最新优先", fontSize = 14.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
-                if (!shortVideoMode) {
-                    Box(Modifier.fillMaxWidth()) { HomeChips() }
+        }
+        @Composable
+        fun RankingsContent() {
+        // 榜单内容抽本地函数：
+        // 网格/行式形态共用同一份，不复制两套榜单逻辑
+        when {
+            rankingLoading && rankingItems.isEmpty() -> Column(
+                Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                if (!pullSpinnerVisible) {
+                    CircularProgressIndicator()
+                    Spacer(Modifier.height(12.dp))
+                }
+                Text("正在加载榜单…", fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            // 榜单空态动作钮带首页初始守卫：作第一
+            // 形态上屏时落焦，点胶囊切进来时守卫已
+            // 消费不抢胶囊。点重试/刷新重开守卫，
+            // 加载完首卡（或仍空态钮）接回焦点，
+            // 不丢在骨架/转圈卸载处
+            rankingError.isNotBlank() && rankingItems.isEmpty() ->
+                EmptyState(rankingError, "重试", {
+                    homeInitialFocusGuard.consumed = false
+                    onSelectRankingBoard(selectedRankingBoardId)
+                }, actionModifier = Modifier
+                    .tvInitialFocusOnce(homeInitialFocusGuard))
+            rankingItems.isEmpty() -> EmptyState(
+                "这个榜单暂时没有内容", "刷新", {
+                    homeInitialFocusGuard.consumed = false
+                    onSelectRankingBoard(selectedRankingBoardId)
+                }, actionModifier = Modifier
+                    .tvInitialFocusOnce(homeInitialFocusGuard))
+            else -> LazyVerticalStaggeredGrid(
+                StaggeredGridCells.Fixed(columns), Modifier.fillMaxSize(),
+                state = rankingGridState,
+                contentPadding = PaddingValues(
+                    start = if (isTv) 8.dp else 16.dp,
+                    end = if (isTv) 8.dp else 16.dp,
+                    top = if (isTv) 6.dp else 12.dp,
+                    bottom = if (isTv) 24.dp else 96.dp,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(
+                    if (isTv) 10.dp else 12.dp,
+                ),
+                verticalItemSpacing = if (isTv) 12.dp else 18.dp) {
+                if (isTv && !shortVideoMode &&
+                    continueItems.isNotEmpty()
+                ) {
+                    item(span = { StaggeredGridItemSpan.FullLine }) {
+                        TvContinueRow()
+                    }
+                }
+                staggeredItemsIndexed(rankingItems, key = { _, it -> it.drama.id }) { index, item ->
+                    LaunchedEffect(index, rankingItems.size, rankingHasMore, rankingLoading) {
+                        if (rankingHasMore && !rankingLoading &&
+                            index >= rankingItems.size - 6) {
+                            onLoadMoreRankings()
+                        }
+                    }
+                    Column {
+                        Text(
+                            if (item.metric.isNotBlank()) {
+                                "第 ${item.rank} 名 · ${item.metric}"
+                            } else {
+                                "第 ${item.rank} 名"
+                            },
+                            fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
+                        DramaCard(
+                            item.drama, blurCover = blurCovers,
+                            variableRatio = true,
+                            // 榜单首卡带首页初始守卫（与
+                            // 网格/行式共用一只）：点榜单
+                            // 胶囊切进来不抢胶囊，恢复
+                            // 原卡优先且守卫已预消费
+                            modifier = when {
+                                item.drama.id == restoreFocusId ->
+                                    Modifier.tvInitialFocusOnce(
+                                        restoreFocusGuard,
+                                    )
+                                isTv && index == 0 ->
+                                    Modifier.tvInitialFocusOnce(
+                                        homeInitialFocusGuard,
+                                    )
+                                else -> Modifier
+                            },
+                        ) { openFromHome(item.drama) }
+                    }
+                }
+            }
+        }
+        }
+    Box(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize()) {
+        if (!searching && !feedOverlay) {
+            if (isTv) {
+                // 整体滚动时页头/分类/继续观看都在网格内
+                // （分类吸顶），固定区整段让位；榜单等形态
+                // 只固定页头+分类，继续观看进榜单网格顶部
+                if (!tvWholeScroll) {
+                    TvHomeHeader()
+                    if (!shortVideoMode) HomeChips()
+                    if (!showRankings) {
+                        TvContinueRow()
+                        TvLatestTitle()
+                    }
                 }
             } else {
                 HomeHeader() // 305 网格模式删顶行
@@ -2747,9 +2791,12 @@ fun HomeScreen(
         // 新表一到先预取前 36 张封面（缓存秒显），滚动再预取下一屏 36
         LaunchedEffect(items) {
             if (!isTv && items.isNotEmpty()) {
+                // 手机宽卡 backdrop 优先 720 档，预取同图同档
                 CoverLoader.prefetch(
-                    items.take(36).map { it.coverUrl },
-                    maxPixelSize = 448,
+                    items.take(36).map {
+                        it.backdropUrl.ifBlank { it.coverUrl }
+                    },
+                    maxPixelSize = 720,
                 )
             }
         }
@@ -2789,10 +2836,15 @@ fun HomeScreen(
                         from + if (isTv) columns * 2 else 36,
                     )
                     if (from < to) {
+                        // 预取与卡片同图同档：横版位
+                        // backdrop 优先 720，旧版 TV 预取
+                        // 竖封面 320、卡片却用横图 1080，
+                        // 预取全白做、卡片现下现解
                         CoverLoader.prefetch(
-                            itemsNow.subList(from, to)
-                                .map { it.coverUrl },
-                            maxPixelSize = if (isTv) 320 else 448,
+                            itemsNow.subList(from, to).map {
+                                it.backdropUrl.ifBlank { it.coverUrl }
+                            },
+                            maxPixelSize = 720,
                         )
                     }
                 }
@@ -2801,318 +2853,11 @@ fun HomeScreen(
                 }
             }
         }
-        if (tvShortOpen) {
-            // TV 短视频全屏上下切条：复用手机 feed 的 FeedPage
-            // （取流/预取/影子预载/单 loading 全同口径），竖视频
-            // pillarbox 居中不拉伸；下一条在底层预载，落定即
-            // 首帧。键位状态机：无 sheet 时上下切条、确认播停、
-            // 左右移焦到覆盖层（评论/头像/关注）、菜单开评论；
-            // 评论/作者 sheet 打开后方向键全放行归 sheet，
-            // BACK 先关 sheet（sheet 自带 BackHandler）再退全屏
-            val shortIndex = (tvShortIndex ?: 0)
-                .coerceIn(0, items.lastIndex)
-            val shortDrama = items[shortIndex]
-            val shortFocus = remember { FocusRequester() }
-            var shortRootFocused by remember { mutableStateOf(false) }
-            val sheetOpen = commentDrama != null || profileDrama != null
-            LaunchedEffect(shortIndex, items.size) {
-                onFeedPageChanged(shortIndex)
-                CoverLoader.prefetch(
-                    (shortIndex - 1..shortIndex + 3).mapNotNull {
-                        items.getOrNull(it)?.coverUrl
-                    },
-                )
-            }
-            LaunchedEffect(sheetOpen) {
-                if (!sheetOpen) {
-                    delay(60)
-                    runCatching { shortFocus.requestFocus() }
-                }
-            }
-            BackHandler(enabled = !sheetOpen) {
-                HomeGridStateCache.lastOpenedId = shortDrama.id
-                HomeGridStateCache.restorePending = true
-                restoreFocusId = shortDrama.id
-                tvShortPendingIndex = null
-                tvShortIndex = null
-            }
-            BoxWithConstraints(
-                Modifier.fillMaxSize().background(Color.Black)
-                    .focusRequester(shortFocus)
-                    .onFocusChanged { shortRootFocused = it.isFocused }
-                    .focusable()
-                    .onPreviewKeyEvent { keyEvent ->
-                        if (sheetOpen ||
-                            keyEvent.type != KeyEventType.KeyDown
-                        ) {
-                            return@onPreviewKeyEvent false
-                        }
-                        when (keyEvent.key.nativeKeyCode) {
-                            android.view.KeyEvent.KEYCODE_DPAD_DOWN,
-                            android.view.KeyEvent.KEYCODE_CHANNEL_DOWN,
-                            android.view.KeyEvent.KEYCODE_PAGE_DOWN -> {
-                                tvShortHint = false
-                                // 连切节流：只累计目标条，
-                                // 停按 300ms 后落定（见
-                                // tvShortPendingIndex），中间条
-                                // 不取流
-                                val base = tvShortPendingIndex
-                                    ?: shortIndex
-                                if (base < items.lastIndex) {
-                                    tvShortPendingIndex = base + 1
-                                }
-                                true
-                            }
-                            android.view.KeyEvent.KEYCODE_DPAD_UP,
-                            android.view.KeyEvent.KEYCODE_CHANNEL_UP,
-                            android.view.KeyEvent.KEYCODE_PAGE_UP -> {
-                                tvShortHint = false
-                                val base = tvShortPendingIndex
-                                    ?: shortIndex
-                                if (base > 0) {
-                                    tvShortPendingIndex = base - 1
-                                }
-                                true
-                            }
-                            android.view.KeyEvent.KEYCODE_DPAD_CENTER,
-                            android.view.KeyEvent.KEYCODE_ENTER,
-                            android.view.KeyEvent.KEYCODE_SPACE,
-                            android.view.KeyEvent
-                                .KEYCODE_MEDIA_PLAY_PAUSE -> {
-                                // 焦点在覆盖层按钮上时确认归按钮
-                                if (shortRootFocused) {
-                                    tvShortPauseTick++
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            android.view.KeyEvent.KEYCODE_MENU -> {
-                                // 开评论即取消未落定的切条，
-                                // 免得 sheet 底下换条串评论
-                                tvShortPendingIndex = null
-                                commentDrama = shortDrama
-                                true
-                            }
-                            else -> false
-                        }
-                    },
-            ) {
-                val pageHeight = maxHeight
-                // 下一条底层预载（不抢焦点、不出声）
-                items.getOrNull(shortIndex + 1)?.let { next ->
-                    Box(
-                        Modifier.fillMaxSize()
-                            .focusProperties { canFocus = false },
-                    ) {
-                        FeedPage(
-                            drama = next,
-                            pageHeight = pageHeight,
-                            isCurrent = false,
-                            isNext = true,
-                            feedActive = feedActive,
-                            blurCover = blurCovers,
-                            variantList = FeedVariantList(
-                                feedVariants[next.id].orEmpty(),
-                            ),
-                            resolveError = feedErrors[next.id] ?: "",
-                            resolving = next.id in feedLoadingIds,
-                            onPlayFeed = onPlayFeed,
-                            onOpenDrama = { openFromHome(it) },
-                            onRetry = { onFeedRetry(next) },
-                            longPressSpeed = longPressSpeed,
-                            longPressBoostEnabled = longPressBoostEnabled,
-                            backgroundPlay = backgroundPlay,
-                            defaultSpeed = defaultSpeed,
-                            skipIntroSec = skipIntroSec,
-                            danmakuEnabled = danmakuEnabled,
-                            danmakuPrefs = danmakuPrefs,
-                            onLoadFeedDanmaku = onLoadFeedDanmaku,
-                            onProgress = { pos, dur ->
-                                onFeedProgress(next, pos, dur)
-                            },
-                            shortVideoMode = true,
-                            tvPillarbox = true,
-                        )
-                    }
-                }
-                FeedPage(
-                    drama = shortDrama,
-                    pageHeight = pageHeight,
-                    isCurrent = true,
-                    isNext = false,
-                    feedActive = feedActive,
-                    blurCover = blurCovers,
-                    variantList = FeedVariantList(
-                        feedVariants[shortDrama.id].orEmpty(),
-                    ),
-                    resolveError = feedErrors[shortDrama.id] ?: "",
-                    resolving = shortDrama.id in feedLoadingIds,
-                    onPlayFeed = onPlayFeed,
-                    onOpenDrama = { openFromHome(it) },
-                    onRetry = { onFeedRetry(shortDrama) },
-                    longPressSpeed = longPressSpeed,
-                    longPressBoostEnabled = longPressBoostEnabled,
-                    backgroundPlay = backgroundPlay,
-                    defaultSpeed = defaultSpeed,
-                    skipIntroSec = skipIntroSec,
-                    danmakuEnabled = danmakuEnabled,
-                    danmakuPrefs = danmakuPrefs,
-                    onLoadFeedDanmaku = onLoadFeedDanmaku,
-                    onFirstFrame = { onFeedFirstFrame(shortDrama.id) },
-                    onProgress = { pos, dur ->
-                        onFeedProgress(shortDrama, pos, dur)
-                    },
-                    shortVideoMode = true,
-                    tvPillarbox = true,
-                    pauseToggleTick = tvShortPauseTick,
-                )
-                val followingNow = shortOverrides[shortDrama.id]
-                    ?: shortDrama.followingAuthor
-                ShortVideoOverlay(
-                    drama = shortDrama,
-                    following = followingNow,
-                    commentCount = maxOf(
-                        shortDrama.commentCount,
-                        commentTotals[shortDrama.id] ?: 0L,
-                    ),
-                    navHidden = sheetOpen,
-                    tvMode = true,
-                    onComment = {
-                        tvShortPendingIndex = null
-                        commentDrama = shortDrama
-                    },
-                    onProfile = {
-                        tvShortPendingIndex = null
-                        profileDrama = shortDrama
-                    },
-                    onFollowAuthor = {
-                        val next = !followingNow
-                        shortOverrides = shortOverrides +
-                            (shortDrama.id to next)
-                        onShortVideoAction(
-                            shortDrama, "followAuthor",
-                            "{\"follow\":" + next + "}",
-                        ) {}
-                    },
-                )
-                if (tvShortHint) {
-                    Text(
-                        "上下键切条 · 确认暂停 · 右键到评论/关注 · 返回退出",
-                        color = Color.White.copy(alpha = 0.75f),
-                        fontSize = 14.sp,
-                        modifier = Modifier.align(Alignment.TopCenter)
-                            .padding(top = 20.dp)
-                            .background(
-                                Color.Black.copy(alpha = 0.45f),
-                                RoundedCornerShape(50),
-                            )
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                    )
-                }
-            }
-        } else if (isTv && !tvBrowseGrid && !showRankings &&
-            items.isNotEmpty() && hasModule
-        ) {
-            // TV 行式墙：收藏（非短视频）+ 当前分类推荐行；
-            // 无 hero 大海报、无继续观看行（用户拍板），
-            // 行数据全是现有列表，不新增源请求、不合成分类
-            LazyColumn(
-                state = tvRowsState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                // 行式墙：一行一个 LazyRow，卡宽随密度档
-                // （112/124/140dp），聚焦放大浮起
-                fun rowItems(
-                    title: String,
-                    dramas: List<UiDrama>,
-                    // 首行首卡带首页初始焦点守卫（与网格/
-                    // 榜单共用一只）：行式墙作首页第一形态
-                    // 上屏时落焦，切形态/切分类重挂载不抢
-                    initialFocusFirst: Boolean = false,
-                    open: (UiDrama, Int) -> Unit,
-                ): List<Pair<String, @Composable () -> Unit>> =
-                    if (dramas.isEmpty()) {
-                        emptyList()
-                    } else {
-                        listOf(
-                            title to {
-                                Column(
-                                    verticalArrangement =
-                                        Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        title, fontSize = 18.sp,
-                                        color = MaterialTheme
-                                            .colorScheme.onSurface,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier
-                                            .padding(start = 8.dp),
-                                    )
-                                    LazyRow(
-                                        contentPadding = PaddingValues(
-                                            horizontal = 8.dp,
-                                            vertical = 6.dp,
-                                        ),
-                                        horizontalArrangement =
-                                            Arrangement.spacedBy(16.dp),
-                                    ) {
-                                        lazyItemsIndexed(
-                                            dramas,
-                                            key = { _, d -> d.id },
-                                        ) { index, drama ->
-                                            DramaCard(
-                                                drama,
-                                                blurCover = blurCovers,
-                                                modifier = Modifier
-                                                    .width(tvRowCardWidth)
-                                                    .then(
-                                                        when {
-                                                            drama.id ==
-                                                                restoreFocusId ->
-                                                                Modifier
-                                                                    .tvInitialFocusOnce(
-                                                                        restoreFocusGuard,
-                                                                    )
-                                                            initialFocusFirst &&
-                                                                index == 0 ->
-                                                                Modifier
-                                                                    .tvInitialFocusOnce(
-                                                                        homeInitialFocusGuard,
-                                                                    )
-                                                            else -> Modifier
-                                                        },
-                                                    ),
-                                            ) { open(drama, index) }
-                                        }
-                                    }
-                                }
-                            },
-                        )
-                    }
-                val tvRows = mutableListOf<
-                    Pair<String, @Composable () -> Unit>,
-                >()
-                // TV 减负删收藏行（数据/同步不动，手机收藏页不变）
-                tvRows += rowItems(
-                    if (shortVideoMode) {
-                        "短视频推荐"
-                    } else {
-                        chipCategories.firstOrNull {
-                            it.id == selectedCategoryId
-                        }?.name?.let { "$it · 推荐" } ?: "推荐"
-                    },
-                    items,
-                    initialFocusFirst = true,
-                ) { drama, index -> openCard(drama, index) }
-                items(tvRows, key = { it.first }) { row -> row.second() }
-            }
-        } else if (showRankings) {
+        if (showRankings) {
             RankingsContent()
         } else when {
-            !hasModule && items.isEmpty() && !loading -> EmptyState(
+            !hasModule && items.isEmpty() && !loading &&
+                !tvWholeScroll -> EmptyState(
                 "还没有可用的站源模块",
                 "去资源页", onOpenResources,
                 // 空态动作钮带首页初始守卫落焦，
@@ -3127,8 +2872,9 @@ fun HomeScreen(
                     "去「资源」页从 URL 安装一个模块，或先装内置示例模块验证链路。"
                 },
             )
-            loading && items.isEmpty() -> HomeSkeletonGrid(columns, 8.dp)
-            items.isEmpty() -> EmptyState(
+            loading && items.isEmpty() && !tvWholeScroll ->
+                HomeSkeletonGrid(columns, 8.dp)
+            items.isEmpty() && !tvWholeScroll -> EmptyState(
                 "这个分类暂时没有内容",
                 // 点刷新重开初始守卫：加载完首卡（或
                 // 仍空态钮）接回焦点，不丢在骨架卸载处；
@@ -3439,7 +3185,13 @@ fun HomeScreen(
                 val phoneGridDensity = LocalGridDensity.current
                 LazyVerticalGrid(
                 if (isTv) {
-                    GridCells.Fixed(5)
+                    // 横卡列数随屏宽/密度档（gridColumns
+                    // 已含密度偏移）：960dp 标准 5 列、
+                    // 大卡 4、紧凑 6，宽屏递增；旧写死
+                    // 5 列让网格密度设置在首页成假开关
+                    GridCells.Fixed(
+                        (columns - 1).coerceIn(4, 7),
+                    )
                 } else if (LocalIsPad.current) {
                     GridCells.Fixed(columns)
                 } else {
@@ -3473,6 +3225,74 @@ fun HomeScreen(
                         }
                     }
                 }
+                if (tvWholeScroll) {
+                    item(
+                        span = { GridItemSpan(maxLineSpan) },
+                        key = "tv-header",
+                    ) { TvHomeHeader() }
+                    // 只分类固定：吸顶液态玻璃透明条，
+                    // 页头滚走、继续观看与网格从其下滚过
+                    stickyHeader(key = "tv-chips") {
+                        HomeChips()
+                    }
+                    if (continueItems.isNotEmpty()) {
+                        item(
+                            span = { GridItemSpan(maxLineSpan) },
+                            key = "tv-continue",
+                        ) { TvContinueRow() }
+                    }
+                    if (items.isNotEmpty()) {
+                        item(
+                            span = { GridItemSpan(maxLineSpan) },
+                            key = "tv-latest",
+                        ) { TvLatestTitle() }
+                    }
+                    if (items.isEmpty()) {
+                        item(
+                            span = { GridItemSpan(maxLineSpan) },
+                            key = "tv-empty",
+                        ) {
+                            Column(
+                                Modifier.fillMaxWidth()
+                                    .padding(vertical = 48.dp),
+                                horizontalAlignment =
+                                    Alignment.CenterHorizontally,
+                            ) {
+                                if (loading || hasModule) {
+                                    CircularProgressIndicator()
+                                    Spacer(Modifier.height(12.dp))
+                                    Text(
+                                        if (hasModule) {
+                                            "正在加载…"
+                                        } else {
+                                            "还没有可用的站源模块"
+                                        },
+                                        fontSize = 15.sp,
+                                        color = MaterialTheme
+                                            .colorScheme
+                                            .onSurfaceVariant,
+                                    )
+                                } else {
+                                    Text(
+                                        "还没有可用的站源模块",
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme
+                                            .colorScheme.onSurface,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        "去「资源」页安装一个模块。",
+                                        fontSize = 14.sp,
+                                        color = MaterialTheme
+                                            .colorScheme
+                                            .onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 itemsIndexed(
                     // 498 刷新后同 id 重复条目去重，网格显示齐全不丢格/不崩
                     gridItems, key = { _, it -> it.id },
@@ -3483,16 +3303,23 @@ fun HomeScreen(
                         wide = !isTv && !LocalIsPad.current &&
                             phoneGridDensity != "compact",
                         tvLandscape = isTv,
-                        tvOverlaySub = if (drama.totalEpisodes > 0) {
-                            "更新至第${drama.totalEpisodes}集"
-                        } else {
-                            listOf(drama.year, drama.score)
-                                .filter { it.isNotBlank() }
-                                .joinToString(" · ")
-                        },
-                        tvNewBadge = isTv && drama.totalEpisodes > 0 &&
-                            (drama.year.toIntOrNull() ?: 0) >=
-                            java.time.LocalDate.now().year - 1,
+                        // 集数口径：完结「已完结 · 全N集」、
+                        // 未完结源 remark/更新至N集，与评分
+                        // 年份同行；旧版恒「更新至」且新集
+                        // 徽标按年份猜，完结剧也挂新集
+                        tvOverlaySub = listOf(
+                            com.lvguo.video.data.DetailText
+                                .episodeBadge(
+                                    drama.finished, drama.remark,
+                                    drama.totalEpisodes,
+                                ),
+                            drama.score.takeIf { it.isNotBlank() }
+                                ?.let { "★ $it" } ?: "",
+                            drama.year,
+                        ).filter { it.isNotBlank() }
+                            .joinToString(" · "),
+                        tvNewBadge = isTv && !drama.finished &&
+                            drama.remark.contains("新"),
                         modifier = when {
                             drama.id == restoreFocusId ->
                                 Modifier.tvInitialFocusOnce(

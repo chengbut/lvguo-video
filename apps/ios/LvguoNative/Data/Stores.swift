@@ -634,6 +634,57 @@ enum VideoFitMode: String, CaseIterable {
 /// 集号与数组位置并不总是一一对应，下标越界正是真机首测
 /// 「这一集已经不存在了」的根因。
 enum HistoryResume {
+    /// 集号文本取数（build265 不串集）：认纯数字、
+    /// 「第5集」「EP05」「5集」等形态，取第一段
+    /// 连续数字；「番外/预告」无数字返回 nil 不
+    /// 参与匹配。旧版只认 Int(label)，源给
+    /// 「第5集」时续播匹配整表落空回最后一集
+    static func episodeNumber(fromLabel label: String) -> Int? {
+        let characters = Array(label)
+        func digits(before index: Int) -> Int? {
+            var text = ""
+            var cursor = index - 1
+            while cursor >= 0,
+                  characters[cursor].isNumber {
+                text = String(characters[cursor]) + text
+                cursor -= 1
+            }
+            return text.isEmpty ? nil : Int(text)
+        }
+        func digits(after index: Int) -> Int? {
+            var text = ""
+            var cursor = index + 1
+            while cursor < characters.count,
+                  characters[cursor].isNumber {
+                text.append(characters[cursor])
+                cursor += 1
+            }
+            return text.isEmpty ? nil : Int(text)
+        }
+        // 「第2季第5集」认集前数字，不认季号
+        if let episodeMark = characters
+            .lastIndex(of: "集"),
+           let number = digits(before: episodeMark) {
+            return number
+        }
+        // 「S2E03/EP05」认 E 后数字，不认季号
+        for (index, character) in characters.enumerated()
+        where character == "E" || character == "e" {
+            if let number = digits(after: index) {
+                return number
+            }
+        }
+        var text = ""
+        for character in characters {
+            if character.isNumber {
+                text.append(character)
+            } else if !text.isEmpty {
+                break
+            }
+        }
+        return text.isEmpty ? nil : Int(text)
+    }
+
     /// 返回目标集在 chapters 中的下标；chapters 为空返回 nil。
     /// 集号取 ChapterItem.episodeLabel 的整数值（对应 Go 的
     /// Chapter.currentEpisode / Flutter 的 episode.number），
@@ -650,9 +701,8 @@ enum HistoryResume {
         // 当时选集位置），不无条件取第一个
         let numbered: [(index: Int, number: Int)] =
             chapters.enumerated().compactMap { index, chapter in
-                let label = chapter.episodeLabel
-                    .trimmingCharacters(in: .whitespaces)
-                guard let number = Int(label) else {
+                guard let number = episodeNumber(
+                    fromLabel: chapter.episodeLabel) else {
                     return nil
                 }
                 if season > 0, chapter.season > 0,
@@ -770,7 +820,10 @@ struct StationHistoryEntry: Identifiable {
     /// 集号（修复轮 32 收敛）：标签能转数字就用标签，
     /// 否则按 0 基下标 +1——原先同一表达式在历史/详情/
     /// 推荐流四处各抄一份，统一收回条目本体
-    var episodeNumber: Int { Int(episodeLabel) ?? episodeIndex + 1 }
+    var episodeNumber: Int {
+        HistoryResume.episodeNumber(fromLabel: episodeLabel)
+            ?? episodeIndex + 1
+    }
 
     func toJSON() -> [String: Any] {
         var dict: [String: Any] = [

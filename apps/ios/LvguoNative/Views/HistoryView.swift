@@ -32,6 +32,7 @@ struct HistoryView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var tabSelection: TabSelectionStore
     @State private var notice: String?
     /// toast 序号：同文案连点重新呈现/计时
@@ -423,7 +424,15 @@ struct HistoryView: View {
                                 Text(period.rawValue)
                                     .font(.headline)
                                 LazyVGrid(
-                                    columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
+                                    // build265 界面模式真
+                                    // 生效：大布局历史卡
+                                    // 放宽，与首页同口径
+                                    columns: [GridItem(
+                                        .adaptive(
+                                            minimum: appearance
+                                                .prefersLargeLayout
+                                                ? 148 : 104),
+                                        spacing: 12)],
                                     spacing: 14
                                 ) {
                                     ForEach(rows) { entry in

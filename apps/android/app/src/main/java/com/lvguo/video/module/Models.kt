@@ -136,6 +136,17 @@ data class DramaItem(
     // 358 严格区分：源标记 shortVideo/drama，宿主短视频模式只收 shortVideo
     val contentType: String = "",
     val showEpisodeBar: Boolean = true,
+    // CatTV 对齐：源给才呈现的元信息（同 iOS DramaItem
+    // year/ratingText/tags 口径，宿主不合成）。旧版 Android
+    // 根本不解析，详情/卡片评分年份标签恒空、完结无从判定，
+    // 「新集/更新至」只能按年份/集数猜。remark 为源更新口径
+    // 原文（如「更新至12集」「全24集」），finished 只认源
+    // 明确标记或 remark 明确完结文案，不按集数猜。
+    val score: String = "",
+    val year: String = "",
+    val tags: List<String> = emptyList(),
+    val finished: Boolean = false,
+    val remark: String = "",
 ) {
     companion object {
         private val COVER_KEYS = listOf(
@@ -190,6 +201,52 @@ data class DramaItem(
             }
             fun flag(vararg keys: String): Boolean =
                 keys.any { ModuleJson.bool(dict.opt(it)) }
+            fun firstText(vararg keys: String): String {
+                for (key in keys) {
+                    val text = ModuleJson.str(dict.opt(key)).trim()
+                    if (text.isNotEmpty()) return text
+                }
+                return ""
+            }
+            // 评分：源给才显，0/0.0 零值形态算没给（同 iOS）
+            val score = listOf(
+                "ratingText", "rating", "score", "doubanScore",
+            ).firstNotNullOfOrNull { key ->
+                val text = ModuleJson.str(dict.opt(key)).trim()
+                text.takeIf {
+                    it.isNotEmpty() &&
+                        (it.toDoubleOrNull()?.let { v -> v > 0 }
+                            ?: true)
+                }
+            } ?: ""
+            val remark = firstText(
+                "remark", "updateText", "updateStatus",
+                "statusText", "episodeStatus",
+            )
+            val finished = flag(
+                "finished", "isFinished", "completed",
+                "isCompleted", "ended", "isEnd",
+            ) || remark.contains("完结") ||
+                remark.contains("已完") ||
+                Regex("全\\s*\\d+\\s*集").containsMatchIn(remark)
+            val tags = run {
+                for (key in listOf("tags", "tagList", "labels")) {
+                    val array = dict.optJSONArray(key)
+                    if (array != null) {
+                        val list = (0 until array.length())
+                            .map { ModuleJson.str(array.opt(it)).trim() }
+                            .filter { it.isNotEmpty() }
+                        if (list.isNotEmpty()) return@run list
+                    }
+                    val text = ModuleJson.str(dict.opt(key)).trim()
+                    if (text.isNotEmpty()) {
+                        return@run text.split(
+                            Regex("[,，/、|\\s]+"),
+                        ).filter { it.isNotEmpty() }
+                    }
+                }
+                emptyList()
+            }
             return DramaItem(
                 id = id,
                 source = source,
@@ -254,6 +311,11 @@ data class DramaItem(
                 } else {
                     ModuleJson.str(dict.opt("contentType")) != "shortVideo"
                 },
+                score = score,
+                year = firstText("year", "releaseYear", "publishYear"),
+                tags = tags,
+                finished = finished,
+                remark = remark,
             )
         }
     }

@@ -585,9 +585,14 @@ struct HomeRecommendSettingsView: View {
                 )
                 SettingsRowDivider()
                 MenuSettingsRow(
-                    title: "横版大卡列数",
-                    subtitle: "手机网格首页横版大卡的列数，推荐两列",
-                    options: [("2", "两列"), ("3", "三列")],
+                    // build265 设置真生效：竖屏 CatTV
+                    // 推荐竖卡与横屏横版大卡同认本档
+                    // （标准=竖卡约三列/横卡两列，
+                    // 紧凑=竖卡约四列/横卡三列），
+                    // 不再竖屏改了没反应
+                    title: "首页卡片列数",
+                    subtitle: "标准：竖屏竖卡约三列、横屏横版大卡两列；紧凑各多一列",
+                    options: [("2", "标准"), ("3", "紧凑")],
                     selection: Binding(
                         get: { String(settings.homeWideCardColumns) },
                         set: {

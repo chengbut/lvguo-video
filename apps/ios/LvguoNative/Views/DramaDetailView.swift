@@ -174,6 +174,9 @@ struct DramaDetailView: View {
     private var displayDrama: DramaItem {
         guard var merged = drama else { return activeItem }
         if merged.coverURL.isEmpty { merged.coverURL = activeItem.coverURL }
+        if merged.backdropURL.isEmpty {
+            merged.backdropURL = activeItem.backdropURL
+        }
         if merged.title.isEmpty { merged.title = activeItem.title }
         if merged.totalEpisodes <= 0 { merged.totalEpisodes = activeItem.totalEpisodes }
         if merged.desc.isEmpty { merged.desc = activeItem.desc }
@@ -301,7 +304,7 @@ struct DramaDetailView: View {
                 // 沉浸大图头（161 参考布局）：整宽出血，
                 // 其余内容左右留白
                 header(drama: drama)
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
                 if !shortVideoDetail {
                     operationRow(drama: drama)
                 }
@@ -684,7 +687,14 @@ struct DramaDetailView: View {
     /// 胶囊在图内底部；收藏/下载移操作行，
     /// 作用与原按钮完全一致
     private func header(drama displayDrama: DramaItem) -> some View {
-        let coverText = resolvedCoverURL ?? displayDrama.coverURL
+        // build265 横版高清头：源给横版图优先横版
+        // 图（resolvedCoverURL 是模块 cover 能力
+        // 给的封面地址，优先级最高），没给才竖版
+        // 封面裁切；短剧竖版封面不硬拉横版高
+        let coverText = resolvedCoverURL
+            ?? (displayDrama.backdropURL.isEmpty
+                ? displayDrama.coverURL
+                : displayDrama.backdropURL)
         let paidCount = chapters.filter {
             !$0.paidBadge.isEmpty
         }.count
@@ -703,7 +713,9 @@ struct DramaDetailView: View {
                     } else {
                         CoverImageView(
                             url: CoverURL.make(coverText),
-                            maxPixelSize: 720
+                            // 全宽头图 1080 档，旧 720
+                            // 在 390pt@3x 必糊
+                            maxPixelSize: 1080
                         )
                         .frame(
                             maxWidth: .infinity,
@@ -727,7 +739,7 @@ struct DramaDetailView: View {
                 Text(displayDrama.title)
                     .font(.title2.weight(.bold))
                     .foregroundStyle(.white)
-                    .lineLimit(3)
+                    .lineLimit(2)
                 DramaMetaChips(
                     item: displayDrama,
                     sourceName: provider.manifest.name,
@@ -756,7 +768,7 @@ struct DramaDetailView: View {
                             .font(.caption)
                             .foregroundStyle(
                                 .white.opacity(0.9))
-                            .lineLimit(descExpanded ? nil : 3)
+                            .lineLimit(descExpanded ? nil : 2)
                         Button {
                             Haptics.selection()
                             withAnimation(GlassAnim.fade) {
@@ -778,90 +790,85 @@ struct DramaDetailView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                // 播放大胶囊：与底部悬浮条主按钮同
-                // 动作（playMain），选集未到先不占位
-                if !chapters.isEmpty {
-                    Button {
-                        playMain()
-                    } label: {
-                        HStack(spacing: 8) {
-                            if resolvingIndex != nil {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "play.fill")
-                            }
-                            Text(mainPlayTitle(
-                                resumeIndex: resumeIndex))
-                                .font(.headline)
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white)
-                        .frame(
-                            maxWidth: .infinity, minHeight: 52)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(
-                        .regular.tint(
-                            appearance.themeColor.seed
-                                .opacity(0.45)
-                        ).interactive(),
-                        in: Capsule()
-                    )
-                }
+                // build265 一屏选集：头部不再摆与
+                // 底部悬浮条重复的播放大胶囊（底栏
+                // 恒在、动作同 playMain），省出的
+                // 高度给选集进首屏
             }
             .padding(16)
             .padding(.top, 56)
         }
         .frame(maxWidth: .infinity)
-        .frame(minHeight: 460)
+        // build265 一屏选集：头高 460→340（大
+        // 布局界面模式 420，设置真生效；短剧
+        // 竖版封面 300 不硬拉），标题/评分/
+        // 简介压图，操作行+选集进首屏
+        .frame(minHeight: appearance.prefersLargeLayout
+            ? 420
+            : (displayDrama.isShortDrama
+                && displayDrama.backdropURL.isEmpty
+                ? 300 : 340))
         .clipped()
     }
 
     /// 操作行（161 参考布局）：收藏/下载
     /// 选集玻璃圆钮+文字，动作与原头部按钮一致
     private func operationRow(drama: DramaItem) -> some View {
+        // build265 紧凑操作行：图标+文字单行胶囊
+        // （旧版上下两行约 64 高），给选集让首屏；
+        // 动作与原头部按钮一致
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
                 Button {
                     toggleFavorite()
                 } label: {
-                    VStack(spacing: 4) {
-                        GlassCircleLabel(
-                            systemImage: isFavorite
-                                ? "star.fill" : "star",
-                            tinted: isFavorite
-                        )
+                    HStack(spacing: 6) {
+                        Image(systemName: isFavorite
+                            ? "star.fill" : "star")
                         Text(isFavorite ? "已收藏" : "收藏")
-                            .font(.caption)
+                            .font(.subheadline.weight(.medium))
                     }
-                    .frame(minWidth: 64, minHeight: 44)
-                    .contentShape(Rectangle())
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .glassEffect(
+                    isFavorite
+                        ? .regular.tint(.white.opacity(0.35))
+                            .interactive()
+                        : .regular.interactive(),
+                    in: Capsule()
+                )
                 Button {
                     downloadMode.toggle()
                     if downloadMode {
-                        showMessage("下载模式：点一集就下载这一集")
+                        showMessage(
+                            "下载模式：点一集就下载这一集")
                     } else {
                         message = nil
                     }
                 } label: {
-                    VStack(spacing: 4) {
-                        GlassCircleLabel(
-                            systemImage: downloadMode
-                                ? "checkmark"
-                                : "arrow.down.circle",
-                            tinted: downloadMode
-                        )
-                        Text(downloadMode ? "完成" : "下载选集")
-                            .font(.caption)
+                    HStack(spacing: 6) {
+                        Image(systemName: downloadMode
+                            ? "checkmark"
+                            : "arrow.down.circle")
+                        Text(downloadMode
+                            ? "完成" : "下载选集")
+                            .font(.subheadline.weight(.medium))
                     }
-                    .frame(minWidth: 64, minHeight: 44)
-                    .contentShape(Rectangle())
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .glassEffect(
+                    downloadMode
+                        ? .regular.tint(.white.opacity(0.35))
+                            .interactive()
+                        : .regular.interactive(),
+                    in: Capsule()
+                )
                 Spacer(minLength: 0)
             }
         }
@@ -1434,12 +1441,22 @@ struct DramaDetailView: View {
         guard !chapters.isEmpty else { return nil }
         guard let entry = historyEntry else { return 0 }
         let episodeNumber = entry.episodeNumber
+        // build265 不串集：历史下标处的集号与历史
+        // 集号对得上才信它的季号——选集重排/更新
+        // 后下标可能指向别集，拿它的季号过滤会
+        // 把续播钉到错季；对不上季号传 0，靠集号
+        // +最近下标匹配
+        let preferredSeason =
+            chapters.indices.contains(entry.episodeIndex)
+            && HistoryResume.episodeNumber(
+                fromLabel: chapters[entry.episodeIndex]
+                    .episodeLabel) == episodeNumber
+            ? chapters[entry.episodeIndex].season : 0
         return HistoryResume.chapterIndex(
             chapters: chapters, episodeNumber: episodeNumber,
             finished: entry.finished,
             preferredIndex: entry.episodeIndex,
-            season: chapters.indices.contains(entry.episodeIndex)
-                ? chapters[entry.episodeIndex].season : 0
+            season: preferredSeason
         )
     }
 
@@ -1580,6 +1597,30 @@ struct DramaDetailView: View {
                     text: "共 \(chapters.count) 集",
                     systemImage: "list.number")
                 Spacer(minLength: 0)
+                // build265 定位上次：有真历史才出，
+                // 点按回分页并对齐续播季/组（全部
+                // 选集里续播集可能远在屏外）
+                if historyEntry != nil {
+                    Button {
+                        Haptics.selection()
+                        manualSeasonSelection = false
+                        showAllEpisodes = false
+                        episodeReversed = false
+                        alignSeasonSelectionToResume()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "location.fill")
+                            Text("上次")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular, in: Capsule())
+                    .accessibilityLabel("定位到上次看到的集数")
+                }
                 Button {
                     Haptics.selection()
                     withAnimation(GlassAnim.select) {
@@ -1623,6 +1664,12 @@ struct DramaDetailView: View {
                     in: Capsule()
                 )
             }
+            // 分组下标夹紧：切季/刷新后组数变少，
+            // 旧 selectedGroup 越界时高亮与切片
+            // 同认夹紧值，不出现无高亮空组
+            let effectiveGroup = min(
+                max(selectedGroup, 0),
+                max(0, derived.groupLabels.count - 1))
             if !showAllEpisodes, derived.groupLabels.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 8) {
@@ -1637,7 +1684,7 @@ struct DramaDetailView: View {
                             } label: {
                                 Text(label)
                                     .font(.footnote.weight(
-                                        selectedGroup == group ? .semibold : .regular
+                                        effectiveGroup == group ? .semibold : .regular
                                     ))
                                     .padding(.horizontal, 12)
                                     .frame(minHeight: 44)
@@ -1645,7 +1692,7 @@ struct DramaDetailView: View {
                             }
                             .buttonStyle(.plain)
                             .glassEffect(
-                                selectedGroup == group
+                                effectiveGroup == group
                                     ? .regular.tint(.white.opacity(0.35))
                                     : .regular,
                                 in: Capsule()
@@ -1655,22 +1702,31 @@ struct DramaDetailView: View {
                     .padding(.vertical, 2)
                 }
             }
-            let ordered = episodeReversed
-                ? Array(derived.visibleIndices.reversed())
-                : derived.visibleIndices
-            let visible = ordered
-            let start = showAllEpisodes ? 0 : min(
-                selectedGroup,
-                max(0, derived.groupLabels.count - 1)
-            ) * Self.groupSize
+            // build265 不串集：先按正序切当前组、
+            // 再组内倒序——旧版全表倒序后切组，
+            // 倒序时续播组切片变成另一头集数，
+            // 定位与分组标签对不上。全部选集
+            // 倒序仍全表倒序
+            let forward = derived.visibleIndices
+            let start = showAllEpisodes ? 0
+                : effectiveGroup * Self.groupSize
             let end = showAllEpisodes
-                ? visible.count
-                : min(visible.count, start + Self.groupSize)
+                ? forward.count
+                : min(forward.count, start + Self.groupSize)
+            let visible = episodeReversed
+                ? Array(forward[start..<end].reversed())
+                : Array(forward[start..<end])
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 76), spacing: 10)],
+                columns: [GridItem(
+                    .adaptive(
+                        minimum: appearance
+                            .prefersLargeLayout ? 92 : 76),
+                    spacing: 10)],
                 spacing: 10
             ) {
-                ForEach(Array(visible[start..<end].enumerated()), id: \.offset) { offset, index in
+                // id 认集下标不认位置：切组/倒序/
+                // 切季时格子身份跟集走，不串集复用
+                ForEach(visible, id: \.self) { index in
                     let chapter = chapters[index]
                     Button {
                         Haptics.selection()
@@ -1684,13 +1740,24 @@ struct DramaDetailView: View {
                             if resolvingIndex == index {
                                 ProgressView()
                                     .controlSize(.small)
+                            } else if index == resumeIndex,
+                                      historyEntry != nil,
+                                      historyEntry?.finished
+                                        != true {
+                                // 续播定位标：上次看到
+                                // 这集一眼认出
+                                Image(systemName: "play.fill")
+                                    .font(.caption2)
                             }
                             if downloadMode {
                                 Image(systemName: "arrow.down")
                                     .font(.caption2)
                             }
                             Text(chapter.episodeLabel)
-                                .font(.footnote)
+                                .font(.footnote.weight(
+                                    index == resumeIndex
+                                        && historyEntry != nil
+                                        ? .bold : .regular))
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -1698,7 +1765,19 @@ struct DramaDetailView: View {
                             RoundedRectangle(cornerRadius: 12))
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+                    .glassEffect(
+                        index == resumeIndex
+                            && historyEntry != nil
+                            ? .regular.tint(
+                                appearance.themeColor.seed
+                                    .opacity(0.35))
+                            : .regular,
+                        in: RoundedRectangle(cornerRadius: 12))
+                    .accessibilityLabel(
+                        index == resumeIndex
+                            && historyEntry != nil
+                            ? "第 \(chapter.episodeLabel) 集，上次看到这里"
+                            : "第 \(chapter.episodeLabel) 集")
                     .referenceScrollTransition()
                     // VIP/付费徽标挂右上角小标，不遮集号
                     // （只标识不绕过，点集行为不变）
@@ -1754,7 +1833,11 @@ struct DramaDetailView: View {
                 .fill(.quaternary)
                 .frame(width: 72, height: 12)
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 76), spacing: 10)],
+                columns: [GridItem(
+                    .adaptive(
+                        minimum: appearance
+                            .prefersLargeLayout ? 92 : 76),
+                    spacing: 10)],
                 spacing: 10
             ) {
                 ForEach(0..<12, id: \.self) { _ in
@@ -2854,8 +2937,9 @@ struct DramaDetailView: View {
         var start = startPosition ?? 0
         if startPosition == nil,
            let entry = historyEntry, !entry.finished,
-           Int(chapter.episodeLabel) != nil,
-           Int(chapter.episodeLabel) == Int(entry.episodeLabel) {
+           HistoryResume.episodeNumber(
+               fromLabel: chapter.episodeLabel)
+               == entry.episodeNumber {
             start = entry.position
         }
         // 入口留痕（修复轮 32）：继续播放白屏定位——

@@ -2560,7 +2560,10 @@ class AppState(context: Context) {
     var shortVideoModes by mutableStateOf<Map<String, Boolean>>(emptyMap())
         private set
     val shortVideoMode: Boolean
-        get() = manifestFor(moduleStore.currentSourceId)
+        // TV 短视频已删净：电视恒网格浏览，旧开关值保留
+        // 不覆写（手机同账号不受影响），有效口径恒关
+        get() = !tvDevice &&
+            manifestFor(moduleStore.currentSourceId)
             ?.forcedGrid != true &&
             shortVideoModes[moduleStore.currentSourceId] == true &&
             manifestFor(moduleStore.currentSourceId)?.capabilities?.let {
@@ -3595,8 +3598,7 @@ class AppState(context: Context) {
                 ensureCurrentModule()
                 // 511 开应用当前源为 18+ 且未解锁：
                 // 先弹密码页，首页挂起不加载成人内容
-                if (!tvDevice &&
-                    !AdultGate.sessionUnlocked &&
+                if (!AdultGate.sessionUnlocked &&
                     moduleStore.currentModule
                         ?.manifest?.adult == true
                 ) {
@@ -6444,6 +6446,11 @@ class AppState(context: Context) {
             desc = detail.drama.desc.ifEmpty { drama.desc },
             coverURL = detail.drama.coverURL.ifEmpty { drama.coverUrl },
             backdropURL = detail.drama.backdropURL.ifEmpty { drama.backdropUrl },
+            score = detail.drama.score.ifEmpty { drama.score },
+            year = detail.drama.year.ifEmpty { drama.year },
+            tags = detail.drama.tags.ifEmpty { drama.tags },
+            finished = detail.drama.finished || drama.finished,
+            remark = detail.drama.remark.ifEmpty { drama.remark },
             totalEpisodes = when {
                 detail.drama.totalEpisodes > 0 ->
                     detail.drama.totalEpisodes
@@ -10147,9 +10154,7 @@ class AppState(context: Context) {
 
     fun setCurrentModule(module: UiModuleItem) {
         // 511 18+ 未解锁不许切到成人源（先过密码门）
-        if (!tvDevice && module.adult &&
-            !AdultGate.sessionUnlocked
-        ) {
+        if (module.adult && !AdultGate.sessionUnlocked) {
             adultGatePending = true
             message = "当前源为 18+ 源，输入密码后显示"
             return
@@ -14795,6 +14800,7 @@ class AppState(context: Context) {
         coverUrl = coverURL,
         backdropUrl = backdropURL,
         totalEpisodes = totalEpisodes,
+        score = score, year = year, tags = tags,
         author = author, authorId = authorId,
         authorAvatar = authorAvatar, awemeId = awemeId,
         likeCount = likeCount, commentCount = commentCount,
@@ -14803,6 +14809,8 @@ class AppState(context: Context) {
         followingAuthor = followingAuthor,
         contentType = contentType,
         showEpisodeBar = showEpisodeBar,
+        finished = finished,
+        remark = remark,
         watched = watched ?: (historyStore.entryFor(id) != null),
     )
 

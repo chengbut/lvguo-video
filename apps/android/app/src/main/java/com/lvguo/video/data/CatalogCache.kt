@@ -72,7 +72,17 @@ object CatalogCache {
                     title = ModuleJson.str(item.opt("title")),
                     desc = ModuleJson.str(item.opt("desc")),
                     coverURL = ModuleJson.str(item.opt("coverURL")),
+                    backdropURL = ModuleJson.str(item.opt("backdropURL")),
                     totalEpisodes = ModuleJson.int(item.opt("totalEpisodes")),
+                    score = ModuleJson.str(item.opt("score")),
+                    year = ModuleJson.str(item.opt("year")),
+                    tags = item.optJSONArray("tags")?.let { arr ->
+                        (0 until arr.length()).map {
+                            ModuleJson.str(arr.opt(it))
+                        }.filter { it.isNotEmpty() }
+                    } ?: emptyList(),
+                    finished = ModuleJson.bool(item.opt("finished")),
+                    remark = ModuleJson.str(item.opt("remark")),
                     contentType = ModuleJson.str(item.opt("contentType")),
                     showEpisodeBar = if (item.has("showEpisodeBar")) {
                         ModuleJson.bool(item.opt("showEpisodeBar"))
@@ -139,7 +149,13 @@ object CatalogCache {
                                 .put("title", item.title)
                                 .put("desc", item.desc)
                                 .put("coverURL", item.coverURL)
+                                .put("backdropURL", item.backdropURL)
                                 .put("totalEpisodes", item.totalEpisodes)
+                                .put("score", item.score)
+                                .put("year", item.year)
+                                .put("tags", JSONArray(item.tags))
+                                .put("finished", item.finished)
+                                .put("remark", item.remark)
                                 .put("contentType", item.contentType)
                                 .put("showEpisodeBar", item.showEpisodeBar)
                         )
@@ -303,7 +319,17 @@ object CatalogCache {
                     title = ModuleJson.str(item.opt("title")),
                     desc = ModuleJson.str(item.opt("desc")),
                     coverURL = ModuleJson.str(item.opt("coverURL")),
+                    backdropURL = ModuleJson.str(item.opt("backdropURL")),
                     totalEpisodes = ModuleJson.int(item.opt("totalEpisodes")),
+                    score = ModuleJson.str(item.opt("score")),
+                    year = ModuleJson.str(item.opt("year")),
+                    tags = item.optJSONArray("tags")?.let { arr ->
+                        (0 until arr.length()).map {
+                            ModuleJson.str(arr.opt(it))
+                        }.filter { it.isNotEmpty() }
+                    } ?: emptyList(),
+                    finished = ModuleJson.bool(item.opt("finished")),
+                    remark = ModuleJson.str(item.opt("remark")),
                     contentType = ModuleJson.str(item.opt("contentType")),
                     showEpisodeBar = if (item.has("showEpisodeBar")) {
                         ModuleJson.bool(item.opt("showEpisodeBar"))
@@ -426,7 +452,13 @@ object CatalogCache {
                                 .put("title", item.title)
                                 .put("desc", item.desc)
                                 .put("coverURL", item.coverURL)
+                                .put("backdropURL", item.backdropURL)
                                 .put("totalEpisodes", item.totalEpisodes)
+                                .put("score", item.score)
+                                .put("year", item.year)
+                                .put("tags", JSONArray(item.tags))
+                                .put("finished", item.finished)
+                                .put("remark", item.remark)
                                 .put("contentType", item.contentType)
                                 .put("showEpisodeBar", item.showEpisodeBar)
                         )

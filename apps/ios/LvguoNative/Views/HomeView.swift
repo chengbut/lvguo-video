@@ -80,10 +80,18 @@ struct HomeView: View {
         catTV: Bool
     ) -> [GridItem] {
         if catTV {
+            // build265 列数设置真生效：标准档竖卡
+            // 最小 104（手机约三列，与原 CatTV
+            // 同形不跳版），紧凑档 80（约四列）；
+            // 横屏横版大卡同设置两列/三列。大字体
+            // 两档各放宽一档保可读
+            let compact = settings.homeWideCardColumns >= 3
+            let minimum: CGFloat =
+                dynamicTypeSize >= .accessibility1
+                ? (compact ? 104 : 128)
+                : (compact ? 80 : 104)
             return [GridItem(
-                .adaptive(
-                    minimum: dynamicTypeSize
-                        >= .accessibility1 ? 128 : 104),
+                .adaptive(minimum: minimum),
                 spacing: 12)]
         }
         return homeGridColumns
@@ -102,7 +110,31 @@ struct HomeView: View {
     /// 布局格子要 540 时缓存桶对不上、预取白做，
     /// 滚到还要重解码/重下载
     private var gridCoverPixelSize: CGFloat {
-        isWideHome ? 384 : 540
+        // build265 分档对齐显示像素：手机两列横卡
+        // 约 173pt@3x≈520px 取 540 档（旧 384
+        // 放大发糊），三列紧凑约 111pt 取 384；
+        // CatTV 竖卡高约 166pt@3x≈500 同取 540，
+        // 紧凑四列竖卡取 384。大布局横卡 540。
+        // 格子与预取共用同一值，缓存桶对号
+        if !isWideHome { return 540 }
+        return settings.homeWideCardColumns >= 3
+            ? 384 : 540
+    }
+
+    /// 整类短剧（build265）：分类名带短剧、或
+    /// 当前条目过半源标短剧时，网格走竖卡列
+    /// ——短剧封面竖版，横版大卡 16:9 硬裁只剩
+    /// 中间一条。只盖呈现不改设置，切类即恢复
+    private var shortDramaGrid: Bool {
+        if let name = categories.first(
+            where: { $0.id == selectedCategory })?.name,
+           name.contains("短剧") || name.contains("微短") {
+            return true
+        }
+        let sample = items.prefix(20)
+        guard sample.count >= 4 else { return false }
+        return sample.filter(\.isShortDrama).count * 2
+            > sample.count
     }
     /// 首页页头呈现的当前模块名字
     private var currentSourceName: String {
@@ -1219,13 +1251,16 @@ struct HomeView: View {
                 Color.clear
                     .overlay {
                         CoverImageView(
-                            url: CoverURL.make(item.coverURL),
-                            // CatTV Hero 全宽放大封面
-                            // （网飞猫 PIC_CDN 竖版封面
-                            // 裁切暗角）：取 720 桶，
-                            // 540 档全宽屏放大偏糊；
-                            // 非 CatTV 保持 540
-                            maxPixelSize: catTV ? 720 : 540
+                            // build265 横版高清：源给
+                            // 横版图优先横版图，没给才
+                            // 竖版封面裁切；全宽 Hero
+                            // 取 1080 档（390pt@3x≈
+                            // 1170px，旧 720 必糊），
+                            // 大布局小卡保持 540
+                            url: CoverURL.make(
+                                item.wideCoverURL),
+                            maxPixelSize: catTV || isWideHome
+                                ? 1080 : 540
                         )
                         .frame(
                             maxWidth: .infinity,
@@ -1431,7 +1466,8 @@ struct HomeView: View {
                     urls: entries.compactMap {
                         CoverURL.make($0.coverURL)
                     },
-                    maxPixelSize: 384)
+                    // 横卡 172pt@3x≈516px，540 档
+                    maxPixelSize: 540)
             }
         }
     }
@@ -1443,7 +1479,7 @@ struct HomeView: View {
             CoverFrame(
                 coverURL: entry.coverURL,
                 cornerRadius: 12,
-                maxPixelSize: 384,
+                maxPixelSize: 540,
                 aspectRatio: 16.0 / 9.0)
                 .coverBlur(
                     source: entry.source, explore: true)
@@ -1660,15 +1696,23 @@ struct HomeView: View {
                         // 列宽 104/128，不用横卡列宽
                         minimumWidth: catTV
                             || forceVerticalGrid
+                            || shortDramaGrid
                             ? (dynamicTypeSize
                                 >= .accessibility1
-                                ? 128 : 104)
+                                ? (settings
+                                    .homeWideCardColumns >= 3
+                                    ? 104 : 128)
+                                : (settings
+                                    .homeWideCardColumns >= 3
+                                    ? 80 : 104))
                             : gridMinimumWidth,
-                        wide: !catTV && !forceVerticalGrid,
+                        wide: !catTV && !forceVerticalGrid
+                            && !shortDramaGrid,
                         // 手机固定列数与真实网格同设置；
                         // 大布局/CatTV 传 0 走自适应列宽
                         wideColumns: isWideHome && !catTV
                             && !forceVerticalGrid
+                            && !shortDramaGrid
                             ? settings.homeWideCardColumns : 0)
                     .padding(.horizontal, sectionPad(catTV))
                     .transition(.opacity)
@@ -1721,7 +1765,8 @@ struct HomeView: View {
                 // 关闭（改动11）时网格全量
                 LazyVGrid(
                     columns: recommendColumns(
-                        catTV: catTV || forceVerticalGrid),
+                        catTV: catTV || forceVerticalGrid
+                            || shortDramaGrid),
                     spacing: homeGridRowSpacing
                 ) {
                     // 不带下标枚举：旧版每帧 Array(enumerated())
@@ -1756,6 +1801,7 @@ struct HomeView: View {
                                 // 网飞猫强制竖卡全方向 2:3
                                 wide: !catTV
                                     && !forceVerticalGrid
+                                    && !shortDramaGrid
                             )
                             .equatable()
                             .matchedTransitionSource(
@@ -1826,7 +1872,8 @@ struct HomeView: View {
                         LazyVGrid(
                             columns: recommendColumns(
                                 catTV: catTV
-                                    || forceVerticalGrid),
+                                    || forceVerticalGrid
+                                    || shortDramaGrid),
                             spacing: homeGridRowSpacing
                         ) {
                             ForEach(
@@ -1835,7 +1882,8 @@ struct HomeView: View {
                             ) { _ in
                                 HomeSkeletonCell(
                                     wide: !catTV
-                                        && !forceVerticalGrid)
+                                        && !forceVerticalGrid
+                                        && !shortDramaGrid)
                             }
                         }
                         .padding(
@@ -2903,6 +2951,10 @@ struct HomeView: View {
             ? (feedFirstFrameLifted ? 12 : 6) : 36
         let end = min(start + window, items.count)
         CoverImageCache.prefetch(
+            // 预取认竖版封面：手机竖屏 CatTV 竖卡
+            // 与推荐流都用它；横屏横卡的横版图
+            // 可见时高优先加载并入缓存，不为横屏
+            // 预取双份图抢带宽
             urls: items[start..<end].compactMap {
                 CoverURL.make($0.coverURL)
             },
@@ -2953,13 +3005,25 @@ private struct DramaCell: View, Equatable {
         // 法仍被图片撑出格外、串格误点，本框颜色层
         // 定框、图层定界，详见 CoverFrame 注释
         CoverFrame(
-            coverURL: item.coverURL,
+            // build265：横卡优先源给的横版图；
+            // 短剧混在横版网格时改 3:4 竖版封面
+            // 呈现（16:9 硬裁竖图只剩中间一条，
+            // 3:4 少裁且行高可控），整类短剧已
+            // 在网格层走竖卡、不进这里
+            coverURL: wide && !item.isShortDrama
+                ? item.wideCoverURL : item.coverURL,
             cornerRadius: wide ? 12 : 14,
             maxPixelSize: coverPixelSize,
-            aspectRatio: wide ? 16.0 / 9.0 : 2.0 / 3.0)
+            aspectRatio: wide
+                ? (item.isShortDrama
+                    ? 3.0 / 4.0 : 16.0 / 9.0)
+                : 2.0 / 3.0)
             .coverBlur(source: moduleId, explore: true)
             .overlay(alignment: .bottomTrailing) {
                 episodeBadge
+            }
+            .overlay(alignment: .topLeading) {
+                ratingBadge
             }
     }
 
@@ -2977,6 +3041,29 @@ private struct DramaCell: View, Equatable {
                     Color.black.opacity(0.45),
                     in: RoundedRectangle(cornerRadius: 6))
                 .padding(8)
+        }
+    }
+
+    /// 评分角标（build265 CatTV）：源给评分才
+    /// 显，压封面左上；横版副标题是简介时评分
+    /// 不再被挤掉，竖卡也不只剩集数。无评分
+    /// 不占位不假造
+    @ViewBuilder
+    private var ratingBadge: some View {
+        if !item.ratingText.isEmpty {
+            HStack(spacing: 2) {
+                Image(systemName: "star.fill")
+                Text(item.ratingText)
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Color.black.opacity(0.45),
+                in: RoundedRectangle(cornerRadius: 6))
+            .padding(8)
+            .allowsHitTesting(false)
         }
     }
 
@@ -3419,6 +3506,8 @@ enum PageDataCache {
             item.title = JSON.dictString(row["title"])
             item.desc = JSON.dictString(row["desc"])
             item.coverURL = JSON.dictString(row["coverURL"])
+            item.backdropURL = JSON.dictString(
+                row["backdropURL"])
             item.totalEpisodes = JSON.dictInt(
                 row["totalEpisodes"])
             item.actors = JSON.dictStringArray(row["actors"])
@@ -3456,6 +3545,7 @@ enum PageDataCache {
                 "platform": $0.platform,
                 "title": $0.title, "desc": $0.desc,
                 "coverURL": $0.coverURL,
+                "backdropURL": $0.backdropURL,
                 "totalEpisodes": $0.totalEpisodes,
                 "actors": $0.actors, "year": $0.year,
                 "typeName": $0.typeName,

@@ -2094,7 +2094,6 @@ fun LvguoApp(
                             warning = appState.homeWarning,
                             initialMode = appState.homeMode,
                             shortVideoMode = appState.shortVideoMode,
-                            tvHomeLayout = settings.tvHomeLayout,
                             // TV 继续观看：账号同步历史
                             // 隔离、未看完有进度才进，最多 20；
                             // 无历史空表首页不占位

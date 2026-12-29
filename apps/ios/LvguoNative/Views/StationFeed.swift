@@ -245,13 +245,19 @@ enum StationPlaybackFactory {
         // preferredIndex/season（181 合并核验）：
         // 多季集号重复时取离历史下标最近的命中、
         // 源给季号先按季过滤，不无条件命中第一季
+        // 不串集（build265，与详情页同口径）：
+        // 历史下标处集号对得上才信其季号
+        let preferredSeason =
+            chapters.indices.contains(entry.episodeIndex)
+            && HistoryResume.episodeNumber(
+                fromLabel: chapters[entry.episodeIndex]
+                    .episodeLabel) == episodeNumber
+            ? chapters[entry.episodeIndex].season : 0
         return HistoryResume.chapterIndex(
             chapters: chapters, episodeNumber: episodeNumber,
             finished: entry.finished,
             preferredIndex: entry.episodeIndex,
-            season: chapters.indices.contains(
-                entry.episodeIndex)
-                ? chapters[entry.episodeIndex].season : 0
+            season: preferredSeason
         ) ?? 0
     }
 
@@ -264,8 +270,10 @@ enum StationPlaybackFactory {
     ) -> Double {
         guard chapters.indices.contains(index),
               let entry, !entry.finished,
-              Int(chapters[index].episodeLabel) != nil,
-              Int(chapters[index].episodeLabel) == Int(entry.episodeLabel)
+              let chapterNumber = HistoryResume
+                .episodeNumber(
+                    fromLabel: chapters[index].episodeLabel),
+              chapterNumber == entry.episodeNumber
         else { return 0 }
         return entry.position
     }
@@ -492,15 +500,17 @@ enum StationPlaybackFactory {
         }
         guard let entry else { return chapter }
         guard !entry.finished,
-              Int(chapter.episodeLabel) != nil,
-              Int(chapter.episodeLabel) == Int(entry.episodeLabel)
+              HistoryResume.episodeNumber(
+                fromLabel: chapter.episodeLabel)
+                == entry.episodeNumber
         else { return nil }
         return chapter
     }
 
     /// 内嵌集的集下标（0 基）：集号解析不出按第 1 集
     static func previewIndex(_ chapter: ChapterItem) -> Int {
-        max(0, (Int(chapter.episodeLabel) ?? 1) - 1)
+        max(0, (HistoryResume.episodeNumber(
+            fromLabel: chapter.episodeLabel) ?? 1) - 1)
     }
 
     /// 内嵌梯子直取址：不拉 detail，chapter 原样

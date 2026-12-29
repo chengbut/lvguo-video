@@ -157,15 +157,22 @@ final class CoverImageCache {
         shared.cache.removeAllObjects()
     }
 
-    /// 尺寸分桶：小格(384)与海报/背景(540/720)
-    /// 分开缓存——旧版只按 URL 键，先到的小图顶给
-    /// 大图糊、先到的大图顶给小格白吃内存
+    /// 尺寸分桶（build265 分档扩到高清）：
+    /// 小格 320/384、竖卡/横卡 540、背景 720、
+    /// 全宽 Hero/详情横版图 1080、大布局全屏
+    /// 1440。旧版封顶 720，全宽 390pt@3x 需
+    /// 约 1170px，Hero/详情头放大必糊；分开
+    /// 缓存防小图顶大图糊、大图顶小格吃内存。
+    /// 磁盘层只存原图一份，各档从原图降采样，
+    /// 升档不重复下载
     static func bucket(for maxPixelSize: CGFloat) -> Int {
         switch maxPixelSize {
         case ...320: return 320
         case ...448: return 384
         case ...640: return 540
-        default: return 720
+        case ...900: return 720
+        case ...1260: return 1080
+        default: return 1440
         }
     }
 
@@ -181,7 +188,8 @@ final class CoverImageCache {
         }
         // 已有更大桶直接复用（显示时系统缩放），
         // 不为小格再解一遍；小桶绝不顶大图
-        for larger in [720, 540, 384] where larger > bucket {
+        for larger in [1440, 1080, 720, 540, 384]
+        where larger > bucket {
             if let hit = cache.object(
                 forKey: Self.cacheKey(url, bucket: larger)) {
                 return hit

@@ -123,9 +123,16 @@ struct WebPlaybackView: View {
             && (target.effectiveHints != nil
                 || target.borderless)
     }
-    // 网页播放一律横屏：竖屏 16:9 只能是中间
-    // 一条+上下大黑边，横屏才铺满；失效也一样
-    private var wantsLandscape: Bool { autoHideChrome }
+    // 网页播放默认横屏：竖屏 16:9 只能是中间
+    // 一条+上下大黑边，横屏才铺满。build265
+    // 设置真生效：播放方向选「竖屏」时网页
+    // 播放不抢横屏（与原生播放同口径，旧版
+    // 网页播放完全不读该设置）；横屏/自动
+    // 保持原横屏请求。切集/解锁同认本判定
+    private var wantsLandscape: Bool {
+        autoHideChrome
+            && settings.playbackOrientation != "portrait"
+    }
 
     /// 页内播放（223）：与 WebView 的
     /// allowsInlineMediaPlayback 同一口径。选集/

@@ -4,6 +4,7 @@ import SwiftUI
 /// 搜索框 + 最近搜索 + 结果网格进详情），走 ModuleProvider.search。
 struct SearchView: View {
     @EnvironmentObject private var store: ModuleStore
+    @EnvironmentObject private var appearance: AppearanceStore
     @State private var query = ""
     @State private var submittedQuery = ""
     @State private var items: [DramaItem] = []
@@ -113,7 +114,15 @@ struct SearchView: View {
                         }
                     }
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
+                        // build265 界面模式真生效：平板/
+                        // 电视大布局结果卡放宽，与首页
+                        // 网格同口径（旧版只首页认）
+                        columns: [GridItem(
+                            .adaptive(
+                                minimum: appearance
+                                    .prefersLargeLayout
+                                    ? 148 : 104),
+                            spacing: 12)],
                         spacing: 14
                     ) {
                         ForEach(items) { item in

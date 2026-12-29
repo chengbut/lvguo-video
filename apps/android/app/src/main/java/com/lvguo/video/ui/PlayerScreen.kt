@@ -5252,7 +5252,8 @@ fun PlayerScreen(
                         selected = isFavorite,
                         modifier = Modifier.tvInitialFocus(showSettings),
                     ) { onToggleFavorite() }
-                    PlayerActionChip(LvIcon.DOWNLOAD, "下载本集") {
+                    // TV 下载已删，下载本集只手机
+                    if (!isTv) PlayerActionChip(LvIcon.DOWNLOAD, "下载本集") {
                         onDownloadChapter(chapterIndex)
                     }
                     PlayerSettingsChip(
@@ -5614,14 +5615,16 @@ fun PlayerScreen(
             if (!isTv) OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
             // 514 老板键从我的页「更多」移来播放页：暂停并退后台快速隐藏
             if (!isTv) OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { doPause(); showSettings = false; context.findActivity()?.moveTaskToBack(true) }) { Text("老板键") }
-            OutlinedButton(
+            // TV 投屏/音频模式已删（电视本身就是大屏，
+            // 音频息屏听在电视无意义），只手机保留
+            if (!isTv) OutlinedButton(
                 modifier = Modifier.height(36.dp)
                     .focusRequester(tvCastFocusRequester)
                     .tvFocusHighlight(RoundedCornerShape(50)),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { showCast = !showCast },
                 enabled = variant != null,
             ) { Text("投屏") }
-            OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
+            if (!isTv) OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
                 audioModeOverride = !audioOnly
                 gestureText = if (!audioOnly) {
                     "音频模式 · 可息屏后台听"
@@ -5650,7 +5653,7 @@ fun PlayerScreen(
             }) { Text("迷你窗") }
         }
         // 投屏面板（4.27 DLNA；带头流经回环代理局域网地址转发）
-        if (showCast && variant != null) {
+        if (!isTv && showCast && variant != null) {
             CastSheet(
                 variantUrl = variant.url,
                 headers = variant.headers,

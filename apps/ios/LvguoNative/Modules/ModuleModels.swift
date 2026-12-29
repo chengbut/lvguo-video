@@ -114,6 +114,11 @@ struct DramaItem: Identifiable, Equatable {
     var title: String = ""
     var desc: String = ""
     var coverURL: String = ""
+    /// 横版图（build265 CatTV 对齐安卓 backdropURL）：
+    /// 源给横版海报/剧照才有，横版大卡/Hero/详情头
+    /// 优先用它，不拿竖版海报硬裁 16:9；没给为空，
+    /// 回落 coverURL，不假造横图
+    var backdropURL: String = ""
     var totalEpisodes: Int = 0
     var actors: [String] = []
     /// 参考布局元信息（161）：源给才呈现，宿主不合成。
@@ -163,6 +168,34 @@ struct DramaItem: Identifiable, Equatable {
         )
     }
 
+    /// 横版呈现用图：有横版图用横版图，
+    /// 没有才回落竖版封面（调用方按横版框裁切）
+    var wideCoverURL: String {
+        backdropURL.isEmpty ? coverURL : backdropURL
+    }
+
+    /// 短剧判定（build265）：只认源给的类型/标签，
+    /// 不按标题猜。短剧封面多为竖版，横版大卡里
+    /// 改 3:4 呈现少裁切（见 DramaCell），整类短剧
+    /// 首页走竖卡网格（见 HomeView.shortDramaGrid）
+    var isShortDrama: Bool {
+        let marks = [typeName] + tags
+        return marks.contains {
+            $0.contains("短剧") || $0.contains("微短")
+                || $0.lowercased().contains("mini drama")
+                || $0.lowercased().contains("short drama")
+        }
+    }
+
+    /// 横版图键（与安卓 BACKDROP_KEYS 同口径，
+    /// 另补 wide/landscape 常见别名）
+    private static let backdropKeys = [
+        "backdrop", "backdropUrl", "backdrop_url", "coverHz",
+        "horizontalCover", "horizThumb", "horiz_thumb_url",
+        "new_pic_hz", "HzImgURL", "hzImgUrl", "landscape",
+        "wideCover", "landscapeCover", "horizontalImage",
+        "coverLandscape", "backdropImage",
+    ]
     private static let coverKeys = [
         "cover", "coverUrl", "cover_url", "image", "imageUrl", "image_url",
         "img", "pic", "picture", "poster", "thumb", "thumbnail",
@@ -203,12 +236,27 @@ struct DramaItem: Identifiable, Equatable {
         let name = JSON.dictString(dict["name"])
         // 无标题不合成：模块没给就空着呈现（内容归源）
         item.title = !title.isEmpty ? title : name
-        let desc = JSON.dictString(dict["desc"])
-        item.desc = !desc.isEmpty ? desc : JSON.dictString(dict["intro"])
+        // 简介别名（build265）：desc/intro 之外认
+        // description/synopsis/brief/plot/summary，
+        // 源换字段名时 Hero/详情简介不整片消失
+        for key in ["desc", "intro", "description",
+                    "synopsis", "brief", "plot", "summary"] {
+            item.desc = JSON.dictString(dict[key])
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            if !item.desc.isEmpty { break }
+        }
         for key in coverKeys {
             let cover = JSON.nativeText(dict[key])
             if !cover.isEmpty {
                 item.coverURL = cover
+                break
+            }
+        }
+        for key in backdropKeys {
+            let backdrop = JSON.nativeText(dict[key])
+            if !backdrop.isEmpty {
+                item.backdropURL = backdrop
                 break
             }
         }
@@ -264,7 +312,8 @@ struct DramaItem: Identifiable, Equatable {
         // 才显、无不显不编；空白与零值形态
         // （0/0.0/0.00）都算没给，不拿假分占位
         for key in ["ratingText", "rating", "score",
-                    "doubanScore"] {
+                    "doubanScore", "douban_rating",
+                    "rate", "grade", "ratingValue"] {
             let text = JSON.dictString(dict[key])
                 .trimmingCharacters(
                     in: .whitespacesAndNewlines)

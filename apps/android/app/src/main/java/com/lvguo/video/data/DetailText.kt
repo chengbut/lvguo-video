@@ -82,6 +82,29 @@ object DetailText {
         return foundCurrent ?: (episodeLabels.size - 1)
     }
 
+    /**
+     * 集数口径文案（CatTV 对齐）：完结只认源明确标记/remark，
+     * 显「已完结 · 全 N 集」绝不挂「更新至/新集」；未完结优先
+     * 源 remark 原文（更新至N集等），无 remark 才按已知集数
+     * 推导「更新至 N 集」；集数未知返回空不编造。
+     */
+    fun episodeBadge(
+        finished: Boolean,
+        remark: String,
+        totalEpisodes: Int,
+    ): String = when {
+        finished && totalEpisodes > 0 ->
+            "已完结 · 全 $totalEpisodes 集"
+        finished -> "已完结"
+        // remark 只认集数口径文案，源拿 remark 放画质/
+        // 演员等杂文时不挂上卡片冒充更新状态
+        remark.isNotBlank() && listOf(
+            "集", "完结", "更新", "连载", "期",
+        ).any { remark.contains(it) } -> remark.trim()
+        totalEpisodes > 0 -> "更新至 $totalEpisodes 集"
+        else -> ""
+    }
+
     /** 是否已看完（iOS StationHistoryEntry.finished / Flutter 同口径）。 */
     fun isFinished(positionMs: Long, durationMs: Long): Boolean =
         durationMs > 1000 && positionMs >= durationMs - 1000

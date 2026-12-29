@@ -169,7 +169,12 @@ fun DetailScreen(
     }
     var expanded by remember { mutableStateOf(false) }
     var descending by remember { mutableStateOf(false) }
-    var rangeIndex by remember { mutableStateOf(0) }
+    var rangeIndex by remember(drama.id) { mutableStateOf(0) }
+    // 选集分段定位标记：每剧/季/正倒序只自动定位一次到
+    // 续播集所在段，用户手动切段后不抢回
+    var rangeLocatedKey by remember(drama.id) {
+        mutableStateOf("")
+    }
     var downloadMode by remember { mutableStateOf(false) }
     var tvNumberBuffer by remember { mutableStateOf("") }
     var queuedIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
@@ -268,6 +273,20 @@ fun DetailScreen(
     } else {
         0
     }
+    // 历史集本身下标（与续播目标分开）：看完一集时续播目标
+    // 是下一集，进度/「继续看」状态只许挂历史集，绝不串到
+    // 下一集；无历史/详情对不上为 -1，首集不冒充当前集
+    val historyIndex = when {
+        detailMismatch || !hasHistory -> -1
+        historyEpisodeNumber != null -> chapters.indexOfFirst {
+            it.episodeLabel.trim().toIntOrNull() ==
+                historyEpisodeNumber
+        }.takeIf { it >= 0 }
+            ?: lastChapterIndex.takeIf { it in chapters.indices }
+            ?: -1
+        else -> lastChapterIndex.takeIf { it in chapters.indices }
+            ?: -1
+    }
     // 入口预热（3.7）：详情确定后后台预解析续播集，同键只热一次，
     // 切季换条目后键变化会对新续播集再热一次（同 iOS warmedStartKey）
     var warmedStartKey by remember { mutableStateOf<String?>(null) }
@@ -293,11 +312,12 @@ fun DetailScreen(
             localNotice = "源不可用，无法播放"
             return
         }
-        // 续播点（iOS play）：只有正是历史里那一集（按集号比对）且
-        // 没看完才带进度，其余从头播；详情对不上时一律从头（6.7）
-        val label = chapters.getOrNull(index)?.episodeLabel?.trim()?.toIntOrNull()
+        // 续播点：只有正是历史里那一集（historyIndex 按集号
+        // 对位、无集号时按历史下标）且没看完才带进度，其余
+        // 从头播；详情对不上时一律从头。旧版只认集号标签，
+        // 标签非数字的剧续播进度恒丢
         val start = if (!detailMismatch && !finished &&
-            label != null && label == historyEpisodeNumber
+            index == historyIndex
         ) {
             lastPositionMs
         } else {
@@ -354,6 +374,12 @@ fun DetailScreen(
         !sourceInstalled -> "源不可用"
         loading && chapters.isEmpty() -> "加载中…"
         chapters.isEmpty() -> "加载失败，点重试"
+        // 看完历史集、续播目标是下一集：显「播放·下一集」，
+        // 不拿「重播」串到没看过的集上
+        finished && hasHistory && resumeIndex in chapters.indices &&
+            resumeIndex != historyIndex ->
+            "播放 · 第 " + chapters[resumeIndex].episodeLabel
+                .ifBlank { "${resumeIndex + 1}" } + " 集（下一集）"
         resumeIndex in chapters.indices -> DetailText.mainPlayTitle(
             episodeLabel = chapters[resumeIndex].episodeLabel
                 .ifBlank { "${resumeIndex + 1}" },
@@ -444,6 +470,27 @@ fun DetailScreen(
         val ranges = remember(visible, isTv) {
             visible.chunked(if (isTv) 20 else 30)
         }
+        // 选集定位续播段：详情集数到达后把分段切到续播集
+        // 所在段（旧版恒停 1-30 段，看第 80 集也要手动翻段
+        // 才找得到继续看的那集）；同键只定位一次
+        LaunchedEffect(
+            drama.id, visible.size, resumeIndex, descending,
+            chapterSeason, isTv,
+        ) {
+            if (visible.isEmpty() || resumeIndex < 0) {
+                return@LaunchedEffect
+            }
+            val pos = visible.indexOfFirst {
+                it.index == resumeIndex
+            }
+            if (pos < 0) return@LaunchedEffect
+            val key = drama.id + "|" + chapterSeason + "|" +
+                descending
+            if (rangeLocatedKey != key) {
+                rangeLocatedKey = key
+                rangeIndex = pos / if (isTv) 20 else 30
+            }
+        }
         val safeRange = rangeIndex.coerceIn(0, maxOf(0, ranges.lastIndex))
         val rangedVisible = ranges.getOrElse(safeRange) { emptyList() }
         val episodeRows = remember(rangedVisible, episodeColumns) {
@@ -473,13 +520,18 @@ fun DetailScreen(
             maxWidth >= 600.dp -> 640.dp
             else -> maxWidth
         }
-        // 整页背景封面模糊染色（TV 预览合同：模糊封面衬底，
-        // 静态 256 解码不随焦点换图，保焦点流畅）
-        if (drama.coverUrl.isNotBlank()) {
+        // 整页背景模糊染色：backdrop 横图优先高清（960 档），
+        // 无横图才用竖封面 256 档；静态解码不随焦点换图
+        val bgUrl = drama.backdropUrl.ifBlank { drama.coverUrl }
+        if (bgUrl.isNotBlank()) {
             CoverImage(
-                drama.coverUrl, drama.title,
+                bgUrl, drama.title,
                 Modifier.fillMaxSize(), blur = true,
-                maxPixelSize = 256,
+                maxPixelSize = if (drama.backdropUrl.isNotBlank()) {
+                    960
+                } else {
+                    256
+                },
             )
             Box(
                 Modifier.fillMaxSize().background(
@@ -616,9 +668,16 @@ fun DetailScreen(
                             }
                             Spacer(Modifier.height(4.dp))
                             val meta = listOf(
-                                drama.score.takeIf { it.isNotBlank() }?.let { "$it 分" } ?: "",
+                                drama.score.takeIf { it.isNotBlank() }
+                                    ?.let { "★ $it" } ?: "",
                                 drama.year,
-                                if (drama.totalEpisodes > 0) "${drama.totalEpisodes} 集" else "",
+                                DetailText.episodeBadge(
+                                    drama.finished, drama.remark,
+                                    maxOf(
+                                        drama.totalEpisodes,
+                                        chapters.size,
+                                    ),
+                                ),
                             ).filter { it.isNotBlank() }.joinToString(" · ")
                             // 集数/评分/年份与追剧同行，不再各占一行
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1193,7 +1252,10 @@ fun DetailScreen(
                                 pagePad = pagePad,
                                 topPad = if (rowIndex == 0) 0.dp else 8.dp,
                                 resumeIndex = resumeIndex,
-                                lastChapterIndex = lastChapterIndex,
+                                hasHistory = hasHistory,
+                                historyIndex = historyIndex,
+                                historyFinished = finished,
+                                seriesFinished = drama.finished,
                                 historyEpisodeNumber = historyEpisodeNumber,
                                 downloadMode = downloadMode,
                                 queuedIndices = queuedIndices,
@@ -1226,7 +1288,10 @@ fun DetailScreen(
                         topPad = if (rowIndex == 0) 0.dp
                             else if (isTv) 6.dp else 8.dp,
                         resumeIndex = resumeIndex,
-                        lastChapterIndex = lastChapterIndex,
+                        hasHistory = hasHistory,
+                        historyIndex = historyIndex,
+                        historyFinished = finished,
+                        seriesFinished = drama.finished,
                         historyEpisodeNumber = historyEpisodeNumber,
                         downloadMode = downloadMode,
                         queuedIndices = queuedIndices,
@@ -1268,6 +1333,18 @@ fun DetailScreen(
                                 Column(Modifier.width(180.dp)) {
                                     DramaCard(
                                         rel, tvLandscape = true,
+                                        tvOverlaySub = listOf(
+                                            DetailText.episodeBadge(
+                                                rel.finished,
+                                                rel.remark,
+                                                rel.totalEpisodes,
+                                            ),
+                                            rel.score.takeIf {
+                                                it.isNotBlank()
+                                            }?.let { "★ $it" } ?: "",
+                                            rel.year,
+                                        ).filter { it.isNotBlank() }
+                                            .joinToString(" · "),
                                     ) { onOpenRelated(rel) }
                                 }
                             }
@@ -1367,7 +1444,10 @@ private fun EpisodeCellRow(
     pagePad: androidx.compose.ui.unit.Dp,
     topPad: androidx.compose.ui.unit.Dp,
     resumeIndex: Int,
-    lastChapterIndex: Int,
+    hasHistory: Boolean = false,
+    historyIndex: Int = -1,
+    historyFinished: Boolean = false,
+    seriesFinished: Boolean = false,
     historyEpisodeNumber: Int?,
     downloadMode: Boolean,
     queuedIndices: Set<Int>,
@@ -1388,11 +1468,17 @@ private fun EpisodeCellRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         row.forEach { (index, chapter) ->
-            val isLast = index == lastChapterIndex
-            val isCurrent = isTv && index == resumeIndex
+            // 状态不串集：当前集只在有历史时标续播目标；
+            // 历史集本身认 historyIndex（手机高亮同口径，
+            // 不再拿可能对不上的 lastChapterIndex 原样标）
+            val isLast = index == historyIndex
+            val isCurrent = isTv && hasHistory &&
+                index == resumeIndex
             val episodeNumber = chapter.episodeLabel.trim().toIntOrNull()
             val watched = isTv && historyEpisodeNumber != null &&
-                episodeNumber != null && episodeNumber < historyEpisodeNumber
+                episodeNumber != null &&
+                (episodeNumber < historyEpisodeNumber ||
+                    (historyFinished && index == historyIndex))
             val queued = index in queuedIndices
             val shape = RoundedCornerShape(if (isTv) 10.dp else 16.dp)
             val episodeTitle = if (hasTitles) {
@@ -1404,8 +1490,10 @@ private fun EpisodeCellRow(
                 Modifier.weight(1f)
                     .height(
                         when {
-                            isTv && hasTitles -> 68.dp
-                            isTv -> 64.dp
+                            // TV 详情一屏：集格压高，头部+选集
+                            // 首行同屏可见，不滚屏才找得到集
+                            isTv && hasTitles -> 60.dp
+                            isTv -> 56.dp
                             else -> 48.dp
                         }
                     )
@@ -1448,7 +1536,12 @@ private fun EpisodeCellRow(
                     }
                     .combinedClickable(
                         onClick = { onEpisodeClick(index) },
-                        onLongClick = { onEpisodeLongClick(index) },
+                        // TV 下载已删：长按确认不许再触发下载
+                        onLongClick = if (isTv) {
+                            null
+                        } else {
+                            { onEpisodeLongClick(index) }
+                        },
                     )
                     .padding(horizontal = if (hasTitles) 14.dp else 4.dp),
                 contentAlignment = if (hasTitles) {
@@ -1474,7 +1567,10 @@ private fun EpisodeCellRow(
                                 fontWeight = FontWeight.Bold,
                                 color = mainColor,
                             )
-                            if (isCurrent) {
+                            if (isCurrent &&
+                                index == historyIndex &&
+                                !historyFinished
+                            ) {
                                 Text(
                                     "继续",
                                     fontSize = 11.sp,
@@ -1530,14 +1626,22 @@ private fun EpisodeCellRow(
                             color = mainColor,
                         )
                         val status = when {
-                            isCurrent && resumePositionMs > 0 ->
+                            // 继续看只挂历史集本身，看完后
+                            // 下一集显「下一集」不串进度
+                            index == historyIndex &&
+                                !historyFinished &&
+                                resumePositionMs > 0 ->
                                 "继续看 %02d:%02d".format(
                                     resumePositionMs / 60000,
                                     (resumePositionMs / 1000) % 60,
                                 )
                             watched -> "已看完"
+                            isCurrent && historyFinished ->
+                                "下一集"
+                            // 完结剧最后一集不挂「新集」
                             index == totalChapters - 1 &&
-                                totalChapters > 1 -> "新集"
+                                totalChapters > 1 &&
+                                !seriesFinished -> "新集"
                             else -> ""
                         }
                         if (status.isNotBlank()) {
@@ -1547,7 +1651,9 @@ private fun EpisodeCellRow(
                                 color = mainColor.copy(alpha = 0.8f),
                             )
                         }
-                        if (isCurrent && resumeDurationMs > 0 &&
+                        if (index == historyIndex &&
+                            !historyFinished &&
+                            resumeDurationMs > 0 &&
                             resumePositionMs > 0
                         ) {
                             Spacer(Modifier.height(5.dp))

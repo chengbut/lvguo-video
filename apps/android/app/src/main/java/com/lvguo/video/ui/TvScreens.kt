@@ -205,24 +205,41 @@ fun TvDetailHeader(
             Spacer(Modifier.width(8.dp))
             TvTextButton("设置", onOpenSettings)
         }
-        Spacer(Modifier.height(26.dp))
+        // 详情一屏：头部全段压缩（旧版页头+徽标+大标题+
+        // 元信息+评分+简介+来源+按钮约占 380dp，选集被顶
+        // 出屏外），选集首行与头部同屏
+        Spacer(Modifier.height(10.dp))
         val total = maxOf(totalChapters, drama.totalEpisodes)
-        if (total > 0) {
+        val badge = com.lvguo.video.data.DetailText.episodeBadge(
+            drama.finished, drama.remark, total,
+        )
+        if (badge.isNotBlank()) {
             Text(
-                "更新至 $total 集",
+                badge,
                 fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                color = Color.White,
+                color = if (drama.finished) {
+                    onSurface
+                } else {
+                    Color.White
+                },
                 modifier = Modifier
-                    .background(Color(0xFF22C55E), RoundedCornerShape(50))
+                    .background(
+                        if (drama.finished) {
+                            onSurface.copy(alpha = 0.18f)
+                        } else {
+                            Color(0xFF22C55E)
+                        },
+                        RoundedCornerShape(50),
+                    )
                     .padding(horizontal = 12.dp, vertical = 4.dp),
             )
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(8.dp))
         }
         Text(
             drama.title.ifBlank { "短剧" },
-            fontSize = 44.sp, lineHeight = 50.sp,
+            fontSize = 36.sp, lineHeight = 42.sp,
             fontWeight = FontWeight.Bold, color = onSurface,
-            maxLines = 2, overflow = TextOverflow.Ellipsis,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         val meta = (listOf(drama.year) + drama.tags.take(3))
             .filter { it.isNotBlank() }.joinToString(" · ")
@@ -262,13 +279,13 @@ fun TvDetailHeader(
                 if (danmakuEnabled) "开" else "关",
             fontSize = 14.sp, color = onSurface.copy(alpha = 0.65f),
         )
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(14.dp))
         Row(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
-                Modifier.height(54.dp)
+                Modifier.height(48.dp)
                     .then(
                         if (playInitialFocus) {
                             Modifier.tvInitialFocus(playFocusKey)
@@ -335,7 +352,7 @@ private fun TvPillButton(
     onClick: () -> Unit,
 ) {
     Box(
-        Modifier.height(52.dp)
+        Modifier.height(46.dp)
             // 选中实心底传反色框，未选半透底传 onSurface 框，
             // 深浅两档都与底色拉开
             .tvFocusHighlight(
