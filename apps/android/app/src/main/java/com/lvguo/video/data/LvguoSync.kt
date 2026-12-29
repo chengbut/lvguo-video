@@ -3,6 +3,9 @@ package com.lvguo.video.data
 import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import com.lvguo.video.BuildConfig
 import android.security.keystore.KeyGenParameterSpec
@@ -352,6 +355,55 @@ class LvguoSyncClient(context: Context) {
     val isLoggedIn: Boolean get() = readToken().isNotEmpty()
     val username: String get() = prefs.getString("username", "") ?: ""
     val phone: String get() = prefs.getString("phone", "") ?: ""
+    val lastSyncAt: Long get() = prefs.getLong("lastSyncAt", 0L)
+
+    // ---- 绿果账号自定义头像（对齐 iOS 改动8）----
+    // 按用户名存本机小图，只显新头像，永不回落源头像；
+    // 退出清展示、同账号重登恢复。跨端同步服务端暂无
+    // 头像字段（iOS 亦本机存），不在此假装已同步。
+    private fun avatarFile(): java.io.File? {
+        val user = username
+        if (user.isBlank() || !isLoggedIn) return null
+        val key = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(user.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return java.io.File(
+            java.io.File(appContext.filesDir, "lvguo-avatar"),
+            "$key.jpg",
+        )
+    }
+
+    fun avatarBitmap(): Bitmap? {
+        val file = avatarFile() ?: return null
+        if (!file.exists()) return null
+        return runCatching {
+            BitmapFactory.decodeFile(file.absolutePath)
+        }.getOrNull()
+    }
+
+    /** 选图后居中裁方、缩到 256、JPEG80 落盘。 */
+    fun setAvatarFromUri(uri: Uri): Boolean {
+        val target = avatarFile() ?: return false
+        return runCatching {
+            val raw = appContext.contentResolver
+                .openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it)
+                } ?: return false
+            val side = minOf(raw.width, raw.height)
+            val square = Bitmap.createBitmap(
+                raw, (raw.width - side) / 2,
+                (raw.height - side) / 2, side, side,
+            )
+            val small = Bitmap.createScaledBitmap(
+                square, 256, 256, true,
+            )
+            target.parentFile?.mkdirs()
+            target.outputStream().use { out ->
+                small.compress(Bitmap.CompressFormat.JPEG, 80, out)
+            }
+            true
+        }.getOrDefault(false)
+    }
 
     /** 内测通道清单（beta）：登录后带 token 查服务端
      *  按账号下发的更新清单；未登录/失败回 null，

@@ -30,6 +30,9 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -160,7 +163,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withTimeout
 import com.lvguo.video.playback.MpvEngine
+import com.lvguo.video.playback.PlaybackHolder
+import com.lvguo.video.playback.PlaybackService
+import com.lvguo.video.module.DanmakuItem
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import com.lvguo.video.data.UiRankingItem
 import com.lvguo.video.module.RankingBoard
 
@@ -1178,6 +1187,23 @@ fun HomeScreen(
     searchCloseRequest: Int = 0,
     onSearchActiveChange: (Boolean) -> Unit = {},
     onSearchClosed: () -> Unit = {},
+    // 推荐流学习 iOS 全套设置（默认值=设置落盘默认值，
+    // MainActivity 接线点：longPressSpeed=settings.longPressSpeed
+    // （boostSpeed 已落盘）、longPressBoostEnabled=
+    // settings.longPressBoostEnabled、backgroundPlay=
+    // settings.backgroundPlay、danmakuEnabled/danmakuPrefs=
+    // settings 同名字段、onLoadFeedDanmaku={ drama, cb ->
+    // appState.loadDanmaku(drama, 0, cb) }；未接线时按
+    // 默认值跑，弹幕加载器为空转不拉取）
+    longPressSpeed: Float = 2f,
+    longPressBoostEnabled: Boolean = true,
+    backgroundPlay: Boolean = true,
+    danmakuEnabled: Boolean = true,
+    danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
+    onLoadFeedDanmaku: (UiDrama, (List<DanmakuItem>) -> Unit) -> Unit =
+        { _, callback -> callback(emptyList()) },
+    /** 大海报轮播（设置 homeCarousel）：关则网格顶部不摆轮播。 */
+    homeCarousel: Boolean = true,
 ) {
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     LaunchedEffect(shortVideoMode) {
@@ -1946,6 +1972,8 @@ fun HomeScreen(
                 Text(
                     if (sourceName.isNotBlank()) "在 $sourceName 中搜索" else "搜索",
                     fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
             }
             if (isTv) {
@@ -2481,10 +2509,16 @@ fun HomeScreen(
                 .then(homeGestureModifier),
         ) {
         // 分页触发单收集器：旧版每格一个 LaunchedEffect，
-        // loading/items.size 翻转几十格 effect 全重跑，且
-        // 首屏页小于提前量时自链式连拉多页抢首屏。
-        // snapshotFlow 只看末位可见 index，TV 提前 2 行，
-        // 条数不超过提前量不触发（防冷启动连拉）。
+        // loading/items.size 翻转几十格 effect 全重跑。
+        // snapshotFlow 只看末位可见 index，TV 提前 2 行。
+        // 本地修复（未发版）：旧守卫 items.size>提前量 让
+        // 首屏只有 3 条时永不自动续拉、只剩手动「加载
+        // 更多」按钮+大片空白（2026-12-29 真机照片）。
+        // 现去掉条数下限：末位可见已进尾部提前量就续拉，
+        // 条数少时阈值为负、首帧即触发，连拉到填满一屏
+        // 以上或 hasMore=false 为止；空页/全重复页数据层
+        // 置 hasMore=false、失败置 warning 停自动触发、
+        // 在途/冷却/退避由 loadMoreHome 守卫，不会无限打源。
         // TV 同一收集器顺带预取下 2 行封面（320 与网格
         // 解码同档）：旧版新行现组合现解码，焦点下移一格
         // 新行白格+解码抢帧；预取走 CoverLoader 全局去重/
@@ -2503,6 +2537,26 @@ fun HomeScreen(
         }
         LaunchedEffect(items.size, hasMore, loading, warning, isTv, columns) {
             val prefetchAhead = if (isTv) columns * 2 else 6
+            fun nearEnd(lastVisible: Int): Boolean =
+                hasMore && !loading && items.isNotEmpty() &&
+                    !warning.startsWith("加载更多失败") &&
+                    lastVisible >= items.size - prefetchAhead
+            // 缓存秒显少量条目时第一页刷新在途会挡住
+            // loadMore（homeFirstPageGen 守卫），刷新完条数
+            // 不变则 snapshotFlow 不再发新值、无人重试。
+            // 限次周期复查兜底：每 900ms 看一次末位可见，
+            // 还在尾部就再触发（数据层守卫防重入/退避/
+            // 冷却/TV 节流），30 次封顶不常驻空转；填满后
+            // nearEnd 为假只剩空转检查到封顶，滚动近尾
+            // 仍由下方 snapshotFlow 即时触发。
+            launch {
+                repeat(30) {
+                    delay(900L)
+                    val lastVisible = homeGridState.layoutInfo
+                        .visibleItemsInfo.lastOrNull()?.index ?: -1
+                    if (nearEnd(lastVisible)) onLoadMore()
+                }
+            }
             snapshotFlow {
                 homeGridState.layoutInfo.visibleItemsInfo
                     .lastOrNull()?.index ?: -1
@@ -2524,11 +2578,7 @@ fun HomeScreen(
                         )
                     }
                 }
-                if (hasMore && !loading &&
-                    !warning.startsWith("加载更多失败") &&
-                    items.size > prefetchAhead &&
-                    lastVisible >= items.size - prefetchAhead
-                ) {
+                if (nearEnd(lastVisible)) {
                     onLoadMore()
                 }
             }
@@ -2652,6 +2702,12 @@ fun HomeScreen(
                             onPlayFeed = onPlayFeed,
                             onOpenDrama = { openFromHome(it) },
                             onRetry = { onFeedRetry(next) },
+                            longPressSpeed = longPressSpeed,
+                            longPressBoostEnabled = longPressBoostEnabled,
+                            backgroundPlay = backgroundPlay,
+                            danmakuEnabled = danmakuEnabled,
+                            danmakuPrefs = danmakuPrefs,
+                            onLoadFeedDanmaku = onLoadFeedDanmaku,
                             onProgress = { pos, dur ->
                                 onFeedProgress(next, pos, dur)
                             },
@@ -2675,6 +2731,12 @@ fun HomeScreen(
                     onPlayFeed = onPlayFeed,
                     onOpenDrama = { openFromHome(it) },
                     onRetry = { onFeedRetry(shortDrama) },
+                    longPressSpeed = longPressSpeed,
+                    longPressBoostEnabled = longPressBoostEnabled,
+                    backgroundPlay = backgroundPlay,
+                    danmakuEnabled = danmakuEnabled,
+                    danmakuPrefs = danmakuPrefs,
+                    onLoadFeedDanmaku = onLoadFeedDanmaku,
                     onFirstFrame = { onFeedFirstFrame(shortDrama.id) },
                     onProgress = { pos, dur ->
                         onFeedProgress(shortDrama, pos, dur)
@@ -2765,8 +2827,9 @@ fun HomeScreen(
                     TvImmersiveBackdrop.report(first)
                 }
             }
-            // 横卡行分页+预取：末位可见进尾部 7 张才拉下一页
-            // （同网格口径防冷启动连拉），预取后 12 张封面
+            // 横卡行分页+预取：末位可见进尾部 7 张就拉下一页
+            // （本地修复未发版：去掉旧 size>14 下限，首屏
+            // 少量条目也自动续拉填满，同网格口径），预取后 12 张封面
             // 320 档与卡解码同档；单收集器不逐格挂 effect
             LaunchedEffect(
                 catTvItems.size, hasMore, loading, warning,
@@ -2789,8 +2852,8 @@ fun HomeScreen(
                         }
                     }
                     if (hasMore && !loading &&
+                        catTvItems.isNotEmpty() &&
                         !warning.startsWith("加载更多失败") &&
-                        catTvItems.size > 14 &&
                         lastVisible >= catTvItems.size - 7
                     ) {
                         onLoadMore()
@@ -3219,6 +3282,14 @@ fun HomeScreen(
                             onPlayFeedState.value(drama, pos)
                         }
                     }
+                    val onLoadFeedDanmakuState =
+                        rememberUpdatedState(onLoadFeedDanmaku)
+                    val stableOnLoadFeedDanmaku = remember {
+                        { drama: UiDrama,
+                          cb: (List<DanmakuItem>) -> Unit ->
+                            onLoadFeedDanmakuState.value(drama, cb)
+                        }
+                    }
                     val stableOnOpenDrama = remember {
                         { drama: UiDrama ->
                             onOpenDramaState.value(drama)
@@ -3367,6 +3438,14 @@ fun HomeScreen(
                                 onFirstFrame = stableOnFirstFrame,
                                 onProgress = stableOnProgress,
                                 shortVideoMode = shortVideoMode,
+                                longPressSpeed = longPressSpeed,
+                                longPressBoostEnabled =
+                                    longPressBoostEnabled,
+                                backgroundPlay = backgroundPlay,
+                                danmakuEnabled = danmakuEnabled,
+                                danmakuPrefs = danmakuPrefs,
+                                onLoadFeedDanmaku =
+                                    stableOnLoadFeedDanmaku,
                             )
                             if (shortVideoMode) {
                                 // 357 短视频新规：删红心/收藏/分享，
@@ -3408,11 +3487,20 @@ fun HomeScreen(
             else -> {
                 // 503 去重只算一次，不在每次重组全表 distinctBy
                 val gridItems = remember(items) { items.distinctBy { it.id } }
+                // 手机网格密度：紧凑 3 列竖卡 / 标准 2 列横卡 /
+                // 大卡 1 列横卡（设置 gridDensity 真生效）
+                val phoneGridDensity = LocalGridDensity.current
                 LazyVerticalGrid(
                 if (isTv || LocalIsPad.current) {
                     GridCells.Fixed(columns)
                 } else {
-                    GridCells.Fixed(2)
+                    GridCells.Fixed(
+                        when (phoneGridDensity) {
+                            "compact" -> 3
+                            "large" -> 1
+                            else -> 2
+                        },
+                    )
                 },
                 Modifier.fillMaxSize(),
                 state = homeGridState,
@@ -3429,7 +3517,7 @@ fun HomeScreen(
                     if (isTv) 12.dp else 18.dp,
                 ),
             ) {
-                if (!isTv && items.isNotEmpty()) {
+                if (!isTv && homeCarousel && items.isNotEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         HeroCarousel(items, sourceName, onOpenResources) { d, _ ->
                             onOpenDrama(d)
@@ -3443,7 +3531,8 @@ fun HomeScreen(
                 ) { index, drama ->
                     DramaCard(
                         drama, blurCover = blurCovers,
-                        wide = !isTv && !LocalIsPad.current,
+                        wide = !isTv && !LocalIsPad.current &&
+                            phoneGridDensity != "compact",
                         modifier = when {
                             drama.id == restoreFocusId ->
                                 Modifier.tvInitialFocusOnce(
@@ -3677,15 +3766,18 @@ private data class FeedVariantList(
 )
 
 /**
- * 推荐流一页：当前页自动播放（正常声音、循环第 1 集）；下一页影子
+ * 推荐流一页（学习 iOS 全套）：当前页自动播放第 1 集一遍，
+ * 播完不循环不切下一条、自动进播放页续播同一集；下一页影子
  * 预备（prepare 但暂停静音，滑到即播）。播放器经 FeedShadowRegistry
  * 影子池借还（1.7）：滑走停回池中保留缓冲/进度，滑回直接复用；
  * 播放出错的播放器剔除释放、绝不回池。暂停仲裁（对齐 iOS gate）：
- * 只有 当前页 && feedActive（首页 tab 可见且无子页覆盖）&& 前台 &&
- * 非用户暂停 才出声播放，任一不成立立即暂停——切 tab/进详情/退
- * 后台都不会双声道，池中播放器恒暂停静音不算激活。
- * 取流/播放失败显示封面 + 重试；点画面暂停/继续，点「播放」带进度
- * 进全屏续播。
+ * 只有 当前页 && feedActive（首页 tab 可见且无子页覆盖）&&
+ * 非用户暂停 &&（前台 || 后台播放开）才出声播放——切 tab/进
+ * 详情/进播放页立即暂停静音防双声；退后台/息屏与切 tab 区分：
+ * 后台播放开时当前条继续播（Exo 挂 MediaSession 通知栏播控，
+ * mpv 无 session 只续声，见下），手动暂停过的不自动续。
+ * 点画面暂停/继续（短视频同），进播放页只走底部信息胶囊；
+ * 长按 0.45s 倍速松手恢复；取流/播放失败显示封面 + 重试。
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -3716,6 +3808,17 @@ private fun FeedPage(
     tvPillarbox: Boolean = false,
     /** TV 确认键播停信号：计数变化即翻转暂停态。 */
     pauseToggleTick: Int = 0,
+    /** 长按倍速档（设置 boostSpeed，默认 2x）。 */
+    longPressSpeed: Float = 2f,
+    longPressBoostEnabled: Boolean = true,
+    /** 后台播放（设置 backgroundPlay，默认开；TV 不走）。 */
+    backgroundPlay: Boolean = true,
+    /** 流内弹幕开关/偏好（设置 danmakuEnabled/danmakuPrefs）。 */
+    danmakuEnabled: Boolean = true,
+    danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
+    /** 拉本条第 1 集弹幕；关弹幕/非当前页绝不调用。 */
+    onLoadFeedDanmaku: (UiDrama, (List<DanmakuItem>) -> Unit) -> Unit =
+        { _, callback -> callback(emptyList()) },
 ) {
     val variants = variantList.items
     val context = LocalContext.current
@@ -3854,6 +3957,93 @@ private fun FeedPage(
         if (pauseToggleTick > 0) userPaused = !userPaused
     }
     var lifecycleResumed by remember { mutableStateOf(true) }
+    // 播完门闩：同集只自动进播放页一次（双核 ended 回调/
+    // 回前台复查/重组都不重触发）；滑走变非当前页才复位，
+    // 从播放页返回本条不重复跳页。长按倍速态与恢复闪
+    // play 图标同理按条记、滑走复位
+    var endedLatch by remember(drama.id) { mutableStateOf(false) }
+    var boostActive by remember(drama.id) { mutableStateOf(false) }
+    var playFlashTick by remember(drama.id) { mutableIntStateOf(0) }
+    var showPlayFlash by remember(drama.id) { mutableStateOf(false) }
+    LaunchedEffect(playFlashTick) {
+        if (playFlashTick > 0) {
+            showPlayFlash = true
+            delay(450)
+            showPlayFlash = false
+        }
+    }
+    LaunchedEffect(isCurrent) {
+        if (!isCurrent) {
+            endedLatch = false
+            boostActive = false
+            showPlayFlash = false
+        }
+    }
+    // 回调/监听器读最新值不抓旧快照（ended/通知栏播控/
+    // 弹幕回调都晚于组合发生）
+    val isCurrentState = rememberUpdatedState(isCurrent)
+    val feedActiveState = rememberUpdatedState(feedActive)
+    val lifecycleResumedState = rememberUpdatedState(lifecycleResumed)
+    val onPlayFeedState = rememberUpdatedState(onPlayFeed)
+    val dramaIdState = rememberUpdatedState(drama.id)
+    // 流内弹幕：只当前页拉（下一页预载不拉，省流防串），
+    // 关弹幕清空且绝不调用加载器（数据层 loadDanmaku
+    // 再守一道 settings.danmakuEnabled）；切集/开关/
+    // 屏蔽词/合并档变化重拉，旧回调按 dramaId 丢弃
+    var danmakuItems by remember(drama.id) {
+        mutableStateOf<List<DanmakuItem>>(emptyList())
+    }
+    LaunchedEffect(
+        drama.id, isCurrent, danmakuEnabled,
+        danmakuPrefs.words, danmakuPrefs.merge,
+    ) {
+        if (!danmakuEnabled) {
+            danmakuItems = emptyList()
+            return@LaunchedEffect
+        }
+        if (!isCurrent) return@LaunchedEffect
+        val loadId = drama.id
+        onLoadFeedDanmaku(drama) { items ->
+            if (dramaIdState.value == loadId &&
+                isCurrentState.value
+            ) {
+                danmakuItems = items
+            }
+        }
+    }
+    // 播完自动进播放页续播同一集（双核共用）：门闩防
+    // ended 回调/复查重复触发；进度带到播放页（留
+    // 0.5s 尾巴在播放页播完本集，不直接顶到片尾被
+    // 播放页判播完跳集）；后台播完不自动跳页（后台
+    // 拉起播放页会双声/抢前台），停在片尾+手动暂停
+    // 态，回前台点胶囊进页或点画面重播本集
+    fun onFeedEnded(posMs: Long, durMs: Long) {
+        if (endedLatch || !isCurrentState.value ||
+            !feedActiveState.value
+        ) {
+            return
+        }
+        endedLatch = true
+        boostActive = false
+        if (posMs > 0) onProgress(posMs, durMs)
+        if (!lifecycleResumedState.value) {
+            userPaused = true
+            com.lvguo.video.data.DiaryStore.add(
+                "推荐流后台播完：《${drama.title}》停片尾不自动跳页",
+            )
+            return
+        }
+        val resumePos = if (durMs > 1_000) {
+            durMs - 500
+        } else {
+            posMs.coerceAtLeast(0L)
+        }
+        com.lvguo.video.data.DiaryStore.add(
+            "推荐流播完进播放页续播：《${drama.title}》" +
+                "进度 ${resumePos}ms",
+        )
+        onPlayFeedState.value(drama, resumePos)
+    }
     // 进度只在点「播放」/离开时读，不参与重组
     val positionMs = remember(drama.id) { mutableLongStateOf(0L) }
     // 出过错的播放器实例：离开时释放而非停回池中（坏的不许复用）
@@ -3867,18 +4057,25 @@ private fun FeedPage(
     val mpvVariant = variant?.takeIf { usesMpvKernel(it) }
     val showPlayer = (isCurrent || isNext) &&
         variant != null && mpvVariant == null && playError.isEmpty()
-    val shouldPlay = isCurrent && feedActive &&
-        lifecycleResumed && !userPaused
-    // 263 播放时不息屏：首页当前条在播即常亮，滑走/暂停释放
+    // 后台与切 tab 区分：feedActive=false（切 tab/进
+    // 详情/进播放页/小窗）恒暂停防双声；退后台/息屏
+    // 只看后台播放设置，开则当前条继续播、关则暂停。
+    // 手动暂停（userPaused，含通知栏暂停回写）恒不续
+    val backgroundPlayEffective = backgroundPlay && !tvPillarbox
+    val shouldPlay = isCurrent && feedActive && !userPaused &&
+        (lifecycleResumed || backgroundPlayEffective)
+    // 263 播放时不息屏：首页当前条前台在播即常亮，
+    // 滑走/暂停/退后台释放（后台续播不攥常亮）
+    val keepScreenOn = shouldPlay && lifecycleResumed
     val feedActivity = (context as? android.app.Activity)
-    DisposableEffect(shouldPlay) {
-        if (shouldPlay) {
+    DisposableEffect(keepScreenOn) {
+        if (keepScreenOn) {
             feedActivity?.window?.addFlags(
                 android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             )
         }
         onDispose {
-            if (shouldPlay) {
+            if (keepScreenOn) {
                 feedActivity?.window?.clearFlags(
                     android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 )
@@ -3895,6 +4092,8 @@ private fun FeedPage(
                 // 代理按站源（模块）id 取设置，与播放页同口径；
                 // drama.sourceId 是剧目 id，传错会取不到代理配置
                 drama.source.ifBlank { null },
+                title = drama.title,
+                coverUrl = drama.coverUrl,
             )
         }
     } else {
@@ -3945,6 +4144,33 @@ private fun FeedPage(
                         firstFrameSeen = true
                     }
                 }
+                override fun onPlaybackStateChanged(state: Int) {
+                    // 只播当前集一遍（repeatMode 已关）：播完
+                    // 进播放页续播同一集，不循环不切下一条；
+                    // 预载页/非当前页 ended 不触发（门闩内守）
+                    if (state == Player.STATE_ENDED) {
+                        onFeedEnded(
+                            player.currentPosition.coerceAtLeast(0),
+                            player.duration.takeIf { it > 0 } ?: 0L,
+                        )
+                    }
+                }
+                override fun onPlayWhenReadyChanged(
+                    playWhenReady: Boolean,
+                    reason: Int,
+                ) {
+                    // 通知栏/锁屏播控（REMOTE）回写手动暂停
+                    // 态：通知栏暂停后回前台不自动续、暂停
+                    // 图标如实显；通知栏继续则解除手动暂停。
+                    // 本页仲裁自己的 playWhenReady 写入是
+                    // USER_REQUEST，不回写免自激振荡
+                    if (reason ==
+                        Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE &&
+                        isCurrentState.value
+                    ) {
+                        userPaused = !playWhenReady
+                    }
+                }
             }
             player.addListener(listener)
             // 影子池复用已备好尺寸时回调未必补发，先读现值
@@ -3977,8 +4203,17 @@ private fun FeedPage(
         }
         // 首帧看门狗：当前页不出首帧（黑屏无声）按失败换源/
         // 显示错误，不许无限转圈。影子页不计（无 surface 本就无帧）
-        LaunchedEffect(player, isCurrent, variant.url, shouldPlay) {
-            if (!isCurrent || !shouldPlay) return@LaunchedEffect
+        LaunchedEffect(
+            player, isCurrent, variant.url, shouldPlay,
+            lifecycleResumed,
+        ) {
+            // 后台续播无 surface 首帧判据不成立，不判超时
+            // 换源；回前台按 lifecycleResumed 重计一轮
+            if (!isCurrent || !shouldPlay ||
+                !lifecycleResumed
+            ) {
+                return@LaunchedEffect
+            }
             // 日记正常首帧 300-900ms，6s 起判（同 mpv 口径，
             // 旧版系统内核 8s+4s 干等）；缓冲已攒到 0.5s
             // 以上说明分片在来，延长一轮 3s 不误判慢网，
@@ -3996,10 +4231,36 @@ private fun FeedPage(
             }
         }
         // 暂停仲裁单一出口：shouldPlay 变化即应用（影子页恒暂停静音）
+        // 本地修复（未发版）：首页保活不销毁，切历史 tab
+        // 不走 onDispose，旧版进度只在 dispose 记，首页
+        // 播了历史不显示。现暂停/切 tab/滑走即记，播放中
+        // 每 5 秒记一轮（recordProgress 内 600ms 防抖发布）。
         LaunchedEffect(player, shouldPlay) {
-            player.volume = if (shouldPlay) 1f else 0f
-            player.playWhenReady = shouldPlay
-            if (!shouldPlay) player.pause()
+            // 解静音唯一出口：预热静音不污染当前条、
+            // 切集/切 tab/进详情复位静音暂停都在这里
+            FeedShadowRegistry.setActivated(player, shouldPlay)
+            if (!shouldPlay) {
+                val pos = player.currentPosition.coerceAtLeast(0)
+                if (isCurrent && pos > 0) {
+                    onProgress(
+                        pos,
+                        player.duration.takeIf { it > 0 } ?: 0L,
+                    )
+                }
+            } else {
+                while (true) {
+                    delay(5_000)
+                    val pos = player.currentPosition
+                        .coerceAtLeast(0)
+                    if (pos > 0) {
+                        onProgress(
+                            pos,
+                            player.duration
+                                .takeIf { it > 0 } ?: 0L,
+                        )
+                    }
+                }
+            }
         }
         // 285 预载首帧认帧：下一页暂停预备时旧轮询只认
         // 当前页、且要求在播+进度>0，暂停在 0 的首帧永远
@@ -4047,8 +4308,57 @@ private fun FeedPage(
         }
     }
 
-    // 退后台暂停、回前台按仲裁恢复（用户手动暂停的不自动续）；
-    // 双核共用，恒注册（旧版只在系统内核分支里，mpv 页会漏）
+    // 后台播放媒体控制（Exo 当前条）：挂 PlaybackService
+    // MediaSession + 绑 controller 拉起前台服务，退后台/
+    // 息屏通知栏/锁屏可播控、回前台同一播放器接续不
+    // 重播不双声。切集/切 tab/进详情/进播放页（feedActive
+    // 或 isCurrent 变 false）即摘下指回持有播放器。
+    // 不在此请求通知权限（首页一开就弹权限太突兀；播放页
+    // 已有请求，未授权时通知可能不显但续播不受影响）。
+    // mpv 条目不挂 session（引擎归本页、无 MediaSession
+    // 适配）：后台靠不暂停续声，无通知栏播控，已知边界
+    DisposableEffect(
+        player, isCurrent, feedActive, backgroundPlayEffective,
+    ) {
+        if (player != null && isCurrent && feedActive &&
+            backgroundPlayEffective
+        ) {
+            PlaybackHolder.attachFeedPlayer(player)
+            val future = MediaController.Builder(
+                context,
+                SessionToken(
+                    context,
+                    android.content.ComponentName(
+                        context, PlaybackService::class.java,
+                    ),
+                ),
+            ).buildAsync()
+            onDispose {
+                PlaybackHolder.detachFeedPlayer(player)
+                MediaController.releaseFuture(future)
+            }
+        } else {
+            onDispose { }
+        }
+    }
+    // ended 复查：ended 时 feedActive 恰为 false（进详情
+    // 瞬间播完）回调被门闩守掉、回首页 STATE_ENDED 不
+    // 再发，靠这里补触发；门闩保证只跳一次
+    LaunchedEffect(player, isCurrent, feedActive) {
+        if (player != null && isCurrent && feedActive &&
+            player.playbackState == Player.STATE_ENDED
+        ) {
+            onFeedEnded(
+                player.currentPosition.coerceAtLeast(0),
+                player.duration.takeIf { it > 0 } ?: 0L,
+            )
+        }
+    }
+
+    // 生命周期：ON_STOP=退后台/息屏（后台播放开则仲裁
+    // 保持 shouldPlay 继续播，关则暂停）；ON_START 回
+    // 前台按仲裁接续同一播放器不重播。双核共用恒注册
+    // （旧版只在系统内核分支里，mpv 页会漏）
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -4068,11 +4378,13 @@ private fun FeedPage(
     // （260：上一页预载纯浪费带宽/引擎，三引擎各囤 120 秒
     // 缓存抢当前页；预载限缓存见 MpvEngine）。预载出错先
     // 暂存，滑到当前页立即换源，不等 12 秒看门狗。
-    val isCurrentState = rememberUpdatedState(isCurrent)
     val mpvEngine = if ((isCurrent || isNext) &&
         mpvVariant != null && playError.isEmpty()
     ) {
         remember(drama.id, mpvVariant.url, variantIndex, retryTick) {
+            // onEnded 要读引擎实时进度，listener 先于引擎
+            // 本体建好，经引用回填（池复用换 listener 同步换）
+            var engineRef: MpvEngine? = null
             MpvEngine.create(
                 context,
                 object : MpvEngine.Listener {
@@ -4089,7 +4401,13 @@ private fun FeedPage(
                         }
                     }
                     override fun onEnded() {
-                        // loop-file=inf 本不应播完；真播完手动回头
+                        // 只播一遍（loop 已关）：播完进播放页
+                        // 续播同一集，门闩在 onFeedEnded 内
+                        onFeedEnded(
+                            engineRef?.positionMs()
+                                ?: positionMs.longValue,
+                            engineRef?.durationMs() ?: 0L,
+                        )
                     }
                     override fun onError(message: String) {
                         com.lvguo.video.data.DiaryStore.add(
@@ -4104,12 +4422,14 @@ private fun FeedPage(
                     }
                 },
             )?.also { engine ->
+                engineRef = engine
                 engine.load(
                     url = mpvVariant.url,
                     headers = sanitizeHeaders(mpvVariant.headers),
                     keyHex = mpvKeyHex(mpvVariant) ?: "",
                     startMs = positionMs.longValue,
-                    loop = true,
+                    // 不循环第 1 集：播完 onEnded 进播放页
+                    loop = false,
                     autoplay = isCurrent,
                     muted = !isCurrent,
                     preload = !isCurrent,
@@ -4131,17 +4451,45 @@ private fun FeedPage(
                 // 285 同系统内核：引擎释放后首帧标记复位，
                 // 重建前海报挡黑面
                 firstFrameSeen = false
+                // 倍速复位再停放回池，长按 2x 不带进下一条
+                mpvEngine.setSpeed(1f)
                 mpvEngine.release()
             }
         }
-        // 暂停仲裁单一出口（同系统内核口径）
-        LaunchedEffect(mpvEngine, shouldPlay) {
-            mpvEngine.setMuted(!shouldPlay)
-            if (shouldPlay) mpvEngine.play() else mpvEngine.pause()
+        // 暂停仲裁单一出口（同系统内核口径；本地修复
+        // 未发版：暂停即记+播放中 5 秒一记，防首页保活
+        // 切 tab 不 dispose 导致历史不显示）
+        // 后台标记同步引擎（同播放页）：后台挂起载入
+        // 不误判失败、回前台 attach 续播
+        LaunchedEffect(mpvEngine, lifecycleResumed) {
+            mpvEngine.appForeground = lifecycleResumed
         }
-        // 首帧看门狗 6 秒：日记正常首帧<1s，12s干等太卡
         LaunchedEffect(mpvEngine, shouldPlay) {
-            if (!shouldPlay) return@LaunchedEffect
+            // mpv 解静音唯一出口（预载 muted 不污染当前条）
+            mpvEngine.setMuted(!shouldPlay)
+            if (shouldPlay) {
+                mpvEngine.play()
+                while (true) {
+                    delay(5_000)
+                    val pos = mpvEngine.positionMs()
+                    if (pos > 0) {
+                        onProgress(pos, mpvEngine.durationMs())
+                    }
+                }
+            } else {
+                mpvEngine.pause()
+                val pos = mpvEngine.positionMs()
+                if (isCurrent && pos > 0) {
+                    onProgress(pos, mpvEngine.durationMs())
+                }
+            }
+        }
+        // 首帧看门狗 6 秒：日记正常首帧<1s，12s干等太卡；
+        // 后台续播无 surface 不判超时，回前台重计
+        LaunchedEffect(mpvEngine, shouldPlay, lifecycleResumed) {
+            if (!shouldPlay || !lifecycleResumed) {
+                return@LaunchedEffect
+            }
             delay(6_000)
             if (!firstFrameSeen && playError.isEmpty() &&
                 mpvEngine.bufferedMs() > 0
@@ -4206,12 +4554,12 @@ private fun FeedPage(
         }
     }
 
-    // 363 同步 iOS133 首页播放器模式：短剧条目点画面/
-    // 信息胶囊整面直进全屏播放页（进度/seek/倍速/选集
-    // 都在播放器里），不再只在流内暂停/播放；取流未
-    // 就绪也直进，播放页内继续取流不吞这次点按；失败
-    // 态点按先重试。短视频模式保持抖音式点按暂停/
-    // 播放，不串短剧播放器（集数/选集不进短视频）。
+    // 学习 iOS 全套手势分工：点画面只暂停/继续（短剧
+    // 与短视频同口径），进播放页只走底部信息胶囊
+    // （handleCapsuleTap 带实时进度，取流未就绪也直进
+    // 不吞点按）；长按 0.45s 倍速松手恢复原速（流内
+    // 原速恒 1x，倍速档走设置 longPressSpeed）。失败
+    // 态点按/点胶囊都先重试。
     // 363 失败重试完整动作（与重试按钮共用）：只调
     // onRetry 清不掉 playError，新变体回来也建不了
     // 播放器（showPlayer 要求 playError 空），点多少
@@ -4226,25 +4574,98 @@ private fun FeedPage(
         onRetry()
     }
 
+    fun currentPosMs(): Long = when {
+        player != null -> player.currentPosition
+        mpvEngine != null -> mpvEngine.positionMs()
+        else -> positionMs.longValue
+    }.coerceAtLeast(0L)
+
+    // 点画面暂停/继续：不进播放页；播完停片尾时点按
+    // 回头重播本集（清门闩）；恢复播放闪 play 图标
     fun handleSurfaceTap() {
+        if (!isCurrent || !feedActive) return
+        if (errorText.isNotEmpty()) {
+            retryFromError()
+            return
+        }
+        if (endedLatch) {
+            endedLatch = false
+            userPaused = false
+            player?.seekTo(0L)
+            mpvEngine?.seekTo(0L)
+            positionMs.longValue = 0L
+            playFlashTick++
+            return
+        }
+        userPaused = !userPaused
+        if (!userPaused) playFlashTick++
+    }
+
+    // 信息胶囊进播放页（唯一进页入口）：带实时进度
+    // 续播同一集；失败态先重试不进页
+    fun handleCapsuleTap() {
         if (!isCurrent) return
         if (errorText.isNotEmpty()) {
             retryFromError()
             return
         }
-        if (shortVideoMode) {
-            userPaused = !userPaused
-            return
-        }
-        val pos = when {
-            player != null -> player.currentPosition
-            mpvEngine != null -> mpvEngine.positionMs()
-            else -> positionMs.longValue
-        }
         com.lvguo.video.data.LvHaptics.tick()
-        onPlayFeed(drama, pos.coerceAtLeast(0L))
+        onPlayFeed(drama, currentPosMs())
     }
 
+    // 长按倍速应用（双核）：boostActive 变化即套速，
+    // 松手/滑走/播完复位回 1x；播放器换实例时按当前
+    // boost 态重套，不把倍速带进下一条（park/释放
+    // 另有复位兜底）
+    LaunchedEffect(player, mpvEngine, boostActive, longPressSpeed) {
+        val speed = if (boostActive) longPressSpeed else 1f
+        player?.setPlaybackSpeed(speed)
+        mpvEngine?.setSpeed(speed)
+    }
+
+    // 画面手势层：只认静止点按/长按，移动超 touchSlop
+    // （pager 子树已压到 55%）即取消让给 VerticalPager
+    // 上下滑切集——长按不吞滑动（263 教训），滑动也
+    // 不误触暂停。长按门槛 0.45s 自写超时（系统默认
+    // 400ms 不合规格）；长按触发后点按不再触发、松手
+    // 只恢复原速，不误触暂停/切集
+    val surfaceGesture = Modifier.pointerInput(
+        drama.id, isCurrent, feedActive, player, mpvEngine,
+        longPressBoostEnabled, longPressSpeed,
+        errorText.isEmpty(),
+    ) {
+        awaitEachGesture {
+            awaitFirstDown()
+            // 450ms 内抬手=点按暂停/继续；移动超 touchSlop
+            // 时 waitForUpOrCancellation 返回 null（滑动
+            // 切集归 pager，不误触暂停）；静止满 450ms
+            // 超时=长按倍速，松手只恢复原速不触发点按
+            var longPressed = false
+            try {
+                val up = withTimeout(450L) {
+                    waitForUpOrCancellation()
+                }
+                if (up != null) {
+                    up.consume()
+                    handleSurfaceTap()
+                }
+            } catch (e: PointerEventTimeoutCancellationException) {
+                if (isCurrent && feedActive &&
+                    longPressBoostEnabled &&
+                    errorText.isEmpty() && !userPaused
+                ) {
+                    longPressed = true
+                    boostActive = true
+                    com.lvguo.video.data.LvHaptics.tick()
+                }
+                waitForUpOrCancellation()?.consume()
+                if (longPressed) {
+                    longPressed = false
+                    boostActive = false
+                }
+            }
+        }
+    }
     Box(
         Modifier.fillMaxWidth().height(pageHeight)
             .background(Color.Black)
@@ -4283,9 +4704,8 @@ private fun FeedPage(
                     } else {
                         "fill"
                     },
-                    modifier = Modifier.fillMaxSize().clickable {
-                        handleSurfaceTap()
-                    },
+                    modifier = Modifier.fillMaxSize()
+                        .then(surfaceGesture),
                 )
             } else if (player != null) {
             AndroidView(
@@ -4322,9 +4742,8 @@ private fun FeedPage(
                         },
                     )
                 },
-                modifier = Modifier.fillMaxSize().clickable {
-                    handleSurfaceTap()
-                },
+                modifier = Modifier.fillMaxSize()
+                    .then(surfaceGesture),
             )
             }
             if (!firstFrameSeen && isCurrent) {
@@ -4332,9 +4751,7 @@ private fun FeedPage(
                 // 暂停/继续，不吞手势。起播中叠转圈明示在加载，
                 // 不是黑屏卡死
                 Box(
-                    Modifier.fillMaxSize().clickable {
-                        handleSurfaceTap()
-                    },
+                    Modifier.fillMaxSize().then(surfaceGesture),
                 ) {
                     // 301 切集不要封面,黑底+转圈
                     if (!userPaused && errorText.isEmpty()) {
@@ -4343,18 +4760,6 @@ private fun FeedPage(
                             modifier = Modifier.align(Alignment.Center),
                         )
                     }
-                }
-            }
-            if (userPaused) {
-                // iOS flashSymbol：40 semibold、white .95、padding 20、
-                // black .35 圆底（直径 80）
-                Box(Modifier.align(Alignment.Center).size(80.dp)
-                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(50)), // 304 暂停圆底加实
-                    contentAlignment = Alignment.Center) {
-                    LvIconView(
-                        LvIcon.PAUSE, size = 40.dp,
-                        tint = Color.White.copy(alpha = 0.95f),
-                    )
                 }
             }
         }
@@ -4371,14 +4776,64 @@ private fun FeedPage(
         if ((player == null && mpvEngine == null) ||
             (!isCurrent && !firstFrameSeen)
         ) {
-            // 301 下一页不要封面,直接露首帧/黑底
-            // 363 当前页取流未就绪时点按也直进播放器
+            // 301 下一页不要封面,直接露首帧/黑底。无播放器/
+            // 取流中点按同样暂停/继续（暂停图标常驻见下），
+            // 进播放页走胶囊
             Box(
                 Modifier.fillMaxSize().background(Color.Black)
-                    .clickable(enabled = isCurrent) {
-                        handleSurfaceTap()
-                    },
+                    .then(surfaceGesture),
             )
+        }
+        // 流内弹幕（短视频模式不串）：只当前页渲染，
+        // 同屏上限 40 + 33ms 降频护滑动帧；不拦截触摸，
+        // 暂停时位置冻结弹幕停住
+        if (danmakuEnabled && !shortVideoMode && isCurrent &&
+            danmakuItems.isNotEmpty()
+        ) {
+            DanmakuOverlay(
+                items = danmakuItems,
+                prefs = danmakuPrefs,
+                positionMsProvider = { currentPosMs() },
+                maxOnScreen = 40,
+                frameIntervalMs = 33L,
+            )
+        }
+        // 暂停键常驻：userPaused 时恒显（无播放器/首帧前
+        // 也显），isCurrent&&feedActive 守门防相邻页/切
+        // tab 后图标漏显；恢复播放闪 play 450ms
+        if (isCurrent && feedActive && errorText.isEmpty() &&
+            (userPaused || showPlayFlash)
+        ) {
+            // iOS flashSymbol：40 semibold、white .95、padding 20、
+            // black .35 圆底（直径 80）
+            Box(Modifier.align(Alignment.Center).size(80.dp)
+                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(50)), // 304 暂停圆底加实
+                contentAlignment = Alignment.Center) {
+                LvIconView(
+                    if (userPaused) LvIcon.PAUSE else LvIcon.PLAY,
+                    size = 40.dp,
+                    tint = Color.White.copy(alpha = 0.95f),
+                )
+            }
+        }
+        // 长按倍速指示：顶部胶囊明示倍速中，松手即撤
+        if (boostActive && isCurrent && feedActive) {
+            Box(
+                Modifier.align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 72.dp)
+                    .background(
+                        Color.Black.copy(alpha = 0.55f),
+                        RoundedCornerShape(50),
+                    )
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    "${longPressSpeed}x 倍速中",
+                    color = Color.White, fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
         // 错误/取流态叠在海报（及覆盖层）之上，任何分支都看得见：
         // 旧版只在「无播放器」分支显示，借到播放器后失败即黑屏
@@ -4453,9 +4908,10 @@ private fun FeedPage(
                         RoundedCornerShape(50),
                     )
                     .clickable {
-                        // 363 胶囊与画面同路：失败重试完整
-                        // 动作、进度取实时值（iOS handleInfoTap）
-                        handleSurfaceTap()
+                        // 胶囊是唯一进播放页入口（与点画面
+                        // 暂停拆 handler）：失败重试完整动作、
+                        // 进度取实时值（iOS handleInfoTap）
+                        handleCapsuleTap()
                     }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,

@@ -1313,7 +1313,7 @@ class AppState(context: Context) {
         private set
     var downloads by mutableStateOf<List<UiDownloadItem>>(emptyList())
         private set
-    var settings by mutableStateOf(UiSettings(versionText = APP_VERSION))
+    var settings by mutableStateOf(UiSettings(versionText = VERSION_TEXT))
         private set
     var detailDrama by mutableStateOf<UiDrama?>(null)
         private set
@@ -2618,6 +2618,12 @@ class AppState(context: Context) {
         private set
     /** 一次性提示（安装结果/错误/未接入功能），MainActivity 展示后 clearMessage。 */
     var message by mutableStateOf<String?>(null)
+    /** 流量播放提醒待确认标题（非空时 MainActivity 弹确认；
+     *  确认走 confirmTrafficPlay，取消走 cancelTrafficPlay）。 */
+    var trafficWarnTitle by mutableStateOf<String?>(null)
+        private set
+    private var pendingTrafficPlay: Pair<UiDrama, Int>? = null
+    private var trafficWarnAcked = false
         private set
     var loginRequest by mutableStateOf<LoginRequest?>(null)
         private set
@@ -2919,6 +2925,69 @@ class AppState(context: Context) {
         recentHeadPrefs.edit().putString("ids", next.joinToString("\n"))
             .apply()
     }
+    /** 真随机开关（首页推荐设置）：开才洗牌+避近期首条，
+     *  关按源给顺序原样上屏。allowShuffle=false 为下拉
+     *  换一批关闭时本次刷新不洗牌。抖音官方推荐保序由
+     *  调用方 officialOrder 另行守门，不在此放宽。 */
+    private fun homeOrdered(
+        items: List<UiDrama>,
+        allowShuffle: Boolean = true,
+    ): List<UiDrama> =
+        if (settings.homeRandom && allowShuffle) {
+            avoidRecentHead(items.shuffled())
+        } else {
+            items
+        }
+
+    private fun maybeShuffled(
+        items: List<UiDrama>,
+        allowShuffle: Boolean = true,
+    ): List<UiDrama> =
+        if (settings.homeRandom && allowShuffle) {
+            items.shuffled()
+        } else {
+            items
+        }
+
+    // 长按不感兴趣：标记集落盘（封顶 500），首页各上屏
+    // 路径经 deduped(filterDisliked=true) 过滤；搜索不滤
+    // （主动搜仍找得到）。入口在 HomeScreen 长按卡片，
+    // 接线点：combinedClickable onLongClick ->
+    // appState.dislikeDrama(drama)，且仅
+    // settings.homeLongPressDislike 开时挂长按。
+    private var dislikedIdsCache: Set<String>? = null
+    private var dislikedIds: Set<String>
+        get() = dislikedIdsCache ?: runCatching {
+            val array = JSONArray(
+                settingsStore.getString("dislikedDramaIds", "[]"),
+            )
+            (0 until array.length())
+                .mapNotNull {
+                    array.optString(it).takeIf { id ->
+                        id.isNotEmpty()
+                    }
+                }.toSet()
+        }.getOrDefault(emptySet()).also {
+            dislikedIdsCache = it
+        }
+        set(value) {
+            dislikedIdsCache = value
+        }
+
+    fun dislikeDrama(drama: UiDrama) {
+        if (!settings.homeLongPressDislike) return
+        if (drama.id.isEmpty() || drama.id in dislikedIds) return
+        dislikedIds = (dislikedIds + drama.id)
+            .toList().takeLast(500).toSet()
+        settingsStore.put(
+            "dislikedDramaIds",
+            JSONArray(dislikedIds.toList()).toString(),
+        )
+        homeItems = homeItems.filter { it.id != drama.id }
+        message = "已标记不感兴趣，首页不再显示《${drama.title}》"
+        DiaryStore.add("不感兴趣标记：${drama.title}（${drama.id}）")
+    }
+
     /** 洗牌后避开近期首条：首条若是近期首条，与第一个非近期条换位。 */
     private fun avoidRecentHead(items: List<UiDrama>): List<UiDrama> {
         if (items.size < 2) return items
@@ -3260,24 +3329,25 @@ class AppState(context: Context) {
             )
             obj.keys().asSequence().associateWith { obj.optBoolean(it) }
         }.getOrDefault(emptyMap())
-        // 网飞猫默认网格：冷启动当前源是 ncat 且用户没
-        // 手动选过展示方式时直接网格，不被全局 homeMode
-        // 的旧 feed 值带回推荐流；显式选过 feed 照旧。
-        // 只定内存初值，绝不回写持久化 homeMode：TV 非短
-        // 视频靠 homeFeedCaliber 按 GRID 口径跑，持久化偏好
-        // 原样保留；短视频保留 FEED（内存口径同理不落盘）
-        homeMode = if (moduleStore.currentSourceId == "ncat" ||
-            manifestFor(moduleStore.currentSourceId)?.forcedGrid == true
-        ) {
-            // 375 强制网格源冷启动直接网格，显式旧 feed 不算
-            HomeMode.GRID
-        } else if (shortVideoMode) {
-            HomeMode.FEED
-        } else if (settingsStore.getString("homeMode", "feed") == "grid") {
-            HomeMode.GRID
-        } else {
-            HomeMode.FEED
+        // 冷启动首页形态按当前源每模块值（iOS「首页呈现」
+        // 口径）：moduleHomeModes[当前源]，无显式值时 ncat
+        // 默认网格、其余推荐流；强制网格源直接网格、短视频
+        // 固定推荐流。旧全局 homeLayout/homeMode 键不再读
+        // （旧版整包设置每次都写全局值，分不清显式选择，
+        // 按 iOS 每模块口径忽略，旧存档不崩）。只定内存
+        // 初值不回写：TV 非短视频靠 homeFeedCaliber 按
+        // GRID 口径跑，手机每模块偏好原样保留。
+        homeMode = when {
+            manifestFor(moduleStore.currentSourceId)
+                ?.forcedGrid == true -> HomeMode.GRID
+            shortVideoMode -> HomeMode.FEED
+            moduleHomeMode(moduleStore.currentSourceId) ==
+                "grid" -> HomeMode.GRID
+            else -> HomeMode.FEED
         }
+        // 音量均衡冷启动即应用（旧版只在改设置时应用，
+        // 重启后开关开着却没生效）
+        applyVolumeBalance(settings.volumeBalance)
         // 275 feed 冷启动先武装独占门（缓存是否存在还不知道，
         // 无缓存时 refreshHome 立即释放）；网格口径不武装。
         // TV 冷启动首屏恒网格（短视频也要点开才进全屏），
@@ -3312,7 +3382,25 @@ class AppState(context: Context) {
                 }
             }.getOrNull()
         }
+        // 下载完成通知（推送设置真生效）：状态跃迁到 DONE
+        // 才发一条；推送总开关或下载完成通知任一关都不发。
+        // 初值先播种，冷启动旧 DONE 不补发
+        var prevDownloadStates = downloadStore.items()
+            .associate { it.id to it.state }
         downloadStore.onChange = { items ->
+            val prev = prevDownloadStates
+            prevDownloadStates = items.associate {
+                it.id to it.state
+            }
+            if (settings.pushEnabled && settings.downloadNotify) {
+                items.filter {
+                    it.state ==
+                        com.lvguo.video.ui.DownloadState.DONE &&
+                        prev[it.id] !=
+                        com.lvguo.video.ui.DownloadState.DONE &&
+                        prev.containsKey(it.id)
+                }.forEach { notifyDownloadDone(it) }
+            }
             scope.launch { downloads = items }
         }
         downloads = downloadStore.items()
@@ -3800,9 +3888,14 @@ class AppState(context: Context) {
         }
         // 非冷启动的刷新（手动/切源）是用户意图，不许被独占门堵
         if (!coldStart) releaseColdGate("手动刷新")
+        // 下拉换一批开关：关时用户刷新只重拉当前批——
+        // 不传 refresh+seen 换批、本次不洗牌（真随机开关
+        // 另管平时顺序）；开时维持原换批口径
+        val batchRefresh = userRefresh && settings.pullRefreshBatch
+        val allowShuffle = !userRefresh || settings.pullRefreshBatch
         // seen 在缓存上屏改 homeItems 前快照：去重的是用户
         // 刷新前正看着的这一批，不是刚恢复的缓存批
-        val seenSnapshot = if (userRefresh) seenSourceIds() else null
+        val seenSnapshot = if (batchRefresh) seenSourceIds() else null
         val generation = ++homeGeneration
         homeWarning = ""
         // 340 新刷新取代旧目录/loadMore 请求，旧的取消腾池
@@ -3874,9 +3967,10 @@ class AppState(context: Context) {
                     mergeTail = !selectionChanged &&
                         restoredFromCache &&
                         homeFeedCaliber &&
-                        !(userRefresh && officialOrder(moduleId)),
-                    officialRefresh = userRefresh,
+                        !(batchRefresh && officialOrder(moduleId)),
+                    officialRefresh = batchRefresh,
                     seen = seenSnapshot,
+                    allowShuffle = allowShuffle,
                 )
                 return@launch
             }
@@ -3944,8 +4038,9 @@ class AppState(context: Context) {
                     generation = generation,
                     keepItemsOnFailure = restoredFromCache ||
                         homeItems.isNotEmpty(),
-                    officialRefresh = userRefresh,
+                    officialRefresh = batchRefresh,
                     seen = seenSnapshot,
+                    allowShuffle = allowShuffle,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -4016,11 +4111,11 @@ class AppState(context: Context) {
         applyCachedCategories(cached)
         // 278 缓存上屏也随机（旧版固定顺序，用户报不随机）；
         // 362 抖音官方推荐缓存按存的官方顺序上屏不洗牌
-        val mapped = deduped(cached.items.map { cacheAndMap(it) })
+        val mapped = deduped(cached.items.map { cacheAndMap(it) }, filterDisliked = true)
         homeItems = if (homeFeedCaliber &&
             !officialOrder(moduleId, selectedCategoryId)
         ) {
-            avoidRecentHead(mapped.shuffled())
+            homeOrdered(mapped)
         } else {
             mapped
         }
@@ -4069,7 +4164,7 @@ class AppState(context: Context) {
                 if (pool.categoryId == LEGACY_MIXED_CATEGORY_ID) ""
                 else pool.categoryId
         }
-        val mapped = deduped(pool.items.map { cacheAndMap(it) })
+        val mapped = deduped(pool.items.map { cacheAndMap(it) }, filterDisliked = true)
         // 362 抖音官方推荐流池按存的官方顺序整池上屏：不随机
         // 选首条、不洗牌（362 起落盘也保序，见 scheduleFeedPoolSave；
         // 升级前旧池顺序要等一次刷新换批后才纠正）
@@ -4089,7 +4184,7 @@ class AppState(context: Context) {
             .ifEmpty { mapped }
         // 300 首条优先有种子条(跳detail直resolve),无种子
         // 首条结构性慢一截;近期避让已在headPool内
-        val head = if (official) {
+        val head = if (official || !settings.homeRandom) {
             mapped.firstOrNull()
         } else {
             headPool.filter { pool.seeds.containsKey(it.id) }
@@ -4101,7 +4196,7 @@ class AppState(context: Context) {
         // 正常口径不变
         // 362 官方顺序整池原序，连种子/未看排序与带流塞位
         // 都不做；非官方维持原洗牌+排序口径
-        val restSorted = if (official) {
+        val restSorted = if (official || !settings.homeRandom) {
             mapped.filter { it.id != head?.id }
         } else {
             mapped.filter { it.id != head?.id }.shuffled()
@@ -4122,7 +4217,7 @@ class AppState(context: Context) {
             pool.streams[it.id]?.variants?.isNotEmpty() == true &&
                 it.id !in recent
         }
-        if (!official && streamIdx > 4) {
+        if (!official && settings.homeRandom && streamIdx > 4) {
             val item = rest.removeAt(streamIdx)
             rest.add((1..4).random().coerceAtMost(rest.size), item)
         }
@@ -4189,9 +4284,9 @@ class AppState(context: Context) {
                 val streamed = homeItems.filter {
                     feedVariants.containsKey(it.id)
                 }
-                val others = homeItems.filter {
+                val others = maybeShuffled(homeItems.filter {
                     !feedVariants.containsKey(it.id)
-                }.shuffled()
+                })
                 (streamed + others).take(60)
             }.mapNotNull { dramaRaw[it.id] }
             if (items.isEmpty()) return@launch
@@ -4407,7 +4502,7 @@ class AppState(context: Context) {
             homeItems = if (homeFeedCaliber &&
                 !officialOrder(moduleId, effectiveHomeCategoryId())
             ) {
-                avoidRecentHead(shortOnly(cachedPage.items).shuffled())
+                homeOrdered(shortOnly(cachedPage.items))
             } else {
                 shortOnly(cachedPage.items)
             }
@@ -4456,6 +4551,7 @@ class AppState(context: Context) {
                 ) {
                     val mapped = deduped(
                         disk.items.map { cacheAndMap(it) },
+                        filterDisliked = true,
                     )
                     if (mapped.isNotEmpty()) {
                         homeItems = if (homeFeedCaliber &&
@@ -4464,7 +4560,7 @@ class AppState(context: Context) {
                                 effectiveHomeCategoryId(),
                             )
                         ) {
-                            avoidRecentHead(mapped.shuffled())
+                            homeOrdered(mapped)
                         } else {
                             mapped
                         }
@@ -4510,6 +4606,8 @@ class AppState(context: Context) {
         // 仅抖音官方推荐消费，其余源/普通进入原样忽略
         officialRefresh: Boolean = false,
         seen: JSONArray? = null,
+        // 下拉换一批关时本次刷新不洗牌（见 refreshHome）
+        allowShuffle: Boolean = true,
     ) {
         val engine = moduleStore.currentEngine()
         if (engine == null) {
@@ -4596,7 +4694,7 @@ class AppState(context: Context) {
             val hasMore = page.hasMore
             val warning = page.warning
             if (generation != homeGeneration) return
-            val fresh = shortOnly(deduped(rawItems.map { cacheAndMap(it) }))
+            val fresh = shortOnly(deduped(rawItems.map { cacheAndMap(it) }, filterDisliked = true))
             if (shortVideoMode && fresh.size != rawItems.size) {
                 DiaryStore.add(
                     "短视频过滤非短视频条目：" +
@@ -4652,7 +4750,7 @@ class AppState(context: Context) {
                 val rest = (homeItems.filterIndexed { i, _ ->
                     i != curIdx
                 } + newOnes).let {
-                    if (official) it else it.shuffled()
+                    if (official) it else maybeShuffled(it, allowShuffle)
                 }
                 homeItems = rest.toMutableList().apply {
                     add(curIdx.coerceAtMost(size), current)
@@ -4676,7 +4774,7 @@ class AppState(context: Context) {
                 // 278 第一页 feed 恒洗牌随机，pager 回第一条；
                 // 362 抖音官方推荐按官方顺序，首条就是官方首条
                 homeItems = if (homeFeedCaliber && !official) {
-                    avoidRecentHead(fresh.shuffled())
+                    homeOrdered(fresh, allowShuffle)
                 } else {
                     fresh + keptExtra
                 }
@@ -4963,13 +5061,13 @@ class AppState(context: Context) {
      */
     private fun appendHomeItems(newItems: List<UiDrama>) {
         val existingIds = homeItems.mapTo(HashSet()) { it.id }
-        val fresh = deduped(newItems)
+        val fresh = deduped(newItems, filterDisliked = true)
             .filter { it.id !in existingIds }
         // 362 抖音官方推荐续页按官方顺序接尾不洗牌
         homeItems = homeItems + if (homeFeedCaliber &&
             !officialOrder()
         ) {
-            fresh.shuffled()
+            maybeShuffled(fresh)
         } else {
             fresh
         }
@@ -5004,10 +5102,18 @@ class AppState(context: Context) {
             .map { it.value }
     }
 
-    /** 条目按 id 去重，只留第一条（分页重叠时防网格 key 身份错乱）。 */
-    private fun deduped(items: List<UiDrama>): List<UiDrama> {
+    /** 条目按 id 去重，只留第一条（分页重叠时防网格 key
+     *  身份错乱）；filterDisliked 时同时滤掉不感兴趣标记
+     *  （只首页上屏路径传 true，搜索不滤）。 */
+    private fun deduped(
+        items: List<UiDrama>,
+        filterDisliked: Boolean = false,
+    ): List<UiDrama> {
         val seen = HashSet<String>(items.size)
-        return items.filter { seen.add(it.id) }
+        return items.filter {
+            seen.add(it.id) &&
+                (!filterDisliked || it.id !in dislikedIds)
+        }
     }
 
     /** 封面预取：已加载条目的封面先入缓存，快滑到时直接命中。 */
@@ -5065,96 +5171,93 @@ class AppState(context: Context) {
         }
     }
 
+    /** 首页形态切换（当前源）：写当前源每模块值并立即
+     *  生效；切网格放冷门+取消 feed 任务，强制网格源
+     *  守门不许切推荐流且不落盘假偏好（iOS 禁用口径）。 */
     fun updateHomeMode(mode: HomeMode) {
-        // 375 强制网格源不许切推荐流（控件已收，此为兜底）
+        val id = moduleStore.currentSourceId
         if (mode == HomeMode.FEED &&
-            manifestFor(moduleStore.currentSourceId)?.forcedGrid == true
+            manifestFor(id)?.forcedGrid == true
         ) {
             homeMode = HomeMode.GRID
             releaseColdGate("强制网格")
             cancelAllFeedJobs()
-            settingsStore.put("homeMode", "grid")
             publishModules()
             return
         }
-        // 切网格后没有当前条要独占，放门让后台照常跑
         if (mode == HomeMode.GRID) {
             releaseColdGate("切网格")
             // 285 网格不预取 feed 流，竞速/暴增链全回收
             cancelAllFeedJobs()
         }
         homeMode = mode
-        settingsStore.put("homeMode", if (mode == HomeMode.FEED) "feed" else "grid")
-        settingsStore.put("homeLayout", if (mode == HomeMode.FEED) "feed" else "grid")
-        settings = settings.copy(homeLayout = if (mode == HomeMode.FEED) "feed" else "grid")
-        val moduleId = moduleStore.currentSourceId
-        if (moduleId.isNotEmpty()) {
-            setModuleHomeMode(
-                moduleId, if (mode == HomeMode.FEED) "feed" else "grid",
-            )
+        if (id.isNotEmpty()) {
+            moduleHomeModes = moduleHomeModes +
+                (id to if (mode == HomeMode.FEED) {
+                    "feed"
+                } else {
+                    "grid"
+                })
+            settingsStore.moduleHomeModes = moduleHomeModes
         }
         publishModules()
     }
 
-    /** 每模块首页展示（资源页分段，对齐 iOS moduleHomeModes）。 */
+    /** 设置页「首页形态」绑当前源每模块值（iOS 口径，
+     *  资源页分段已删只剩这一处）：当前源走 updateHomeMode
+     *  全套（放冷门/取消 feed 任务/forcedGrid 守门）；
+     *  非当前源只落该源记录、不翻当前首页形态。 */
     fun setModuleHomeMode(moduleId: String, mode: String) {
-        // 375 强制网格：feed 请求一律落 grid
-        val effectiveMode = if (
+        val normalized = if (mode == "grid") "grid" else "feed"
+        if (normalized == "feed" &&
             manifestFor(moduleId)?.forcedGrid == true
-        ) {
-            "grid"
-        } else {
-            mode
-        }
-        val next = moduleHomeModes + (moduleId to effectiveMode)
-        moduleHomeModes = next
-        settingsStore.moduleHomeModes = next
-        if (moduleId == moduleStore.currentSourceId) {
-            homeMode = if (effectiveMode == "grid") {
-                HomeMode.GRID
-            } else {
-                HomeMode.FEED
-            }
-            if (effectiveMode == "grid") {
-                releaseColdGate("切网格")
-                cancelAllFeedJobs()
-            }
-            settingsStore.put("homeMode", effectiveMode)
-        }
-        publishModules()
-    }
-
-    fun moduleHomeMode(moduleId: String): String =
-        if (manifestFor(moduleId)?.forcedGrid == true) {
-            "grid"
-        } else when (moduleHomeModes[moduleId]) {
-            "grid" -> "grid"
-            "feed" -> "feed"
-            // 网飞猫默认网格（用户定）：没手动选过就网格
-            else -> if (moduleId == "ncat") "grid" else "feed"
-        }
-
-    /** 自动选源/安装成当前源后同步首页模式（网飞猫
-     *  默认网格在这两条不经 setCurrentModule 的路上
-     *  也生效；显式设置优先）。 */
-    private fun applyCurrentModuleHomeMode() {
-        val id = moduleStore.currentSourceId
-        // 375 强制网格收口；源更新解除强制（显式 true）
-        // 时按每模块偏好恢复；未声明源不动既有口径
-        val manifest = manifestFor(id)
-        if (manifest?.forcedGrid != true &&
-            manifest?.continuousFeed != true && id != "ncat"
         ) {
             return
         }
-        homeMode = if (moduleHomeMode(id) == "grid") {
-            // 网格没有当前条独占，冷启动自动落 ncat 时
-            // 一并放门，别让后台等满冷门超时
-            releaseColdGate("强制网格")
-            cancelAllFeedJobs()
-            HomeMode.GRID
+        if (moduleId == moduleStore.currentSourceId) {
+            updateHomeMode(
+                if (normalized == "grid") {
+                    HomeMode.GRID
+                } else {
+                    HomeMode.FEED
+                },
+            )
+        } else if (moduleId.isNotEmpty()) {
+            moduleHomeModes =
+                moduleHomeModes + (moduleId to normalized)
+            settingsStore.moduleHomeModes = moduleHomeModes
+            publishModules()
+        }
+    }
+
+    /** 每模块首页形态：forcedGrid 恒网格；显式值优先；
+     *  无显式值 ncat 默认网格、其余推荐流。 */
+    fun moduleHomeMode(moduleId: String): String =
+        if (manifestFor(moduleId)?.forcedGrid == true) {
+            "grid"
         } else {
-            HomeMode.FEED
+            moduleHomeModes[moduleId]
+                ?.takeIf { it == "feed" || it == "grid" }
+                ?: if (moduleId == "ncat") "grid" else "feed"
+        }
+
+    /** 切源/冷启动收口后首页模式：按新当前源每模块值；
+     *  强制网格放冷门+取消 feed 任务，短视频固定推荐流。 */
+    private fun applyCurrentModuleHomeMode() {
+        val id = moduleStore.currentSourceId
+        when {
+            manifestFor(id)?.forcedGrid == true -> {
+                releaseColdGate("强制网格")
+                cancelAllFeedJobs()
+                homeMode = HomeMode.GRID
+            }
+            shortVideoMode -> homeMode = HomeMode.FEED
+            moduleHomeMode(id) == "grid" -> {
+                releaseColdGate("切网格")
+                cancelAllFeedJobs()
+                homeMode = HomeMode.GRID
+            }
+            else -> homeMode = HomeMode.FEED
         }
     }
 
@@ -5176,8 +5279,19 @@ class AppState(context: Context) {
             if (enabled &&
                 manifestFor(moduleId)?.forcedGrid != true
             ) {
+                // 短视频固定推荐流只定内存口径，不写每模块
+                // 偏好，关短视频后恢复该源原形态
                 homeMode = HomeMode.FEED
-                settingsStore.put("homeMode", "feed")
+            } else if (!enabled) {
+                homeMode = if (moduleHomeMode(moduleId) ==
+                    "grid"
+                ) {
+                    releaseColdGate("切网格")
+                    cancelAllFeedJobs()
+                    HomeMode.GRID
+                } else {
+                    HomeMode.FEED
+                }
             }
             refreshHome()
         }
@@ -7461,7 +7575,96 @@ class AppState(context: Context) {
         return entry.first.takeIf { age < ttl }
     }
 
+    private fun onCellular(): Boolean = runCatching {
+        val manager = appContext.getSystemService(
+            Context.CONNECTIVITY_SERVICE,
+        ) as? android.net.ConnectivityManager
+            ?: return@runCatching false
+        val network = manager.activeNetwork
+            ?: return@runCatching false
+        val caps = manager.getNetworkCapabilities(network)
+            ?: return@runCatching false
+        caps.hasTransport(
+            android.net.NetworkCapabilities.TRANSPORT_CELLULAR,
+        ) && !caps.hasTransport(
+            android.net.NetworkCapabilities.TRANSPORT_WIFI,
+        ) && !caps.hasTransport(
+            android.net.NetworkCapabilities.TRANSPORT_ETHERNET,
+        )
+    }.getOrDefault(false)
+
+    fun confirmTrafficPlay() {
+        trafficWarnAcked = true
+        trafficWarnTitle = null
+        val pending = pendingTrafficPlay
+        pendingTrafficPlay = null
+        if (pending != null) {
+            beginPlay(pending.first, pending.second)
+        }
+    }
+
+    fun cancelTrafficPlay() {
+        trafficWarnTitle = null
+        pendingTrafficPlay = null
+    }
+
+    private fun notifyDownloadDone(item: UiDownloadItem) {
+        runCatching {
+            val manager = appContext.getSystemService(
+                Context.NOTIFICATION_SERVICE,
+            ) as? android.app.NotificationManager ?: return
+            val channelId = "lvguo_download_done"
+            if (android.os.Build.VERSION.SDK_INT >= 26 &&
+                manager.getNotificationChannel(channelId) == null
+            ) {
+                manager.createNotificationChannel(
+                    android.app.NotificationChannel(
+                        channelId, "下载完成",
+                        android.app.NotificationManager
+                            .IMPORTANCE_DEFAULT,
+                    ),
+                )
+            }
+            val launch = appContext.packageManager
+                .getLaunchIntentForPackage(appContext.packageName)
+            val contentIntent = launch?.let {
+                android.app.PendingIntent.getActivity(
+                    appContext, item.id.hashCode(), it,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                        android.app.PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+            val notification =
+                androidx.core.app.NotificationCompat.Builder(
+                    appContext, channelId,
+                )
+                    .setSmallIcon(
+                        android.R.drawable.stat_sys_download_done,
+                    )
+                    .setContentTitle("下载完成")
+                    .setContentText(
+                        "${item.drama.title} ${item.chapterTitle}"
+                            .trim(),
+                    )
+                    .setAutoCancel(true)
+                    .setContentIntent(contentIntent)
+                    .build()
+            manager.notify(item.id.hashCode(), notification)
+        }
+    }
+
     fun beginPlay(drama: UiDrama, chapterIndex: Int) {
+        // 流量播放提醒：蜂窝下本次打开应用首次点播先确认，
+        // 确认后本次不再提醒；开关关/ Wi-Fi 直接播。
+        // 推荐流自动播放不走 beginPlay（HomeScreen/Player
+        // 接线点另注），此处管详情/历史等点播入口
+        if (settings.trafficWarn && !trafficWarnAcked &&
+            onCellular()
+        ) {
+            pendingTrafficPlay = drama to chapterIndex
+            trafficWarnTitle = drama.title
+            return
+        }
         // TV 点开播放先取消首页目录/续拉任务让池：双
         // 实例池下首页后台刷新占一路，取流排队就是
         // 起播慢。代次递增防迟到结果盖首页，loading
@@ -8124,7 +8327,7 @@ class AppState(context: Context) {
         durationMs: Long,
     ) {
         if (positionMs < 0) return
-        if (!settings.recordHistory) return
+        if (!settings.recordHistory || settings.privacyMode) return
         // 423 进度只前进：点回旧集的 0 位不顶掉已看
         // 到的更后集进度
         val existing = historyStore.bestProgressEntry(
@@ -8141,7 +8344,11 @@ class AppState(context: Context) {
         historyStore.record(
             HistoryEntry(
                 dramaId = drama.id,
-                source = drama.source,
+                // 本地修复（未发版）：源为空时 isVisible
+                // 认不可见、历史整条不显示，补当前源
+                source = drama.source.ifEmpty {
+                    moduleStore.currentSourceId
+                },
                 sourceId = sourceIdOf(drama),
                 title = drama.title,
                 coverURL = drama.coverUrl,
@@ -8199,8 +8406,18 @@ class AppState(context: Context) {
     private fun ensureFavorite(
         dramaId: String, source: String, sourceId: String,
         title: String, coverUrl: String, totalEpisodes: Int,
+        force: Boolean = false,
     ) {
         if (historyStore.isFavorite(dramaId)) return
+        // 删除/取消收藏防复活：启动补收藏与源追剧同步
+        // 不许把用户删掉的历史/取消的收藏推回来；
+        // 用户明确点追剧（force）才复活
+        if (!force && historyStore.entryFor(dramaId) == null &&
+            (dramaId in historyStore.tombstones ||
+                dramaId in historyStore.favoriteTombstones)
+        ) {
+            return
+        }
         historyStore.favoriteEntry(
             HistoryEntry(
                 dramaId = dramaId,
@@ -8461,8 +8678,24 @@ class AppState(context: Context) {
         settingsStore.batch { updateSettingsNow(next) }
     }
 
-    private fun updateSettingsNow(next: UiSettings) {
-        settings = next.copy(versionText = APP_VERSION)
+    private fun updateSettingsNow(nextIn: UiSettings) {
+        // 隐私模式开着时记录历史强制关（设置页已联动，
+        // 这里守门防整包回写把 recordHistory 又打开）
+        val next = if (nextIn.privacyMode &&
+            nextIn.recordHistory
+        ) {
+            nextIn.copy(recordHistory = false)
+        } else {
+            nextIn
+        }
+        if (next.youthMode && !settings.youthMode &&
+            manifestFor(moduleStore.currentSourceId)
+                ?.adult == true
+        ) {
+            message = "青少年模式已开启：当前是成人源，封面全部模糊，" +
+                "请切到非成人源"
+        }
+        settings = next.copy(versionText = VERSION_TEXT)
         settingsStore.backgroundPlay = next.backgroundPlay
         settingsStore.autoPip = next.autoPip
         settingsStore.themeMode = when (next.appearance) {
@@ -8603,10 +8836,9 @@ class AppState(context: Context) {
         settingsStore.put("blurCoversButton", next.blurCoversButton)
         settingsStore.put("blurCoversLaunch", next.blurCoversLaunch)
         settingsStore.put("blurAllCovers", next.blurAllCovers)
-        // 496 跟进iOS设置持久化
-        settingsStore.put("homeLayout", next.homeLayout)
-        settingsStore.put("homeMode", if (next.homeLayout == "grid") "grid" else "feed")
-        homeMode = if (next.homeLayout == "grid") HomeMode.GRID else HomeMode.FEED
+        // 496 跟进iOS设置持久化。首页形态不在整包设置里：
+        // 每模块值只走 setModuleHomeMode/updateHomeMode，
+        // 改其它设置绝不无条件翻 homeMode
         settingsStore.put("homeRandom", next.homeRandom)
         settingsStore.put("homeCarousel", next.homeCarousel)
         settingsStore.put("homeLongPressDislike", next.homeLongPressDislike)
@@ -8617,15 +8849,11 @@ class AppState(context: Context) {
         settingsStore.put("eyeCare", next.eyeCare)
         settingsStore.put("volumeBalance", next.volumeBalance)
         settingsStore.put("privacyMode", next.privacyMode)
-        settingsStore.put("subtitleEnabled", next.subtitleEnabled)
-        settingsStore.put("subtitleSize", next.subtitleSize)
         settingsStore.put("trafficWarn", next.trafficWarn)
         settingsStore.put("downloadNotify", next.downloadNotify)
         settingsStore.put("fontScaleChoice", next.fontScaleChoice)
         settingsStore.put("gridDensity", next.gridDensity)
         settingsStore.put("showQualityBadge", next.showQualityBadge)
-        settingsStore.put("preferredSourceId", next.preferredSourceId)
-        settingsStore.put("adultGateEnabled", next.adultGateEnabled)
         // 506 共用勾选变更：落盘+注入 store+立即重发
         // 合并视图（勾选合并/取消拆分，条目不删）+日记留痕
         if (settingsStore.sharedHistorySources !=
@@ -8796,7 +9024,9 @@ class AppState(context: Context) {
         swipeLevels = settingsStore.getBoolean("swipeLevels", true),
         startMuted = settingsStore.getBoolean("startMuted"),
         keepScreenAwake = settingsStore.getBoolean("keepScreenAwake", true),
-        recordHistory = settingsStore.getBoolean("recordHistory", true),
+        // 隐私模式开着时历史强制不记（旧存档两键同开也收口）
+        recordHistory = settingsStore.getBoolean("recordHistory", true) &&
+            !settingsStore.getBoolean("privacyMode"),
         doubleTapSeek = settingsStore.getBoolean("doubleTapSeek", true),
         swipeEpisodes = settingsStore.getBoolean("swipeEpisodes"),
         longPressBoostEnabled = settingsStore.getBoolean("longPressBoostEnabled", true),
@@ -8933,28 +9163,31 @@ class AppState(context: Context) {
         blurCoversButton = blurButton,
         blurCoversLaunch = blurLaunch,
         blurAllCovers = blurAll,
-        homeLayout = settingsStore.getString("homeLayout", settingsStore.getString("homeMode", "feed")),
         homeRandom = settingsStore.getBoolean("homeRandom", true),
         homeCarousel = settingsStore.getBoolean("homeCarousel", true),
         homeLongPressDislike = settingsStore.getBoolean("homeLongPressDislike", true),
         pullRefreshBatch = settingsStore.getBoolean("pullRefreshBatch", true),
         pushEnabled = settingsStore.getBoolean("pushEnabled"),
-        sleepTimerMin = settingsStore.getInt("sleepTimerMin", 0),
+        sleepTimerMin = settingsStore.getInt("sleepTimerMin", 0)
+            .takeIf { it in listOf(0, 15, 30, 60, 90) } ?: 0,
         youthMode = settingsStore.getBoolean("youthMode"),
         eyeCare = settingsStore.getBoolean("eyeCare"),
         volumeBalance = settingsStore.getBoolean("volumeBalance"),
         privacyMode = settingsStore.getBoolean("privacyMode"),
-        subtitleEnabled = settingsStore.getBoolean("subtitleEnabled", true),
-        subtitleSize = settingsStore.getString("subtitleSize", "standard"),
         trafficWarn = settingsStore.getBoolean("trafficWarn", true),
         downloadNotify = settingsStore.getBoolean("downloadNotify", true),
-        fontScaleChoice = settingsStore.getString("fontScaleChoice", "standard"),
-        gridDensity = settingsStore.getString("gridDensity", "standard"),
+        fontScaleChoice = settingsStore
+            .getString("fontScaleChoice", "standard")
+            .takeIf {
+                it in listOf("small", "standard", "large", "xlarge")
+            } ?: "standard",
+        gridDensity = settingsStore.getString("gridDensity", "standard")
+            .takeIf {
+                it in listOf("compact", "standard", "large")
+            } ?: "standard",
         showQualityBadge = settingsStore.getBoolean("showQualityBadge", true),
-        preferredSourceId = settingsStore.getString("preferredSourceId", ""),
-        adultGateEnabled = settingsStore.getBoolean("adultGateEnabled"),
         sharedHistorySources = settingsStore.sharedHistorySources,
-        versionText = APP_VERSION,
+        versionText = VERSION_TEXT,
         )
     }
 
@@ -9189,7 +9422,7 @@ class AppState(context: Context) {
                 drama.id,
                 drama.source.ifEmpty { moduleStore.currentSourceId },
                 sourceIdOf(drama), drama.title,
-                drama.coverUrl, known,
+                drama.coverUrl, known, force = true,
             )
             message = "已加入追剧「${drama.title}」并收藏，有新集会在更新列表里提醒"
         }
@@ -9544,6 +9777,14 @@ class AppState(context: Context) {
     // MARK: - 模块管理（安装 URL/文件、启停、设当前、删除）
 
     fun setCurrentModule(module: UiModuleItem) {
+        // 青少年模式：开启期间不许把成人源设为当前源
+        if (settings.youthMode &&
+            manifestFor(module.id)?.adult == true
+        ) {
+            message = "青少年模式开启中，不能切换到成人源；" +
+                "先在外观设置关闭青少年模式"
+            return
+        }
         DiaryStore.add("资源页点按：设模块「${module.name}」为当前")
         homeMode = if (moduleHomeMode(module.id) == "grid") {
             HomeMode.GRID
@@ -12949,15 +13190,33 @@ class AppState(context: Context) {
         ) {
             return HistoryPushOutcome("unsupported")
         }
-        // 342 增量回推：只推水位后变更（首推水位0），单轮封顶
-        // 200 条最新；全量回推 300+ 条模块限速写回必超时。
+        // 342 增量回推：只推水位后变更（首推水位0），单批
+        // 200 条；全量回推 300+ 条模块限速写回必超时。
+        // 本地修复（未发版）：旧版取最新 200 条却把水位
+        // 推进到最新条时间，200 条以外的较旧变更从此
+        // 永远 <=水位、再也推不出去（首推 489 条丢 289）。
+        // 现按时间升序分批：批量源一轮内逐批推完、水位
+        // 逐批推进，失败停在失败批前；librarySync 逐条
+        // 单发只取最旧 200 条一轮，水位只推到本批末，
+        // 下轮继续，不吞条目。源为空的旧条目按 dramaId
+        // 前缀认源（normalized 已补，此处双保险）。
         val watermark = settingsStore.getString(
             "historyPushWatermark:$moduleId",
         ).toLongOrNull() ?: 0L
-        val changed = historyStore.entries
-            .filter { it.source == moduleId && it.updatedAt > watermark }
-            .sortedByDescending { it.updatedAt }
-            .take(200)
+        val changedAll = historyStore.entries
+            .filter {
+                (it.source == moduleId ||
+                    it.dramaId.startsWith("$moduleId:")) &&
+                    it.updatedAt > watermark
+            }
+            .sortedBy { it.updatedAt }
+        val isLibrarySync =
+            "librarySync" in engine.manifest.capabilities
+        val changed = if (isLibrarySync) {
+            changedAll.take(200)
+        } else {
+            changedAll
+        }
         val tombstoneEntries = historyStore.tombstones.entries
             .filter { (dramaId, deletedAt) ->
                 dramaId.startsWith("$moduleId:") &&
@@ -12973,14 +13232,24 @@ class AppState(context: Context) {
         // 424 librarySync 源（triple）是单条写契约：
         // 批量{items}被源拒绝且返回无 accepted，
         // 批量路径必报回推失败，改走逐条单发
-        if ("librarySync" in engine.manifest.capabilities) {
+        if (isLibrarySync) {
             return pushHistoryLibrarySync(
                 moduleId, engine, changed, tombstoneEntries,
                 watermark, maxSentAt,
             )
         }
+        var sentTotal = 0
+        var lastResult: PushHistoryResult? = null
+        var pushedTotal: Int? = null
+        var currentWatermark = watermark
+        val batches = if (changed.isEmpty()) {
+            listOf(emptyList())
+        } else {
+            changed.chunked(200)
+        }
+        for ((batchIndex, batch) in batches.withIndex()) {
         val items = JSONArray()
-        for (entry in changed) {
+        for (entry in batch) {
             items.put(
                 JSONObject()
                     .put("id", entry.resolvedSourceId)
@@ -13003,9 +13272,11 @@ class AppState(context: Context) {
                     .put("favorite", entry.favorite)
             )
         }
-        // 326 删除墓碑随回推发 deleted 标记；模块不认时
-        // 宿主墓碑仍拦本地复活。
-        for ((dramaId, deletedAt) in tombstoneEntries) {
+        // 326 删除墓碑随回推发 deleted 标记（只随首批发
+        // 一次）；模块不认时宿主墓碑仍拦本地复活。
+        for ((dramaId, deletedAt) in
+            if (batchIndex == 0) tombstoneEntries
+            else emptyList()) {
             val sourceId = dramaId.substringAfter(":", dramaId)
             items.put(
                 JSONObject()
@@ -13017,23 +13288,66 @@ class AppState(context: Context) {
                     .put("updatedAt", HistoryEntry.isoString(deletedAt))
             )
         }
-        if (items.length() == 0) {
-            return HistoryPushOutcome("noItems")
-        }
+        if (items.length() == 0) continue
+        sentTotal += items.length()
         val result = engine.pushHistory(items)
         if (result == null) {
             DiaryStore.add(
                 "历史回推失败：模块 $moduleId（未实现或返回异常），" +
-                    "拉取结果不受影响",
+                    "已推 $sentTotal 条中本批失败，水位停在" +
+                    "失败批前下次续推，拉取结果不受影响",
             )
-            return HistoryPushOutcome("failed", items.length())
+            val done = lastResult
+            return if (done == null) {
+                HistoryPushOutcome("failed", sentTotal)
+            } else {
+                HistoryPushOutcome(
+                    "ok", sentTotal,
+                    PushHistoryResult(
+                        accepted = done.accepted,
+                        pushed = pushedTotal,
+                        reason = done.reason,
+                    ),
+                )
+            }
         }
-        if (result.accepted > 0 && maxSentAt > watermark) {
+        lastResult = result
+        result.pushed?.let {
+            pushedTotal = (pushedTotal ?: 0) + it
+        }
+        val batchMaxAt = maxOf(
+            currentWatermark,
+            batch.maxOfOrNull { it.updatedAt }
+                ?: currentWatermark,
+            if (batchIndex == 0) {
+                tombstoneEntries.maxOfOrNull { it.second }
+                    ?: currentWatermark
+            } else {
+                currentWatermark
+            },
+        )
+        if (result.accepted > 0 &&
+            batchMaxAt > currentWatermark
+        ) {
             settingsStore.put(
-                "historyPushWatermark:$moduleId", maxSentAt.toString(),
+                "historyPushWatermark:$moduleId",
+                batchMaxAt.toString(),
             )
+            currentWatermark = batchMaxAt
         }
-        return HistoryPushOutcome("ok", items.length(), result)
+        }
+        if (sentTotal == 0) {
+            return HistoryPushOutcome("noItems")
+        }
+        val done = lastResult
+        return HistoryPushOutcome(
+            "ok", sentTotal,
+            PushHistoryResult(
+                accepted = done?.accepted ?: 0,
+                pushed = pushedTotal,
+                reason = done?.reason ?: "",
+            ),
+        )
     }
 
     /**
@@ -13258,6 +13572,30 @@ class AppState(context: Context) {
         }
         var merged = 0
         var dropped = 0
+        // 本地修复（未发版）：日记曾报丢弃格式异常
+        // 122/29 条。旧口径只认顶层 title/sourceId，
+        // 标题在 name/dramaTitle 或嵌套 drama/item/video
+        // 对象里就整条丢。现宽容别名+嵌套一层读取；
+        // 仍丢时记首条样本的字段名（只记键名不记值）
+        // 进日记，下次能直接看出源到底回了什么形状。
+        var droppedSampleKeys = ""
+        fun field(dict: JSONObject, vararg keys: String): String {
+            val objs = listOfNotNull(
+                dict,
+                dict.optJSONObject("drama"),
+                dict.optJSONObject("item"),
+                dict.optJSONObject("video"),
+                dict.optJSONObject("series"),
+                dict.optJSONObject("detail"),
+            )
+            for (obj in objs) {
+                for (key in keys) {
+                    val value = ModuleJson.str(obj.opt(key))
+                    if (value.isNotEmpty()) return value
+                }
+            }
+            return ""
+        }
         // 326 按时间升序合并：record 置顶，最终最新在最前；
         // 超量只取最新 1000，不让旧条目挤掉新条目。
         val dicts = (0 until rows.length())
@@ -13270,12 +13608,15 @@ class AppState(context: Context) {
                 rows.optJSONObject(it) != null
             }
         for (dict in dicts) {
-            var sourceId = ModuleJson.str(dict.opt("sourceId"))
-            if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("seriesId"))
-            if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("id"))
-            if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("dramaId"))
+            var sourceId = field(
+                dict, "sourceId", "seriesId", "id", "dramaId",
+                "videoId", "series_id", "video_id",
+            )
             sourceId = sourceId.removePrefix("$moduleId:")
-            val rawTitle = ModuleJson.str(dict.opt("title"))
+            val rawTitle = field(
+                dict, "title", "name", "dramaTitle",
+                "seriesTitle", "videoTitle", "drama_name",
+            )
             if (sourceId.isEmpty() && rawTitle.isEmpty()) {
                 dropped++
                 continue
@@ -13288,6 +13629,13 @@ class AppState(context: Context) {
             val title = rawTitle.ifEmpty { existing?.title ?: "" }
             if (title.isEmpty()) {
                 dropped++
+                if (droppedSampleKeys.isEmpty()) {
+                    val ks = mutableListOf<String>()
+                    val iter = dict.keys()
+                    while (iter.hasNext()) ks.add(iter.next())
+                    droppedSampleKeys =
+                        ks.take(12).joinToString(",")
+                }
                 continue
             }
             val label = ModuleJson.str(dict.opt("episodeLabel"))
@@ -13377,9 +13725,10 @@ class AppState(context: Context) {
                     ModuleJson.bool(dict.opt("isFavorite"))
                 else -> existing?.favorite ?: false
             }
-            val cover = ModuleJson.str(dict.opt("cover"))
-                .ifEmpty { ModuleJson.str(dict.opt("coverURL")) }
-                .ifEmpty { ModuleJson.str(dict.opt("coverUrl")) }
+            val cover = field(
+                dict, "cover", "coverURL", "coverUrl",
+                "poster", "posterUrl", "image", "thumb",
+            )
             val total = listOf(
                 "totalEpisodes", "episodeCount", "episode_count",
                 "totalEpisode",
@@ -13469,7 +13818,13 @@ class AppState(context: Context) {
         }
         if (dropped > 0) {
             DiaryStore.add(
-                "历史同步：模块 $moduleId 丢弃格式异常条目 $dropped 条",
+                "历史同步：模块 $moduleId 丢弃格式异常条目 " +
+                    "$dropped 条" +
+                    if (droppedSampleKeys.isNotEmpty()) {
+                        "，样本字段=$droppedSampleKeys"
+                    } else {
+                        ""
+                    },
             )
         }
         return merged
@@ -14095,6 +14450,9 @@ class AppState(context: Context) {
 
     companion object {
         val APP_VERSION: String = BuildConfig.VERSION_NAME
+        /** 关于页版本行同 iOS 格式：1.0.1.17 (build 508)。 */
+        val VERSION_TEXT: String =
+            "$APP_VERSION (build ${BuildConfig.VERSION_CODE})"
 
         /** 老版本宿主合成「推荐」分类 id，仅供老缓存迁移摘除。 */
         const val LEGACY_MIXED_CATEGORY_ID = "__mixed_recommend__"

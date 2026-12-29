@@ -55,6 +55,12 @@ data class HistoryEntry(
         }
 
     fun normalized(): HistoryEntry = copy(
+        // 本地修复（未发版）：旧条目 source 可能为空，
+        // isVisible 认空源=不可见，历史整条消失；dramaId
+        // 本就是「source:sourceId」，从前缀补回源。
+        source = source.ifEmpty {
+            dramaId.substringBefore(':', "")
+        },
         sourceId = resolvedSourceId,
         sharedKey = resolvedSharedKey,
     )
@@ -347,12 +353,15 @@ class HistoryStore(context: Context) {
     @Synchronized
     fun record(entry: HistoryEntry) {
         var next = entry.normalized()
-        // 506 重新观看即复活：同键勾选源墓碑一并清，
-        // 否则合并显示会被异源旧墓碑盖住
-        val reviveIds = sharedCounterparts(next)
-            .map { it.dramaId }.toSet() + next.dramaId
-        if (tombstones.keys.any { it in reviveIds }) {
-            tombstones = tombstones - reviveIds
+        // 删除防复活：不比墓碑新的记录（同步旧条目/
+        // 迟到进度回调）不许清墓碑把已删历史推回来；
+        // 真重新观看 updatedAt 为当前时刻必新于墓碑
+        val tomb = tombstones[next.dramaId]
+        if (tomb != null && next.updatedAt <= tomb) return
+        // 重新观看只清本条墓碑：同键共用源墓碑保留，
+        // 否则异源旧同步条目会借道复活原始条目
+        if (tomb != null) {
+            tombstones = tombstones - next.dramaId
             saveTombstones()
         }
         val old = entryFor(next.dramaId)
@@ -434,14 +443,14 @@ class HistoryStore(context: Context) {
     /** 收藏一条尚不在历史里的剧（详情页收藏）：建条目并置收藏。 */
     @Synchronized
     fun favoriteEntry(entry: HistoryEntry) {
-        val reviveIds = sharedCounterparts(entry.normalized())
-            .map { it.dramaId }.toSet() + entry.dramaId
-        if (favoriteTombstones.keys.any { it in reviveIds }) {
-            favoriteTombstones = favoriteTombstones - reviveIds
+        // 只清本条墓碑（同 record 口径），共用源墓碑
+        // 保留防异源旧同步借道复活
+        if (entry.dramaId in favoriteTombstones) {
+            favoriteTombstones = favoriteTombstones - entry.dramaId
             saveFavoriteTombstones()
         }
-        if (tombstones.keys.any { it in reviveIds }) {
-            tombstones = tombstones - reviveIds
+        if (entry.dramaId in tombstones) {
+            tombstones = tombstones - entry.dramaId
             saveTombstones()
         }
         if (entryFor(entry.dramaId) != null) {
@@ -585,7 +594,8 @@ class HistoryStore(context: Context) {
         val out = ArrayList<HistoryEntry>()
         for (i in 0 until array.length()) {
             val dict = array.optJSONObject(i) ?: continue
-            HistoryEntry.fromJSON(dict)?.let { out.add(it) }
+            HistoryEntry.fromJSON(dict)
+                ?.let { out.add(it.normalized()) }
         }
         // 历史文件若被旧版本写出重复 dramaId，读时去重，
         // 免得界面重复行、capped 按 id 集合截断时误伤
@@ -630,9 +640,11 @@ class HistoryStore(context: Context) {
                     }
                     if (tombs != null) {
                         val dict = JSONObject()
-                        // 墓碑只留最近 500 条，防无限膨胀。
+                        // 墓碑只留最近 2000 条（本地修复未发版：
+                        // 旧 500 条重启后更早删除墓碑丢失、
+                        // 同步可能复活；2000 条约几十 KB）。
                         tombs.entries.sortedByDescending { it.value }
-                            .take(500)
+                            .take(2000)
                             .forEach { dict.put(it.key, it.value) }
                         prefs.edit()
                             .putString(KEY_TOMBSTONES, dict.toString())
@@ -642,7 +654,7 @@ class HistoryStore(context: Context) {
                         val dict = JSONObject()
                         favTombs.entries
                             .sortedByDescending { it.value }
-                            .take(500)
+                            .take(2000)
                             .forEach { dict.put(it.key, it.value) }
                         prefs.edit()
                             .putString(
@@ -891,15 +903,8 @@ class SettingsStore(context: Context) {
     var autoPip: Boolean
         get() = getBoolean("autoPip", true)
         set(value) = put("autoPip", value)
-    /** auto / system / software。 */
-    var playerKernel: String
-        get() = getString("playerKernel", "auto")
-            .takeIf { it in listOf("auto", "system", "software") } ?: "auto"
-        set(value) = put("playerKernel", value)
-    /** 画质档位（0 = 自动最高）。 */
-    var quality: Int
-        get() = getInt("quality", 0)
-        set(value) = put("quality", value)
+    // playerKernel/quality 死属性已删：内核自动分工不可选、
+    // 画质档无消费点（旧存档同名键忽略，不崩）
 
     /** 506 共用历史与收藏勾选源：键缺失=默认
      *  ncat+dsxys；键存在（含空数组）=用户显式选择，

@@ -155,7 +155,12 @@ object UpdateChecker {
 
     sealed class Result {
         data class Available(val update: Update) : Result()
-        object UpToDate : Result()
+        /** 已最新：带回远端发布说明，「更新日志」入口
+         *  在已最新时也能真显示当前版说明，不只弹一句已最新。 */
+        data class UpToDate(
+            val notes: String = "",
+            val version: String = "",
+        ) : Result()
         data class Failed(val message: String) : Result()
     }
 
@@ -283,7 +288,7 @@ object UpdateChecker {
     private var lastCheckDetail: String = ""
 
     private fun checkInternal(context: Context, manual: Boolean): Result {
-        if (!manual && !checkEnabled(context)) return Result.UpToDate
+        if (!manual && !checkEnabled(context)) return Result.UpToDate()
         val current = currentVersion(context)
         if (parseVersion(current) == null) {
             return Result.Failed("应用版本号无效")
@@ -670,9 +675,14 @@ object UpdateChecker {
             return Result.Failed("更新服务器没有返回有效的版本号")
         }
         val cmp = compareVersions(version, current)
+        // 发布说明先截段（已最新/忽略/同版无更新时
+        // 「更新日志」也要能显示，见 Result.UpToDate）
+        val releaseNotes = currentReleaseNotes(
+            json.optString("body"), version,
+        ).take(MAX_NOTES_CHARS)
         if (cmp < 0) {
             lastCheckDetail = "远端 tag $version 低于当前"
-            return Result.UpToDate
+            return Result.UpToDate(releaseNotes, version)
         }
         val url = json.optString("html_url").trim()
         if (!url.startsWith(RELEASE_PREFIX)) {
@@ -698,7 +708,7 @@ object UpdateChecker {
             asset.sha256
         ) {
             lastCheckDetail = "该包此前校验失败被抑制，手动检查可重试"
-            return Result.UpToDate
+            return Result.UpToDate(releaseNotes, version)
         }
         if (cmp == 0) {
             // 同 versionName：tag 不变但资产可能已换包
@@ -714,18 +724,16 @@ object UpdateChecker {
                     "同版本资产 digest=" +
                         "${asset?.sha256?.take(12) ?: "无"}" +
                         " 与已装包一致或无法判定"
-                return Result.UpToDate
+                return Result.UpToDate(releaseNotes, version)
             }
         } else if (!manual && version == ignoredVersion(context)) {
             // 按版本号的忽略只管更高版本；同 versionName
             // 换包走 digest 忽略，旧忽略记录不误杀。
-            return Result.UpToDate
+            return Result.UpToDate(releaseNotes, version)
         }
         // 只展示本次变动：先截段再限长，此前整段截头
         // 显示的全是累积的旧条目、新的反而被砍掉。
-        val notes = currentReleaseNotes(
-            json.optString("body"), version,
-        ).take(MAX_NOTES_CHARS)
+        val notes = releaseNotes
         return Result.Available(
             Update(
                 version = version,

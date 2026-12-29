@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +59,8 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import com.lvguo.video.module.DanmakuItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
@@ -152,6 +155,13 @@ fun processDanmaku(
  * 出生、从右向左划过（9 秒/速度划过全屏），轨道数由覆盖
  * 区域决定；不拦截触摸。positionMsProvider 每次帧读播放器
  * 当前位置，暂停时画面冻结在当前时刻。
+ *
+ * 263 治理：轨道分配（全集 O(n×轨道)）走 Dispatchers.Default
+ * 不在主线程算，算完前不画（封面/画面先行）；maxOnScreen
+ * 同屏上限与 frameIntervalMs 降频给首页推荐流用（流内
+ * 滑动帧预算紧），播放页默认不限/不降频口径不变。
+ * 解析/合并在数据层 IO 线程（AppState.loadDanmaku），
+ * 这里只渲染已处理条目。
  */
 @Composable
 fun DanmakuOverlay(
@@ -159,15 +169,30 @@ fun DanmakuOverlay(
     prefs: DanmakuPrefs,
     positionMsProvider: () -> Long,
     modifier: Modifier = Modifier,
+    maxOnScreen: Int = Int.MAX_VALUE,
+    frameIntervalMs: Long = 0L,
 ) {
     // 帧时钟只写状态、只在 Canvas 绘制相位读：旧版 nowMs 在
     // 组合相位读，每帧整层重组+最多 80 个 Text 重新排版。
     // 现在每帧只重绘 Canvas，文字排版结果按内容缓存复用。
+    // 空表不起帧循环；降频时按帧时间节流；位置没变不写
+    // 状态（暂停冻结不空转重绘）
     val nowMsState = remember { mutableLongStateOf(0L) }
-    LaunchedEffect(items) {
+    LaunchedEffect(items, frameIntervalMs) {
+        if (items.isEmpty()) return@LaunchedEffect
+        var lastFrameMs = 0L
         while (true) {
-            withFrameMillis { }
-            nowMsState.longValue = positionMsProvider()
+            val frameMs = withFrameMillis { it }
+            if (frameIntervalMs > 0 &&
+                frameMs - lastFrameMs < frameIntervalMs
+            ) {
+                continue
+            }
+            lastFrameMs = frameMs
+            val pos = positionMsProvider()
+            if (pos != nowMsState.longValue) {
+                nowMsState.longValue = pos
+            }
         }
     }
     if (items.isEmpty()) return
@@ -182,9 +207,20 @@ fun DanmakuOverlay(
         )
         val travelSec = 9.0 / prefs.speed
         // 全集轨道分配缓存（对齐 iOS computeLanes）：只取决于
-        // 条目集/轨道数/宽度/字号/速度，算一次复用
-        val lanes = remember(items, laneCount, widthPx, prefs.scale, prefs.speed, density.density, density.fontScale) {
-            computeDanmakuLanes(items, laneCount, widthPx, prefs.scale, travelSec, density.density * density.fontScale)
+        // 条目集/轨道数/宽度/字号/速度，算一次复用。263：
+        // 上万条时主线程同步算会吃滑动帧，改后台线程算、
+        // 算完前 lanes 空表不画任何一条（不闪错位弹幕）
+        val lanes by produceState(
+            initialValue = emptyList<Int>(),
+            items, laneCount, widthPx, prefs.scale, prefs.speed,
+            density.density, density.fontScale,
+        ) {
+            value = withContext(Dispatchers.Default) {
+                computeDanmakuLanes(
+                    items, laneCount, widthPx, prefs.scale,
+                    travelSec, density.density * density.fontScale,
+                )
+            }
         }
         val textMeasurer = rememberTextMeasurer()
         // 排版缓存：同文（含合并计数）只排一次；样式变化整表失效
@@ -248,7 +284,9 @@ fun DanmakuOverlay(
                 // 355: 轨道满时放不下的条目 lane=-1 直接不画，
                 // 不再哈希硬塞重叠；上限随轨道数走
                 if (lanes.getOrElse(index) { -1 } < 0) continue
-                if (shown >= laneCount * 20) break
+                // 同屏上限：轨道物理上限与调用方上限取小
+                // （推荐流 40 条封顶，滑动不被弹幕排版拖）
+                if (shown >= minOf(laneCount * 20, maxOnScreen)) break
                 shown++
                 val text = item.displayText
                 if (layoutCache.size > 400) layoutCache.clear()

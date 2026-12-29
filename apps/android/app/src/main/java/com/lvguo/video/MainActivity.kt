@@ -61,6 +61,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
@@ -134,6 +135,7 @@ import com.lvguo.video.ui.HomeMode
 import com.lvguo.video.ui.HomeScreen
 import com.lvguo.video.ui.LocalIsPad
 import com.lvguo.video.ui.LocalIsTv
+import com.lvguo.video.ui.LocalGridDensity
 import com.lvguo.video.ui.LocalTvGridDensity
 import com.lvguo.video.ui.LoginWebViewScreen
 import com.lvguo.video.ui.TvImmersiveBackground
@@ -215,8 +217,11 @@ class MainActivity : ComponentActivity() {
         // libmpv 后台预热进池（256）：首播免引擎 init 等待
         com.lvguo.video.playback.MpvEngine.prewarm(this)
         handleDeepLink(intent)
-        // 下载/媒体通知权限（API 33+）：不授则通知不展示，服务照常
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+        // 通知权限（API 33+）只在推送设置开启时请求：
+        // 推送关着不弹权限框（下载前台服务照常跑，通知
+        // 不展示）；设置里打开推送时 LvguoApp 再请求
+        if (appState.settings.pushEnabled &&
+            android.os.Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(
                 android.Manifest.permission.POST_NOTIFICATIONS,
             ) != android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -315,7 +320,14 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         // 296 只有播放界面退出才自动小窗，首页/详情/设置退出不进
-        if (PipController.playerActive) PipController.enterPip?.invoke()
+        // 无画中画能力的机型（部分 OEM/低端机）直接跳过：
+        // enterPictureInPictureMode 在这类机型必失败，
+        // 后台播放靠 MediaSession 通知续播兜底，不崩
+        if (PipController.playerActive &&
+            com.lvguo.video.playback.LiveCompat.supportsPip(this)
+        ) {
+            runCatching { PipController.enterPip?.invoke() }
+        }
     }
 
     override fun onPictureInPictureModeChanged(
@@ -895,11 +907,20 @@ fun LvguoApp(
             isTv && dark -> Color(0xFF111827)
             isTv -> Color(0xFFF2F2F7)
             dark && settings.pureBlack -> Color.Black
+            dark && settings.eyeCare -> Color(0xFF171208) // 护眼深色暖棕底
             dark -> Color(0xFF0B0B0F) // 261: 纯黑开关旧版两分支同色无效
             settings.eyeCare -> Color(0xFFF5ECD7) // 496 护眼暖纸底
             else -> Color(0xFFF2F2F2) // 503 中性灰底去蓝紫
         },
-        surface = if (dark) Color(0xFF1C1C1E) else if (settings.eyeCare) Color(0xFFFBF3DE) else Color.White,
+        surface = if (dark && settings.eyeCare) {
+            Color(0xFF241B10)
+        } else if (dark) {
+            Color(0xFF1C1C1E)
+        } else if (settings.eyeCare) {
+            Color(0xFFFBF3DE)
+        } else {
+            Color.White
+        },
         onSurface = if (dark) Color.White else Color.Black,
         onSurfaceVariant = if (dark) Color(0xFF98989F) else Color(0xFF6C6C70),
         surfaceVariant = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
@@ -959,11 +980,9 @@ fun LvguoApp(
             listOf(Tab.HOME, Tab.FAVORITES, Tab.HISTORY, Tab.MINE)
         }
     }
-    LaunchedEffect(settings.historyTab, isTv) {
-        if (!isTv && !settings.historyTab &&
-            tab == Tab.HISTORY
-        ) tab = Tab.HOME
-    }
+    // historyTab 只管收藏页历史/收藏切换（LibraryScreen
+    // showHistory）；底栏历史页签恒在，关开关不把人从
+    // 历史页弹回首页（旧版弹回=历史页签点了没反应）
     val message = appState.message
     LaunchedEffect(message) {
         if (message != null) {
@@ -999,12 +1018,53 @@ fun LvguoApp(
             },
         )
     }
-    // 496 定时关闭真生效：到时退出应用
-    LaunchedEffect(settings.sleepTimerMin) {
-        if (settings.sleepTimerMin > 0) {
+    // 推送设置打开即请求通知权限（关着不请求，见启动处）
+    LaunchedEffect(settings.pushEnabled) {
+        if (settings.pushEnabled &&
+            android.os.Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != android.content.pm.PackageManager
+                .PERMISSION_GRANTED
+        ) {
+            (context as? Activity)?.requestPermissions(
+                arrayOf(
+                    android.Manifest.permission.POST_NOTIFICATIONS,
+                ),
+                7,
+            )
+        }
+    }
+    // 定时关闭：播放中计时（进播放页起算，退播放页清零
+    // 重计），到时退出应用；不在播放时不倒计时误杀
+    LaunchedEffect(settings.sleepTimerMin, playRequest != null) {
+        if (settings.sleepTimerMin > 0 && playRequest != null) {
             delay(settings.sleepTimerMin * 60_000L)
             (context as? Activity)?.finish()
         }
+    }
+    // 流量播放提醒确认（AppState.beginPlay 蜂窝首播拦截）
+    appState.trafficWarnTitle?.let { title ->
+        AlertDialog(
+            onDismissRequest = { appState.cancelTrafficPlay() },
+            title = { Text("流量播放提醒") },
+            text = {
+                Text(
+                    "当前是蜂窝网络，播放《$title》会消耗流量，" +
+                        "继续播放吗？本次打开应用只提醒这一次。",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { appState.confirmTrafficPlay() },
+                ) { Text("继续播放") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { appState.cancelTrafficPlay() },
+                ) { Text("取消") }
+            },
+        )
     }
     MaterialTheme(colorScheme = scheme, typography = androidx.compose.material3.Typography(
         bodyLarge = androidx.compose.ui.text.TextStyle(fontSize = 17.sp, lineHeight = 22.sp),
@@ -1021,6 +1081,7 @@ fun LvguoApp(
         LocalIsTv provides isTv, LocalIsPad provides isPad,
         LocalDensity provides effectiveDensity,
         LocalTvGridDensity provides settings.tvGridDensity,
+        LocalGridDensity provides settings.gridDensity,
         // TV 全局关水波纹：遥控确认键 90 余处 clickable
         // 仍跑 ripple 动画抢帧，焦点框已够反馈
         androidx.compose.foundation.LocalIndication provides
@@ -2110,7 +2171,6 @@ fun LvguoApp(
                         },
                         onRefresh = { appState.refreshDiagnostics() },
                         onClearCache = { appState.clearCache() },
-                        onBackup = { appState.exportBackup() },
                         )
                         }
                     }
@@ -2130,7 +2190,6 @@ fun LvguoApp(
                         ) {
                         ResourcesScreen(
                         modules = appState.modules,
-                        moduleHomeModes = appState.moduleHomeModes,
                         onBack = {
                             if (exitingKey == null) {
                                 exitingKey = "resources"
@@ -2138,9 +2197,6 @@ fun LvguoApp(
                         },
                         onSetCurrent = { appState.setCurrentModule(it) },
                         onToggleEnabled = { m, on -> appState.setModuleEnabled(m, on) },
-                        onSetModuleHomeMode = { m, mode ->
-                            appState.setModuleHomeMode(m.id, mode)
-                        },
                         onInstallFromUrl = { appState.installFromUrl(it) },
                         onInstallFromFile = onInstallFromFile,
                         catalogItems = appState.moduleCatalog,
@@ -2153,14 +2209,6 @@ fun LvguoApp(
                             appState.installCatalogModule(it)
                         },
                         onRemove = { appState.removeModule(it) },
-                        onModuleLogin = { appState.moduleAccountAction(it) },
-                        onModuleAccountLogin = { m, accountId, name ->
-                            appState.moduleAccountAction(
-                                m, accountId = accountId,
-                                accountName = name,
-                            )
-                        },
-                        onSyncHistory = { appState.syncHistory(it) },
                         onSetShortVideoMode = { m, on ->
                             appState.setShortVideoMode(m.id, on)
                         },
@@ -2479,6 +2527,19 @@ fun LvguoApp(
                                 }
                                 searchViaBottomBar = false
                             },
+                            // 推荐流设置真接线（旧版未传全走
+                            // 默认值：长按倍速/后台/弹幕开关
+                            // 在推荐流里改了没反应）
+                            longPressSpeed = settings.longPressSpeed,
+                            longPressBoostEnabled =
+                                settings.longPressBoostEnabled,
+                            backgroundPlay = settings.backgroundPlay,
+                            homeCarousel = settings.homeCarousel,
+                            danmakuEnabled = settings.danmakuEnabled,
+                            danmakuPrefs = settings.danmakuPrefs,
+                            onLoadFeedDanmaku = { drama, cb ->
+                                appState.loadDanmaku(drama, 0, cb)
+                            },
                             onFeedPageChanged = { appState.onFeedPageChanged(it) },
                             onFeedRetry = { appState.retryFeed(it) },
                             onFeedFirstFrame = {
@@ -2758,11 +2819,6 @@ fun LvguoApp(
                                     accountName = name,
                                 )
                             },
-                            onModuleRelogin = {
-                                appState.moduleAccountAction(
-                                    it, forceLogin = true,
-                                )
-                            },
                             onSyncHistory = { appState.syncHistory(it) },
                             onLvguoSyncNow = { appState.syncLvguoNow() },
                             onRefreshAccount = {
@@ -2775,35 +2831,17 @@ fun LvguoApp(
                                 appState.refreshDiagnostics()
                                 showDiagnostics = true
                             },
-                            onCheckUpdate = {
-                                appState.showMessage("当前版本 ${AppState.APP_VERSION}")
-                            },
-                            onBackup = { appState.exportBackup() },
-                            onRestore = {
-                                if (appState.hasBackup()) {
-                                    appState.restoreLatestBackup()
-                                } else {
-                                    onRestoreFromFile()
-                                }
-                            },
-                            diaryTokenDraft = appState.diaryTokenDraft,
-                            diaryTokenSaveFailed =
-                                appState.diaryTokenSaveFailed,
-                            diaryConnStatusText =
-                                appState.diaryConnStatusText,
                             diaryUploadStatusText =
                                 appState.diaryUploadStatusText,
                             diaryBusy = appState.diaryBusy,
-                            onDiaryTokenChange = {
-                                appState.updateDiaryToken(it)
-                            },
-                            onDiaryValidate = {
-                                appState.validateDiaryConnection()
-                            },
                             onDiaryManualUpload = {
                                 appState.manualDiaryUpload()
                             },
                             onOpenHistory = { tab = Tab.HISTORY },
+                            moduleHomeModes = appState.moduleHomeModes,
+                            onSetModuleHomeMode = { id, mode ->
+                                appState.setModuleHomeMode(id, mode)
+                            },
                             storage = appState.storageBreakdown,
                             onRefreshStorage = {
                                 appState.refreshStorage()
@@ -2811,29 +2849,6 @@ fun LvguoApp(
                             onClearCache = { appState.clearCache() },
                             onDeleteAllData = {
                                 appState.deleteAllData()
-                            },
-                            // 追剧跨源合并（历史/收藏才按源
-                            // 隔离），三家追剧一页看全带源标
-                            follows = appState.follows,
-                            onCheckFollows = {
-                                appState.checkFollowUpdates(force = true)
-                            },
-                            onUnfollow = { appState.unfollow(it) },
-                            onUnfollowBatch = {
-                                appState.unfollowBatch(it)
-                            },
-                            onOpenFollow = { entry ->
-                                openDrama(
-                                    UiDrama(
-                                        id = entry.dramaId,
-                                        source = entry.source,
-                                        sourceId = entry.sourceId,
-                                        title = entry.title,
-                                        coverUrl = entry.coverUrl,
-                                        totalEpisodes =
-                                            entry.latestEpisodes,
-                                    ),
-                                )
                             },
                             onBossKey = { onBossKey() },
                             onRelationAction = { m, action, extra, cb ->

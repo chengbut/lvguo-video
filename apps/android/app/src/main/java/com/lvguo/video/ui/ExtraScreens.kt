@@ -3032,9 +3032,7 @@ private fun TvSmsLoginBody(
  * 诊断页（10.5，对齐 iOS DiagnosticsView）：上半是数据层
  * 统计文本（版本/模块状态/下载任务/存储/日记），下半
  * 结构化区：内核记忆查看与清除、下载任务摘要、上次
- * 崩溃取证（10.6）、检查更新（9.10）、备份入口。
- * onBackup 由宿主接 AppState.exportBackup，未接时
- * 不摆按钮（不摆假入口）。
+ * 崩溃取证（10.6）、检查更新（9.10）。
  */
 @Composable
 fun DiagnosticsScreen(
@@ -3042,7 +3040,6 @@ fun DiagnosticsScreen(
     onBack: () -> Unit = {},
     onRefresh: () -> Unit = {},
     onClearCache: () -> Unit = {},
-    onBackup: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val isTv = LocalIsTv.current
@@ -3181,7 +3178,6 @@ fun DiagnosticsScreen(
                     modifier = Modifier
                         .tvFocusHighlight(RoundedCornerShape(50)),
                 ) { Text("清理缓存") }
-                // 496 本地备份导出已删
             }
             Spacer(Modifier.height(if (isTv) 32.dp else 96.dp))
         }

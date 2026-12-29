@@ -76,6 +76,11 @@ val LocalIsPad = compositionLocalOf { false }
  *  行式墙卡宽共用一份，手机/平板恒 standard 不受影响。 */
 val LocalTvGridDensity = compositionLocalOf { "standard" }
 
+/** 手机/平板网格密度档（compact/standard/large，
+ *  MainActivity 按 settings.gridDensity 注入）；
+ *  gridColumns 列数偏移与首页横卡列数共用。 */
+val LocalGridDensity = compositionLocalOf { "standard" }
+
 /**
  * TV 判定与 UpdateChecker.isTvFormFactor / Kernel 同口径：
  * tv flavor、UiMode 电视模式、leanback 特性、无触摸屏
@@ -158,8 +163,22 @@ fun gridColumns(): Int {
             }
             (base + offset).coerceIn(4, 9)
         }
-        LocalIsPad.current -> if (widthDp >= 900) 6 else 5
-        else -> 3
+        LocalIsPad.current -> {
+            val base = if (widthDp >= 900) 6 else 5
+            val offset = when (LocalGridDensity.current) {
+                "large" -> -1
+                "compact" -> 1
+                else -> 0
+            }
+            (base + offset).coerceIn(4, 7)
+        }
+        // 手机网格密度真生效：紧凑 4 列 / 标准 3 列 / 大卡 2 列
+        // （历史/收藏/搜索/榜单共用；首页横卡网格另按密度分列）
+        else -> when (LocalGridDensity.current) {
+            "compact" -> 4
+            "large" -> 2
+            else -> 3
+        }
     }
 }
 

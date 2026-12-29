@@ -70,7 +70,7 @@ sealed class UpdateFlowState {
         val file: File,
     ) : UpdateFlowState()
 
-    object UpToDate : UpdateFlowState()
+    data class UpToDate(val notes: String = "") : UpdateFlowState()
 
     data class Failed(
         val message: String,
@@ -190,8 +190,8 @@ class UpdateFlowController(
                         dialogVisible = true
                     }
                 }
-                UpdateChecker.Result.UpToDate -> {
-                    state = UpdateFlowState.UpToDate
+                is UpdateChecker.Result.UpToDate -> {
+                    state = UpdateFlowState.UpToDate(result.notes)
                     statusText = "已是最新版本"
                     dialogVisible = !silent
                 }
@@ -482,7 +482,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
         is UpdateFlowState.Ready -> "ready:${s.update.version}"
         is UpdateFlowState.NeedPermission ->
             "permission:${s.update.version}"
-        UpdateFlowState.UpToDate -> "uptodate"
+        is UpdateFlowState.UpToDate -> "uptodate"
         is UpdateFlowState.Failed ->
             "failed:${s.update?.version}:${s.message}"
     }
@@ -689,19 +689,38 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 }
             },
         )
-        UpdateFlowState.UpToDate -> GlassAlertDialog(
+        is UpdateFlowState.UpToDate -> GlassAlertDialog(
             onDismissRequest = { flow.dismissDialog() },
             title = { Text("已是最新版本") },
             text = {
-                Text(
-                    "当前已是最新版本：" +
-                        UpdateChecker.currentVersion(
-                            LocalContext.current,
-                        ) + "(" +
-                        UpdateChecker.currentVersionCode(
-                            LocalContext.current,
-                        ) + ")。",
-                )
+                Column {
+                    Text(
+                        "当前已是最新版本：" +
+                            UpdateChecker.currentVersion(
+                                LocalContext.current,
+                            ) + "(" +
+                            UpdateChecker.currentVersionCode(
+                                LocalContext.current,
+                            ) + ")。",
+                    )
+                    // 更新日志：已最新也显示当前版发布说明
+                    if (state.notes.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            state.notes,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 240.dp)
+                                .verticalScroll(
+                                    rememberScrollState(),
+                                ),
+                        )
+                    }
+                }
             },
             confirmButton = {
                 TextButton(

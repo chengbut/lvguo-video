@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,8 +20,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -48,6 +47,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -84,6 +85,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.graphics.StrokeCap
@@ -95,7 +98,6 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -251,7 +253,9 @@ data class UiSettings(
     val storageText: String = "",
     val versionText: String = "",
     // 496 跟进iOS设置：首页推荐/推送/定时/青少年护眼等
-    val homeLayout: String = "feed", // feed/grid
+    // 首页形态不在 UiSettings：按当前源每模块存
+    // moduleHomeModes[currentSourceId]（iOS 口径），
+    // 经 MineScreen 参数传入、setModuleHomeMode 回写
     val homeRandom: Boolean = true,
     val homeCarousel: Boolean = true,
     val homeLongPressDislike: Boolean = true,
@@ -262,15 +266,16 @@ data class UiSettings(
     val eyeCare: Boolean = false,
     val volumeBalance: Boolean = false,
     val privacyMode: Boolean = false,
-    val subtitleEnabled: Boolean = true,
-    val subtitleSize: String = "standard",
+    // 字幕设置已删：播放器字幕显示 305 起恒关、无字幕管线，
+    // 不留假开关（旧存档 subtitleEnabled/subtitleSize 键忽略）
     val trafficWarn: Boolean = true,
     val downloadNotify: Boolean = true,
     val fontScaleChoice: String = "standard",
     val gridDensity: String = "standard",
+    // showQualityBadge 旧键保留落盘兼容，手机无 UI 无消费点
     val showQualityBadge: Boolean = true,
-    val preferredSourceId: String = "",
-    val adultGateEnabled: Boolean = false,
+    // preferredSourceId/adultGateEnabled 已删：无 UI 无消费点
+    // 的死字段（旧存档同名键忽略，不崩）
     /** 506 共用历史与收藏勾选源（默认网飞猫+大师兄）。 */
     val sharedHistorySources: Set<String> =
         setOf("ncat", "dsxys"),
@@ -2583,6 +2588,7 @@ private fun MineDivider() {
 
 @Composable
 private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
+                      grouped: Boolean = false,
                       onChange: (Boolean) -> Unit) {
     val isTv = LocalIsTv.current
     Column {
@@ -2593,6 +2599,10 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
             Modifier.fillMaxWidth().heightIn(min = if (isTv) 56.dp else 48.dp) // 387 二级行收紧
                 .then(
                     if (isTv) {
+                        Modifier
+                    } else if (grouped) {
+                        // 关于页分组卡内行：卡底由 AboutCard 给，
+                        // 行本身不再自带白卡（iOS 同款分组）
                         Modifier
                     } else {
                         // 503 iOS 分组白卡：实心白/深灰，不半透玻璃发紫
@@ -2664,10 +2674,13 @@ private fun ValueRow(
     showChevron: Boolean = true,
     // TV 焦点交接注入（取消追剧后邻行请求焦点/消费）
     modifier: Modifier = Modifier,
+    grouped: Boolean = false,
+    subtitle: String = "",
+    picker: Boolean = false,
     onClick: () -> Unit = {},
 ) {
     // 长文案当副标题排（备份/删除等说明），短值右对齐（当前选择）
-    val longValue = value.length > 14
+    val longValue = subtitle.isEmpty() && value.length > 14
     val isTv = LocalIsTv.current
     Column {
         if (isTv) MineDivider()
@@ -2675,6 +2688,8 @@ private fun ValueRow(
             Modifier.fillMaxWidth().heightIn(min = if (isTv) 56.dp else 48.dp) // 387 二级行收紧
                 .then(
                     if (isTv) {
+                        Modifier
+                    } else if (grouped) {
                         Modifier
                     } else {
                         // 503 iOS 分组白卡：实心白/深灰，不半透玻璃发紫
@@ -2718,7 +2733,12 @@ private fun ValueRow(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(title, fontSize = 16.sp)
-                if (longValue) {
+                if (subtitle.isNotEmpty()) {
+                    Text(
+                        subtitle, fontSize = 13.sp, lineHeight = 17.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else if (longValue) {
                     Text(
                         value, fontSize = 12.sp, lineHeight = 16.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2734,7 +2754,14 @@ private fun ValueRow(
                 )
                 Spacer(Modifier.width(6.dp))
             }
-            if (showChevron) {
+            if (picker) {
+                // iOS picker 上下双箭头
+                Text(
+                    "⇅", fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                        .copy(alpha = 0.7f),
+                )
+            } else if (showChevron) {
                 LvIconView(
                     LvIcon.CHEVRON_RIGHT, size = 13.dp,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
@@ -2752,11 +2779,16 @@ private fun ChoiceRow(
     title: String,
     value: String,
     options: List<Pair<String, String>>,
+    grouped: Boolean = false,
+    subtitle: String = "",
     onPick: (String) -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
     val isTv = LocalIsTv.current
-    ValueRow(title, value) { open = true }
+    ValueRow(
+        title, value, grouped = grouped,
+        subtitle = subtitle, picker = grouped,
+    ) { open = true }
     if (open) {
         androidx.compose.ui.window.Dialog(
             onDismissRequest = { open = false },
@@ -2903,6 +2935,42 @@ private fun SectionTitle(text: String) {
         modifier = Modifier.padding(
             start = 20.dp, top = 14.dp, bottom = 2.dp,
         ),
+    )
+}
+
+/** 关于页 iOS 同款分组白卡（手机）：白底大圆角，行间
+ *  内缩分隔线；TV 不套卡、保持原行式焦点。 */
+@Composable
+private fun AboutCard(content: @Composable () -> Unit) {
+    if (LocalIsTv.current) {
+        content()
+        return
+    }
+    Column(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(iosCardColor(), RoundedCornerShape(24.dp))
+            .border(
+                0.5.dp,
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
+                RoundedCornerShape(24.dp),
+            )
+            .padding(vertical = 4.dp),
+    ) { content() }
+}
+
+@Composable
+private fun AboutDivider() {
+    if (LocalIsTv.current) return
+    Box(
+        Modifier.fillMaxWidth()
+            .padding(start = 16.dp)
+            .height(0.5.dp)
+            .background(
+                MaterialTheme.colorScheme.onSurface
+                    .copy(alpha = 0.10f),
+            ),
     )
 }
 
@@ -3082,6 +3150,7 @@ private fun MineEntryCard(
     onToggle: () -> Unit,
     initialFocus: Boolean = false,
     avatarUrl: String = "",
+    avatarBitmap: android.graphics.Bitmap? = null,
     // 386 卡内页脚入口（账号卡里的「下载」入口），
     // 摆在标题行下方、展开弹窗之外
     footer: (@Composable () -> Unit)? = null,
@@ -3091,11 +3160,8 @@ private fun MineEntryCard(
     // 389 我的页卡片动态尺寸：按屏高/字体缩放调整，
     // 小屏或大字体收紧、大屏舒展，一屏看全不截断，
     // 不写死数值。scale 约 0.82~1.12
-    val cfg = LocalConfiguration.current
-    val fontScale = LocalDensity.current.fontScale
     // 498 我的页照 iOS 截图原比例：不再放大（大块空），
     // 卡间距 12、内边距 18/14、图标圆 46、标题 17/副 13.5
-    val mineScale = 1f
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
         animationSpec = tween(
@@ -3158,7 +3224,15 @@ private fun MineEntryCard(
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (avatarUrl.isNotBlank()) {
+            if (avatarBitmap != null) {
+                Image(
+                    bitmap = avatarBitmap.asImageBitmap(),
+                    contentDescription = title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(46.dp)
+                        .clip(CircleShape),
+                )
+            } else if (avatarUrl.isNotBlank()) {
                 CoverImage(
                     avatarUrl, title,
                     Modifier.size(46.dp).clip(CircleShape),
@@ -3358,35 +3432,20 @@ fun MineScreen(
     /** 369 多账号槽位登录/退出（module, accountId, name）。 */
     onModuleAccountLogin: (UiModuleItem, String, String) -> Unit =
         { m, _, _ -> onModuleLogin(m) },
-    // 332 账号块同 iOS：已登录双钮并存，「登录」走重登
-    onModuleRelogin: (UiModuleItem) -> Unit = onModuleLogin,
     onSyncHistory: (UiModuleItem) -> Unit = {},
     onLvguoSyncNow: () -> Unit = {},
     onRefreshAccount: () -> Unit = {},
     onRefreshSync: () -> Unit = {},
     onDiagnostics: () -> Unit = {},
-    onCheckUpdate: () -> Unit = {},
-    onBackup: () -> Unit = {},
-    onRestore: () -> Unit = {},
-    diaryTokenDraft: String = "",
-    diaryTokenSaveFailed: Boolean = false,
-    diaryConnStatusText: String = "尚未检测",
     diaryUploadStatusText: String? = null,
     diaryBusy: Boolean = false,
-    onDiaryTokenChange: (String) -> Unit = {},
-    onDiaryValidate: () -> Unit = {},
     onDiaryManualUpload: () -> Unit = {},
     onOpenHistory: () -> Unit = {},
     storage: StorageBreakdown? = null,
     onRefreshStorage: () -> Unit = {},
     onClearCache: () -> Unit = {},
     onDeleteAllData: () -> Unit = {},
-    // 追剧（6.8）+ 老板键（12.6 安卓等价：快速隐藏）
-    follows: List<com.lvguo.video.data.FollowEntry> = emptyList(),
-    onCheckFollows: () -> Unit = {},
-    onUnfollow: (String) -> Unit = {},
-    onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit = {},
-    onUnfollowBatch: (List<String>) -> Unit = {},
+    // 老板键（快速隐藏）
     onBossKey: () -> Unit = {},
     // 357 我的页关注/粉丝列表与取消关注（源提供功能）
     onRelationAction: (
@@ -3403,6 +3462,12 @@ fun MineScreen(
     downloadsActiveCount: Int = 0,
     downloadsDoneCount: Int = 0,
     onOpenDownloads: () -> Unit = {},
+    /** 每模块首页形态 moduleId->feed/grid（iOS「首页呈现」
+     *  绑当前源值；无显式值时 ncat 默认网格、其余推荐流）。 */
+    moduleHomeModes: Map<String, String> = emptyMap(),
+    /** 首页形态变更走数据层 setModuleHomeMode（放冷门/
+     *  取消 feed 任务/forcedGrid 守门），不经整包设置。 */
+    onSetModuleHomeMode: (String, String) -> Unit = { _, _ -> },
 ) {
     val isTv = LocalIsTv.current
     // 真 TV 设备判定（不受界面模式手动档影响）：界面模式
@@ -3432,6 +3497,9 @@ fun MineScreen(
                         com.lvguo.video.data.DiaryStore.add(
                             "意见反馈：" + feedbackDraft.trim(),
                         )
+                        // 意见反馈真上报：写进日记后立即手动
+                        // 上报一轮，不等自动上报开关/下次失败
+                        onDiaryManualUpload()
                     }
                     feedbackDraft = ""
                     showFeedback = false
@@ -4074,8 +4142,6 @@ fun MineScreen(
         // 布局单独迭代）。控件一个不少：源同步/登录/退出、
         // 关注粉丝、多账号槽位都在详情区源账号分区里。
         val currentModule = modules.firstOrNull { it.isCurrent }
-        val hongguoModule = modules.firstOrNull { it.id == "lvguo" }
-            ?: modules.firstOrNull { it.name.contains("绿果视频") }
         val sourceAccountCard: @Composable () -> Unit = {
         Column(
             Modifier.fillMaxWidth()
@@ -4471,6 +4537,10 @@ fun MineScreen(
             }
         }
         }
+        // 头像更换 tick 上提到卡外：外层卡头像与展开区
+        // 头像共用，换图后两处一起刷新（旧版外层 remember
+        // 只认账号名，换图后卡面仍是旧头像）
+        var accountAvatarTick by remember { mutableStateOf(0) }
         MineEntryCard(
             kind = "sync",
             // 498 账号卡照 iOS：只显绿果账号名，永不回落源昵称/头像
@@ -4480,7 +4550,12 @@ fun MineScreen(
             } else {
                 "绿果账号 · 三端同步"
             },
+            // 头像只显绿果自定义新头像，永不回落源头像
             avatarUrl = "",
+            avatarBitmap = remember(lvguoAccount, accountAvatarTick) {
+                com.lvguo.video.data.LvguoSyncClient(mineContext)
+                    .avatarBitmap()
+            },
             expanded = expandedSection == "绿果账号",
             onToggle = {
                 expandedSection =
@@ -4558,6 +4633,18 @@ fun MineScreen(
             }
             var syncTick by remember { mutableStateOf(0) }
             var syncNotice by remember { mutableStateOf<String?>(null) }
+            val avatarPicker = rememberLauncherForActivityResult(
+                ActivityResultContracts.GetContent(),
+            ) { uri ->
+                if (uri != null) {
+                    val ok = syncClient.setAvatarFromUri(uri)
+                    syncNotice = if (ok) {
+                        accountAvatarTick++; "头像已更换"
+                    } else {
+                        "头像保存失败，请换一张图片"
+                    }
+                }
+            }
             var syncBusy by remember { mutableStateOf(false) }
             var pairCode by remember { mutableStateOf("") }
             var userDraft by remember { mutableStateOf("") }
@@ -4593,7 +4680,20 @@ fun MineScreen(
                         .padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    MineEntryIcon("sync", sizeDp = 52f)
+                    val customAvatar = remember(
+                        syncTick, accountAvatarTick,
+                    ) { syncClient.avatarBitmap() }
+                    if (customAvatar != null) {
+                        Image(
+                            bitmap = customAvatar.asImageBitmap(),
+                            contentDescription = "绿果账号头像",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(52.dp)
+                                .clip(CircleShape),
+                        )
+                    } else {
+                        MineEntryIcon("sync", sizeDp = 52f)
+                    }
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(
@@ -4602,23 +4702,38 @@ fun MineScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            if (loggedIn) "绿果账号 · 三端同步" else "未登录 · 本机记录",
+                            if (loggedIn) {
+                                val last = syncClient.lastSyncAt
+                                if (last > 0) {
+                                    "已登录 · 上次同步 " +
+                                        java.text.SimpleDateFormat(
+                                            "yyyy-MM-dd HH:mm",
+                                            java.util.Locale.CHINA,
+                                        ).format(java.util.Date(last))
+                                } else {
+                                    "已登录 · 尚未同步"
+                                }
+                            } else {
+                                "未登录 · 本机记录"
+                            },
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    if (loggedIn && !isTv) {
+                        TextButton(onClick = {
+                            avatarPicker.launch("image/*")
+                        }) {
+                            Text(
+                                "更换头像",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                 }
-                SectionTitle("账号")
             }
-            ValueRow(
-                "账号状态",
-                if (loggedIn) {
-                    "已登录 $accountName，安卓/iOS/电视同账号自动汇合"
-                } else {
-                    "未登录，历史/收藏/进度只保存在本机"
-                },
-                showChevron = false,
-            ) {}
+            if (!loggedIn) SectionTitle("账号")
             if (!loggedIn) {
                 ValueRow(
                     "配对登录（推荐）",
@@ -4724,6 +4839,14 @@ fun MineScreen(
                     }
                 }
             } else {
+                SectionTitle("跨设备同步")
+                ValueRow(
+                    "立即同步",
+                    "本机全部源的历史、收藏、进度与云端合并（新者胜），删除也会同步",
+                ) {
+                    onLvguoSyncNow()
+                    syncNotice = "同步中…"
+                }
                 // 配对登录无密码不触密钥信封，爱优腾等
                 // 会话同步密钥永不对齐（TV 0/3 根因）：
                 // 已登录态给密码对齐入口，同账号密码
@@ -4759,10 +4882,7 @@ fun MineScreen(
                         }
                     }
                 }
-                ValueRow("立即同步", "推拉历史/收藏/进度") {
-                    onLvguoSyncNow()
-                    syncNotice = "同步中…"
-                }
+                SectionTitle("手机号")
                 OutlinedTextField(
                     phoneDraft, { phoneDraft = it },
                     label = {
@@ -4854,6 +4974,7 @@ fun MineScreen(
                     onLvguoSyncNow()
                 }
             }
+            SectionTitle("说明")
             ValueRow(
                 "按源隔离",
                 "每个源的历史/收藏分开记、分开显示，" +
@@ -4999,10 +5120,15 @@ fun MineScreen(
             initialFocus = !isTv,
         ) {}
 
-        // 496 首页推荐设置（iOS顺序第一卡，手机）
+        // 496 首页推荐设置（iOS顺序第一卡，手机）；首页形态
+        // 绑当前源每模块值（iOS「首页呈现」口径），副标题
+        // 带当前源名；强制网格/短视频模式禁用并说明
         if (!isTv) MineEntryCard(
             kind = "appearance", title = "首页推荐设置",
-            subtitle = "推荐流/网格、真随机、轮播与不感兴趣",
+            subtitle = "当前源：" +
+                (modules.firstOrNull { it.isCurrent }?.name
+                    ?.ifBlank { null } ?: "未选择") +
+                " · 推荐流/网格、真随机、轮播与不感兴趣",
             expanded = expandedSection == "首页推荐",
             onToggle = {
                 expandedSection =
@@ -5010,21 +5136,48 @@ fun MineScreen(
             },
         ) {
             SectionTitle("推荐")
-            ChoiceRow(
-                "首页形态",
-                if (settings.homeLayout == "grid") "网格" else "推荐流",
-                listOf("feed" to "推荐流", "grid" to "网格"),
-            ) { onSettingsChange(settings.copy(homeLayout = it)) }
-            SwitchRow("真随机推荐", "每次打开顺序随机，不按固定排序", settings.homeRandom) {
+            val homeModule = modules.firstOrNull { it.isCurrent }
+            when {
+                homeModule == null -> ValueRow(
+                    "首页形态", "尚未选择源，选源后可设置",
+                    showChevron = false,
+                ) {}
+                homeModule.forcedGrid -> ValueRow(
+                    "首页形态",
+                    "网格 · 当前源「${homeModule.name}」强制网格，无法切换",
+                    showChevron = false,
+                ) {}
+                homeModule.shortVideoMode -> ValueRow(
+                    "首页形态",
+                    "推荐流 · 当前源「${homeModule.name}」短视频模式固定推荐流，关闭短视频模式后可切换",
+                    showChevron = false,
+                ) {}
+                else -> ChoiceRow(
+                    "首页形态（${homeModule.name}）",
+                    if ((moduleHomeModes[homeModule.id]
+                            ?: if (homeModule.id == "ncat") {
+                                "grid"
+                            } else {
+                                "feed"
+                            }) == "grid"
+                    ) {
+                        "网格"
+                    } else {
+                        "推荐流"
+                    },
+                    listOf("feed" to "推荐流", "grid" to "网格"),
+                ) { onSetModuleHomeMode(homeModule.id, it) }
+            }
+            SwitchRow("真随机推荐", "每次打开顺序随机；关闭后按源给的顺序显示（抖音官方推荐始终保序）", settings.homeRandom) {
                 onSettingsChange(settings.copy(homeRandom = it))
             }
             SwitchRow("大海报轮播", "网格顶部横版16:9轮播", settings.homeCarousel) {
                 onSettingsChange(settings.copy(homeCarousel = it))
             }
-            SwitchRow("长按不感兴趣", "长按卡片可标记不感兴趣", settings.homeLongPressDislike) {
+            SwitchRow("长按不感兴趣", "长按卡片可标记不感兴趣，标记后首页不再显示（已标记的关开关也不恢复）", settings.homeLongPressDislike) {
                 onSettingsChange(settings.copy(homeLongPressDislike = it))
             }
-            SwitchRow("下拉换一批", "下拉刷新换一批推荐", settings.pullRefreshBatch) {
+            SwitchRow("下拉换一批", "下拉刷新换一批推荐；关闭后下拉只重拉当前批、不换批不洗牌", settings.pullRefreshBatch) {
                 onSettingsChange(settings.copy(pullRefreshBatch = it))
             }
         }
@@ -5095,7 +5248,7 @@ fun MineScreen(
         MineEntryCard(
             modifier = tvCardOffsetModifier("播放"),
             kind = "playback", title = if (isTv) "播放" else "播放设置",
-            subtitle = if (isTv) "播放设置、弹幕、倍速与手势" else "倍速、画质、字幕、弹幕、手势与显示",
+            subtitle = if (isTv) "播放设置、弹幕、倍速与手势" else "倍速、弹幕、手势与显示",
             expanded = expandedSection == "播放",
             onToggle = {
                 expandedSection =
@@ -5152,8 +5305,34 @@ fun MineScreen(
             if (!isTv) SwitchRow("后台播放", "退到后台继续出声", settings.backgroundPlay) {
                 onSettingsChange(settings.copy(backgroundPlay = it))
             }
-            if (!isTv) SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
+            // 无画中画能力的机型不摆假开关
+            if (!isTv && com.lvguo.video.playback.LiveCompat
+                    .supportsPip(mineContext)
+            ) SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
                 onSettingsChange(settings.copy(autoPip = it))
+            }
+            // 灵动岛/实时活动分层说明：能力驱动无开关；
+            // 不支持的系统整行隐藏，未允许提升时指路系统设置
+            if (!isTv) when (com.lvguo.video.playback.LiveCompat
+                .capsuleState(mineContext)
+            ) {
+                com.lvguo.video.playback.LiveCompat
+                    .CapsuleState.AVAILABLE -> Text(
+                    "后台播放时状态栏显示实时活动胶囊（剧名、集数与播控）。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                )
+                com.lvguo.video.playback.LiveCompat
+                    .CapsuleState.NOT_ALLOWED -> Text(
+                    "实时活动胶囊未开启：去系统设置允许本应用的提升通知后，" +
+                        "后台播放会在状态栏显示胶囊；未开启时用媒体通知播控。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                )
+                com.lvguo.video.playback.LiveCompat
+                    .CapsuleState.UNSUPPORTED_SDK -> Unit
             }
             SwitchRow("自动播放下一集", "", settings.autoAdvance) {
                 onSettingsChange(settings.copy(autoAdvance = it))
@@ -5161,64 +5340,13 @@ fun MineScreen(
             SwitchRow("音量均衡", "减小集与集之间音量忽大忽小", settings.volumeBalance) {
                 onSettingsChange(settings.copy(volumeBalance = it))
             }
-            SwitchRow("流量播放提醒", "蜂窝网络播放前提醒", settings.trafficWarn) {
+            SwitchRow("流量播放提醒", "蜂窝网络下本次打开应用首次点播前提醒确认", settings.trafficWarn) {
                 onSettingsChange(settings.copy(trafficWarn = it))
             }
-            SectionTitle("字幕")
-            SwitchRow("字幕", "源提供字幕时显示；源无字幕则暂无", settings.subtitleEnabled) {
-                onSettingsChange(settings.copy(subtitleEnabled = it))
-            }
-            ChoiceRow(
-                "字幕字号",
-                when (settings.subtitleSize) {
-                    "small" -> "小"; "large" -> "大"; else -> "标准"
-                },
-                listOf("small" to "小", "standard" to "标准", "large" to "大"),
-            ) { onSettingsChange(settings.copy(subtitleSize = it)) }
-            // 日记自动上报（对齐 iOS「我的→播放」同组位置）：手机默认关、
-            // 令牌只存本机加密存储不进设置 JSON；TV 内置令牌全自动，
-            // 不显示开关（数据层强制有效开启，见 AppState）
-            if (!isTvDevice) SwitchRow(
-                "日记自动上报",
-                "令牌已内置，播放失败后自动上报，也可手动上报",
-                settings.diaryUploadEnabled,
-            ) {
-                onSettingsChange(settings.copy(diaryUploadEnabled = it))
-            }
-            if (settings.diaryUploadEnabled || isTvDevice) {
-                if (isTv) {
-                    Text(
-                        "已内置上报令牌，播放失败后自动上报，无需手动填写。",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
-                        modifier = Modifier.padding(
-                            horizontal = 20.dp, vertical = 4.dp,
-                        ),
-                    )
-                }
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (!isTv) {
-                        Spacer(Modifier.weight(1f))
-                        TextButton(
-                            onClick = onDiaryManualUpload, enabled = !diaryBusy,
-                        ) {
-                            Text("立即上报全部日记")
-                        }
-                    }
-                }
-                if (diaryUploadStatusText != null) {
-                    Text(
-                        diaryUploadStatusText,
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                    )
-                }
-            }
+            // 字幕设置已删：播放器字幕显示已删、无字幕管线，
+            // 不留假开关（见 UiSettings 注）
+            // 日记自动上报只在「关于」一处（去重复入口，
+            // TV 关于卡显自动上报状态行）
             SectionTitle(if (isTv) "显示" else "手势与显示")
             if (!isTv) SwitchRow("双击快进 / 快退", "双击画面外侧快进或快退 10 秒", settings.doubleTapSeek) {
                 onSettingsChange(settings.copy(doubleTapSeek = it))
@@ -5359,16 +5487,15 @@ fun MineScreen(
                 },
                 listOf("compact" to "紧凑", "standard" to "标准", "large" to "大卡"),
             ) { onSettingsChange(settings.copy(gridDensity = it)) }
-            if (!isTv) SwitchRow("画质角标", "卡片上显示画质标记", settings.showQualityBadge) {
-                onSettingsChange(settings.copy(showQualityBadge = it))
-            }
-            if (!isTv) SwitchRow("青少年模式", "封面全部模糊，限制成人内容露出", settings.youthMode) {
+            // 手机画质角标已删：卡片数据无画质字段，
+            // 开关无消费点属假开关（TV 播放器角标保留）
+            if (!isTv) SwitchRow("青少年模式", "封面全部模糊；开启期间不能把成人源设为当前源", settings.youthMode) {
                 onSettingsChange(settings.copy(youthMode = it))
             }
-            if (!isTv) SwitchRow("护眼模式", "暖纸色底，减少蓝光感", settings.eyeCare) {
+            if (!isTv) SwitchRow("护眼模式", "暖纸色底（深色下暖棕底），减少蓝光感", settings.eyeCare) {
                 onSettingsChange(settings.copy(eyeCare = it))
             }
-            if (!isTv) SwitchRow("隐私模式", "开启后不记录观看历史", settings.privacyMode) {
+            if (!isTv) SwitchRow("隐私模式", "开启后不记录观看历史（记录观看历史同时关闭）", settings.privacyMode) {
                 onSettingsChange(settings.copy(privacyMode = it, recordHistory = if (it) false else settings.recordHistory))
             }
             if (!isTv) ChoiceRow("主题色", when (settings.themeColor) {
@@ -5573,13 +5700,17 @@ fun MineScreen(
                 if (settings.blurCoversButton) {
                     "关闭后只模糊首页的封面"
                 } else {
-                    "需先打开在主页显示模糊封面按钮"
+                    "打开后连带显示主页模糊封面按钮"
                 },
                 settings.blurCoversButton && settings.blurAllCovers,
             ) {
-                if (settings.blurCoversButton) {
-                    onSettingsChange(settings.copy(blurAllCovers = it))
-                }
+                // 按钮未开时点此开关连带打开按钮，不摆点不动的假开关
+                onSettingsChange(
+                    settings.copy(
+                        blurCoversButton = true,
+                        blurAllCovers = it,
+                    ),
+                )
             }
             ChoiceRow(
                 "开屏自动模糊封面",
@@ -5593,14 +5724,6 @@ fun MineScreen(
                     "all" to "全部",
                 ),
             ) { onSettingsChange(settings.copy(blurCoversLaunch = it)) }
-            if (!settings.blurCoversButton) {
-                Text(
-                    "需先打开「在主页显示模糊封面按钮」后生效",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                )
-            }
         }
         MineEntryCard(
             modifier = tvCardOffsetModifier("存储"),
@@ -5653,7 +5776,9 @@ fun MineScreen(
                 onSettingsChange(settings.copy(downloadBySource = it))
             }
             ValueRow("我的下载", "查看已下载与下载中") { onOpenDownloads() }
-            SwitchRow("下载完成通知", "", settings.downloadNotify) {
+            // 下载完成通知手机只在推送设置一处（去重复入口）；
+            // TV 无推送卡，此处保留 TV 开关
+            if (isTv) SwitchRow("下载完成通知", "下载完成时通知（需先开启推送通知）", settings.downloadNotify) {
                 onSettingsChange(settings.copy(downloadNotify = it))
             }
             Text(
@@ -5758,16 +5883,16 @@ fun MineScreen(
             },
         ) {
             SectionTitle("通知")
-            SwitchRow("推送通知", "开启后请求系统通知权限；无推送内容时不打扰", settings.pushEnabled) {
+            SwitchRow("推送通知", "开启后请求系统通知权限，下载完成通知才发得出；关闭后不再请求权限、不发通知", settings.pushEnabled) {
                 onSettingsChange(settings.copy(pushEnabled = it))
             }
-            SwitchRow("下载完成通知", "下载完成时通知", settings.downloadNotify) {
+            SwitchRow("下载完成通知", "下载完成时通知（需先开启上方推送通知）", settings.downloadNotify) {
                 onSettingsChange(settings.copy(downloadNotify = it))
             }
         }
         if (!isTv) MineEntryCard(
             kind = "storage", title = "定时关闭",
-            subtitle = "默认定时时长，进播放器自动生效 · " +
+            subtitle = "播放中计时，到时退出应用 · " +
                 if (settings.sleepTimerMin == 0) "关闭" else "${settings.sleepTimerMin} 分钟后关闭",
             expanded = expandedSection == "定时",
             onToggle = {
@@ -5794,43 +5919,89 @@ fun MineScreen(
                     if (expandedSection == "我的系统") null else "我的系统"
             },
         ) {
-            // 503 关于顶部块（iOS build250）：图标+名+版本，
-            // 检查更新/更新日志并入块内，下方不重复
+            // 关于页照抄 iOS 两张截图（手机）：顶部图标+版本
+            // 卡（检查更新/更新日志并入）、模块状态、连接
+            // 方式+各站源跟随全局、日记上报、意见反馈；
+            // 使用条款等安卓入口保留在下方「更多」卡不删。
+            // 每项真接现有逻辑：更新走 updateFlow、连接方式
+            // 走 ProxySettings 代理、日记开关控自动上报、
+            // 手动上报/意见反馈真触发 manualDiaryUpload
             if (!isTv) {
-                Column(
-                    Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(iosCardColor(), RoundedCornerShape(16.dp))
-                        .border(
-                            0.5.dp,
-                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
-                            RoundedCornerShape(16.dp),
-                        )
-                        .padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    MineEntryIcon("diagnostics", sizeDp = 56f)
-                    Text("绿果视频", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        settings.versionText, fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        AccountCapsule("检查更新", dark = true) {
-                            updateFlow.startCheck(manual = true, autoDownload = true)
+                AboutCard {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        // iOS 图标：绿圆角方块+白播放框+绿三角
+                        Box(
+                            Modifier.size(64.dp)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(Color(0xFF34C759)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier.size(38.dp, 28.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.White),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "▶", fontSize = 15.sp,
+                                    color = Color(0xFF34C759),
+                                )
+                            }
                         }
-                        AccountCapsule("更新日志", dark = false) {
-                            updateFlow.startCheck(manual = true, autoDownload = false)
+                        Spacer(Modifier.width(14.dp))
+                        Column(
+                            verticalArrangement =
+                                Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                "绿果视频", fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                "绿果视频安卓版 " +
+                                    settings.versionText,
+                                fontSize = 15.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
                         }
                     }
+                    AboutDivider()
+                    ValueRow(
+                        "检查更新",
+                        updateFlow.statusText,
+                        grouped = true,
+                    ) {
+                        updateFlow.startCheck(
+                            manual = true, autoDownload = true,
+                        )
+                    }
+                    AboutDivider()
+                    ValueRow(
+                        "更新日志", "",
+                        grouped = true,
+                        subtitle = "点按查看更新日志（联网拉取最新版说明）",
+                    ) {
+                        updateFlow.startCheck(
+                            manual = true, autoDownload = false,
+                        )
+                    }
+                }
+                AboutCard {
+                    ValueRow(
+                        "模块状态",
+                        "已安装 ${modules.size} 个 · 当前：" +
+                            (modules.firstOrNull { it.isCurrent }
+                                ?.name?.ifBlank { null } ?: "无"),
+                        grouped = true,
+                    ) { onOpenResources() }
                 }
             }
-            if (!isTv) ValueRow("意见反馈", "直接写入日记随自动上传") {
-                showFeedback = true
-            }
-            SectionTitle("代理")
+            if (isTv) SectionTitle("代理")
             if (settings.proxyMode == "manual" &&
                 com.lvguo.video.data.ProxySettings
                     .parseProxy(settings.proxyUrl) == null
@@ -5842,6 +6013,7 @@ fun MineScreen(
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
             }
+            AboutCard {
             ChoiceRow(
                 "连接方式",
                 when (settings.proxyMode) {
@@ -5853,6 +6025,14 @@ fun MineScreen(
                     "auto" to "自动", "direct" to "直连",
                     "manual" to "手动代理",
                 ),
+                grouped = !isTv,
+                subtitle = if (isTv) {
+                    ""
+                } else when (settings.proxyMode) {
+                    "direct" -> "不使用代理，直接连接"
+                    "manual" -> "使用手动填写的代理地址"
+                    else -> "使用系统静态代理；未配置时直连"
+                },
             ) { pick ->
                 if (isTv && pick == "manual" &&
                     settings.proxyUrl.isBlank()
@@ -5895,14 +6075,17 @@ fun MineScreen(
                         showChevron = false,
                     )
                 } else {
+                    AboutDivider()
                     ValueRow(
                         "代理地址",
                         if (settings.proxyUrl.isBlank()) "未设置" else "已设置",
+                        grouped = true,
                     ) {
                         proxyDraft = settings.proxyUrl
                         proxyEditTarget = ""
                     }
                 }
+            }
             }
             val proxyModules = modules
             if (proxyModules.isNotEmpty()) {
@@ -5912,7 +6095,9 @@ fun MineScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                 )
-                proxyModules.forEach { module ->
+                AboutCard {
+                proxyModules.forEachIndexed { index, module ->
+                    if (index > 0) AboutDivider()
                     val mode = settings.sourceProxyModes[module.id] ?: "follow"
                     ChoiceRow(
                         module.name,
@@ -5926,6 +6111,7 @@ fun MineScreen(
                             "follow" to "跟随全局", "auto" to "自动",
                             "direct" to "直连", "manual" to "手动代理",
                         ),
+                        grouped = !isTv,
                     ) { pick ->
                         when {
                             pick == "follow" -> onSettingsChange(
@@ -5963,7 +6149,11 @@ fun MineScreen(
                                 showChevron = false,
                             )
                         } else {
-                            ValueRow("${module.name} · 代理地址", "已设置") {
+                            AboutDivider()
+                            ValueRow(
+                                "${module.name} · 代理地址", "已设置",
+                                grouped = true,
+                            ) {
                                 proxyDraft =
                                     settings.sourceProxyUrls[module.id] ?: ""
                                 proxyEditTarget = module.id
@@ -5971,18 +6161,83 @@ fun MineScreen(
                         }
                     }
                 }
+                }
+            }
+            // 日记上报 + 意见反馈（iOS 截图同款卡）：
+            // 开关真控自动上报（AppState settingsProvider），
+            // 手动上报真触发，意见反馈写日记后立即上报。
+            // TV 内置令牌强制自动上报，只显状态行不摆假开关
+            if (isTv) {
+                ValueRow(
+                    "日记自动上报",
+                    "已开启 · 播放失败后自动上报（已脱敏）",
+                    showChevron = false,
+                )
+            }
+            if (!isTv) {
+                AboutCard {
+                    SwitchRow(
+                        "日记自动上报",
+                        "播放失败时自动上报（已脱敏）",
+                        settings.diaryUploadEnabled,
+                        grouped = true,
+                    ) {
+                        onSettingsChange(
+                            settings.copy(diaryUploadEnabled = it),
+                        )
+                    }
+                    AboutDivider()
+                    ValueRow(
+                        "手动上报",
+                        if (diaryBusy) {
+                            "上报中…"
+                        } else {
+                            "立即上报全部日记"
+                        },
+                        grouped = true,
+                    ) { if (!diaryBusy) onDiaryManualUpload() }
+                    if (diaryUploadStatusText != null) {
+                        Text(
+                            diaryUploadStatusText,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 4.dp,
+                            ),
+                        )
+                    }
+                }
+                AboutCard {
+                    ValueRow(
+                        "意见反馈", "",
+                        grouped = true,
+                        subtitle = "写下问题或建议，随日记一起上报",
+                    ) { showFeedback = true }
+                }
             }
             // 496 本地备份导出/恢复已删（云端账号同步保留）
+            // 安卓保留入口（照抄 iOS 不删）：观看记录/诊断/
+            // 老板键/使用条款/自动检查更新收进「更多」卡，
+            // 使用条款点开真条款内容（showTerms 弹窗）
             SectionTitle(if (isTv) "诊断" else "更多")
-            // 观看记录分组入口（9.1 对齐 iOS MineView）：恒显，
-            // 底栏历史页签关闭时这是唯一入口
+            AboutCard {
             ValueRow(
                 "观看记录",
                 if (settings.historyTab) "" else "收藏页历史切换已关闭，从这里打开",
+                grouped = !isTv,
             ) { onOpenHistory() }
-            ValueRow("诊断", "") { onDiagnostics() }
-            ValueRow("老板键（快速隐藏）", "暂停播放并退到后台") { onBossKey() }
-            ValueRow("使用条款", "") { showTerms = true }
+            AboutDivider()
+            ValueRow("诊断", "", grouped = !isTv) { onDiagnostics() }
+            AboutDivider()
+            ValueRow(
+                "老板键（快速隐藏）", "暂停播放并退到后台",
+                grouped = !isTv,
+            ) { onBossKey() }
+            AboutDivider()
+            ValueRow("使用条款", "", grouped = !isTv) {
+                showTerms = true
+            }
             // 检查更新（自动更新流程）：手动点下即查，查到
             // 新版自动下载，下完弹「立即安装」；下载中再点
             // 重新打开进度弹窗
@@ -5998,14 +6253,17 @@ fun MineScreen(
                     manual = true, autoDownload = true,
                 )
             }
+            AboutDivider()
             SwitchRow(
                 "自动检查更新",
                 "启动时自动检查并下载新版本，下载完提示安装；" +
                     "关掉即不再自动更新",
                 autoUpdate,
+                grouped = !isTv,
             ) {
                 autoUpdate = it
                 UpdateChecker.setCheckEnabled(mineContext, it)
+            }
             }
         }
         // TV 追剧卡已去（与手机一致无追剧入口，
@@ -6072,6 +6330,9 @@ private fun ModuleCapsuleButton(
     text: String,
     prominent: Boolean = false,
     destructive: Boolean = false,
+    // iOS 设为当前/当前使用中浅绿胶囊：绿字 + 绿 0.16 底，
+    // 禁用时同色变淡（不藏起来，同 iOS compactCapsule）
+    green: Boolean = false,
     busy: Boolean = false,
     enabled: Boolean = true,
     // TV 焦点交接注入（同卡按钮请求焦点/消费）
@@ -6085,6 +6346,11 @@ private fun ModuleCapsuleButton(
     // 前景/底收口 onSurface：TV 深色白字浅底、浅色黑字
     // 浅灰底，随 tvThemeMode 翻，不再写死白
     val fg = when {
+        green -> (if (glassDark()) {
+            Color(0xFF30D158)
+        } else {
+            Color(0xFF0D8C40)
+        }).copy(alpha = if (enabled) 1f else 0.45f)
         !enabled -> if (isTvBtn) {
             MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
         } else {
@@ -6095,6 +6361,8 @@ private fun ModuleCapsuleButton(
         else -> MaterialTheme.colorScheme.onSurface
     }
     val bg = when {
+        green -> Color(0xFF34C759)
+            .copy(alpha = if (enabled) 0.16f else 0.10f)
         prominent && enabled -> MaterialTheme.colorScheme.onSurface
         destructive -> MaterialTheme.colorScheme.error.copy(alpha = 0.10f)
         isTvBtn -> MaterialTheme.colorScheme.onSurface
@@ -6126,7 +6394,11 @@ private fun ModuleCapsuleButton(
                         RoundedCornerShape(50),
                         elevation = 1.dp, dense = true,
                     ).background(
-                        if (destructive) bg else Color.Transparent,
+                        if (destructive || green) {
+                            bg
+                        } else {
+                            Color.Transparent
+                        },
                     )
                 },
             )
@@ -6324,15 +6596,6 @@ private fun StoreModuleCard(
 
 /** 已安装卡首页展示初值：显式设置优先，网飞猫
  *  ncat 没选过默认网格，其余默认推荐流。 */
-private fun defaultModuleHomeMode(
-    modes: Map<String, String>,
-    moduleId: String,
-): String = when (modes[moduleId]) {
-    "grid" -> "grid"
-    "feed" -> "feed"
-    else -> if (moduleId == "ncat") "grid" else "feed"
-}
-
 /** 354 分组标题（非18+ / 18+，资源页与模块仓库共用）。 */
 @Composable
 private fun ModuleGroupTitle(text: String) {
@@ -6440,26 +6703,26 @@ private fun BigCapsuleRow(
 }
 
 /**
- * 354 已安装模块卡（紧凑）：名/当前/成人标 + 启停开关，
- * 动作全小胶囊 FlowRow 自动换行不截断——设为当前、
- * 更新（有新版时）、模块登录/同步历史（仅账号源）、
- * 卸载；末行首页展示推荐流/网格。
+ * 资源页已安装模块卡（对齐 iOS ResourcesView 定版）：
+ * 当前源整宽大卡、其余半宽紧凑块。块内只留名称/版本、
+ * 启用开关、设为当前浅绿胶囊、右上角「…」菜单（卸载
+ * 走既有二次确认弹窗）；模块登录/退出/同步历史与账号页
+ * 重复，已从块内删掉（账号页当前源区已有，含多账号槽，
+ * 非当前源先设为当前再去账号页，同 iOS 口径）。
+ * 推荐流/网格只在「首页推荐设置」一处（对齐 iOS），
+ * 资源页不摆首页展示分段；短视频模式紧凑一行小开关。
+ * 更新胶囊保留（有新版时）。TV 无触摸菜单：卸载保留
+ * 显式胶囊、启停保留胶囊钮保遥控焦点。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InstalledModuleCard(
     module: UiModuleItem,
     adult: Boolean,
-    homeMode: String,
     storeUpdate: CatalogModuleItem?,
+    isCurrentCard: Boolean = false,
     onSetCurrent: (UiModuleItem) -> Unit,
     onToggleEnabled: (UiModuleItem, Boolean) -> Unit,
-    onSetModuleHomeMode: (UiModuleItem, String) -> Unit,
     onRemoveRequest: (UiModuleItem) -> Unit,
-    onModuleLogin: (UiModuleItem) -> Unit,
-    onModuleAccountLogin: (UiModuleItem, String, String) -> Unit =
-        { m, _, _ -> onModuleLogin(m) },
-    onSyncHistory: (UiModuleItem) -> Unit,
     onUpdateRequest: (CatalogModuleItem) -> Unit,
     onSetShortVideoMode: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
 ) {
@@ -6472,6 +6735,7 @@ private fun InstalledModuleCard(
     var armedAction by remember { mutableStateOf<String?>(null) }
     var returnTick by remember { mutableStateOf(0) }
     var returnArmed by remember { mutableStateOf(false) }
+    var menuExpanded by remember { mutableStateOf(false) }
     LaunchedEffect(isCurrentSource, storeUpdate == null) {
         if (armedAction == "current" && isCurrentSource) {
             returnArmed = true
@@ -6484,52 +6748,127 @@ private fun InstalledModuleCard(
             armedAction = null
         }
     }
-    GlassCard(Modifier.fillMaxWidth()) {
-        // 316 每源高度压缩:内垫16->10,行距收紧
+    // 同排等高填满（同 iOS 网格块 maxHeight 填满），
+    // 内容顶对齐，短块不留参差底边
+    GlassCard(
+        Modifier.fillMaxWidth().fillMaxHeight(),
+        radius = if (isCurrentCard) 20.dp else 14.dp,
+    ) {
         Column(
             Modifier.padding(
-                horizontal = if (LocalIsTv.current) 18.dp else 14.dp,
-                vertical = if (LocalIsTv.current) 14.dp else 10.dp,
+                horizontal = when {
+                    isTvCard -> 18.dp
+                    isCurrentCard -> 16.dp
+                    else -> 10.dp
+                },
+                vertical = when {
+                    isTvCard -> 14.dp
+                    isCurrentCard -> 14.dp
+                    else -> 10.dp
+                },
             ),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(
-                    Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            m.name,
-                            fontSize = if (LocalIsTv.current) 17.sp else 16.sp,
-                            color = tvTitleColor(),
-                            fontWeight = if (isCurrentSource) {
-                                FontWeight.SemiBold
-                            } else {
-                                FontWeight.Normal
+            // 名称行：名字独占权重，不再与大开关挤同一行
+            // 截断（旧版「大师兄影…」「douyin · v1…」）；
+            // 右上角只留「…」菜单（卸载二次确认）
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    m.name,
+                    fontSize = when {
+                        isTvCard -> 17.sp
+                        isCurrentCard -> 17.sp
+                        else -> 15.sp
+                    },
+                    color = tvTitleColor(),
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isCurrentSource) CurrentBadge()
+                if (adult) AdultBadge()
+                if (!isTvCard) {
+                    Box {
+                        val dotColor = MaterialTheme.colorScheme
+                            .onSurfaceVariant
+                        Box(
+                            Modifier.size(32.dp)
+                                .clip(CircleShape)
+                                .border(
+                                    1.dp,
+                                    MaterialTheme.colorScheme
+                                        .onSurface
+                                        .copy(alpha = 0.14f),
+                                    CircleShape,
+                                )
+                                .clickable { menuExpanded = true }
+                                .semantics {
+                                    contentDescription = "更多操作"
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Canvas(Modifier.size(16.dp)) {
+                                val r = 1.6.dp.toPx()
+                                val cy = size.height / 2
+                                listOf(0.22f, 0.5f, 0.78f)
+                                    .forEach { fx ->
+                                        drawCircle(
+                                            color = dotColor,
+                                            radius = r,
+                                            center = Offset(
+                                                size.width * fx, cy,
+                                            ),
+                                        )
+                                    }
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = {
+                                menuExpanded = false
                             },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (isCurrentSource) CurrentBadge()
-                        if (adult) AdultBadge()
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "卸载",
+                                        color = MaterialTheme
+                                            .colorScheme.error,
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemoveRequest(m)
+                                },
+                            )
+                        }
                     }
-                    Text(
-                        listOf(
-                            m.id,
-                            m.version.takeIf { it.isNotBlank() }
-                                ?.let { "v$it" } ?: "",
-                        ).filter { it.isNotBlank() }
-                            .joinToString(" · "),
-                        fontSize = 12.sp,
-                        color = tvSubColor(),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
-                if (LocalIsTv.current) {
+            }
+            // 版本 + 启用行（同 iOS 紧凑块第二行）：开关
+            // 缩小档，不再 52dp 大开关占半块宽
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    listOf(
+                        m.id,
+                        m.version.takeIf { it.isNotBlank() }
+                            ?.let { "v$it" } ?: "",
+                    ).filter { it.isNotBlank() }
+                        .joinToString(" · "),
+                    fontSize = 12.sp,
+                    color = tvSubColor(),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isTvCard) {
                     ModuleCapsuleButton(
                         text = if (m.enabled) "停用" else "启用",
                         modifier = if (returnArmed) {
@@ -6541,29 +6880,52 @@ private fun InstalledModuleCard(
                         } else {
                             Modifier
                         },
-                        onClick = { onToggleEnabled(m, !m.enabled) },
+                        onClick = {
+                            onToggleEnabled(m, !m.enabled)
+                        },
                     )
                 } else {
+                    // 紧凑块不摆「启用」标签：id · 版本 +
+                    // 标签 + 开关半宽放不下会截断版本，
+                    // 开关语义走无障碍名（当前大卡空间足，
+                    // 保留标签同 iOS）
+                    if (isCurrentCard) {
+                        Text(
+                            "启用", fontSize = 12.sp,
+                            color = tvSubColor(),
+                        )
+                    }
                     GlassSwitch(
                         m.enabled, { onToggleEnabled(m, it) },
-                        modifier = Modifier.size(52.dp, 32.dp),
+                        modifier = Modifier.size(
+                            if (isCurrentCard) 46.dp else 42.dp,
+                            if (isCurrentCard) 27.dp else 25.dp,
+                        ).semantics {
+                            contentDescription = "${m.name}启用开关"
+                        },
                         style = lvGlassStyle(),
-                    ) // 493 Kyant玻璃开关(TV 走胶囊钮)
+                    )
                 }
             }
-            Spacer(Modifier.height(6.dp))
-            // 352 按钮多时自动换行，卸载不再被挤成「卸」
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(
-                    if (LocalIsTv.current) 10.dp else 6.dp,
-                ),
-                verticalArrangement = Arrangement.spacedBy(
-                    if (LocalIsTv.current) 10.dp else 6.dp,
-                ),
+            // 动作行：只留设为当前浅绿胶囊（当前源显
+            // 「当前使用中」状态胶囊）+ 更新（有新版时）；
+            // TV 另加显式卸载胶囊保遥控可达
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (!isCurrentSource) {
+                if (isCurrentSource) {
+                    ModuleCapsuleButton(
+                        text = "✓ 当前使用中",
+                        green = true,
+                        enabled = false,
+                        keepFocusable = isTvCard,
+                        onClick = {},
+                    )
+                } else {
                     ModuleCapsuleButton(
                         text = "设为当前",
+                        green = true,
                         enabled = m.enabled,
                         onClick = {
                             if (isTvCard) armedAction = "current"
@@ -6587,75 +6949,20 @@ private fun InstalledModuleCard(
                         },
                     )
                 }
-                // 328/354 只有账号源（红果/抖音）显示
-                // 登录+同步历史，其他源隐藏。
-                if (m.hasLogin && m.hasMultiAccount && m.accounts.isNotEmpty()) {
-                    // 369 多账号：每平台一个登录胶囊；
-                    // 379 文案统一「X 退出/登录」（已登录
-                    // 点按是退出，不再写「X已登录」误导），
-                    // compact 档 + key(slot.id) 防 TV 焦点串行
-                    m.accounts.forEach { slot ->
-                        androidx.compose.runtime.key(slot.id) {
-                            GlassChip(
-                                text = slot.name + if (slot.loggedIn) {
-                                    " 退出"
-                                } else {
-                                    " 登录"
-                                },
-                                selected = slot.loggedIn,
-                                compact = true,
-                                danger = slot.loggedIn,
-                            ) {
-                                onModuleAccountLogin(
-                                    m, slot.id, slot.name,
-                                )
-                            }
-                        }
-                    }
-                } else if (m.hasLogin) {
+                if (isTvCard) {
+                    Spacer(Modifier.weight(1f))
                     ModuleCapsuleButton(
-                        text = if (m.accountLoggedIn) {
-                            "退出登录"
-                        } else {
-                            "登录"
-                        },
-                        onClick = { onModuleLogin(m) },
+                        text = "卸载", destructive = true,
+                        onClick = { onRemoveRequest(m) },
                     )
                 }
-                if (m.hasLogin) {
-                    ModuleCapsuleButton(
-                        text = "同步历史",
-                        onClick = { onSyncHistory(m) },
-                    )
-                }
-                ModuleCapsuleButton(
-                    text = "卸载", destructive = true,
-                    onClick = { onRemoveRequest(m) },
-                )
             }
-            // 375 强制网格源收掉首页展示控件（无推荐流可选）
-            if (!m.forcedGrid) {
-            Spacer(Modifier.height(6.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    "首页展示", fontSize = 12.sp,
-                    color = tvSubColor(),
-                )
-                GlassChip(
-                    "推荐流", selected = homeMode == "feed",
-                    small = true,
-                ) { onSetModuleHomeMode(m, "feed") }
-                GlassChip(
-                    "网格", selected = homeMode == "grid",
-                    small = true,
-                ) { onSetModuleHomeMode(m, "grid") }
-            }
-            }
+            // 本地对齐 iOS（未发版）：推荐流/网格只在
+            // 「首页推荐设置」一处切换，资源页删首页展示
+            // 分段（含强制网格静态行），不重复不冲突。
+            // 短视频模式（源声明开关）：紧凑一行小开关，
+            // 只标签+开关，不摆说明撑高（同 iOS）
             if (m.hasShortVideo && !m.forcedGrid) {
-                Spacer(Modifier.height(6.dp))
                 Row(
                     Modifier
                         .tvFocusHighlight(RoundedCornerShape(12.dp))
@@ -6664,17 +6971,20 @@ private fun InstalledModuleCard(
                         }
                         .padding(horizontal = 4.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement =
+                        Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         "短视频模式", fontSize = 12.sp,
                         color = tvSubColor(),
                         modifier = Modifier.weight(1f),
                     )
-                    if (LocalIsTv.current) {
+                    if (isTvCard) {
                         Switch(
                             checked = m.shortVideoMode,
-                            onCheckedChange = { onSetShortVideoMode(m, it) },
+                            onCheckedChange = {
+                                onSetShortVideoMode(m, it)
+                            },
                             modifier = Modifier.focusProperties {
                                 canFocus = false
                             },
@@ -6683,7 +6993,7 @@ private fun InstalledModuleCard(
                         GlassSwitch(
                             m.shortVideoMode,
                             { onSetShortVideoMode(m, it) },
-                            modifier = Modifier.size(52.dp, 32.dp),
+                            modifier = Modifier.size(42.dp, 25.dp),
                             style = lvGlassStyle(),
                         )
                     }
@@ -6701,15 +7011,15 @@ private fun InstalledModuleCard(
  * 先认 UiModuleItem.adult（manifest 声明），仓库索引
  * 已拉到时再以索引 adult 兜底（本地装的模块不在索引
  * 里时靠前者）。卸载先确认并说明保留数据。
+ * 登录/同步历史入口在账号页当前源区，资源块内不再重复
+ * 摆（对齐 iOS）；推荐流/网格只在首页推荐设置一处。
  */
 @Composable
 fun ResourcesScreen(
     modules: List<UiModuleItem>,
-    moduleHomeModes: Map<String, String> = emptyMap(),
     onBack: () -> Unit = {},
     onSetCurrent: (UiModuleItem) -> Unit = {},
     onToggleEnabled: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
-    onSetModuleHomeMode: (UiModuleItem, String) -> Unit = { _, _ -> },
     onInstallFromUrl: (String) -> Unit = {},
     onInstallFromFile: () -> Unit = {},
     catalogItems: List<CatalogModuleItem> = emptyList(),
@@ -6718,10 +7028,6 @@ fun ResourcesScreen(
     onRefreshCatalog: () -> Unit = {},
     onInstallCatalogModule: (CatalogModuleItem) -> Unit = {},
     onRemove: (UiModuleItem) -> Unit = {},
-    onModuleLogin: (UiModuleItem) -> Unit = {},
-    onModuleAccountLogin: (UiModuleItem, String, String) -> Unit =
-        { m, _, _ -> onModuleLogin(m) },
-    onSyncHistory: (UiModuleItem) -> Unit = {},
     onSetShortVideoMode: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
 ) {
     val isTv = LocalIsTv.current
@@ -7166,63 +7472,87 @@ fun ResourcesScreen(
                     )
                 }
             }
-            // 496 当前源置顶大卡，下面紧凑两列；18+默认隐藏
-            val normalModules = modules
-                .filter { !isAdultModule(it) }
-                .sortedByDescending { it.isCurrent }
-            val adultModules = modules
-                .filter { isAdultModule(it) }
-                .sortedByDescending { it.isCurrent }
-            if (normalModules.isNotEmpty()) {
-                item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("非18+") }
-                items(normalModules, span = { if (it.isCurrent) GridItemSpan(maxLineSpan) else GridItemSpan(1) }, key = { "m-" + it.id }) { m ->
+            // 当前源整宽大卡置顶、其余紧凑两列（对齐
+            // iOS 定版）；18+ 默认隐藏，当前源为未解锁
+            // 18+ 时只给占位说明、连名字都不露（同 iOS
+            // currentSourceSection），还没有当前源也给
+            // 一行说明。当前徽标口径 isCurrent + enabled
+            val currentModule = modules.firstOrNull {
+                it.isCurrent && it.enabled
+            }
+            val currentHiddenAdult = currentModule != null &&
+                isAdultModule(currentModule) && !isTv &&
+                !adultUnlocked
+            val visibleCurrent = currentModule?.takeIf {
+                !currentHiddenAdult
+            }
+            val normalModules = modules.filter {
+                !isAdultModule(it) && it.id != visibleCurrent?.id
+            }
+            val adultModules = modules.filter {
+                isAdultModule(it) && it.id != visibleCurrent?.id
+            }
+            val hasAdultModules = modules.any { isAdultModule(it) }
+            if (currentHiddenAdult) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        "当前源为 18+ 源，已按默认隐藏。开启下方" +
+                            "「单独开启18+」并输入密码后显示。",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(4.dp),
+                    )
+                }
+            } else if (visibleCurrent == null &&
+                modules.isNotEmpty()
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        "还没有当前源，从下方选择一个源设为当前。",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(4.dp),
+                    )
+                }
+            }
+            visibleCurrent?.let { current ->
+                item(
+                    span = { GridItemSpan(maxLineSpan) },
+                    key = "current-" + current.id,
+                ) {
                     InstalledModuleCard(
-                        module = m,
-                        adult = false,
-                        homeMode = defaultModuleHomeMode(
-                            moduleHomeModes, m.id,
-                        ),
+                        module = current,
+                        adult = isAdultModule(current),
                         storeUpdate = catalogItems
-                            .firstOrNull { it.module.id == m.id }
+                            .firstOrNull { it.module.id == current.id }
                             ?.takeIf {
                                 it.state == CatalogModuleState
                                     .UPDATE_AVAILABLE
                             },
+                        isCurrentCard = true,
                         onSetCurrent = onSetCurrent,
                         onToggleEnabled = onToggleEnabled,
-                        onSetModuleHomeMode = onSetModuleHomeMode,
                         onSetShortVideoMode = onSetShortVideoMode,
                         onRemoveRequest = {
                             pendingRemoveModule = it
                         },
-                        onModuleLogin = onModuleLogin,
-                        onModuleAccountLogin = onModuleAccountLogin,
-                        onSyncHistory = onSyncHistory,
                         onUpdateRequest = { requestStoreInstall(it) },
                     )
                 }
             }
-            if (adultModules.isNotEmpty() && !isTv) {
+            if (normalModules.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        ModuleGroupTitle("18+")
-                        Spacer(Modifier.weight(1f))
-                        GlassChip(if (adultUnlocked) "隐藏18+" else "单独开启18+") {
-                            if (adultUnlocked) adultUnlocked = false
-                            else adultDialog = true
-                        }
-                    }
+                    ModuleGroupTitle("已安装模块 · 非 18+")
                 }
-            }
-            if (adultModules.isNotEmpty() && (isTv || adultUnlocked)) {
-                if (isTv) item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("18+") }
-                items(adultModules, span = { if (it.isCurrent) GridItemSpan(maxLineSpan) else GridItemSpan(1) }, key = { "m-" + it.id }) { m ->
+                items(
+                    normalModules,
+                    key = { "m-" + it.id },
+                ) { m ->
                     InstalledModuleCard(
                         module = m,
-                        adult = true,
-                        homeMode = defaultModuleHomeMode(
-                            moduleHomeModes, m.id,
-                        ),
+                        adult = false,
                         storeUpdate = catalogItems
                             .firstOrNull { it.module.id == m.id }
                             ?.takeIf {
@@ -7231,14 +7561,65 @@ fun ResourcesScreen(
                             },
                         onSetCurrent = onSetCurrent,
                         onToggleEnabled = onToggleEnabled,
-                        onSetModuleHomeMode = onSetModuleHomeMode,
                         onSetShortVideoMode = onSetShortVideoMode,
                         onRemoveRequest = {
                             pendingRemoveModule = it
                         },
-                        onModuleLogin = onModuleLogin,
-                        onModuleAccountLogin = onModuleAccountLogin,
-                        onSyncHistory = onSyncHistory,
+                        onUpdateRequest = { requestStoreInstall(it) },
+                    )
+                }
+            }
+            // 18+ 分组标题 + 单独开启入口恒显（有 18+ 源
+            // 时）：当前源就是 18+ 且已解锁置顶时，也要能
+            // 在这里重新隐藏；未解锁时整组不渲染
+            if (hasAdultModules && !isTv) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ModuleGroupTitle("已安装模块 · 18+")
+                        Spacer(Modifier.weight(1f))
+                        GlassChip(
+                            if (adultUnlocked) {
+                                "隐藏18+"
+                            } else {
+                                "单独开启18+"
+                            },
+                        ) {
+                            if (adultUnlocked) {
+                                adultUnlocked = false
+                            } else {
+                                adultDialog = true
+                            }
+                        }
+                    }
+                }
+            }
+            if (adultModules.isNotEmpty() &&
+                (isTv || adultUnlocked)
+            ) {
+                if (isTv) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        ModuleGroupTitle("已安装模块 · 18+")
+                    }
+                }
+                items(
+                    adultModules,
+                    key = { "m-" + it.id },
+                ) { m ->
+                    InstalledModuleCard(
+                        module = m,
+                        adult = true,
+                        storeUpdate = catalogItems
+                            .firstOrNull { it.module.id == m.id }
+                            ?.takeIf {
+                                it.state == CatalogModuleState
+                                    .UPDATE_AVAILABLE
+                            },
+                        onSetCurrent = onSetCurrent,
+                        onToggleEnabled = onToggleEnabled,
+                        onSetShortVideoMode = onSetShortVideoMode,
+                        onRemoveRequest = {
+                            pendingRemoveModule = it
+                        },
                         onUpdateRequest = { requestStoreInstall(it) },
                     )
                 }
@@ -7248,25 +7629,22 @@ fun ResourcesScreen(
     }
 }
 
-/** 当前源徽标（同 iOS「当前」胶囊）。 */
+/** 当前源徽标（同 iOS「当前」浅绿胶囊）。 */
 @Composable
 private fun CurrentBadge() {
     Box(
-        Modifier.then(
-            if (LocalIsTv.current) {
-                Modifier.clip(RoundedCornerShape(50)).background(
-                    MaterialTheme.colorScheme.onSurface
-                        .copy(alpha = 0.08f),
-                )
-            } else {
-                Modifier.glassSurface(
-                    RoundedCornerShape(50),
-                    elevation = 1.dp, dense = true,
-                )
-            },
-        )
+        Modifier.clip(RoundedCornerShape(50))
+            .background(Color(0xFF34C759).copy(alpha = 0.16f))
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
-        Text("当前", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            "当前", fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (glassDark()) {
+                Color(0xFF30D158)
+            } else {
+                Color(0xFF0D8C40)
+            },
+        )
     }
 }

@@ -1287,7 +1287,9 @@ fun PlayerScreen(
     fun switchChapter(target: Int, startMs: Long = 0L) {
         if (target !in request.chapters.indices || target == chapterIndex) return
         // 切集延续当前画质档（影子接管认影子档），新集
-        // 变体到达后恢复，不归零降档；新集恒自动播放
+        // 变体到达后恢复，不归零降档；暂停态切集保持
+        // 暂停（不自己出声），播完自动下一集时意图为播照常播
+        val wasIntentPlaying = intentPlaying
         val curQuality = if (shadow.player != null &&
             shadow.chapter == target
         ) {
@@ -1301,7 +1303,7 @@ fun PlayerScreen(
             preferredQuality = curQuality
         }
         pendingQualityRestore = preferredQuality > 0
-        intentPlaying = true
+        intentPlaying = wasIntentPlaying
         // 切集作废未提交 scrub，防旧集目标落到新集/预览卡死
         tvClearScrub()
         if (recordHistory) {
@@ -1320,7 +1322,7 @@ fun PlayerScreen(
             // firstFrameSeen=true，取址期无圈、TV 30s
             // 准备看门狗不生效，旧集冻帧像卡死
             firstFrameSeen = false
-            buffering = true
+            buffering = wasIntentPlaying
             loadStartedAt = System.currentTimeMillis()
             loadStartPosMs = startMs
         }
@@ -1363,16 +1365,16 @@ fun PlayerScreen(
             firstFrameSeen = false
             loadStartedAt = System.currentTimeMillis()
             loadStartPosMs = startMs
-            buffering = true
+            buffering = wasIntentPlaying
             player.volume = if (muted) 0f else 1f
             player.setPlaybackParameters(PlaybackParameters(speed))
             if (startMs > 0) player.seekTo(startMs)
-            player.playWhenReady = true
+            player.playWhenReady = wasIntentPlaying
             DiaryStore.add("切集影子接管：第${target + 1}集已预开，就绪秒切")
         }
-        // 非接管分支内部 doPause 会翻意图，新集恒自动
-        // 播放，意图在此恢复为播
-        intentPlaying = true
+        // 非接管分支内部 doPause 会翻意图，意图在此
+        // 恢复为切集前（暂停切集保持暂停）
+        intentPlaying = wasIntentPlaying
         chapterIndex = target
         onChapterChange(target)
         if (canAdopt) {
@@ -2196,7 +2198,7 @@ fun PlayerScreen(
                 // 379 续播点消费即清零：旧版不清，后续重装/
                 // 变体刷新再跑装载会跳回旧续播点
                 pendingStartMs = 0L
-                player.playWhenReady = true
+                player.playWhenReady = intentPlaying
                 return@LaunchedEffect
             }
         }
@@ -2256,14 +2258,14 @@ fun PlayerScreen(
                 )
                 return@LaunchedEffect
             }
-            buffering = true
+            buffering = intentPlaying
             engine.load(
                 url = variant.url,
                 headers = sanitizeHeaders(variant.headers),
                 keyHex = mpvKeyHex(variant) ?: "",
                 startMs = start,
                 loop = false,
-                autoplay = true,
+                autoplay = intentPlaying,
                 muted = muted,
                 speed = speed,
                 tlsInsecure = variant.tlsInsecure,
@@ -2279,11 +2281,11 @@ fun PlayerScreen(
             player = PlaybackHolder.acquire(context)
             player.volume = if (muted) 0f else 1f
             player.setPlaybackParameters(PlaybackParameters(speed))
-            player.playWhenReady = true
+            player.playWhenReady = intentPlaying
         }
         // Exo 路径同 mpv 先置缓冲，消准备圈消失到
         // STATE_BUFFERING 回调之间的黑屏空窗
-        buffering = true
+        buffering = intentPlaying
         val source = mediaSourceFor(
             context, variant,
             title = request.drama.title,
@@ -2301,7 +2303,8 @@ fun PlayerScreen(
         }
         player.prepare()
         player.volume = if (muted) 0f else 1f
-        player.playWhenReady = true
+        // 装载完成认播放意图：暂停切集/暂停换线不自己出声
+        player.playWhenReady = intentPlaying
     }
     // 画面 EQ：全零摘除滤镜走直通（对齐 iOS）
     LaunchedEffect(player, mpvEngine, eqBrightness, eqContrast, eqSaturation) {
@@ -4014,6 +4017,7 @@ fun PlayerScreen(
                             // 重试即回准备态：有转圈反馈，
                             // TV 看门狗重新计时防再次无限转
                             recoveryText = "正在准备播放"
+                            intentPlaying = true
                             buffering = true
                             pendingStartMs = keepPos
                             if (isLocalSource) {
