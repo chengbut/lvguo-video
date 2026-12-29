@@ -130,7 +130,11 @@ object CoverLoader {
 
     /** 内存命中同步取（命中时调用方不淡入，避免滚动复用反复闪烁）。 */
     private fun cacheKey(url: String, maxPixelSize: Int): String =
-        if (maxPixelSize > 512) "$url#big" else url
+        when {
+            maxPixelSize > 1080 -> "$url#xl"
+            maxPixelSize > 512 -> "$url#big"
+            else -> url
+        }
 
     /**
      * 分档取缓存：大图请求（>512，feed/详情/hero）大图
@@ -158,6 +162,9 @@ object CoverLoader {
     fun cached(url: String, maxPixelSize: Int = 512): Bitmap? =
         if (url.isBlank()) {
             null
+        } else if (maxPixelSize > 1080) {
+            memory.get("$url#xl") ?: memory.get("$url#big")
+                ?: memory.get(url)
         } else if (maxPixelSize > 512) {
             memory.get("$url#big") ?: memory.get(url)
         } else {
@@ -174,7 +181,7 @@ object CoverLoader {
         // 升级（旧版网格 512 入缓存后 feed 720 恒糊）
         // TV hero 上限 960：1080p 屏海报占半屏足够，
         // 再大只多解码/GPU 上传成本（聚焦连切卡顿源）
-        val target = maxPixelSize.coerceAtMost(960)
+        val target = maxPixelSize.coerceAtMost(1600)
         val key = cacheKey(url, target)
         memory.get(key)?.let {
             // 大图键只由大图请求写入，命中即已是该档最好结果
