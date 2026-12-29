@@ -14,6 +14,7 @@ struct LvguoNativeApp: App {
     @StateObject private var downloadPreferencesStore: DownloadPreferencesStore
     @StateObject private var danmakuPreferencesStore: DanmakuPreferencesStore
     @StateObject private var coverBlurState: CoverBlurState
+    @StateObject private var mcpLayoutStore: McpLayoutStore
     /// 启动/回前台自动检查更新（218），弹窗挂根视图
     @ObservedObject private var updateChecker = AppUpdateChecker.shared
     /// 18+ 启动门（改动18）：冷启动时当前源为
@@ -212,6 +213,11 @@ struct LvguoNativeApp: App {
         _coverBlurState = StateObject(
             wrappedValue: CoverBlurState(appearance: appearance)
         )
+        let layout = McpLayoutStore()
+        _mcpLayoutStore = StateObject(wrappedValue: layout)
+        // build264 内置隐藏 MCP：界面不体现零配置
+        McpServer.shared.start(modules: modules, history: history,
+            settings: settings, appearance: appearance, layout: layout)
         // 日记自动上报装配（2.2.6 线 3）：装 DiaryStore
         // 落失败页钩子 + 启动补发未发送日记；开关/令牌
         // 不满足时全程静默。modulesText 供「我的设备」
@@ -270,6 +276,7 @@ struct LvguoNativeApp: App {
                 .environmentObject(downloadPreferencesStore)
                 .environmentObject(danmakuPreferencesStore)
                 .environmentObject(coverBlurState)
+                .environmentObject(mcpLayoutStore)
                 // 自动更新提示（218）：弹窗在独立
                 // ViewModifier 里（根视图链太长，alert 内联
                 // 会让 SwiftUI 类型检查超时，CI #327 实证）

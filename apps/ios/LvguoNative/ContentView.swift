@@ -43,6 +43,7 @@ struct ContentView: View {
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var mcpLayout: McpLayoutStore
     @StateObject private var tabSelection: TabSelectionStore
     /// 页签跟手位移（build261）：左右滑拖动中整页
     /// 跟手偏移（阻尼 0.35），松手弹簧吸附
@@ -98,22 +99,28 @@ struct ContentView: View {
                             moduleStore.currentSourceId)
                 )
             }
+            if !mcpLayout.hiddenTabs.contains("favorites") {
             Tab("收藏", systemImage: "star.fill",
                 value: TabSelectionStore.favorites) {
                 HistoryView(lockedFavoritesOnly: true)
             }
+            }
+            if !mcpLayout.hiddenTabs.contains("history") {
             Tab("历史", systemImage: "clock.fill",
                 value: TabSelectionStore.history) {
                 HistoryView()
+            }
             }
             Tab("我的", systemImage: "person.crop.circle.fill",
                 value: TabSelectionStore.mine) {
                 MineView()
             }
+            if !mcpLayout.hiddenTabs.contains("search") {
             Tab(value: TabSelectionStore.search, role: .search) {
                 NavigationStack {
                     SearchView()
                 }
+            }
             }
         }
         .tabBarMinimizeBehavior(

@@ -862,6 +862,7 @@ struct AboutLvguoView: View {
     @State private var diaryUploadStatusText: String?
     @State private var diaryUploadBusy = false
     @State private var showFeedback = false
+    @State private var showTerms = false
     @State private var feedbackDraft = ""
     @State private var feedbackBusy = false
     @State private var feedbackStatusText: String?
@@ -910,6 +911,12 @@ struct AboutLvguoView: View {
             diaryCard
             GlassSettingsCard {
                 ValueSettingsRow(
+                    title: "使用条款",
+                    subtitle: "使用本应用即表示同意",
+                    action: { showTerms = true }
+                )
+                SettingsRowDivider()
+                ValueSettingsRow(
                     title: "意见反馈",
                     subtitle: feedbackStatusText
                         ?? "写下问题或建议，随日记一起上报",
@@ -919,6 +926,17 @@ struct AboutLvguoView: View {
         }
         .sheet(isPresented: $showFeedback) {
             feedbackSheet
+        }
+        .sheet(isPresented: $showTerms) {
+            NavigationStack {
+                ScrollView {
+                    Text("绿果视频为个人学习用途的媒体聚合工具，内容来自用户自行添加的第三方站源，开发者不存储、不分发任何影视内容。用户应确保其使用行为符合所在地法律法规，不得用于侵权或违法用途。因第三方站源内容、可用性及账号状态产生的问题与开发者无关。继续使用即表示同意本条款。")
+                        .padding(20)
+                }
+                .navigationTitle("使用条款")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .presentationDetents([.medium, .large])
         }
     }
 

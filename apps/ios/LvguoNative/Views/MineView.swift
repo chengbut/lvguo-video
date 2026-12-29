@@ -7,6 +7,7 @@ import SwiftUI
 /// 页，不再单摆；日记上报收进关于页。
 struct MineView: View {
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var mcpLayout: McpLayoutStore
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var historyStore: HistoryStore
@@ -121,34 +122,11 @@ struct MineView: View {
                     // 账号界面（OwnAccountView 紧凑行）
                     // 改动1：「我的资源」站源入口去掉，站源改走首页网格页头
                     // 改动10：从原我的设备位置起，列表定版七项顺序
-                    entry(
-                        icon: "house", title: "首页推荐设置",
-                        subtitle: "推荐流/网格、真随机、轮播与不感兴趣"
-                    ) { HomeRecommendSettingsView() }
-                    entry(
-                        icon: "play.circle", title: "播放设置",
-                        subtitle: "倍速、画质、手势与显示"
-                    ) { PlaybackHubView() }
-                    entry(
-                        icon: "circle.lefthalf.filled", title: "外观设置",
-                        subtitle: appearanceSummary
-                    ) { AppearanceSettingsView() }
-                    entry(
-                        icon: "internaldrive", title: "缓存设置",
-                        subtitle: "储存空间、清理缓存"
-                    ) { StorageHubView() }
-                    entry(
-                        icon: "bell.badge", title: "推送设置",
-                        subtitle: "本地通知权限与系统通知"
-                    ) { PushSettingsView() }
-                    entry(
-                        icon: "moon.zzz", title: "定时关闭",
-                        subtitle: "默认定时时长，进播放器自动生效"
-                    ) { SleepTimerSettingsView() }
-                    entry(
-                        icon: "info.circle", title: "关于绿果视频",
-                        subtitle: AppVersion.display
-                    ) { AboutLvguoView() }
+                    ForEach(mcpLayout.mineOrder.filter {
+                        !mcpLayout.hiddenMineEntries.contains($0)
+                    }, id: \.self) { id in
+                        mineEntry(id)
+                    }
                     Text(AppVersion.display)
                         .font(.system(size: 13.5)) // 241 同安卓470版本号
                         .foregroundStyle(.secondary)
@@ -507,6 +485,36 @@ struct MineView: View {
         // 72-80pt（249 改小单行作废），无障碍
         // 大字号时再放宽
         dynamicTypeSize.isAccessibilitySize ? 92 : 76
+    }
+
+    @ViewBuilder
+    private func mineEntry(_ id: String) -> some View {
+        switch id {
+        case "homeRecommend":
+            entry(icon: "house", title: "首页推荐设置",
+                  subtitle: "推荐流/网格、真随机、轮播与不感兴趣") {
+                HomeRecommendSettingsView() }
+        case "playback":
+            entry(icon: "play.circle", title: "播放设置",
+                  subtitle: "倍速、画质、手势与显示") { PlaybackHubView() }
+        case "appearance":
+            entry(icon: "circle.lefthalf.filled", title: "外观设置",
+                  subtitle: appearanceSummary) {
+                AppearanceSettingsView() }
+        case "storage":
+            entry(icon: "internaldrive", title: "缓存设置",
+                  subtitle: "储存空间、清理缓存") { StorageHubView() }
+        case "push":
+            entry(icon: "bell.badge", title: "推送设置",
+                  subtitle: "本地通知权限与系统通知") { PushSettingsView() }
+        case "sleepTimer":
+            entry(icon: "moon.zzz", title: "定时关闭",
+                  subtitle: "默认定时时长，进播放器自动生效") {
+                SleepTimerSettingsView() }
+        default:
+            entry(icon: "info.circle", title: "关于绿果视频",
+                  subtitle: AppVersion.display) { AboutLvguoView() }
+        }
     }
 
     private func entryLabel(

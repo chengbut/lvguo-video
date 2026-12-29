@@ -1120,6 +1120,10 @@ final class OwnAccountStore: ObservableObject {
                 state.pullWatermarkMs = serverTime
             }
             lastPullAt = Date()
+            // 本地修复（未发版）：增量拉成功也算同步，
+            // 旧版 lastSyncAt 只在手动全量 syncNow 更新，
+            // 账号页「上次同步」长期停在旧时间误报停滞
+            state.lastSyncAt = Date()
             persist()
             syncError = nil
             // 拉完顺手重试待推队列（含落盘恢复）
@@ -1325,6 +1329,8 @@ final class OwnAccountStore: ObservableObject {
                 }
                 persistPendingPush()
                 syncError = nil
+                state.lastSyncAt = Date()
+                persist()
                 succeeded = true
             } catch {
                 if case OwnAccountError.unauthorized = error {
