@@ -81,12 +81,8 @@ data class ModuleManifest(
         get() = "singleAccount" in capabilities ||
             singleAccountId.isNotEmpty() ||
             singleAccountPlatform.isNotEmpty()
-    /** 440 多账号只认能力且槽位>1：单账号源兼容
-     *  accounts[1] 不再误判多账号（旧口径 size>1 单独
-     *  成立会把兼容槽位当多账号）。 */
-    val hasMultiAccount: Boolean
-        get() = "multiAccount" in capabilities &&
-            accountSlots.size > 1
+    // 511 多账号聚合已删（旧 triple）：accountSlots
+    // 只剩单源 cookie 域声明用途，不再判多账号
     /** 440 单账号槽位（manifest 声明合成，未登录态；
      *  status 槽位合并时以 status 为准）。 */
     val singleAccountSlot: ModuleAccountSlot?

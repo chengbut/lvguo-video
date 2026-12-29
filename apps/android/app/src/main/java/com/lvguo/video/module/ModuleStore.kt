@@ -97,11 +97,15 @@ class ModuleStore(context: Context) {
                 )
             )
         }
+        // 511 旧 triple 强制隐藏：不进模块列表，
+        // AppState 一次性变换后卸载目录
         modules = loaded.distinctBy { it.id }
+            .filter { it.id != "triple" }
     }
 
     @Synchronized
     fun setCurrent(id: String) {
+        if (id == "triple") return
         if (modules.none { it.id == id && it.isUsable }) return
         currentSourceId = id
         saveLibraryState()
@@ -167,6 +171,10 @@ class ModuleStore(context: Context) {
         val prefix = prefixes[0]
         val manifestData = extractEntry(data, prefix + "manifest.json", ModuleManifest.MANIFEST_LIMIT)
         val manifest = ModuleManifest.parse(manifestData)
+        // 511 旧 triple 已下线，拒绝装回
+        if (manifest.id == "triple") {
+            throw ModuleException("爱优腾旧模块已下线，请安装腾讯视频/爱奇艺/优酷")
+        }
         val codeData = extractEntry(data, prefix + "main.js", ENTRY_LIMIT)
         val directory = File(modulesDirectory, manifest.id)
         directory.mkdirs()

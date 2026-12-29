@@ -13,6 +13,9 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 站源观看历史一条：字段语义对齐 iOS StationHistoryEntry / Flutter WatchEntry
@@ -351,13 +354,17 @@ class HistoryStore(context: Context) {
 
     /** 记录/更新观看进度：同 dramaId 覆盖并置顶，收藏标记保留。 */
     @Synchronized
-    fun record(entry: HistoryEntry) {
+    fun record(entry: HistoryEntry, localExplicit: Boolean = false) {
         var next = entry.normalized()
         // 删除防复活：不比墓碑新的记录（同步旧条目/
         // 迟到进度回调）不许清墓碑把已删历史推回来；
         // 真重新观看 updatedAt 为当前时刻必新于墓碑
         val tomb = tombstones[next.dramaId]
-        if (tomb != null && next.updatedAt <= tomb) return
+        // 本机真实播放无条件清墓碑：多选删除墓碑时刻
+        // base+i 在未来、时钟回拨都会误拦真重看进度；
+        // 同步/迟到回调仍按时刻拦截防复活
+        if (tomb != null && !localExplicit &&
+            next.updatedAt <= tomb) return
         // 重新观看只清本条墓碑：同键共用源墓碑保留，
         // 否则异源旧同步条目会借道复活原始条目
         if (tomb != null) {
@@ -572,25 +579,41 @@ class HistoryStore(context: Context) {
         if (ids.isEmpty()) return
         val base = System.currentTimeMillis()
         entries = entries.filter { it.dramaId !in ids }
-        tombstones = tombstones + ids.mapIndexed { i, id ->
-            id to (base + i)
-        }
+        tombstones = tombstones + ids.associateWith { base }
         save()
         saveTombstones()
     }
 
     private fun capped(list: List<HistoryEntry>): List<HistoryEntry> {
         if (list.size <= LIMIT) return list
-        val keptFavorites = list.filter { it.favorite }.take(LIMIT)
-        val keptRest = list.filter { !it.favorite }
-            .take(maxOf(LIMIT - keptFavorites.size, 0))
-        val keptIds = (keptFavorites + keptRest).map { it.dramaId }.toSet()
-        return list.filter { it.dramaId in keptIds }
+        // 按更新时间截断：旧版按列表顺序+收藏优先，
+        // 收藏满 1000 时刚记的新进度当场被挤掉；
+        // 现最新条目恒保留，收藏在其余名额内优先
+        val sorted = list.sortedByDescending { it.updatedAt }
+        val newest = sorted.first()
+        val rest = sorted.drop(1)
+        val keptFavorites = rest.filter { it.favorite }
+            .take(LIMIT - 1)
+        val keptRest = rest.filter { !it.favorite }
+            .take(maxOf(LIMIT - 1 - keptFavorites.size, 0))
+        val keptIds = (listOf(newest) + keptFavorites +
+            keptRest).map { it.dramaId }.toSet()
+        return sorted.filter { it.dramaId in keptIds }
     }
 
     private fun load(): List<HistoryEntry> {
         val text = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
-        val array = try { JSONArray(text) } catch (e: Exception) { return emptyList() }
+        val array = try { JSONArray(text) } catch (e: Exception) {
+            // 整表损坏不静默清空覆盖：原文隔离备份，
+            // 下一次保存不许把可抢救数据冲掉
+            runCatching {
+                prefs.edit().putString(
+                    "history_corrupt_backup", text,
+                ).commit()
+            }
+            DiaryStore.add("历史落盘损坏已隔离备份，条目未覆盖")
+            return emptyList()
+        }
         val out = ArrayList<HistoryEntry>()
         for (i in 0 until array.length()) {
             val dict = array.optJSONObject(i) ?: continue
@@ -599,7 +622,12 @@ class HistoryStore(context: Context) {
         }
         // 历史文件若被旧版本写出重复 dramaId，读时去重，
         // 免得界面重复行、capped 按 id 集合截断时误伤
-        return capped(out.distinctBy { it.dramaId })
+        val tombs = loadTombstoneMap(KEY_TOMBSTONES)
+        return capped(
+            out.distinctBy { it.dramaId }
+                .filter { (tombs[it.dramaId] ?: 0L) < it.updatedAt }
+                .sortedByDescending { it.updatedAt }
+        )
     }
 
     // 363 同步 iOS133 首页卡顿修复：历史落盘走后台串行
@@ -611,10 +639,12 @@ class HistoryStore(context: Context) {
     private val saveExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "history-save").apply { isDaemon = true }
     }
-    @Volatile private var pendingEntries: List<HistoryEntry>? = null
-    @Volatile private var pendingTombstones: Map<String, Long>? = null
-    @Volatile private var pendingFavoriteTombstones:
-        Map<String, Long>? = null
+    private val pendingEntries =
+        AtomicReference<List<HistoryEntry>?>(null)
+    private val pendingTombstones =
+        AtomicReference<Map<String, Long>?>(null)
+    private val pendingFavoriteTombstones =
+        AtomicReference<Map<String, Long>?>(null)
     private val saveScheduled = AtomicBoolean(false)
 
     private fun scheduleSave() {
@@ -622,33 +652,38 @@ class HistoryStore(context: Context) {
         saveExecutor.execute {
             try {
                 while (true) {
-                    val snapshot = pendingEntries
-                    pendingEntries = null
-                    val tombs = pendingTombstones
-                    pendingTombstones = null
-                    val favTombs = pendingFavoriteTombstones
-                    pendingFavoriteTombstones = null
+                    // 原子取走快照：旧版读后置 null 两步
+                    // 非原子，间隙内新 record 的快照会被
+                    // 置 null 吞掉，磁盘停在旧进度
+                    val snapshot = pendingEntries.getAndSet(null)
+                    val tombs = pendingTombstones.getAndSet(null)
+                    val favTombs =
+                        pendingFavoriteTombstones.getAndSet(null)
                     if (snapshot == null && tombs == null &&
                         favTombs == null
                     ) break
+                    // 三键单 Editor 一次 commit：旧版三次
+                    // apply 非原子且进程被杀丢最后一笔；
+                    // 执行器在后台线程，commit 可承受
+                    val editor = prefs.edit()
                     if (snapshot != null) {
                         val array = JSONArray()
-                        for (entry in snapshot) array.put(entry.toJSON())
-                        prefs.edit()
-                            .putString(KEY_HISTORY, array.toString())
-                            .apply()
+                        for (entry in snapshot) {
+                            array.put(entry.toJSON())
+                        }
+                        editor.putString(
+                            KEY_HISTORY, array.toString(),
+                        )
                     }
                     if (tombs != null) {
                         val dict = JSONObject()
-                        // 墓碑只留最近 2000 条（本地修复未发版：
-                        // 旧 500 条重启后更早删除墓碑丢失、
-                        // 同步可能复活；2000 条约几十 KB）。
-                        tombs.entries.sortedByDescending { it.value }
+                        tombs.entries
+                            .sortedByDescending { it.value }
                             .take(2000)
                             .forEach { dict.put(it.key, it.value) }
-                        prefs.edit()
-                            .putString(KEY_TOMBSTONES, dict.toString())
-                            .apply()
+                        editor.putString(
+                            KEY_TOMBSTONES, dict.toString(),
+                        )
                     }
                     if (favTombs != null) {
                         val dict = JSONObject()
@@ -656,19 +691,22 @@ class HistoryStore(context: Context) {
                             .sortedByDescending { it.value }
                             .take(2000)
                             .forEach { dict.put(it.key, it.value) }
-                        prefs.edit()
-                            .putString(
-                                KEY_FAVORITE_TOMBSTONES,
-                                dict.toString(),
-                            )
-                            .apply()
+                        editor.putString(
+                            KEY_FAVORITE_TOMBSTONES,
+                            dict.toString(),
+                        )
+                    }
+                    if (!editor.commit()) {
+                        DiaryStore.add("历史落盘 commit 失败")
                     }
                 }
+            } catch (e: Exception) {
+                DiaryStore.add("历史落盘异常：${e.message}")
             } finally {
                 saveScheduled.set(false)
-                if (pendingEntries != null ||
-                    pendingTombstones != null ||
-                    pendingFavoriteTombstones != null
+                if (pendingEntries.get() != null ||
+                    pendingTombstones.get() != null ||
+                    pendingFavoriteTombstones.get() != null
                 ) {
                     scheduleSave()
                 }
@@ -676,16 +714,27 @@ class HistoryStore(context: Context) {
         }
     }
 
+    /** 等排队落盘写完（退后台/退出播放时调用）。 */
+    fun flushSync(timeoutMs: Long = 2_000L) {
+        if (Thread.currentThread().name == "history-save") return
+        scheduleSave()
+        val latch = CountDownLatch(1)
+        saveExecutor.execute { latch.countDown() }
+        runCatching {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
     private fun save() {
-        pendingEntries = entries
+        pendingEntries.set(entries)
         scheduleSave()
     }
 
     /** 363 删全部数据前撤掉排队中的落盘快照，防写回。 */
     fun cancelPendingSaves() {
-        pendingEntries = null
-        pendingTombstones = null
-        pendingFavoriteTombstones = null
+        pendingEntries.set(null)
+        pendingTombstones.set(null)
+        pendingFavoriteTombstones.set(null)
     }
 
     private fun loadTombstones(): Map<String, Long> =
@@ -708,7 +757,7 @@ class HistoryStore(context: Context) {
     }
 
     private fun saveTombstones() {
-        pendingTombstones = tombstones
+        pendingTombstones.set(tombstones)
         scheduleSave()
     }
 
@@ -716,7 +765,7 @@ class HistoryStore(context: Context) {
         loadTombstoneMap(KEY_FAVORITE_TOMBSTONES)
 
     private fun saveFavoriteTombstones() {
-        pendingFavoriteTombstones = favoriteTombstones
+        pendingFavoriteTombstones.set(favoriteTombstones)
         scheduleSave()
     }
 

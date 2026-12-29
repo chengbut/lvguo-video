@@ -8,8 +8,7 @@ package com.lvguo.video.playback
  * 反推公式），宿主各链只读适配器，不再三家并集猜平台。
  * 未知源 Generic 只认源 hints/manifest hosts（allowed
  * origins 为空=不放宽，调用方回落 hints/hosts 口径）。
- * 旧 triple 共存期按 accountId/platform 选本家适配器
- * （迁移期只读 shim，见 forModule）。
+ * 511 旧 triple shim 已删，一家一源 moduleId 直认。
  */
 data class WebPlatformAdapter(
     val moduleId: String,
@@ -185,26 +184,21 @@ data class WebPlatformAdapter(
             REGISTRY[moduleId] ?: generic(moduleId)
 
         /**
-         * 旧 triple 迁移期只读 shim：moduleId=triple 时
-         * 按 accountId/platform（规范 id）选本家适配器；
-         * 三新源 moduleId 直认且异平台 accountId 不串台
-         * （回本家适配器，调用方记日记拒绝）。
+         * 三平台源 moduleId 直认且异平台 accountId 不串台
+         * （回本家适配器，调用方记日记拒绝）；未知源
+         * Generic，不按 accountId 猜平台。
          */
         fun forModule(
             moduleId: String,
             accountId: String,
-        ): WebPlatformAdapter = when {
-            moduleId in REGISTRY -> REGISTRY.getValue(moduleId)
-            moduleId == "triple" ->
-                REGISTRY[accountId] ?: generic(moduleId)
-            else -> generic(moduleId)
-        }
+        ): WebPlatformAdapter =
+            REGISTRY[moduleId] ?: generic(moduleId)
 
         /** 按 platform 规范 id 取（无则 Generic）。 */
         fun forPlatform(platform: String): WebPlatformAdapter =
             REGISTRY[platform] ?: generic(platform)
 
-        /** 显示名/域名归一到 platform（迁移期 shim 用）。 */
+        /** 显示名/域名归一到 platform。 */
         fun platformOf(vararg raw: String): String {
             for (value in raw) {
                 val v = value.trim().lowercase()

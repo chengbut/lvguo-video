@@ -165,11 +165,7 @@ data class UiModuleItem(
     /** 357 我的页顶部关注/粉丝数，-1 = 源没给。 */
     val followingCount: Long = -1,
     val followerCount: Long = -1,
-    /** 369 多账号槽位（爱优腾各平台登录行）。 */
-    val accounts: List<com.lvguo.video.module.ModuleAccountSlot> =
-        emptyList(),
-    val hasMultiAccount: Boolean = false,
-    /** 440 单账号源（爱优腾拆分后一家一源）。 */
+    /** 单账号源（511 起一家一源，旧 triple 聚合已删）。 */
     val hasSingleAccount: Boolean = false,
     /** 440 单账号 VIP 标签（已认会员才非空）。 */
     val vipLabel: String = "",
@@ -274,8 +270,7 @@ data class UiSettings(
     val gridDensity: String = "standard",
     // showQualityBadge 旧键保留落盘兼容，手机无 UI 无消费点
     val showQualityBadge: Boolean = true,
-    // preferredSourceId/adultGateEnabled 已删：无 UI 无消费点
-    // 的死字段（旧存档同名键忽略，不崩）
+    // 511 首选源/18+ 门走 AdultGate 独立落盘，不进设置整包
     /** 506 共用历史与收藏勾选源（默认网飞猫+大师兄）。 */
     val sharedHistorySources: Set<String> =
         setOf("ncat", "dsxys"),
@@ -2941,14 +2936,18 @@ private fun SectionTitle(text: String) {
 /** 关于页 iOS 同款分组白卡（手机）：白底大圆角，行间
  *  内缩分隔线；TV 不套卡、保持原行式焦点。 */
 @Composable
-private fun AboutCard(content: @Composable () -> Unit) {
+private fun AboutCard(
+    modifier: Modifier = Modifier,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 16.dp,
+    content: @Composable () -> Unit,
+) {
     if (LocalIsTv.current) {
         content()
         return
     }
     Column(
-        Modifier.fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
+        modifier.fillMaxWidth()
+            .padding(horizontal = horizontalPadding, vertical = 6.dp)
             .clip(RoundedCornerShape(24.dp))
             .background(iosCardColor(), RoundedCornerShape(24.dp))
             .border(
@@ -4187,7 +4186,6 @@ fun MineScreen(
                             ).clickable {
                                 val m = currentModule
                                 if (m != null && m.hasLogin &&
-                                    !m.hasMultiAccount &&
                                     !m.accountLoggedIn
                                 ) {
                                     onModuleLogin(m)
@@ -4246,13 +4244,6 @@ fun MineScreen(
                     Text(
                         when {
                             currentModule == null -> "绿果视频"
-                            // 378 多账号源：标题只摆源名，
-                            // 各平台状态在下方单行里看，
-                            // 不再顶部先喊一遍未登录
-                            currentModule.hasMultiAccount &&
-                                currentModule.accounts
-                                    .isNotEmpty() ->
-                                currentModule.name
                             currentModule.accountName.isNotBlank() ->
                                 currentModule.accountName
                             currentModule.accountLoggedIn -> "已登录"
@@ -4272,12 +4263,6 @@ fun MineScreen(
                                 .startsWith("状态查询失败") ->
                                 "当前源 · ${currentModule.name} · " +
                                     currentModule.loginStateText
-                            currentModule.hasMultiAccount &&
-                                currentModule.accounts
-                                    .isNotEmpty() ->
-                                "当前源 · 已登录 " +
-                                    "${currentModule.accounts.count { it.loggedIn }}" +
-                                    "/${currentModule.accounts.size} 个平台"
                             currentModule.loginStateText.isBlank() ->
                                 "当前源 · ${currentModule.name} · 检测中…"
                             else ->
@@ -4365,11 +4350,7 @@ fun MineScreen(
                     }
                 }
             }
-            // 411 多账号源去掉整行刷新同步，刷新/同步
-            // 历史分到三平台各自一行（下方槽位行）
-            if (currentModule != null &&
-                !currentModule.hasMultiAccount
-            ) {
+            if (currentModule != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         currentModule.name,
@@ -4403,15 +4384,10 @@ fun MineScreen(
                             onSyncHistory(currentModule)
                         }
                         Spacer(Modifier.width(8.dp))
-                        // 369 多账号源顶部不放整体登录/退出
-                        // （会误清爱优腾），只留同步；各平台
-                        // 登录/退出在下方账号行单独操作
                         // 账号块单钮：已登录只显示浅红
                         // 「退出登录」，未登录只显示黑色
                         // 「登录」，两者不同时出现。
-                        if (!currentModule.hasMultiAccount &&
-                            currentModule.accountLoggedIn
-                        ) {
+                        if (currentModule.accountLoggedIn) {
                             AccountCapsule(
                                 "退出源账号", dark = false,
                                 danger = true,
@@ -4420,118 +4396,11 @@ fun MineScreen(
                             }
                             Spacer(Modifier.width(8.dp))
                         }
-                        if (!currentModule.hasMultiAccount &&
-                            !currentModule.accountLoggedIn
-                        ) {
+                        if (!currentModule.accountLoggedIn) {
                             AccountCapsule("源登录", dark = true) {
                                 onModuleLogin(currentModule)
                             }
                         }
-                    }
-                }
-            }
-            // 378 多账号紧凑单行：平台名+状态同行、
-            // 右侧小胶囊登录/退出，三家一行一个，
-            // 与顶部卡合并，整块高度压到原来一半左右。
-            // TV 同口径（共用此页，胶囊带焦点高亮）。
-            if (currentModule != null &&
-                currentModule.hasMultiAccount &&
-                currentModule.accounts.isNotEmpty()
-            ) {
-                currentModule.accounts.forEach { slot ->
-                    // 379 key(slot.id)：槽位增删/重排时行身份
-                    // 跟槽位走，TV 焦点环不串到下一行
-                    androidx.compose.runtime.key(slot.id) {
-                    Row(
-                        verticalAlignment =
-                            Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                            .padding(vertical = 6.dp),
-                    ) {
-                        // 411 每平台头像+昵称
-                        if (slot.avatarUrl.isNotBlank()) {
-                            CoverImage(
-                                slot.avatarUrl,
-                                slot.accountName
-                                    .ifBlank { slot.name },
-                                Modifier.size(36.dp)
-                                    .clip(CircleShape),
-                                maxPixelSize = 120,
-                                placeholderIcon = LvIcon.PERSON,
-                            )
-                        } else {
-                            Box(
-                                Modifier.size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        MaterialTheme.colorScheme
-                                            .surfaceVariant,
-                                    ),
-                                contentAlignment =
-                                    Alignment.Center,
-                            ) {
-                                LvIconView(
-                                    LvIcon.PERSON, size = 18.dp,
-                                    tint = MaterialTheme
-                                        .colorScheme
-                                        .onSurfaceVariant,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                slot.name, fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow =
-                                    TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                when {
-                                    slot.loggedIn &&
-                                        slot.accountName
-                                            .isNotBlank() ->
-                                        slot.accountName
-                                    slot.loggedIn -> "已登录"
-                                    else -> "未登录"
-                                },
-                                fontSize = 12.sp,
-                                color = MaterialTheme
-                                    .colorScheme
-                                    .onSurfaceVariant,
-                                maxLines = 1,
-                                overflow =
-                                    TextOverflow.Ellipsis,
-                            )
-                        }
-                        // 411 三平台各自刷新同步+同步历史
-                        AccountCapsule("刷新同步", dark = false) {
-                            onRefreshSync()
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        AccountCapsule("同步历史", dark = false) {
-                            onSyncHistory(currentModule)
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        // 379 compact 档：手机 28dp 压行高、
-                        // TV 34dp 保焦点目标；退出红字口径不变
-                        GlassChip(
-                            if (slot.loggedIn) {
-                                "退出"
-                            } else {
-                                "登录"
-                            },
-                            selected = slot.loggedIn,
-                            compact = true,
-                            danger = slot.loggedIn,
-                        ) {
-                            onModuleAccountLogin(
-                                currentModule, slot.id,
-                                slot.name,
-                            )
-                        }
-                    }
                     }
                 }
             }
@@ -4543,12 +4412,12 @@ fun MineScreen(
         var accountAvatarTick by remember { mutableStateOf(0) }
         MineEntryCard(
             kind = "sync",
-            // 498 账号卡照 iOS：只显绿果账号名，永不回落源昵称/头像
-            title = lvguoAccount.ifBlank { "绿果账号" },
+            // 511 标题固定绿果账号，账号名进副标题
+            title = "绿果账号",
             subtitle = if (lvguoAccount.isBlank()) {
-                "绿果账号 · 未登录"
+                "未登录 · 本机记录"
             } else {
-                "绿果账号 · 三端同步"
+                "$lvguoAccount · 三端同步"
             },
             // 头像只显绿果自定义新头像，永不回落源头像
             avatarUrl = "",
@@ -4665,324 +4534,587 @@ fun MineScreen(
                     onLvguoSyncNow()
                 }
             }
-            // 503 账号头卡（iOS 紧凑版）：头像圆+昵称+状态一行
-            if (!isTv) {
-                Row(
-                    Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(iosCardColor(), RoundedCornerShape(16.dp))
-                        .border(
-                            0.5.dp,
-                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
-                            RoundedCornerShape(16.dp),
-                        )
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val customAvatar = remember(
-                        syncTick, accountAvatarTick,
-                    ) { syncClient.avatarBitmap() }
-                    if (customAvatar != null) {
-                        Image(
-                            bitmap = customAvatar.asImageBitmap(),
-                            contentDescription = "绿果账号头像",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.size(52.dp)
-                                .clip(CircleShape),
-                        )
-                    } else {
-                        MineEntryIcon("sync", sizeDp = 52f)
-                    }
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            if (loggedIn) accountName else "绿果账号",
-                            fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            if (loggedIn) {
-                                val last = syncClient.lastSyncAt
-                                if (last > 0) {
-                                    "已登录 · 上次同步 " +
-                                        java.text.SimpleDateFormat(
-                                            "yyyy-MM-dd HH:mm",
-                                            java.util.Locale.CHINA,
-                                        ).format(java.util.Date(last))
-                                } else {
-                                    "已登录 · 尚未同步"
-                                }
-                            } else {
-                                "未登录 · 本机记录"
-                            },
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (loggedIn && !isTv) {
-                        TextButton(onClick = {
-                            avatarPicker.launch("image/*")
-                        }) {
-                            Text(
-                                "更换头像",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                }
+            // 511 账号区照 iOS 一张白卡五段：头卡/密钥
+            // 对齐（未对齐才显）/跨设备同步/手机号/我的
+            // 设备/退出，行 grouped+分隔线，不再各自成卡
+            var confirmLogout by remember { mutableStateOf(false) }
+            // 手机号预填已绑号码，换绑改号即可
+            LaunchedEffect(syncTick) {
+                phoneDraft = syncClient.phone
             }
-            if (!loggedIn) SectionTitle("账号")
-            if (!loggedIn) {
-                ValueRow(
-                    "配对登录（推荐）",
-                    if (pairCode.isEmpty()) {
-                        "电视出配对码，手机绿果登录后输入确认"
-                    } else {
-                        "配对码 $pairCode，5 分钟内在手机绿果输入"
-                    },
-                ) {
-                    if (!syncBusy) {
-                        syncBusy = true
-                        syncNotice = "正在生成配对码…"
-                        mineScope.launch {
-                            val r = syncClient.requestPairingCode()
-                            syncBusy = false
-                            r.fold(
-                                { code ->
-                                    pairCode = code
-                                    syncNotice =
-                                        "配对码 $code，等待手机确认…"
-                                    // 轮询确认，成功自动登录同步
-                                    repeat(60) {
-                                        kotlinx.coroutines.delay(5_000)
-                                        val poll =
-                                            syncClient.pollPairing(code)
-                                        if (poll.getOrNull() == true) {
-                                            pairCode = ""
-                                            afterAuth(
-                                                poll, "配对登录成功",
-                                            )
-                                            return@launch
-                                        }
-                                    }
-                                    syncNotice =
-                                        "配对码已过期，请重新生成"
-                                    pairCode = ""
-                                },
-                                {
-                                    syncNotice =
-                                        it.message ?: "配对暂不可用"
-                                },
-                            )
-                        }
-                    }
-                }
-                OutlinedTextField(
-                    userDraft, { userDraft = it },
-                    label = { Text("账号（或手机号）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = glassFieldColors(),
-                )
-                OutlinedTextField(
-                    passDraft, { passDraft = it },
-                    label = { Text("密码") },
-                    singleLine = true,
-                    visualTransformation =
-                        androidx.compose.ui.text.input
-                            .PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = glassFieldColors(),
-                )
-                OutlinedTextField(
-                    inviteDraft, { inviteDraft = it },
-                    label = { Text("邀请码（注册时填）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = glassFieldColors(),
-                )
-                ValueRow("登录", "已有绿果账号直接登录") {
-                    if (!syncBusy && userDraft.isNotBlank() &&
-                        passDraft.isNotEmpty()
+            AboutCard {
+                if (!isTv) {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        syncBusy = true
-                        mineScope.launch {
-                            afterAuth(
-                                syncClient.login(userDraft, passDraft),
-                                "登录成功，正在同步",
+                        val customAvatar = remember(
+                            syncTick, accountAvatarTick,
+                        ) { syncClient.avatarBitmap() }
+                        if (customAvatar != null) {
+                            Image(
+                                bitmap = customAvatar.asImageBitmap(),
+                                contentDescription = "绿果账号头像",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(52.dp)
+                                    .clip(CircleShape),
                             )
-                        }
-                    }
-                }
-                ValueRow("注册", "新账号需邀请码") {
-                    if (!syncBusy && userDraft.isNotBlank() &&
-                        passDraft.isNotEmpty() &&
-                        inviteDraft.isNotBlank()
-                    ) {
-                        syncBusy = true
-                        mineScope.launch {
-                            afterAuth(
-                                syncClient.register(
-                                    userDraft, passDraft, inviteDraft,
-                                ),
-                                "注册成功，正在同步",
-                            )
-                        }
-                    }
-                }
-            } else {
-                SectionTitle("跨设备同步")
-                ValueRow(
-                    "立即同步",
-                    "本机全部源的历史、收藏、进度与云端合并（新者胜），删除也会同步",
-                ) {
-                    onLvguoSyncNow()
-                    syncNotice = "同步中…"
-                }
-                // 配对登录无密码不触密钥信封，爱优腾等
-                // 会话同步密钥永不对齐（TV 0/3 根因）：
-                // 已登录态给密码对齐入口，同账号密码
-                // 重登拉信封采纳三端共用密钥后自动免登
-                OutlinedTextField(
-                    passDraft, { passDraft = it },
-                    label = { Text("绿果账号密码（对齐同步密钥）") },
-                    singleLine = true,
-                    visualTransformation =
-                        androidx.compose.ui.text.input
-                            .PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = glassFieldColors(),
-                )
-                ValueRow(
-                    "对齐账号同步密钥",
-                    "爱优腾等三平台未同步时输入密码点此对齐",
-                ) {
-                    if (!syncBusy && passDraft.isNotEmpty() &&
-                        accountName.isNotBlank()
-                    ) {
-                        syncBusy = true
-                        mineScope.launch {
-                            afterAuth(
-                                syncClient.login(
-                                    accountName, passDraft,
-                                ),
-                                "密钥已对齐，正在同步免登",
-                            )
-                            passDraft = ""
-                        }
-                    }
-                }
-                SectionTitle("手机号")
-                OutlinedTextField(
-                    phoneDraft, { phoneDraft = it },
-                    label = {
-                        Text(
-                            if (syncClient.phone.isEmpty())
-                                "手机号（绑定后可用手机号登录）"
-                            else "已绑定 ${syncClient.phone.take(3)}****${syncClient.phone.takeLast(4)}，填新号换绑"
-                        )
-                    },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = glassFieldColors(),
-                )
-                ValueRow(
-                    if (syncClient.phone.isEmpty()) "绑定手机号"
-                    else "换绑手机号",
-                    "登记式绑定，不发短信；换绑后旧号立即失效",
-                ) {
-                    if (!syncBusy) {
-                        if (phoneDraft.isBlank()) {
-                            if (syncClient.phone.isEmpty()) {
-                                syncNotice = "请输入手机号"
-                            } else {
-                                confirmUnbind = true
-                            }
                         } else {
-                            syncBusy = true
-                            mineScope.launch {
-                                val r = syncClient.bindPhone(phoneDraft)
-                                syncBusy = false
-                                syncNotice = r.fold(
-                                    { "手机号已绑定" },
-                                    { it.message ?: "绑定失败，稍后重试" },
-                                )
-                                if (r.isSuccess) {
-                                    phoneDraft = ""
-                                    syncTick++
-                                }
-                            }
+                            MineEntryIcon("sync", sizeDp = 52f)
                         }
-                    }
-                }
-                if (syncClient.phone.isNotEmpty()) {
-                    ValueRow("解绑手机号", "解绑后不能再用该手机号登录") {
-                        if (!syncBusy) confirmUnbind = true
-                    }
-                }
-                if (confirmUnbind) {
-                    GlassAlertDialog(
-                        onDismissRequest = { confirmUnbind = false },
-                        title = { Text("解绑手机号？") },
-                        text = {
-                            Text("解绑后不能再用该手机号登录，用户名登录不受影响。")
-                        },
-                        confirmButton = {
+                        Spacer(Modifier.width(14.dp))
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement =
+                                Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                if (loggedIn) {
+                                    accountName
+                                } else {
+                                    "绿果账号"
+                                },
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                if (loggedIn) {
+                                    val phonePart =
+                                        if (syncClient.phone
+                                                .length >= 7
+                                        ) {
+                                            syncClient.phone.take(3) +
+                                                "****" +
+                                                syncClient.phone
+                                                    .takeLast(4) +
+                                                " · "
+                                        } else {
+                                            ""
+                                        }
+                                    val last = syncClient.lastSyncAt
+                                    phonePart + if (last > 0) {
+                                        "上次同步 " +
+                                            java.text.SimpleDateFormat(
+                                                "yyyy-MM-dd HH:mm",
+                                                java.util.Locale.CHINA,
+                                            ).format(
+                                                java.util.Date(last),
+                                            )
+                                    } else {
+                                        "尚未同步"
+                                    }
+                                } else {
+                                    "未登录 · 本机记录"
+                                },
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                        if (loggedIn) {
                             TextButton(onClick = {
-                                confirmUnbind = false
-                                syncBusy = true
-                                mineScope.launch {
-                                    val r = syncClient.bindPhone("")
-                                    syncBusy = false
-                                    syncNotice = r.fold(
-                                        { "已解绑手机号" },
-                                        { it.message ?: "解绑失败，稍后重试" },
-                                    )
-                                    if (r.isSuccess) syncTick++
-                                }
+                                avatarPicker.launch("image/*")
                             }) {
                                 Text(
-                                    "解绑",
-                                    color = MaterialTheme.colorScheme.error,
+                                    "更换头像",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                             }
+                        }
+                    }
+                }
+                if (!loggedIn) {
+                    AboutDivider()
+                    ValueRow(
+                        "配对登录（推荐）",
+                        if (pairCode.isEmpty()) {
+                            "电视出配对码，手机绿果登录后输入确认"
+                        } else {
+                            "配对码 $pairCode，5 分钟内在手机绿果输入"
                         },
-                        dismissButton = {
-                            TextButton(
-                                onClick = { confirmUnbind = false },
-                            ) { Text("取消") }
-                        },
+                        grouped = true,
+                    ) {
+                        if (!syncBusy) {
+                            syncBusy = true
+                            syncNotice = "正在生成配对码…"
+                            mineScope.launch {
+                                val r = syncClient
+                                    .requestPairingCode()
+                                syncBusy = false
+                                r.fold(
+                                    { code ->
+                                        pairCode = code
+                                        syncNotice =
+                                            "配对码 $code，等待手机确认…"
+                                        repeat(60) {
+                                            kotlinx.coroutines
+                                                .delay(5_000)
+                                            val poll = syncClient
+                                                .pollPairing(code)
+                                            if (poll.getOrNull()
+                                                == true
+                                            ) {
+                                                pairCode = ""
+                                                afterAuth(
+                                                    poll,
+                                                    "配对登录成功",
+                                                )
+                                                return@launch
+                                            }
+                                        }
+                                        syncNotice =
+                                            "配对码已过期，请重新生成"
+                                        pairCode = ""
+                                    },
+                                    {
+                                        syncNotice = it.message
+                                            ?: "配对暂不可用"
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    AboutDivider()
+                    OutlinedTextField(
+                        userDraft, { userDraft = it },
+                        label = { Text("账号（或手机号）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(
+                                horizontal = 16.dp, vertical = 4.dp,
+                            ),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
                     )
+                    OutlinedTextField(
+                        passDraft, { passDraft = it },
+                        label = { Text("密码") },
+                        singleLine = true,
+                        visualTransformation =
+                            androidx.compose.ui.text.input
+                                .PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(
+                                horizontal = 16.dp, vertical = 4.dp,
+                            ),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
+                    )
+                    OutlinedTextField(
+                        inviteDraft, { inviteDraft = it },
+                        label = { Text("邀请码（注册时填）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(
+                                horizontal = 16.dp, vertical = 4.dp,
+                            ),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
+                    )
+                    ValueRow(
+                        "登录", "已有绿果账号直接登录",
+                        grouped = true,
+                    ) {
+                        if (!syncBusy &&
+                            userDraft.isNotBlank() &&
+                            passDraft.isNotEmpty()
+                        ) {
+                            syncBusy = true
+                            mineScope.launch {
+                                afterAuth(
+                                    syncClient.login(
+                                        userDraft, passDraft,
+                                    ),
+                                    "登录成功，正在同步",
+                                )
+                            }
+                        }
+                    }
+                    AboutDivider()
+                    ValueRow(
+                        "注册", "新账号需邀请码",
+                        grouped = true,
+                    ) {
+                        if (!syncBusy &&
+                            userDraft.isNotBlank() &&
+                            passDraft.isNotEmpty() &&
+                            inviteDraft.isNotBlank()
+                        ) {
+                            syncBusy = true
+                            mineScope.launch {
+                                afterAuth(
+                                    syncClient.register(
+                                        userDraft, passDraft,
+                                        inviteDraft,
+                                    ),
+                                    "注册成功，正在同步",
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // 密钥对齐只在未对齐时显示（配对登录
+                    // 无密码不触信封时才需要，齐了不摆）
+                    val keyAligned = remember(syncTick) {
+                        syncClient.sessionKeyAligned
+                    }
+                    if (!keyAligned) {
+                        AboutDivider()
+                        Text(
+                            "密钥对齐",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(
+                                start = 16.dp, top = 10.dp,
+                                bottom = 2.dp,
+                            ),
+                        )
+                        OutlinedTextField(
+                            passDraft, { passDraft = it },
+                            label = {
+                                Text("绿果账号密码（对齐同步密钥）")
+                            },
+                            singleLine = true,
+                            visualTransformation =
+                                androidx.compose.ui.text.input
+                                    .PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(
+                                    horizontal = 16.dp,
+                                    vertical = 4.dp,
+                                ),
+                            shape = RoundedCornerShape(18.dp),
+                            colors = glassFieldColors(),
+                        )
+                        ValueRow(
+                            "对齐账号同步密钥",
+                            "爱优腾等三平台未同步时输入密码点此对齐",
+                            grouped = true,
+                        ) {
+                            if (!syncBusy &&
+                                passDraft.isNotEmpty() &&
+                                accountName.isNotBlank()
+                            ) {
+                                syncBusy = true
+                                mineScope.launch {
+                                    afterAuth(
+                                        syncClient.login(
+                                            accountName, passDraft,
+                                        ),
+                                        "密钥已对齐，正在同步免登",
+                                    )
+                                    passDraft = ""
+                                }
+                            }
+                        }
+                    }
+                    AboutDivider()
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(
+                                horizontal = 16.dp, vertical = 10.dp,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("跨设备同步", fontSize = 16.sp)
+                            Text(
+                                "本机全部源的历史、收藏、进度与云端合并（新者胜），删除也会同步",
+                                fontSize = 12.sp, lineHeight = 16.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        AccountCapsule("立即同步", dark = true) {
+                            onLvguoSyncNow()
+                            syncNotice = "同步中…"
+                        }
+                    }
+                    AboutDivider()
+                    Text(
+                        "手机号",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            start = 16.dp, top = 10.dp,
+                            bottom = 2.dp,
+                        ),
+                    )
+                    OutlinedTextField(
+                        phoneDraft, { phoneDraft = it },
+                        label = {
+                            Text(
+                                if (syncClient.phone.isEmpty()) {
+                                    "手机号（绑定后可用手机号登录）"
+                                } else {
+                                    "已绑定 " +
+                                        syncClient.phone.take(3) +
+                                        "****" +
+                                        syncClient.phone
+                                            .takeLast(4) +
+                                        "，改号后点换绑"
+                                },
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(
+                                horizontal = 16.dp, vertical = 4.dp,
+                            ),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
+                    )
+                    Text(
+                        "登记式绑定，不发短信；换绑后旧号立即失效",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            horizontal = 16.dp, vertical = 2.dp,
+                        ),
+                    )
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(
+                                horizontal = 16.dp, vertical = 8.dp,
+                            ),
+                        horizontalArrangement =
+                            Arrangement.spacedBy(10.dp),
+                    ) {
+                        AccountCapsule(
+                            if (syncClient.phone.isEmpty()) {
+                                "绑定手机号"
+                            } else {
+                                "换绑手机号"
+                            },
+                            dark = true,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            if (!syncBusy) {
+                                when {
+                                    phoneDraft.isBlank() ->
+                                        syncNotice = "请输入手机号"
+                                    phoneDraft.trim() ==
+                                        syncClient.phone ->
+                                        syncNotice = "手机号未变化"
+                                    else -> {
+                                        syncBusy = true
+                                        mineScope.launch {
+                                            val r = syncClient
+                                                .bindPhone(phoneDraft)
+                                            syncBusy = false
+                                            syncNotice = r.fold(
+                                                { "手机号已绑定" },
+                                                {
+                                                    it.message
+                                                        ?: "绑定失败，稍后重试"
+                                                },
+                                            )
+                                            if (r.isSuccess) {
+                                                syncTick++
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (syncClient.phone.isNotEmpty()) {
+                            AccountCapsule(
+                                "解绑手机号",
+                                dark = false,
+                                danger = true,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                if (!syncBusy) {
+                                    confirmUnbind = true
+                                }
+                            }
+                        }
+                    }
+                    if (confirmUnbind) {
+                        GlassAlertDialog(
+                            onDismissRequest = {
+                                confirmUnbind = false
+                            },
+                            title = { Text("解绑手机号？") },
+                            text = {
+                                Text(
+                                    "解绑后不能再用该手机号登录，用户名登录不受影响。",
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    confirmUnbind = false
+                                    syncBusy = true
+                                    mineScope.launch {
+                                        val r = syncClient
+                                            .bindPhone("")
+                                        syncBusy = false
+                                        syncNotice = r.fold(
+                                            { "已解绑手机号" },
+                                            {
+                                                it.message
+                                                    ?: "解绑失败，稍后重试"
+                                            },
+                                        )
+                                        if (r.isSuccess) syncTick++
+                                    }
+                                }) {
+                                    Text(
+                                        "解绑",
+                                        color = MaterialTheme
+                                            .colorScheme.error,
+                                    )
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = {
+                                        confirmUnbind = false
+                                    },
+                                ) { Text("取消") }
+                            },
+                        )
+                    }
+                    if (!isTv) {
+                        AboutDivider()
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .padding(
+                                    horizontal = 16.dp,
+                                    vertical = 6.dp,
+                                ),
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "我的设备",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            AccountCapsule(
+                                "刷新", dark = false,
+                            ) { onLoadDevices() }
+                        }
+                        LaunchedEffect(Unit) { onLoadDevices() }
+                        when {
+                            devicesLoading -> ValueRow(
+                                "正在拉取设备列表…", "",
+                                showChevron = false,
+                                grouped = true,
+                            ) {}
+                            devicesError.isNotEmpty() -> ValueRow(
+                                "拉取失败", devicesError,
+                                grouped = true,
+                            ) { onLoadDevices() }
+                            devices.isEmpty() -> ValueRow(
+                                "还没有本账号的设备记录",
+                                "本机登录后会自动登记，稍后点刷新；其他设备登录同一绿果账号后出现",
+                                showChevron = false,
+                                grouped = true,
+                            ) {}
+                            else -> devices.forEach { device ->
+                                val formLabel = when (device.form) {
+                                    "tv" -> "电视"
+                                    "pad" -> "平板"
+                                    "ios" -> "iPhone/iPad"
+                                    else -> "手机"
+                                }
+                                ValueRow(
+                                    (device.alias
+                                        .ifBlank { device.model }) +
+                                        if (device.isSelf) {
+                                            "（本机）"
+                                        } else {
+                                            ""
+                                        },
+                                    "$formLabel · ${device.os} · 绿果 " +
+                                        "${device.versionName}" +
+                                        "(${device.versionCode})",
+                                    showChevron = false,
+                                    grouped = true,
+                                ) {}
+                            }
+                        }
+                    }
+                    AboutDivider()
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .tvFocusHighlight(
+                                RoundedCornerShape(12.dp),
+                                focusedScale = if (isTv) {
+                                    1.02f
+                                } else {
+                                    1.09f
+                                },
+                            )
+                            .clickable { confirmLogout = true }
+                            .padding(vertical = 14.dp),
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Text(
+                            "退出绿果账号",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    if (confirmLogout) {
+                        GlassAlertDialog(
+                            onDismissRequest = {
+                                confirmLogout = false
+                            },
+                            title = { Text("退出绿果账号？") },
+                            text = {
+                                Text(
+                                    "本机历史保留，不再同步；重新登录后恢复同步。",
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    confirmLogout = false
+                                    syncClient.logout()
+                                    syncTick++
+                                    syncNotice = "已退出登录"
+                                    onLvguoSyncNow()
+                                }) {
+                                    Text(
+                                        "退出",
+                                        color = MaterialTheme
+                                            .colorScheme.error,
+                                    )
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = {
+                                        confirmLogout = false
+                                    },
+                                ) { Text("取消") }
+                            },
+                        )
+                    }
                 }
-                ValueRow("退出绿果账号", "本机历史保留，不再同步") {
-                    syncClient.logout()
-                    syncTick++
-                    syncNotice = "已退出登录"
-                    // 382 退出后设备列表清空、不再登记补报
-                    onLvguoSyncNow()
+                syncNotice?.let { notice ->
+                    AboutDivider()
+                    ValueRow(
+                        "提示", notice,
+                        showChevron = false, grouped = true,
+                    ) {}
                 }
-            }
-            SectionTitle("说明")
-            ValueRow(
-                "按源隔离",
-                "每个源的历史/收藏分开记、分开显示，" +
-                    "卡片标来源，切源只看该源，不混",
-                showChevron = false,
-            ) {}
-            syncNotice?.let { notice ->
-                ValueRow("提示", notice, showChevron = false) {}
             }
             if (!isTv) {
                 Text(
@@ -5006,45 +5138,6 @@ fun MineScreen(
                     ),
                 )
                 sourceAccountCard()
-                // 498 我的设备挪进账号界面（iOS 定版），不再单独一张卡
-                SectionTitle("我的设备")
-                LaunchedEffect(Unit) { onLoadDevices() }
-                when {
-                    lvguoAccount.isBlank() -> ValueRow(
-                        "请先登录绿果账号",
-                        "设备只和绿果账号挂钩，登录后只显示同一账号登录的设备",
-                        showChevron = false,
-                    ) {}
-                    devicesLoading -> ValueRow(
-                        "正在拉取设备列表…", "", showChevron = false,
-                    ) {}
-                    devicesError.isNotEmpty() -> ValueRow(
-                        "拉取失败", devicesError,
-                    ) { onLoadDevices() }
-                    devices.isEmpty() -> ValueRow(
-                        "还没有本账号的设备记录",
-                        "本机登录后会自动登记，稍后点刷新；其他设备登录同一绿果账号后出现",
-                        showChevron = false,
-                    ) {}
-                    else -> devices.forEach { device ->
-                        val formLabel = when (device.form) {
-                            "tv" -> "电视"
-                            "pad" -> "平板"
-                            "ios" -> "iPhone/iPad"
-                            else -> "手机"
-                        }
-                        ValueRow(
-                            (device.alias.ifBlank { device.model }) +
-                                if (device.isSelf) "（本机）" else "",
-                            "$formLabel · ${device.os} · 绿果 " +
-                                "${device.versionName}(${device.versionCode})",
-                            showChevron = false,
-                        ) {}
-                    }
-                }
-                if (lvguoAccount.isNotBlank()) {
-                    ValueRow("刷新设备列表", "") { onLoadDevices() }
-                }
             }
         }
         if (isTv) {
@@ -7003,6 +7096,232 @@ private fun InstalledModuleCard(
     }
 }
 
+/** 511 系统面容/指纹验证（API 28+ BiometricPrompt）：
+ *  成功回调解锁，失败/不支持/取消回退密码输入。 */
+private fun launchAdultBiometric(
+    context: android.content.Context,
+    onSuccess: () -> Unit,
+    onFallback: (String) -> Unit,
+) {
+    if (android.os.Build.VERSION.SDK_INT < 28) {
+        onFallback("设备不支持面容/指纹，只用密码")
+        return
+    }
+    val executor = androidx.core.content.ContextCompat
+        .getMainExecutor(context)
+    val prompt = android.hardware.biometrics
+        .BiometricPrompt.Builder(context)
+        .setTitle("解锁 18+ 站源")
+        .setSubtitle("面容 / 指纹解锁")
+        .setNegativeButton("使用密码", executor) { _, _ ->
+            onFallback("")
+        }
+        .build()
+    prompt.authenticate(
+        android.os.CancellationSignal(),
+        executor,
+        object : android.hardware.biometrics
+            .BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(
+                result: android.hardware.biometrics
+                    .BiometricPrompt.AuthenticationResult?,
+            ) {
+                onSuccess()
+            }
+
+            override fun onAuthenticationError(
+                errorCode: Int,
+                errString: CharSequence?,
+            ) {
+                onFallback(
+                    errString?.toString()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { "系统验证未通过（$it），请输入密码" }
+                        ?: "",
+                )
+            }
+        },
+    )
+}
+
+/**
+ * 511 18+ 密码弹窗：mode=set 首次设置（取消开关保持
+ * 关闭）/ verify 输入解锁（先走系统验证，失败回退
+ * 密码；错三次回调 onFailThree）/ change 改密码
+ * （先验旧密码）。密码只以加盐哈希存本机（AdultGate）。
+ */
+@Composable
+private fun AdultPasswordDialog(
+    mode: String,
+    onDismiss: () -> Unit,
+    onSuccess: () -> Unit,
+    onFailThree: (() -> Unit)? = null,
+    onSwitchPreferred: (() -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val gate = remember {
+        com.lvguo.video.data.AdultGate(context)
+    }
+    var draft by remember { mutableStateOf("") }
+    var newDraft by remember { mutableStateOf("") }
+    var fails by remember { mutableStateOf(0) }
+    var notice by remember { mutableStateOf("") }
+    var biometricTried by remember { mutableStateOf(false) }
+    if (mode == "verify" && gate.biometricEnabled &&
+        !biometricTried
+    ) {
+        biometricTried = true
+        LaunchedEffect(Unit) {
+            launchAdultBiometric(
+                context,
+                onSuccess = {
+                    com.lvguo.video.data.AdultGate
+                        .sessionUnlocked = true
+                    onSuccess()
+                },
+                onFallback = { notice = it },
+            )
+        }
+    }
+    GlassAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                when (mode) {
+                    "set" -> "设置 18+ 密码"
+                    "change" -> "修改 18+ 密码"
+                    else -> "输入 18+ 密码"
+                },
+            )
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (mode == "set") {
+                    Text(
+                        "首次开启必须先设置密码，取消设置开关保持关闭。密码只以加盐哈希存在本机，不存明文。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                }
+                OutlinedTextField(
+                    draft, { draft = it },
+                    placeholder = {
+                        Text(
+                            if (mode == "change") {
+                                "当前密码"
+                            } else {
+                                "密码（至少 4 位）"
+                            },
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = glassFieldColors(),
+                    visualTransformation =
+                        androidx.compose.ui.text.input
+                            .PasswordVisualTransformation(),
+                )
+                if (mode == "change") {
+                    OutlinedTextField(
+                        newDraft, { newDraft = it },
+                        placeholder = { Text("新密码（至少 4 位）") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        colors = glassFieldColors(),
+                        visualTransformation =
+                            androidx.compose.ui.text.input
+                                .PasswordVisualTransformation(),
+                    )
+                }
+                if (notice.isNotEmpty()) {
+                    Text(
+                        notice, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (mode == "verify" && gate.biometricEnabled) {
+                    TextButton(onClick = {
+                        launchAdultBiometric(
+                            context,
+                            onSuccess = {
+                                com.lvguo.video.data.AdultGate
+                                    .sessionUnlocked = true
+                                onSuccess()
+                            },
+                            onFallback = { notice = it },
+                        )
+                    }) { Text("面容 / 指纹解锁") }
+                }
+                if (onSwitchPreferred != null) {
+                    TextButton(onClick = onSwitchPreferred) {
+                        Text("忘记密码，切换到首选源")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                when (mode) {
+                    "set" -> {
+                        if (gate.setPassword(draft)) {
+                            onSuccess()
+                        } else {
+                            notice = "密码至少 4 位"
+                        }
+                    }
+                    "change" -> {
+                        when {
+                            !gate.verify(draft) ->
+                                notice = "当前密码错误"
+                            newDraft.length < 4 ->
+                                notice = "新密码至少 4 位"
+                            gate.setPassword(newDraft) ->
+                                onSuccess()
+                            else -> notice = "修改失败，稍后重试"
+                        }
+                    }
+                    else -> {
+                        if (gate.verify(draft)) {
+                            onSuccess()
+                        } else {
+                            fails++
+                            notice = "密码错误（$fails/3）"
+                            draft = ""
+                            if (fails >= 3) {
+                                onFailThree?.invoke()
+                                    ?: run { fails = 0 }
+                            }
+                        }
+                    }
+                }
+            }) { Text("确定") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+/** 511 开应用 18+ 密码页：当前源为 18+ 时先解锁，
+ *  输错三次或忘记密码切首选源（默认绿果视频）。 */
+@Composable
+fun AdultLaunchGateDialog(
+    onUnlocked: () -> Unit,
+    onSwitchPreferred: () -> Unit,
+) {
+    AdultPasswordDialog(
+        mode = "verify",
+        // 开应用门不许点空白绕过，只能解锁或切首选源
+        onDismiss = {},
+        onSuccess = onUnlocked,
+        onFailThree = onSwitchPreferred,
+        onSwitchPreferred = onSwitchPreferred,
+    )
+}
+
 /**
  * 资源页（354 照 iOS 图分组）：本体顶部「添加模块」大
  * 胶囊行，点它才打开仓库界面（模块仓库非18+/18+分组、
@@ -7036,63 +7355,55 @@ fun ResourcesScreen(
     var pendingRemoveModule by remember {
         mutableStateOf<UiModuleItem?>(null)
     }
-    // 496 18+单独开启：默认隐藏，先设密码，错三次切首选源
-    val adultContext = androidx.compose.ui.platform.LocalContext.current
-    val adultPrefs = remember {
-        adultContext.getSharedPreferences("adult_gate", android.content.Context.MODE_PRIVATE)
+    // 511 18+ 站源门（照 iOS 资源页底卡）：显示开关+
+    // 密码/指纹/首选源/改密码，默认隐藏会话解锁
+    val adultContext = LocalContext.current
+    val adultGate = remember {
+        com.lvguo.video.data.AdultGate(adultContext)
     }
-    var adultUnlocked by remember { mutableStateOf(false) }
-    var adultDialog by remember { mutableStateOf(false) }
-    var adultDraft by remember { mutableStateOf("") }
-    var adultFails by remember { mutableStateOf(0) }
-    var adultNotice by remember { mutableStateOf("") }
-    if (adultDialog) {
-        val hasPassword = adultPrefs.getString("hash", "").isNullOrEmpty().not()
-        GlassAlertDialog(
-            onDismissRequest = { adultDialog = false },
-            title = { Text(if (hasPassword) "输入18+密码" else "设置18+密码") },
-            text = {
-                Column {
-                    OutlinedTextField(
-                        adultDraft, { adultDraft = it },
-                        placeholder = { Text("密码") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(18.dp),
-                        colors = glassFieldColors(),
-                        visualTransformation =
-                            androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                    )
-                    if (adultNotice.isNotEmpty()) Text(
-                        adultNotice, fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+    var adultUnlocked by remember {
+        mutableStateOf(
+            com.lvguo.video.data.AdultGate.sessionUnlocked,
+        )
+    }
+    var adultDialogMode by remember {
+        mutableStateOf<String?>(null)
+    }
+    var adultTick by remember { mutableStateOf(0) }
+    adultDialogMode?.let { mode ->
+        AdultPasswordDialog(
+            mode = mode,
+            onDismiss = { adultDialogMode = null },
+            onSuccess = {
+                adultDialogMode = null
+                adultUnlocked = true
+                adultTick++
+            },
+            onFailThree = {
+                adultDialogMode = null
+                // 当前源就是 18+ 且错三次：回首选源
+                val current = modules.firstOrNull {
+                    it.isCurrent && it.enabled
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val hash = adultDraft.hashCode().toString()
-                    if (!hasPassword) {
-                        if (adultDraft.length >= 4) {
-                            adultPrefs.edit().putString("hash", hash).apply()
-                            adultUnlocked = true; adultDialog = false
-                            adultDraft = ""; adultNotice = ""
-                        } else adultNotice = "密码至少4位"
-                    } else if (hash == adultPrefs.getString("hash", "")) {
-                        adultUnlocked = true; adultDialog = false
-                        adultDraft = ""; adultFails = 0; adultNotice = ""
-                    } else {
-                        adultFails++
-                        adultNotice = "密码错误（$adultFails/3）"
-                        if (adultFails >= 3) {
-                            adultDialog = false; adultFails = 0
-                            modules.firstOrNull { !it.adult }
-                                ?.let { onSetCurrent(it) }
-                        }
+                if (current != null &&
+                    (current.adult || catalogItems.any {
+                        it.module.id == current.id &&
+                            it.module.adult
+                    })
+                ) {
+                    val pref = modules.firstOrNull {
+                        it.id == adultGate.preferredSourceId &&
+                            it.enabled && !it.adult
+                    } ?: modules.firstOrNull {
+                        it.id ==
+                            com.lvguo.video.data.AdultGate
+                                .DEFAULT_PREFERRED &&
+                            it.enabled && !it.adult
+                    } ?: modules.firstOrNull {
+                        it.enabled && !it.adult
                     }
-                }) { Text("确定") }
-            },
-            dismissButton = {
-                TextButton(onClick = { adultDialog = false }) { Text("取消") }
+                    pref?.let { onSetCurrent(it) }
+                }
             },
         )
     }
@@ -7497,7 +7808,7 @@ fun ResourcesScreen(
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Text(
                         "当前源为 18+ 源，已按默认隐藏。开启下方" +
-                            "「单独开启18+」并输入密码后显示。",
+                            "「显示 18+ 站源」并输入密码后显示。",
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme
                             .onSurfaceVariant,
@@ -7569,28 +7880,9 @@ fun ResourcesScreen(
                     )
                 }
             }
-            // 18+ 分组标题 + 单独开启入口恒显（有 18+ 源
-            // 时）：当前源就是 18+ 且已解锁置顶时，也要能
-            // 在这里重新隐藏；未解锁时整组不渲染
-            if (hasAdultModules && !isTv) {
+            if (hasAdultModules && !isTv && adultUnlocked) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        ModuleGroupTitle("已安装模块 · 18+")
-                        Spacer(Modifier.weight(1f))
-                        GlassChip(
-                            if (adultUnlocked) {
-                                "隐藏18+"
-                            } else {
-                                "单独开启18+"
-                            },
-                        ) {
-                            if (adultUnlocked) {
-                                adultUnlocked = false
-                            } else {
-                                adultDialog = true
-                            }
-                        }
-                    }
+                    ModuleGroupTitle("已安装模块 · 18+")
                 }
             }
             if (adultModules.isNotEmpty() &&
@@ -7622,6 +7914,121 @@ fun ResourcesScreen(
                         },
                         onUpdateRequest = { requestStoreInstall(it) },
                     )
+                }
+            }
+            if (!isTv) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column {
+                        Text(
+                            "18+ 站源",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(
+                                start = 4.dp, top = 14.dp,
+                                bottom = 6.dp,
+                            ),
+                        )
+                        AboutCard(horizontalPadding = 0.dp) {
+                            SwitchRow(
+                                "显示 18+ 站源",
+                                "开启需输入密码，默认隐藏",
+                                checked = adultUnlocked,
+                                grouped = true,
+                            ) { on ->
+                                if (on) {
+                                    adultDialogMode =
+                                        if (adultGate.hasPassword) {
+                                            "verify"
+                                        } else {
+                                            "set"
+                                        }
+                                } else {
+                                    adultUnlocked = false
+                                    com.lvguo.video.data.AdultGate
+                                        .sessionUnlocked = false
+                                }
+                            }
+                            AboutDivider()
+                            SwitchRow(
+                                "面容 / 指纹解锁",
+                                "开启后先走系统验证，失败回退密码；设备不支持时自动只用密码",
+                                checked = remember(adultTick) {
+                                    adultGate.biometricEnabled
+                                },
+                                grouped = true,
+                            ) { on ->
+                                adultGate.biometricEnabled = on
+                                adultTick++
+                            }
+                            AboutDivider()
+                            val prefOptions = remember(
+                                modules, adultTick,
+                            ) {
+                                val opts = modules
+                                    .filter { !it.adult }
+                                    .map { it.id to it.name }
+                                if (opts.none {
+                                        it.first ==
+                                            com.lvguo.video.data
+                                                .AdultGate
+                                                .DEFAULT_PREFERRED
+                                    }
+                                ) {
+                                    listOf(
+                                        com.lvguo.video.data
+                                            .AdultGate
+                                            .DEFAULT_PREFERRED to
+                                            "绿果视频",
+                                    ) + opts
+                                } else {
+                                    opts
+                                }
+                            }
+                            ChoiceRow(
+                                "首选源",
+                                prefOptions.firstOrNull {
+                                    it.first ==
+                                        adultGate
+                                            .preferredSourceId
+                                }?.second ?: "绿果视频",
+                                prefOptions,
+                                grouped = true,
+                                subtitle =
+                                    "当前源为 18+ 时开应用输错三次密码，自动切换到首选源",
+                            ) { key ->
+                                adultGate.preferredSourceId = key
+                                adultTick++
+                            }
+                            AboutDivider()
+                            ValueRow(
+                                "修改 18+ 密码",
+                                if (adultGate.hasPassword) {
+                                    "先验当前密码，再设新密码"
+                                } else {
+                                    "还没设密码，点此设置"
+                                },
+                                grouped = true,
+                            ) {
+                                adultDialogMode =
+                                    if (adultGate.hasPassword) {
+                                        "change"
+                                    } else {
+                                        "set"
+                                    }
+                            }
+                        }
+                        Text(
+                            "18+ 源默认不显示；没设密码不许开启，首次开启必须先设置密码，取消设置开关保持关闭。密码只以加盐哈希存在本机，不存明文。输对后本次会话显示，关闭开关或重启应用后重新隐藏。忘记密码时，可在开应用的密码页切换到首选源。",
+                            fontSize = 12.sp, lineHeight = 17.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(
+                                horizontal = 4.dp, vertical = 6.dp,
+                            ),
+                        )
+                    }
                 }
             }
         }

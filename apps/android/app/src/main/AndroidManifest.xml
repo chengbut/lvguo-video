@@ -12,6 +12,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 306 操作震动（普通权限，免运行时申请） -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 511 18+ 指纹/面容解锁（系统 BiometricPrompt，失败回退密码） -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" android:maxSdkVersion="27" />
     <!-- 投屏 DLNA 组播发现（4.27） -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- 371 三平台官方 App 包可见性（外部播放定点拉起） -->

@@ -146,6 +146,7 @@ import com.lvguo.video.ui.PipController
 import com.lvguo.video.ui.PlayRequest
 import com.lvguo.video.ui.PlayerScreen
 import com.lvguo.video.ui.ResourcesScreen
+import com.lvguo.video.ui.AdultLaunchGateDialog
 import com.lvguo.video.ui.UiDrama
 import com.lvguo.video.ui.rememberDisplayMode
 import com.lvguo.video.ui.tvBlockFocus
@@ -1095,6 +1096,16 @@ fun LvguoApp(
             else androidx.compose.foundation.gestures
                 .LocalBringIntoViewSpec.current,
       ) {
+        // 511 开应用当前源为 18+ 未解锁：先过密码门
+        // （错三次/忘记密码切首选源绿果），首页挂起
+        if (appState.adultGatePending) {
+            AdultLaunchGateDialog(
+                onUnlocked = { appState.unlockAdultGate() },
+                onSwitchPreferred = {
+                    appState.switchToPreferredSource()
+                },
+            )
+        }
         fun clearSubPages() {
             showResources = false
             showDiagnostics = false
@@ -1364,23 +1375,14 @@ fun LvguoApp(
             com.lvguo.video.ui.UpdateFlowDialog(updateFlow)
         }
         val login = appState.loginRequest
-        // 登录防踢守卫补强：triple 模块已登录回
-        // alreadyLoggedIn+skipLoginPage，AppState 只认
-        // alreadyLoggedIn（skipLoginPage 单独出现会漏）。
-        // 渲染层再兜一层：该模块/账号槽位已知已登录时
-        // 根本不开登录页（不进组合、不加载 URL），清请求
-        // 并提示。合法重登路径本就被 AppState 入口守卫挡
-        // （换号先退出），这里不会误伤
+        // 登录防踢守卫补强：源已登录回 alreadyLoggedIn+
+        // skipLoginPage，AppState 只认 alreadyLoggedIn。
+        // 渲染层再兜一层：该源已知已登录时根本不开
+        // 登录页，清请求并提示（换号先退出，不误伤）
         val loginSlotLoggedIn = login?.let { req ->
-            val mod = appState.modules
+            appState.modules
                 .firstOrNull { it.id == req.moduleId }
-            if (req.accountId.isNotEmpty()) {
-                mod?.accounts
-                    ?.firstOrNull { it.id == req.accountId }
-                    ?.loggedIn == true
-            } else {
-                mod?.accountLoggedIn == true
-            }
+                ?.accountLoggedIn == true
         } ?: false
         LaunchedEffect(login, loginSlotLoggedIn) {
             if (login != null && loginSlotLoggedIn) {
@@ -2894,6 +2896,7 @@ fun LvguoApp(
                         appState.webPlayRequest != null))
                 ) {
                     LaunchedEffect(mini.drama.id) {
+                        var miniTicks = 0
                         while (true) {
                             delay(1000)
                             val p = com.lvguo.video.playback
@@ -2907,6 +2910,21 @@ fun LvguoApp(
                                 ?: break
                             if (current.drama.id != mini.drama.id) {
                                 break
+                            }
+                            // 小窗进度落盘：旧版只同步 UI
+                            // 不记历史，小窗看多久都丢；
+                            // 每 5 秒记一轮带真集号
+                            if (++miniTicks % 5 == 0 &&
+                                p.currentPosition > 0
+                            ) {
+                                appState.recordProgress(
+                                    current.drama,
+                                    current.chapterIndex,
+                                    p.currentPosition
+                                        .coerceAtLeast(0),
+                                    p.duration.takeIf { it > 0 }
+                                        ?: current.durationMs,
+                                )
                             }
                             appState.noteNowPlaying(
                                 current.drama.id,
@@ -2993,7 +3011,18 @@ fun LvguoApp(
                                 val p = com.lvguo.video.playback
                                     .PlaybackHolder.peek()
                                 if (p != null) {
-                                    if (p.isPlaying) p.pause() else p.play()
+                                    if (p.isPlaying) {
+                                        appState.recordProgress(
+                                            mini.drama,
+                                            mini.chapterIndex,
+                                            p.currentPosition
+                                                .coerceAtLeast(0),
+                                            p.duration
+                                                .takeIf { it > 0 }
+                                                ?: mini.durationMs,
+                                        )
+                                        p.pause()
+                                    } else p.play()
                                     appState.updateMiniPlayer(
                                         positionMs =
                                             p.currentPosition.coerceAtLeast(0),
@@ -3008,6 +3037,20 @@ fun LvguoApp(
                         ) { Text(if (mini.playing) "暂停" else "播放") }
                         TextButton(
                             onClick = {
+                                // 关小窗先记进度再释放，
+                                // 防 release 后位置归零
+                                com.lvguo.video.playback
+                                    .PlaybackHolder.peek()?.let { p ->
+                                        appState.recordProgress(
+                                            mini.drama,
+                                            mini.chapterIndex,
+                                            p.currentPosition
+                                                .coerceAtLeast(0),
+                                            p.duration
+                                                .takeIf { it > 0 }
+                                                ?: mini.durationMs,
+                                        )
+                                    }
                                 // 286 关小窗 = 显式停播：撤卡+
                                 // 释放 holder+清同步源，详情保留
                                 appState.dismissMiniPlayer()

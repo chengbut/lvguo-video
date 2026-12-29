@@ -1,0 +1,134 @@
+package com.lvguo.video.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.util.Base64
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+/**
+ * 511 18+ 站源门（对齐 iOS 资源页 18+ 站源卡）：
+ * 默认隐藏；没设密码不许开启，首次开启必须先设密码，
+ * 取消设置开关保持关闭。密码只以加盐哈希存本机，
+ * 不存明文。输对后本次会话显示，关闭开关或重启应用
+ * 后重新隐藏（会话解锁只在进程内存）。当前源为 18+
+ * 时开应用输错三次密码，自动切换到首选源（默认
+ * 绿果视频）；忘记密码时可在开应用密码页切换到首选源。
+ *
+ * 旧版（496）密码以 hashCode 无盐存 "hash" 键：校验
+ * 时兼容旧值，输对即升级为加盐哈希并删旧键，不让
+ * 存量用户被锁在门外。
+ */
+class AdultGate(context: Context) {
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(
+            PREFS, Context.MODE_PRIVATE,
+        )
+
+    val hasPassword: Boolean
+        get() = prefs.getString(KEY_HASH, "").isNullOrEmpty()
+            .not() ||
+            prefs.getString(KEY_LEGACY_HASH, "")
+                .isNullOrEmpty().not()
+
+    /** 面容/指纹解锁开关（默认开，同 iOS 截图）。 */
+    var biometricEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BIOMETRIC, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_BIOMETRIC, value)
+                .apply()
+        }
+
+    /** 首选源 id（默认绿果视频 lvguo）。 */
+    var preferredSourceId: String
+        get() = prefs.getString(KEY_PREFERRED, "")
+            ?.ifEmpty { DEFAULT_PREFERRED }
+            ?: DEFAULT_PREFERRED
+        set(value) {
+            prefs.edit().putString(KEY_PREFERRED, value)
+                .apply()
+        }
+
+    /** 设/改密码：新盐+迭代哈希落盘，旧无盐键清掉。 */
+    fun setPassword(password: String): Boolean {
+        if (password.length < 4) return false
+        val salt = ByteArray(16).also {
+            SecureRandom().nextBytes(it)
+        }
+        val ok = prefs.edit()
+            .putString(
+                KEY_SALT,
+                Base64.encodeToString(salt, Base64.NO_WRAP),
+            )
+            .putString(
+                KEY_HASH,
+                Base64.encodeToString(
+                    hash(password, salt), Base64.NO_WRAP,
+                ),
+            )
+            .remove(KEY_LEGACY_HASH)
+            .commit()
+        if (ok) sessionUnlocked = true
+        return ok
+    }
+
+    /** 校验密码；旧无盐值输对即升级加盐哈希。 */
+    fun verify(password: String): Boolean {
+        val saltText = prefs.getString(KEY_SALT, "") ?: ""
+        val hashText = prefs.getString(KEY_HASH, "") ?: ""
+        if (saltText.isNotEmpty() && hashText.isNotEmpty()) {
+            val salt = runCatching {
+                Base64.decode(saltText, Base64.NO_WRAP)
+            }.getOrNull() ?: return false
+            val expected = runCatching {
+                Base64.decode(hashText, Base64.NO_WRAP)
+            }.getOrNull() ?: return false
+            val ok = MessageDigest.isEqual(
+                hash(password, salt), expected,
+            )
+            if (ok) sessionUnlocked = true
+            return ok
+        }
+        val legacy = prefs.getString(KEY_LEGACY_HASH, "")
+            ?: ""
+        if (legacy.isNotEmpty() &&
+            password.hashCode().toString() == legacy
+        ) {
+            // 存量旧密码输对：当场升级加盐哈希
+            return setPassword(password)
+        }
+        return false
+    }
+
+    private fun hash(
+        password: String,
+        salt: ByteArray,
+    ): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var out = digest.digest(
+            salt + password.toByteArray(Charsets.UTF_8),
+        )
+        // 迭代拉伸：离线爆破成本抬高，校验仍毫秒级
+        repeat(10_000) {
+            out = digest.digest(out + salt)
+        }
+        return out
+    }
+
+    companion object {
+        private const val PREFS = "adult_gate"
+        private const val KEY_SALT = "salt"
+        private const val KEY_HASH = "hashV2"
+        private const val KEY_LEGACY_HASH = "hash"
+        private const val KEY_BIOMETRIC = "biometric"
+        private const val KEY_PREFERRED = "preferredSource"
+        const val DEFAULT_PREFERRED = "lvguo"
+
+        /**
+         * 本次会话已解锁（进程内存，重启应用即失效
+         * 重新隐藏，同 iOS）。关显示开关时清掉。
+         */
+        @Volatile
+        var sessionUnlocked: Boolean = false
+    }
+}

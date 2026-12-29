@@ -357,6 +357,44 @@ class LvguoSyncClient(context: Context) {
     val phone: String get() = prefs.getString("phone", "") ?: ""
     val lastSyncAt: Long get() = prefs.getLong("lastSyncAt", 0L)
 
+    /** 511 会话同步密钥是否已与服务端信封对齐：
+     *  账号页密钥对齐入口只在未对齐时显示。 */
+    val sessionKeyAligned: Boolean
+        get() = username.isNotEmpty() &&
+            SessionSyncKeyStore(appContext, username)
+                .envelopeReady()
+
+    /** 511 服务端旧 triple 同步记录入账规范化：
+     *  source=triple、dramaId=<platform>:<raw> 归到
+     *  对应新源，与本地变换后新键汇合，不再生孤儿。 */
+    private fun normalizeSyncKey(
+        source: String,
+        dramaId: String,
+    ): Pair<String, String> {
+        if (source != "triple") return source to dramaId
+        val head = dramaId.substringBefore(':', "")
+        return if (head in setOf("tencent", "iqiyi", "youku") &&
+            dramaId.length > head.length + 1
+        ) {
+            head to dramaId
+        } else {
+            source to dramaId
+        }
+    }
+
+    private fun normalizeAlternateId(id: String): String {
+        if (!id.startsWith("triple:")) return id
+        val sourceId = id.removePrefix("triple:")
+        val head = sourceId.substringBefore(':', "")
+        return if (head in setOf("tencent", "iqiyi", "youku") &&
+            sourceId.length > head.length + 1
+        ) {
+            "$head:$sourceId"
+        } else {
+            id
+        }
+    }
+
     // ---- 绿果账号自定义头像（对齐 iOS 改动8）----
     // 按用户名存本机小图，只显新头像，永不回落源头像；
     // 退出清展示、同账号重登恢复。跨端同步服务端暂无
@@ -986,11 +1024,9 @@ class LvguoSyncClient(context: Context) {
             val remoteFollows = ArrayList<SyncFollowRecord>()
             for (i in 0 until remote.length()) {
                 val r = remote.optJSONObject(i) ?: continue
-                // 440 拉取入账规范化：旧 triple 记录
-                // 按平台段归到新源，与本地新键汇合，
-                // 不再生成 triple 旧键条目
+                // 511 拉取入账规范化（见 normalizeSyncKey）
                 val (source, sourceId) =
-                    TripleSplitMigration.migrateSyncKey(
+                    normalizeSyncKey(
                         r.optString("source"),
                         r.optString("dramaId"),
                     )
@@ -1060,10 +1096,7 @@ class LvguoSyncClient(context: Context) {
                                     "chapterId",
                                 ).split(",")
                                     .filter { it.isNotEmpty() }
-                                    .map {
-                                        TripleSplitMigration
-                                            .migrateDramaId(it)
-                                    }
+                                    .map { normalizeAlternateId(it) }
                                     .distinct(),
                                 updatedAt = r.optLong("updatedAt"),
                                 deleted = deleted,
@@ -1155,8 +1188,15 @@ class LvguoSyncClient(context: Context) {
                     rec
                 }
             }
-            val alive = (mergedFavApplied + favOnly)
-                .filter { !it.deleted }
+            // 合并窗口内新记的进度不许被整表写回覆盖：
+            // 写回前以最新本地账本再合并一轮（进度只进、
+            // 新者胜），暂停/退出最后一记不丢
+            val freshLocal = store.entries.map {
+                SyncHistoryRecord.from(it)
+            }
+            val alive = LvguoSyncMerge.mergeHistory(
+                mergedFavApplied + favOnly, freshLocal,
+            ).filter { !it.deleted }
             store.replaceAll(
                 alive.map {
                     HistoryEntry(
