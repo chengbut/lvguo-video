@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# build262 publish
+# build263 publish
 # iOS 244: fetch successful build-ios run artifacts (ubuntu, no mac queue),
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="d41b4bbaa5f9a4199a601337e99db26a239db2b3"; EXPECT_BUILD="262"
+REPO="${REPO:?}"; HEAD_SHA="028dda67e2f55ebd212c2e39ab813ff24b343b57"; EXPECT_BUILD="263"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
@@ -46,7 +46,7 @@ entry={
  "buildVersion":str(expect),
  "date":datetime.date.today().isoformat(),
  "downloadURL":"https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
- "localizedDescription":f"1.0.0({expect})：共用历史与收藏多选（默认网飞猫+大师兄，未勾选隔离）、首页串源隔离、下滑停稳导航栏出现、推荐流暂停键常驻+播放上灵动岛、共用源健康选优起播、弹幕流内渲染与自动适配（TOKEN本机填）。真机未验",
+ "localizedDescription":f"1.0.0({expect})：修首页推荐流卡顿与切集没声音（预热静音污染、弹幕重绘/解析、整集预下竞争、灵动岛节流）。真机未验",
  "size":size,"version":"1.0.0"}
 for fn,prefix in [('altstore-source.json',''),('altstore-source-cn.json','https://gh-proxy.com/')]:
     d=json.load(open(fn)); vs=d['apps'][0]['versions']
