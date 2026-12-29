@@ -127,6 +127,13 @@ fun DetailScreen(
     /** 追剧（6.8）：关注状态与切换。 */
     isFollowing: Boolean = false,
     onToggleFollow: () -> Unit = {},
+    /** TV 详情预览：相关推荐（最新优先）+ 顶行搜索/换源/设置。 */
+    related: List<UiDrama> = emptyList(),
+    onOpenRelated: (UiDrama) -> Unit = {},
+    onOpenSearch: () -> Unit = {},
+    onOpenResources: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+    danmakuEnabled: Boolean = true,
 ) {
     val isTv = LocalIsTv.current
     // TV 详情集 JSON 解析挪后台预计算：每集 rawJson 的
@@ -426,14 +433,16 @@ fun DetailScreen(
         val tvGrouped = tvEpisodeGroups.size > 1
         val episodeColumns = when {
             isTv && tvHasEpisodeTitles -> 4
-            isTv -> if (maxWidth >= 1000.dp) 12 else 10
+            isTv -> 8
             maxWidth >= 840.dp -> 8
             maxWidth >= 600.dp -> 6
             maxWidth >= 340.dp -> 4
             else -> 3
         }
         // 选集分段（iOS 1-30 / 31-60 …）：每段 30 集
-        val ranges = remember(visible) { visible.chunked(30) }
+        val ranges = remember(visible, isTv) {
+            visible.chunked(if (isTv) 20 else 30)
+        }
         val safeRange = rangeIndex.coerceIn(0, maxOf(0, ranges.lastIndex))
         val rangedVisible = ranges.getOrElse(safeRange) { emptyList() }
         val episodeRows = remember(rangedVisible, episodeColumns) {
@@ -463,8 +472,9 @@ fun DetailScreen(
             maxWidth >= 600.dp -> 640.dp
             else -> maxWidth
         }
-        // 394 整页背景封面模糊染色（手机，TV保持原底保焦点）
-        if (!isTv && drama.coverUrl.isNotBlank()) {
+        // 整页背景封面模糊染色（TV 预览合同：模糊封面衬底，
+        // 静态 256 解码不随焦点换图，保焦点流畅）
+        if (drama.coverUrl.isNotBlank()) {
             CoverImage(
                 drama.coverUrl, drama.title,
                 Modifier.fillMaxSize(), blur = true,
@@ -473,7 +483,7 @@ fun DetailScreen(
             Box(
                 Modifier.fillMaxSize().background(
                     MaterialTheme.colorScheme.background
-                        .copy(alpha = 0.82f),
+                        .copy(alpha = if (isTv) 0.78f else 0.82f),
                 ),
             )
         }
@@ -490,9 +500,10 @@ fun DetailScreen(
                     Box(Modifier.padding(horizontal = pagePad, vertical = 12.dp)) {
                         TvDetailHeader(
                             drama = drama,
-                            isFavorite = isFavorite,
-                            blurCover = blurCover,
                             playTitle = fullPlayTitle,
+                            totalChapters = chapters.size,
+                            sourceName = sourceName,
+                            danmakuEnabled = danmakuEnabled,
                             onPlay = {
                                 when {
                                     !sourceInstalled -> playAt(resumeIndex)
@@ -501,8 +512,15 @@ fun DetailScreen(
                                     !loading -> onRetryDetail()
                                 }
                             },
+                            onPlayFromStart = {
+                                if (chapters.isNotEmpty()) {
+                                    onPlayAt(0, 0L)
+                                }
+                            },
                             onBack = onBack,
-                            onToggleFavorite = onToggleFavorite,
+                            onOpenSearch = onOpenSearch,
+                            onOpenResources = onOpenResources,
+                            onOpenSettings = onOpenSettings,
                             playInitialFocus = !tvErrorVisible,
                             playFocusKey = drama.id to tvPlayReturnTick,
                         )
@@ -895,7 +913,7 @@ fun DetailScreen(
                                 !tvEmptyTimedOut &&
                                 errorText.isNullOrBlank() ->
                                 "选集（加载中…）"
-                            isTv && chapters.isEmpty() -> "选集"
+                            isTv -> "选集"
                             downloadMode ->
                                 "下载选集（${chapters.size}）"
                             else -> "选集（${chapters.size}）"
@@ -1180,6 +1198,9 @@ fun DetailScreen(
                                 queuedIndices = queuedIndices,
                                 hasTitles = tvHasEpisodeTitles,
                                 dramaTitle = drama.title,
+                                resumePositionMs = lastPositionMs,
+                                resumeDurationMs = lastDurationMs,
+                                totalChapters = chapters.size,
                                 onEpisodeClick = { index ->
                                     if (downloadMode) {
                                         enqueueDownload(index)
@@ -1210,6 +1231,9 @@ fun DetailScreen(
                         queuedIndices = queuedIndices,
                         hasTitles = false,
                         dramaTitle = drama.title,
+                        resumePositionMs = lastPositionMs,
+                        resumeDurationMs = lastDurationMs,
+                        totalChapters = chapters.size,
                         onEpisodeClick = { index ->
                             if (downloadMode) {
                                 enqueueDownload(index)
@@ -1220,6 +1244,34 @@ fun DetailScreen(
                         onEpisodeLongClick = { enqueueDownload(it) },
                     )
                 }
+                }
+            }
+            if (isTv && related.isNotEmpty()) {
+                item(key = "related") {
+                    Column(Modifier.padding(horizontal = pagePad)) {
+                        Spacer(Modifier.height(22.dp))
+                        Text(
+                            "相关推荐 · 最新优先",
+                            fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(12.dp),
+                            contentPadding =
+                                androidx.compose.foundation.layout
+                                    .PaddingValues(vertical = 6.dp),
+                        ) {
+                            items(related, key = { "rel:" + it.id }) { rel ->
+                                Column(Modifier.width(180.dp)) {
+                                    DramaCard(
+                                        rel, tvLandscape = true,
+                                    ) { onOpenRelated(rel) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             item {
@@ -1320,6 +1372,9 @@ private fun EpisodeCellRow(
     queuedIndices: Set<Int>,
     hasTitles: Boolean,
     dramaTitle: String,
+    resumePositionMs: Long = 0L,
+    resumeDurationMs: Long = 0L,
+    totalChapters: Int = 0,
     onEpisodeClick: (Int) -> Unit,
     onEpisodeLongClick: (Int) -> Unit,
 ) {
@@ -1349,7 +1404,7 @@ private fun EpisodeCellRow(
                     .height(
                         when {
                             isTv && hasTitles -> 68.dp
-                            isTv -> 44.dp
+                            isTv -> 64.dp
                             else -> 48.dp
                         }
                     )
@@ -1369,7 +1424,10 @@ private fun EpisodeCellRow(
                             // 当前集实心底随深浅翻：深色白底
                             // 黑字、浅色黑底白字
                             isCurrent -> Modifier.clip(shape)
-                                .background(primary.copy(alpha = 0.92f))
+                                .background(
+                                    androidx.compose.ui.graphics
+                                        .Color(0xFF22C55E),
+                                )
                             isTv -> Modifier.clip(shape)
                                 .background(primary.copy(alpha = 0.10f))
                             isLast -> Modifier.clip(shape)
@@ -1399,7 +1457,7 @@ private fun EpisodeCellRow(
                 },
             ) {
                 val mainColor = when {
-                    isCurrent -> surface
+                    isCurrent -> androidx.compose.ui.graphics.Color.White
                     isTv && watched -> primary.copy(alpha = 0.45f)
                     else -> primary
                 }
@@ -1455,6 +1513,60 @@ private fun EpisodeCellRow(
                                     else -> primary.copy(alpha = 0.72f)
                                 },
                             )
+                        }
+                    }
+                } else if (isTv) {
+                    // TV 预览选集卡：第X集 + 状态（已看完/
+                    // 继续看时间+进度条/新集）
+                    Column(
+                        horizontalAlignment =
+                            Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            "第 ${chapter.episodeLabel.ifBlank { "${index + 1}" }} 集",
+                            fontSize = 16.sp, maxLines = 1,
+                            fontWeight = FontWeight.Bold,
+                            color = mainColor,
+                        )
+                        val status = when {
+                            isCurrent && resumePositionMs > 0 ->
+                                "继续看 %02d:%02d".format(
+                                    resumePositionMs / 60000,
+                                    (resumePositionMs / 1000) % 60,
+                                )
+                            watched -> "已看完"
+                            index == totalChapters - 1 &&
+                                totalChapters > 1 -> "新集"
+                            else -> ""
+                        }
+                        if (status.isNotBlank()) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                status, fontSize = 12.sp, maxLines = 1,
+                                color = mainColor.copy(alpha = 0.8f),
+                            )
+                        }
+                        if (isCurrent && resumeDurationMs > 0 &&
+                            resumePositionMs > 0
+                        ) {
+                            Spacer(Modifier.height(5.dp))
+                            Box(
+                                Modifier.fillMaxWidth(0.8f)
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        mainColor.copy(alpha = 0.35f),
+                                    ),
+                            ) {
+                                Box(
+                                    Modifier.fillMaxWidth(
+                                        (resumePositionMs.toFloat() /
+                                            resumeDurationMs)
+                                            .coerceIn(0f, 1f),
+                                    ).height(4.dp)
+                                        .background(mainColor),
+                                )
+                            }
                         }
                     }
                 } else {

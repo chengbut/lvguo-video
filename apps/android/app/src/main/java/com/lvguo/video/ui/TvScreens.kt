@@ -169,177 +169,162 @@ fun TvNumericKeyboard(
 }
 
 /**
- * 电视详情头（Apple TV 式）：左竖海报不裁切 + 右标题/元信息/
- * 简介/按钮行。旧大图背景头图占近半屏且竖封面横裁，真机
- * 反馈布局不合理，改此形态给选集留首屏。无大模糊/大阴影，
- * 海报按显示尺寸解码（性能）。
+ * TV 详情头（老板预览合同）：模糊封面衬底由 DetailScreen
+ * 铺；此处顶行返回/搜索/换源/设置，更新徽标+大标题+
+ * 元信息+星级评分+简介+来源行，绿胶囊继续播放/从头
+ * 播放/简介。无收藏（TV 收藏已删）、无下载。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TvDetailHeader(
     drama: UiDrama,
-    isFavorite: Boolean,
-    blurCover: Boolean,
     playTitle: String,
+    totalChapters: Int,
+    sourceName: String,
+    danmakuEnabled: Boolean,
     onPlay: () -> Unit,
+    onPlayFromStart: () -> Unit,
     onBack: () -> Unit,
-    onToggleFavorite: () -> Unit,
-    // 详情错误卡可见时播放钮不挂初始焦点（初始焦点只归
-    // 错误卡重试，防双初始竞态）；错误卡移除后调用方以
-    // playFocusKey 变化重新请求，焦点归还播放钮
+    onOpenSearch: () -> Unit,
+    onOpenResources: () -> Unit,
+    onOpenSettings: () -> Unit,
     playInitialFocus: Boolean = true,
     playFocusKey: Any? = drama.id,
 ) {
     var descExpanded by remember(drama.id) { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth()) {
-        CoverImage(
-            drama.coverUrl, drama.title,
-            Modifier.size(width = 220.dp, height = 330.dp)
-                .clip(RoundedCornerShape(14.dp)),
-            blur = blurCover,
-            maxPixelSize = 960, // 显示220dp宽,长边960≈宽640,走#big缓存键不与网格小图互顶
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TvTextButton("‹ 返回", onBack)
+            Spacer(Modifier.weight(1f))
+            TvTextButton("搜索", onOpenSearch)
+            Spacer(Modifier.width(8.dp))
+            TvTextButton("换源", onOpenResources)
+            Spacer(Modifier.width(8.dp))
+            TvTextButton("设置", onOpenSettings)
+        }
+        Spacer(Modifier.height(26.dp))
+        val total = maxOf(totalChapters, drama.totalEpisodes)
+        if (total > 0) {
+            Text(
+                "更新至 $total 集",
+                fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                color = Color.White,
+                modifier = Modifier
+                    .background(Color(0xFF22C55E), RoundedCornerShape(50))
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+            Spacer(Modifier.height(14.dp))
+        }
+        Text(
+            drama.title.ifBlank { "短剧" },
+            fontSize = 44.sp, lineHeight = 50.sp,
+            fontWeight = FontWeight.Bold, color = onSurface,
+            maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.width(28.dp))
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.Top) {
-                Text(
-                    drama.title.ifBlank { "短剧" },
-                    fontSize = 34.sp, lineHeight = 40.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(12.dp))
-                TvRoundButton(
-                    LvIcon.CHEVRON_LEFT, onBack,
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-            val meta = listOf(
-                drama.score.takeIf { it.isNotBlank() }?.let { "评分 $it" } ?: "",
-                drama.year,
-                if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
-                drama.source,
-            ).filter { it.isNotBlank() }.joinToString(" · ")
-            if (meta.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    meta, fontSize = 16.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (drama.tags.isNotEmpty()) {
-                Spacer(Modifier.height(12.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    drama.tags.take(5).forEach { tag ->
-                        Text(
-                            tag, fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier
-                                .background(
-                                    MaterialTheme.colorScheme.onSurface
-                                        .copy(alpha = 0.10f),
-                                    RoundedCornerShape(50),
-                                )
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-            }
-            if (drama.desc.isNotBlank()) {
-                Spacer(Modifier.height(14.dp))
-                Row(verticalAlignment = Alignment.Top) {
-                    Text(
-                        drama.desc, fontSize = 16.sp, lineHeight = 24.sp,
-                        color = MaterialTheme.colorScheme.onSurface
-                            .copy(alpha = 0.86f),
-                        maxLines = if (descExpanded) Int.MAX_VALUE else 3,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (descExpanded || drama.desc.length > 90) {
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            if (descExpanded) "收起" else "展开",
-                            fontSize = 15.sp, fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier
-                                .tvFocusHighlight(RoundedCornerShape(8.dp))
-                                .background(
-                                    MaterialTheme.colorScheme.onSurface
-                                        .copy(alpha = 0.10f),
-                                    RoundedCornerShape(8.dp),
-                                )
-                                .semantics {
-                                    role = Role.Button
-                                    contentDescription =
-                                        if (descExpanded) "收起简介" else "展开简介"
-                                }
-                                .clickable { descExpanded = !descExpanded }
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(20.dp))
-            // 按钮行：播放主按钮（初始焦点）+ 收藏
-            // （TV 去追剧入口，追剧数据/同步不动）
+        val meta = (listOf(drama.year) + drama.tags.take(3))
+            .filter { it.isNotBlank() }.joinToString(" · ")
+        if (meta.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                meta, fontSize = 16.sp,
+                color = onSurface.copy(alpha = 0.75f),
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        val score = drama.score.toDoubleOrNull()
+        if (score != null && score > 0) {
+            Spacer(Modifier.height(6.dp))
+            val stars = (score / 2).toInt().coerceIn(1, 5)
+            Text(
+                "★".repeat(stars) + "☆".repeat(5 - stars) +
+                    "  " + drama.score,
+                fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                color = Color(0xFFF59E0B),
+            )
+        }
+        if (drama.desc.isNotBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                drama.desc, fontSize = 16.sp, lineHeight = 24.sp,
+                color = onSurface.copy(alpha = 0.88f),
+                maxLines = if (descExpanded) 6 else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(0.72f),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "来源：" + sourceName.ifBlank { drama.source } +
+                " · 线路自动选优 · 弹幕" +
+                if (danmakuEnabled) "开" else "关",
+            fontSize = 14.sp, color = onSurface.copy(alpha = 0.65f),
+        )
+        Spacer(Modifier.height(20.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                Modifier.height(54.dp)
+                    .then(
+                        if (playInitialFocus) {
+                            Modifier.tvInitialFocus(playFocusKey)
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .tvFocusHighlight(
+                        RoundedCornerShape(50),
+                        focusedBorderColor = Color.White,
+                    )
+                    .background(Color(0xFF22C55E), RoundedCornerShape(50))
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = playTitle
+                    }
+                    .clickable { onPlay() }
+                    .padding(horizontal = 30.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    Modifier.height(52.dp)
-                        .then(
-                            if (playInitialFocus) {
-                                Modifier.tvInitialFocus(playFocusKey)
-                            } else {
-                                Modifier
-                            }
-                        )
-                        // 实心播放钮随深浅翻（深色白底黑字/
-                        // 浅色黑底白字）：焦点框传反色 background
-                        .tvFocusHighlight(
-                            RoundedCornerShape(50),
-                            focusedBorderColor = MaterialTheme
-                                .colorScheme.background
-                                .copy(alpha = 0.85f),
-                        )
-                        .background(
-                            MaterialTheme.colorScheme.onSurface,
-                            RoundedCornerShape(50),
-                        )
-                        .semantics {
-                            role = Role.Button
-                            contentDescription = playTitle
-                        }
-                        .clickable { onPlay() }
-                        .padding(horizontal = 28.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LvIconView(
-                        LvIcon.PLAY, size = 16.dp,
-                        tint = MaterialTheme.colorScheme.background,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        playTitle, fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.background,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                TvPillButton(
-                    if (isFavorite) "已收藏" else "收藏",
-                    selected = isFavorite,
-                    onClick = onToggleFavorite,
+                LvIconView(LvIcon.PLAY, size = 16.dp, tint = Color.White)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    playTitle, fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold, color = Color.White,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
+            TvPillButton("从头播放", selected = false, onClick = onPlayFromStart)
+            if (drama.desc.isNotBlank()) {
+                TvPillButton(
+                    if (descExpanded) "收起简介" else "简介",
+                    selected = descExpanded,
+                ) { descExpanded = !descExpanded }
+            }
         }
+    }
+}
+
+@Composable
+private fun TvTextButton(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.height(44.dp)
+            .tvFocusHighlight(RoundedCornerShape(50))
+            .semantics {
+                role = Role.Button
+                contentDescription = label
+            }
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label, fontSize = 16.sp,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 

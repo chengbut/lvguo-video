@@ -2006,6 +2006,44 @@ fun LvguoApp(
                                 appState.downloadChapter(detail, idx)
                             },
                             onShare = { onShare(detail) },
+                            // TV 详情预览：相关推荐最新优先
+                            // （当前源首页数据，年份/集数/热度
+                            // 排序去重已看），顶行搜索/换源/设置
+                            related = if (isTv) {
+                                appState.homeItems
+                                    .filter {
+                                        it.id != detail.id &&
+                                            !it.watched
+                                    }
+                                    .distinctBy { it.id }
+                                    .sortedWith(
+                                        compareByDescending<UiDrama> {
+                                            it.year.toIntOrNull() ?: 0
+                                        }.thenByDescending {
+                                            it.totalEpisodes
+                                        }.thenByDescending {
+                                            it.likeCount +
+                                                it.commentCount
+                                        },
+                                    )
+                                    .take(10)
+                            } else {
+                                emptyList()
+                            },
+                            onOpenRelated = { openDrama(it) },
+                            onOpenSearch = {
+                                detailDrama = null
+                                tab = Tab.HOME
+                                searchRequest++
+                            },
+                            onOpenResources = {
+                                showResources = true
+                            },
+                            onOpenSettings = {
+                                detailDrama = null
+                                tab = Tab.MINE
+                            },
+                            danmakuEnabled = settings.danmakuEnabled,
                         )
                         }
                         }
