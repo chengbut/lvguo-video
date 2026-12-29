@@ -162,3 +162,4 @@ $out"
     -name "LvguoNative.app" -type d 2>/dev/null | sort -u)
 fi
 exit $BUILD_RC
+# ios build264 retrigger sequential after android 516 (mac runner not assigned)
