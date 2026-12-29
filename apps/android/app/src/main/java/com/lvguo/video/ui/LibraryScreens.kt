@@ -7331,9 +7331,7 @@ private fun launchAdultBiometric(
                 // 用户点「使用密码」/主动取消不报错文案
                 onFallback(
                     if (errorCode ==
-                        android.hardware.biometrics
-                            .BiometricPrompt
-                            .BIOMETRIC_ERROR_NEGATIVE_BUTTON ||
+                        13 || // BIOMETRIC_ERROR_NEGATIVE_BUTTON:框架BiometricPrompt无此常量,错误码13
                         errorCode ==
                         android.hardware.biometrics
                             .BiometricPrompt
