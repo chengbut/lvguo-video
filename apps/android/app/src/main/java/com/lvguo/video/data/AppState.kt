@@ -3289,7 +3289,7 @@ class AppState(context: Context) {
                     pushEnabled = patch.optBoolean(key))
                 "tvHomeLayout" -> next.copy(tvHomeLayout =
                     patch.optString(key).takeIf {
-                        it in listOf("cattv", "grid", "rows")
+                        it in listOf("grid", "rows")
                     } ?: next.tvHomeLayout)
                 "tvHomeGrid" -> next.copy(
                     tvHomeGrid = patch.optBoolean(key))
@@ -8983,8 +8983,8 @@ class AppState(context: Context) {
         settingsStore.put(
             "tvHomeLayout",
             next.tvHomeLayout.takeIf {
-                it in listOf("cattv", "grid", "rows")
-            } ?: "cattv",
+                it in listOf("grid", "rows")
+            } ?: "grid",
         )
         // 沉浸背景开关此前只存内存不落盘，重启即回默认开
         settingsStore.put(
@@ -9313,16 +9313,20 @@ class AppState(context: Context) {
         tvHomeGrid = settingsStore.getBoolean("tvHomeGrid", true),
         // 新键缺失时迁移：旧版选行式（tvHomeGrid=false）
         // 保留行式，其余进 CatTV 沉浸新默认
+        // 老板定 TV 首页用原来的：存量 cattv 沉浸一律
+        // 迁回原网格，行式保留；新装默认网格
         tvHomeLayout = settingsStore
             .getString("tvHomeLayout", "")
-            .takeIf { it in listOf("cattv", "grid", "rows") }
-            ?: if (settingsStore.getBoolean("tvHomeGrid", true)) {
-                "cattv"
-            } else {
-                "rows"
+            .let { if (it == "rows") "rows" else "grid" }
+            .also { migrated ->
+                // 10123 强制落盘：存量 cattv 不只读入迁，
+                // 写回网格防同步/备份把沉浸带回来
+                if (settingsStore.getString("tvHomeLayout", "") != migrated) {
+                    settingsStore.put("tvHomeLayout", migrated)
+                }
+                settingsStore.put("tvImmersiveBackdrop", false)
             },
-        tvImmersiveBackdrop = settingsStore
-            .getBoolean("tvImmersiveBackdrop", true),
+        tvImmersiveBackdrop = false,
         tvThemeMode = settingsStore.getString("tvThemeMode", "dark")
             .takeIf { it == "light" } ?: "dark",
         // 字号读入吸附到四档，旧值/脏值不带出任意倍率

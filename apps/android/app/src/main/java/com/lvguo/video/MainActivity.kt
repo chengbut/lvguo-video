@@ -970,7 +970,8 @@ fun LvguoApp(
         // 498 手机底栏序对齐 iOS build251：首页/收藏/历史/我的
         // + 独立搜索正圆；TV 顶栏序不变（仅编译不改 TV）
         if (isTv) {
-            Tab.entries.filter { it != Tab.FOLLOWS }
+            // TV 减负无导航栏：只剩首页，设置走右上角齿轮
+            listOf(Tab.HOME)
         } else {
             listOf(Tab.HOME, Tab.FAVORITES, Tab.HISTORY, Tab.MINE)
         }
@@ -978,6 +979,18 @@ fun LvguoApp(
     // historyTab 只管收藏页历史/收藏切换（LibraryScreen
     // showHistory）；底栏历史页签恒在，关开关不把人从
     // 历史页弹回首页（旧版弹回=历史页签点了没反应）
+    // TV 存量/启动收藏页/历史页一律回首页（减负删页）
+    LaunchedEffect(isTv, tab) {
+        if (isTv && tab != Tab.HOME && tab != Tab.MINE &&
+            tab != Tab.DOWNLOADS) {
+            tab = Tab.HOME
+        }
+    }
+    BackHandler(
+        enabled = isTv && tab != Tab.HOME &&
+            detailDrama == null && playRequest == null &&
+            login == null && !showResources && !showDiagnostics,
+    ) { tab = Tab.HOME }
     val message = appState.message
     LaunchedEffect(message) {
         if (message != null) {
@@ -1473,9 +1486,9 @@ fun LvguoApp(
         // TV 顶栏可见口径抽一份：渲染与焦点归还共用，
         // 防两处条件漂移（顶栏藏着还请求 tab 焦点，
         // 或顶栏回来了却不归还）
-        val tvTopBarVisible = isTv && playRequest == null &&
-            login == null && !tvShortFullscreen && noSubPage &&
-            appState.webPlayRequest == null
+        // TV 减负删顶部导航栏（收藏页删、历史进首页、
+        // 设置右上角齿轮）：顶栏恒不显，焦点落首页内容
+        val tvTopBarVisible = false
         // 子页全关才算「返回」：登录盖在资源页上、网页
         // 盖在详情上、播放退回详情时下层子页还在，
         // tvSubPageOpen 不翻假，不抢下层子页的焦点；
@@ -1556,8 +1569,9 @@ fun LvguoApp(
           // 子页/播放/短视频全屏淡出）；静态玻璃顶栏浮其上
           if (isTv) {
               TvImmersiveBackground(
-                  enabled = settings.tvImmersiveBackdrop &&
-                      tvTopBarVisible,
+                  // 原 TV 首页（网格/行式）不挂全屏沉浸
+                  // 背景：省一层全屏合成与换图，焦点更跟手
+                  enabled = false,
                   dark = dark,
               )
           }
@@ -2412,7 +2426,8 @@ fun LvguoApp(
                                                         .sharedHistorySources,
                                                 ) &&
                                                 !it.finished &&
-                                                it.positionMs > 0
+                                                (it.positionMs > 0 ||
+                                                    it.chapterIndex > 0)
                                         }
                                         .distinctBy { it.drama.id }
                                         .take(20)
@@ -2469,6 +2484,7 @@ fun LvguoApp(
                             onToggleBlur = { appState.toggleCoverBlur() },
                             hasModule = appState.modules.any { it.isCurrent },
                             onOpenResources = { showResources = true },
+                            onOpenSettings = { tab = Tab.MINE },
                             // 推荐流暂停仲裁：首页 tab 且无子页覆盖才播
                             // 286 小窗在播时 feed 不许抢播双声：
                             // 回首页浏览小窗继续，关小窗才恢复
@@ -2837,7 +2853,7 @@ fun LvguoApp(
                             onDiaryManualUpload = {
                                 appState.manualDiaryUpload()
                             },
-                            onOpenHistory = { tab = Tab.HISTORY },
+                            onOpenHistory = { tab = if (isTv) Tab.HOME else Tab.HISTORY },
                             moduleHomeModes = appState.moduleHomeModes,
                             onSetModuleHomeMode = { id, mode ->
                                 appState.setModuleHomeMode(id, mode)

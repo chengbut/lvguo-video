@@ -521,7 +521,13 @@ fun DramaCard(
     // spring 回弹，TV 焦点放大不叠、减动效直达（lvPressScale 内）
     val cardInteraction = remember { MutableInteractionSource() }
     Column(
-        modifier.lvPressScale(cardInteraction).then(
+        modifier.then(
+            // TV 焦点避让：卡内预留放大空间（横 5dp/纵 4dp），
+            // 选中放大 1.08 只吃预留间隙，邻块不被遮挡、
+            // 不跳位；间隙随 160ms 缩放动画平滑收放
+            if (isTv) Modifier.padding(horizontal = 5.dp, vertical = 4.dp)
+            else Modifier,
+        ).lvPressScale(cardInteraction).then(
             if (isTv) {
                 // 焦点框只框海报（见 CoverImage 外层 Box），
                 // 整卡只感知焦点状态，片名/副标题在框外
@@ -1165,6 +1171,8 @@ fun HomeScreen(
     /** 是否有可用当前源（无模块空态引导去资源页，对齐 iOS 1.13）。 */
     hasModule: Boolean = true,
     onOpenResources: () -> Unit = {},
+    /** TV 减负：右上角齿轮进设置（我的页）。 */
+    onOpenSettings: () -> Unit = {},
     /** 推荐流可见性仲裁：切 tab/开子页时为 false，当前条暂停（对齐 iOS gate）。 */
     feedActive: Boolean = true,
     /** 推荐流恢复位置（切 tab/进详情返回后回到这一条）。 */
@@ -1197,7 +1205,7 @@ fun HomeScreen(
     /** TV 行式墙收藏行（现有数据，不新增请求）。 */
     favoriteDramas: List<UiDrama> = emptyList(),
     /** TV 首页布局三档 cattv/grid/rows（外观设置）。 */
-    tvHomeLayout: String = "cattv",
+    tvHomeLayout: String = "grid",
     /** CatTV 继续观看行（现有历史数据，当前源隔离；
      *  空表不占位，不新增请求）。 */
     continueItems: List<UiHistoryItem> = emptyList(),
@@ -1352,12 +1360,9 @@ fun HomeScreen(
     // 无模块空态）按进入搜索会话另设一只。
     val homeInitialFocusGuard = remember {
         TvInitialFocusGuard().apply {
-            // 冷启动唯一落点是顶栏选中 tab（MainActivity
-            // 请求+强框）：首卡/空态钮首挂载不再抢焦，
-            // 双路竞态曾让焦点落点飘忽、用户一开始根本
-            // 看不到焦点在哪。刷新/重试动作显式重开守卫
-            // 时首卡才接焦；详情返回恢复走独立守卫
-            consumed = true
+            // TV 减负无导航栏：冷启动焦点落首页首项
+            // （继续观看首卡优先，否则网格首卡）
+            consumed = false
         }
     }
     val restoreFocusGuard = remember(restoreFocusId) {
@@ -1400,8 +1405,9 @@ fun HomeScreen(
     // CatTV 第一段外壳：分类胶囊恒在横卡行上方（加载/
     // 空态/榜单都不挪位，遥控焦点不因切分类丢失）；
     // 短视频/搜索走各自全屏形态不进外壳
-    val tvCatTvShell = isTv && tvHomeLayout == "cattv" &&
-        !shortVideoMode && !searching
+    // 10123 原版首页封死沉浸壳：存量/同步带回 cattv
+    // 也不进 CatTV，恒原网格/行式
+    val tvCatTvShell = false
     val tvRowsState = remember { HomeGridStateCache.rows() }
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
     BackHandler(enabled = searching) { searching = false; onSearchClosed() }
@@ -1957,29 +1963,102 @@ fun HomeScreen(
     Column(Modifier.fillMaxSize()) {
         if (!searching && !feedOverlay) {
             if (isTv) {
-                // TV 页头与分类并一行：源名 + 分类胶囊 + 搜索钮，
-                // 省一整行高给网格（1080p 多露一行海报）
+                // TV 减负（老板批准预览）：无导航栏直达首页；
+                // 左标题，右上角源图标（移动端同款站源叠片
+                // 玻璃圆钮，点开换源）+ 齿轮设置；搜索保留
                 Row(
-                    // 分类胶囊在 weight 区内横滚，行式/网格与
-                    // 搜索钮在区外固定可见；右侧留 16dp 不贴边
                     Modifier.fillMaxWidth()
-                        .padding(
-                            start = 16.dp, end = 16.dp,
-                            top = 4.dp, bottom = 2.dp,
-                        ),
+                        .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // 源名已挪到顶部导航栏同排左侧液态玻璃
-                    // 胶囊（MainActivity），此处不再重复显示
-                    Box(Modifier.weight(1f)) {
-                        // CatTV 外壳分类胶囊在横卡行上方
-                        // （见内容区），页头只留搜索钮；
-                        // 其余形态胶囊并入页头一行省高
-                        if (!shortVideoMode && !tvCatTvShell) {
-                            HomeChips()
+                    Text(
+                        "绿果视频",
+                        fontSize = 24.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (sourceName.isNotBlank()) {
+                        Spacer(Modifier.size(12.dp))
+                        Text(
+                            sourceName,
+                            fontSize = 15.sp, maxLines = 1,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    GlassIconButton(
+                        LvIcon.SEARCH, size = 38.dp,
+                        contentDescription = "搜索",
+                    ) {
+                        query = ""
+                        tvSearchKeyboardOpen = true
+                        onResetSearch()
+                        searching = true
+                    }
+                    Spacer(Modifier.size(8.dp))
+                    GlassIconButton(
+                        LvIcon.SOURCE, size = 38.dp,
+                        contentDescription = "换源",
+                    ) { onOpenResources() }
+                    Spacer(Modifier.size(8.dp))
+                    GlassIconButton(
+                        LvIcon.GEAR, size = 38.dp,
+                        contentDescription = "设置",
+                    ) { onOpenSettings() }
+                }
+                // 历史进首页：继续观看横排（集号+进度），
+                // 焦点放大+邻块避让同网格口径；无历史不占位
+                if (!shortVideoMode && continueItems.isNotEmpty()) {
+                    Text(
+                        "继续观看", fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(start = 16.dp, top = 6.dp),
+                    )
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        lazyItemsIndexed(
+                            continueItems,
+                            key = { _, it -> "tvcontinue:" + it.drama.id },
+                        ) { index, item ->
+                            Column(Modifier.width(300.dp)) {
+                                DramaCard(
+                                    item.drama,
+                                    progress = if (item.durationMs > 0) {
+                                        item.positionMs.toFloat() / item.durationMs
+                                    } else 0f,
+                                    blurCover = blurCovers,
+                                    tvLandscape = true,
+                                    modifier = when {
+                                        item.drama.id == restoreFocusId ->
+                                            Modifier.tvInitialFocusOnce(restoreFocusGuard)
+                                        index == 0 ->
+                                            Modifier.tvInitialFocusOnce(homeInitialFocusGuard)
+                                        else -> Modifier
+                                    },
+                                ) {
+                                    HomeGridStateCache.lastOpenedId = item.drama.id
+                                    HomeGridStateCache.restorePending = true
+                                    onContinueDrama(item)
+                                }
+                                val ep = if (item.episodeNumber > 0) item.episodeNumber
+                                    else item.chapterIndex + 1
+                                val mins = item.positionMs / 60000
+                                val secs = (item.positionMs / 1000) % 60
+                                Text(
+                                    "第${ep}集 · 看到 %02d:%02d".format(mins, secs),
+                                    fontSize = 13.sp, maxLines = 1,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 5.dp),
+                                )
+                            }
                         }
                     }
-                    HomeHeader(showTitle = false, compact = true)
+                }
+                if (!shortVideoMode) {
+                    Box(Modifier.fillMaxWidth()) { HomeChips() }
                 }
             } else {
                 HomeHeader() // 305 网格模式删顶行
@@ -3175,16 +3254,8 @@ fun HomeScreen(
                 >()
                 // 初始焦点只给第一个非空行的首卡：
                 // 收藏行在场归收藏行，否则归推荐行
-                val favoritesRowShown = !shortVideoMode &&
-                    favoriteDramas.isNotEmpty()
-                if (!shortVideoMode) {
-                    tvRows += rowItems(
-                        "收藏", favoriteDramas,
-                        initialFocusFirst = favoritesRowShown,
-                    ) {
-                        drama, _ -> openFromHome(drama)
-                    }
-                }
+                // TV 减负删收藏行（数据/同步不动，手机收藏页不变）
+                val favoritesRowShown = false
                 tvRows += rowItems(
                     if (shortVideoMode) {
                         "短视频推荐"
@@ -3547,10 +3618,10 @@ fun HomeScreen(
                     bottom = if (isTv) 24.dp else 96.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(
-                    if (isTv) 10.dp else 12.dp,
+                    if (isTv) 8.dp else 12.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(
-                    if (isTv) 12.dp else 18.dp,
+                    if (isTv) 10.dp else 18.dp,
                 ),
             ) {
                 if (!isTv && homeCarousel && items.isNotEmpty()) {

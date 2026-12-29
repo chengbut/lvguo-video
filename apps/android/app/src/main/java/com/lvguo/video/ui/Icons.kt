@@ -25,7 +25,7 @@ enum class LvIcon {
     HOUSE, HISTORY, STAR, STAR_FILL, HEART_FILL, DOWNLOAD, PERSON,
     SEARCH, GRID, PLAY, PAUSE, REFRESH, CLOSE, CHEVRON_LEFT,
     CHEVRON_RIGHT, SHARE, LOCK, UNLOCK, CHECK,
-    FOLDER, RANKING, SOURCE, ARROW_UP,
+    FOLDER, RANKING, SOURCE, ARROW_UP, GEAR,
 }
 
 @Composable
@@ -221,6 +221,18 @@ fun LvIconView(
                 drawLine(tint, Offset(x(0.50f), y(0.78f)), Offset(x(0.88f), y(0.58f)), stroke.width, StrokeCap.Round)
                 drawLine(tint, Offset(x(0.12f), y(0.74f)), Offset(x(0.50f), y(0.94f)), stroke.width, StrokeCap.Round)
                 drawLine(tint, Offset(x(0.50f), y(0.94f)), Offset(x(0.88f), y(0.74f)), stroke.width, StrokeCap.Round)
+            }
+            LvIcon.GEAR -> {
+                // TV 设置齿轮：八齿+外环+中心孔
+                for (i in 0 until 8) {
+                    val a = i * Math.PI / 4
+                    drawLine(tint,
+                        Offset(x(0.5f + 0.30f * kotlin.math.cos(a).toFloat()), y(0.5f + 0.30f * kotlin.math.sin(a).toFloat())),
+                        Offset(x(0.5f + 0.44f * kotlin.math.cos(a).toFloat()), y(0.5f + 0.44f * kotlin.math.sin(a).toFloat())),
+                        w * 0.13f, StrokeCap.Round)
+                }
+                drawCircle(tint, radius = x(0.30f), center = Offset(x(0.5f), y(0.5f)), style = Stroke(width = w * 0.13f))
+                drawCircle(tint, radius = x(0.10f), center = Offset(x(0.5f), y(0.5f)))
             }
             LvIcon.ARROW_UP -> {
                 drawLine(tint, Offset(x(0.50f), y(0.88f)), Offset(x(0.50f), y(0.16f)), stroke.width, StrokeCap.Round)
