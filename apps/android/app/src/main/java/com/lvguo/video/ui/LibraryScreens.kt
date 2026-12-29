@@ -203,7 +203,7 @@ data class UiSettings(
     val tvHomeGrid: Boolean = true,
     /** TV 首页布局三档：cattv 沉浸（CatTV 第一段，默认）/
      *  grid 网格 / rows 行式（外观可调保留）。 */
-    val tvHomeLayout: String = "cattv",
+    val tvHomeLayout: String = "grid",
     /** TV 外观（我的设置里调整，遥控可达、即时生效）：
      *  主题 dark 深色 / light 浅色，默认深色。 */
     val tvThemeMode: String = "dark",
@@ -215,7 +215,7 @@ data class UiSettings(
     val tvShowQualityBadge: Boolean = false,
     /** TV 沉浸式背景：焦点海报全屏衬底（防抖+单图交叉淡入，
      *  默认开；卡顿可在外观关）。 */
-    val tvImmersiveBackdrop: Boolean = true,
+    val tvImmersiveBackdrop: Boolean = false,
     val diaryUploadRepo: String = "chengbut/lvguo-diary",
     val danmakuEnabled: Boolean = true,
     val danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
@@ -5541,7 +5541,7 @@ fun MineScreen(
             SwitchRow("音量均衡", "减小集与集之间音量忽大忽小", settings.volumeBalance) {
                 onSettingsChange(settings.copy(volumeBalance = it))
             }
-            SwitchRow("流量播放提醒", "蜂窝网络下首次点播进播放页前提醒确认；首页推荐流自动播放不提醒（同 iOS）", settings.trafficWarn) {
+            if (!isTv) SwitchRow("流量播放提醒", "蜂窝网络下首次点播进播放页前提醒确认；首页推荐流自动播放不提醒（同 iOS）", settings.trafficWarn) {
                 onSettingsChange(settings.copy(trafficWarn = it))
             }
             // 字幕设置已删：播放器字幕显示已删、无字幕管线，
@@ -5567,7 +5567,7 @@ fun MineScreen(
             if (!isTv) SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
                 onSettingsChange(settings.copy(longPressBoostEnabled = it))
             }
-            if (!isTv) ChoiceRow(
+            if (!isTv) if (!isTv) ChoiceRow(
                 "长按倍速倍率", "${settings.longPressSpeed}x",
                 listOf(1.5f, 2f, 2.5f, 3f, 4f)
                     .map { it.toString() to "${it}x" },
@@ -5576,12 +5576,12 @@ fun MineScreen(
                     settings.copy(longPressSpeed = it.toFloat()),
                 )
             }
-            if (!isTv) ChoiceRow(
+            if (!isTv) if (!isTv) ChoiceRow(
                 "长按倍速区域",
                 if (settings.boostZone == "sides") "两侧中间条" else "中央区域",
                 listOf("center" to "中央区域", "sides" to "两侧中间条"),
             ) { onSettingsChange(settings.copy(boostZone = it)) }
-            if (!isTv) ChoiceRow(
+            if (!isTv) if (!isTv) ChoiceRow(
                 "区域宽度",
                 "${(settings.boostZoneWidth * 100).toInt()}%",
                 listOf(0.2f, 0.26f, 0.34f, 0.42f, 0.5f, 0.6f)
@@ -5631,7 +5631,7 @@ fun MineScreen(
                     " · 首页" +
                     (when (settings.tvHomeLayout) {
                         "grid" -> "网格"; "rows" -> "行式"
-                        else -> "沉浸"
+                        else -> "网格"
                     }) +
                     " · 字号" + when {
                         settings.tvFontScale < 0.95f -> "小"
@@ -5644,10 +5644,6 @@ fun MineScreen(
                         else -> "标准"
                     } + if (settings.tvShowQualityBadge) {
                         " · 画质角标"
-                    } else {
-                        ""
-                    } + if (settings.tvImmersiveBackdrop) {
-                        " · 沉浸背景"
                     } else {
                         ""
                     }
@@ -5714,11 +5710,10 @@ fun MineScreen(
             if (isTv) ChoiceRow(
                 "首页布局", when (settings.tvHomeLayout) {
                     "grid" -> "网格"; "rows" -> "行式"
-                    else -> "沉浸"
+                    else -> "网格"
                 },
                 listOf(
-                    "cattv" to "沉浸", "grid" to "网格",
-                    "rows" to "行式",
+                    "grid" to "网格", "rows" to "行式",
                 ),
             ) {
                 onSettingsChange(
@@ -5772,14 +5767,6 @@ fun MineScreen(
             ) {
                 onSettingsChange(
                     settings.copy(tvShowQualityBadge = it),
-                )
-            }
-            if (isTv) SwitchRow(
-                "沉浸式背景", "焦点封面做全屏背景，停稳才换图",
-                settings.tvImmersiveBackdrop,
-            ) {
-                onSettingsChange(
-                    settings.copy(tvImmersiveBackdrop = it),
                 )
             }
             ChoiceRow("界面模式", when (settings.displayMode) {
@@ -5877,7 +5864,7 @@ fun MineScreen(
             // 「收藏页里显示历史切换」已删：收藏页恒只显收藏、
             // 历史走底栏独立页签，historyTab 开关改了无任何
             // 可见变化属假开关（字段保留落盘/同步兼容，不摆 UI）
-            SwitchRow(
+            if (!isTv) SwitchRow(
                 "打开应用时显示收藏页",
                 "打开后进应用直接显示收藏页，关闭则显示首页",
                 settings.launchOnFavorites,
@@ -5930,13 +5917,15 @@ fun MineScreen(
             modifier = tvCardOffsetModifier("存储"),
             kind = "storage",
             title = if (isTv) "存储" else "缓存设置",
-            subtitle = if (isTv) "储存空间、下载设置、清理缓存" else "下载、储存空间、清理缓存",
+            subtitle = if (isTv) "储存空间、清理缓存" else "下载、储存空间、清理缓存",
             expanded = expandedSection == "存储",
             onToggle = {
                 expandedSection =
                     if (expandedSection == "存储") null else "存储"
             },
         ) {
+            // TV 下载完全删除：入口与设置逻辑全删（手机保留）
+            if (!isTv) {
             // 386 下载挪进我的储存二级页
             SectionTitle("下载")
             ChoiceRow(
@@ -6004,22 +5993,23 @@ fun MineScreen(
             ) {
                 onSettingsChange(settings.copy(downloadWifiOnly = it))
             }
+            }
             if (storage != null) {
                 ValueRow(
                     "已使用 ${StorageKit.sizeText(storage.usedBytes)}",
                     "剩余 ${StorageKit.sizeText(storage.freeBytes)}" +
                         " · ${storage.downloadFileCount} 个下载文件",
                 ) { onRefreshStorage() }
-                ValueRow("下载", StorageKit.sizeText(storage.downloadsBytes), showChevron = false)
+                if (!isTv) ValueRow("下载", StorageKit.sizeText(storage.downloadsBytes), showChevron = false)
                 ValueRow("模块", StorageKit.sizeText(storage.modulesBytes), showChevron = false)
                 ValueRow("缓存", StorageKit.sizeText(storage.cacheBytes), showChevron = false)
                 ValueRow("其他数据", StorageKit.sizeText(storage.otherBytes), showChevron = false)
-                ValueRow(
+                if (!isTv) ValueRow(
                     "当前下载目录",
                     storage.downloadDirMode.ifEmpty { "应用可见目录" },
                     showChevron = false,
                 )
-                Text(
+                if (!isTv) Text(
                     storage.downloadDirPath,
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -6037,7 +6027,7 @@ fun MineScreen(
             val currentDirMode = remember(dirTick) {
                 DownloadDirSettings.mode(mineContext)
             }
-            ChoiceRow(
+            if (!isTv) ChoiceRow(
                 "下载目录",
                 when (currentDirMode) {
                     DownloadDirMode.INTERNAL -> "内部存储"
@@ -6056,7 +6046,7 @@ fun MineScreen(
                     else -> switchDir(DownloadDirMode.EXTERNAL)
                 }
             }
-            Text(
+            if (!isTv) Text(
                 "内部存储卸载时一并删除；应用可见目录文件管理器可见、" +
                     "卸载时删除；自定义文件夹卸载保留",
                 fontSize = 12.sp,
@@ -6077,7 +6067,7 @@ fun MineScreen(
             ) { onClearCache() }
             ValueRow(
                 "删除全部数据",
-                "删除用户、记录、设置、站源模块、缓存和已下载的视频",
+                if (isTv) "删除用户、记录、设置、站源模块和缓存" else "删除用户、记录、设置、站源模块、缓存和已下载的视频",
             ) { showDeleteAll = true }
         }
 

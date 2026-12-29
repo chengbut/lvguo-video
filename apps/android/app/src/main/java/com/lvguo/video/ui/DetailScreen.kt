@@ -871,7 +871,7 @@ fun DetailScreen(
                     // 275 下载入口从底部胶囊挪到选集标题行，
                     // 与正倒序并排：点按开关下载选集模式，
                     // 长按下载全集（既有能力保留）
-                    if (chapters.isNotEmpty()) {
+                    if (!isTv && chapters.isNotEmpty()) {
                         Box(
                             Modifier.size(44.dp)
                                 .tvFocusHighlight(RoundedCornerShape(50))
@@ -912,7 +912,7 @@ fun DetailScreen(
                     // 下载全集可见入口：旧版只挂下载图标长按，
                     // 遥控长按确认触发不了，TV 上等于不存在。
                     // 下载模式内摆胶囊，点按即全集（手机长按保留）
-                    if (downloadMode && chapters.isNotEmpty()) {
+                    if (!isTv && downloadMode && chapters.isNotEmpty()) {
                         Box(
                             Modifier.heightIn(min = 44.dp)
                                 .tvFocusHighlight(RoundedCornerShape(50))

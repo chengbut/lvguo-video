@@ -981,8 +981,7 @@ fun LvguoApp(
     // 历史页弹回首页（旧版弹回=历史页签点了没反应）
     // TV 存量/启动收藏页/历史页一律回首页（减负删页）
     LaunchedEffect(isTv, tab) {
-        if (isTv && tab != Tab.HOME && tab != Tab.MINE &&
-            tab != Tab.DOWNLOADS) {
+        if (isTv && tab != Tab.HOME && tab != Tab.MINE) {
             tab = Tab.HOME
         }
     }
@@ -2886,7 +2885,7 @@ fun LvguoApp(
                             downloadsDoneCount = appState.downloads.count {
                                 it.state.name == "DONE"
                             },
-                            onOpenDownloads = { tab = Tab.DOWNLOADS },
+                            onOpenDownloads = { if (!isTv) tab = Tab.DOWNLOADS },
                         )
                         }
                         }

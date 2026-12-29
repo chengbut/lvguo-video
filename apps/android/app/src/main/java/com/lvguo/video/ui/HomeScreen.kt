@@ -1971,21 +1971,17 @@ fun HomeScreen(
                         .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        "绿果视频",
-                        fontSize = 24.sp, fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                    // 左侧干净整洁不放标志；换源只要源名称+换源控件（右上角）
+                    Spacer(Modifier.weight(1f))
                     if (sourceName.isNotBlank()) {
-                        Spacer(Modifier.size(12.dp))
                         Text(
                             sourceName,
-                            fontSize = 15.sp, maxLines = 1,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 16.sp, maxLines = 1,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
+                        Spacer(Modifier.size(8.dp))
                     }
-                    Spacer(Modifier.weight(1f))
                     GlassIconButton(
                         LvIcon.SEARCH, size = 38.dp,
                         contentDescription = "搜索",
