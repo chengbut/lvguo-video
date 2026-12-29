@@ -46,13 +46,18 @@ object McpRelay {
             val cmd = commands.optJSONObject(i) ?: continue
             val commandId = cmd.optString("commandId")
             if (commandId.isEmpty()) continue
-            synchronized(doneIds) {
-                if (commandId in doneIds) continue
-                doneIds.add(commandId)
-                while (doneIds.size > 200) {
-                    doneIds.remove(doneIds.first())
+            val duplicate = synchronized(doneIds) {
+                if (commandId in doneIds) {
+                    true
+                } else {
+                    doneIds.add(commandId)
+                    while (doneIds.size > 200) {
+                        doneIds.remove(doneIds.first())
+                    }
+                    false
                 }
             }
+            if (duplicate) continue
             val expiresAt = cmd.optLong("expiresAt", 0L)
             val result: JSONObject = if (
                 expiresAt > 0 && System.currentTimeMillis() > expiresAt
