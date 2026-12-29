@@ -701,7 +701,7 @@ enum HistoryResume {
         // 当时选集位置），不无条件取第一个
         let numbered: [(index: Int, number: Int)] =
             chapters.enumerated().compactMap { index, chapter in
-                guard let number = episodeNumber(
+                guard let number = HistoryResume.episodeNumber(
                     fromLabel: chapter.episodeLabel) else {
                     return nil
                 }
