@@ -3140,6 +3140,244 @@ class AppState(context: Context) {
         )
     }
 
+
+    // 515 MCP 界面/设置/源管理受控：白名单字段，
+    // 记录类（历史/收藏/进度/隐私/记录开关）、凭据
+    // （代理地址）、青少年/18+ 不开放 MCP 写
+    private fun mcpUiJson(): JSONObject {
+        val st = settings
+        return JSONObject()
+            .put("homeMode", homeMode.name.lowercase())
+            .put("currentSource", moduleStore.currentSourceId)
+            .put("appearance", st.appearance)
+            .put("pureBlack", st.pureBlack)
+            .put("themeColor", st.themeColor)
+            .put("displayMode", st.displayMode)
+            .put("screenOrientation", st.screenOrientation)
+            .put("followSystemColor", st.followSystemColor)
+            .put("historyTab", st.historyTab)
+            .put("launchOnFavorites", st.launchOnFavorites)
+            .put("homeRandom", st.homeRandom)
+            .put("homeCarousel", st.homeCarousel)
+            .put("homeLongPressDislike", st.homeLongPressDislike)
+            .put("pullRefreshBatch", st.pullRefreshBatch)
+            .put("eyeCare", st.eyeCare)
+            .put("hapticFeedback", st.hapticFeedback)
+            .put("hapticIntensity", st.hapticIntensity.toDouble())
+            .put("backgroundPlay", st.backgroundPlay)
+            .put("autoPip", st.autoPip)
+            .put("defaultSpeed", st.defaultSpeed.toDouble())
+            .put("longPressSpeed", st.longPressSpeed.toDouble())
+            .put("skipIntroSec", st.skipIntroSec)
+            .put("skipOutroSec", st.skipOutroSec)
+            .put("showClock", st.showClock)
+            .put("showSpeedMeter", st.showSpeedMeter)
+            .put("swipeLevels", st.swipeLevels)
+            .put("startMuted", st.startMuted)
+            .put("keepScreenAwake", st.keepScreenAwake)
+            .put("doubleTapSeek", st.doubleTapSeek)
+            .put("swipeEpisodes", st.swipeEpisodes)
+            .put("longPressBoostEnabled", st.longPressBoostEnabled)
+            .put("videoFit", st.videoFit)
+            .put("autoAdvance", st.autoAdvance)
+            .put("danmakuEnabled", st.danmakuEnabled)
+            .put("volumeBalance", st.volumeBalance)
+            .put("sleepTimerMin", st.sleepTimerMin)
+            .put("downloadWifiOnly", st.downloadWifiOnly)
+            .put("downloadConcurrency", st.downloadConcurrency)
+            .put("downloadQuality", st.downloadQuality)
+            .put("pushEnabled", st.pushEnabled)
+            // TV 界面调整手：布局/沉浸/主题/字号/密度/角标
+            .put("tvDevice", tvDevice)
+            .put("tvHomeLayout", st.tvHomeLayout)
+            .put("tvHomeGrid", st.tvHomeGrid)
+            .put("tvImmersiveBackdrop", st.tvImmersiveBackdrop)
+            .put("tvThemeMode", st.tvThemeMode)
+            .put("tvFontScale", st.tvFontScale.toDouble())
+            .put("tvGridDensity", st.tvGridDensity)
+            .put("tvShowQualityBadge", st.tvShowQualityBadge)
+    }
+
+    private fun mcpUiApply(patch: JSONObject): JSONObject {
+        var next = settings
+        val applied = JSONArray()
+        val rejected = JSONArray()
+        val keys = patch.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val before = next
+            next = when (key) {
+                "appearance" -> next.copy(
+                    appearance = patch.optString(key))
+                "pureBlack" -> next.copy(
+                    pureBlack = patch.optBoolean(key))
+                "themeColor" -> next.copy(
+                    themeColor = patch.optString(key))
+                "displayMode" -> next.copy(
+                    displayMode = patch.optString(key))
+                "screenOrientation" -> next.copy(
+                    screenOrientation = patch.optString(key))
+                "followSystemColor" -> next.copy(
+                    followSystemColor = patch.optBoolean(key))
+                "historyTab" -> next.copy(
+                    historyTab = patch.optBoolean(key))
+                "launchOnFavorites" -> next.copy(
+                    launchOnFavorites = patch.optBoolean(key))
+                "homeRandom" -> next.copy(
+                    homeRandom = patch.optBoolean(key))
+                "homeCarousel" -> next.copy(
+                    homeCarousel = patch.optBoolean(key))
+                "homeLongPressDislike" -> next.copy(
+                    homeLongPressDislike = patch.optBoolean(key))
+                "pullRefreshBatch" -> next.copy(
+                    pullRefreshBatch = patch.optBoolean(key))
+                "eyeCare" -> next.copy(
+                    eyeCare = patch.optBoolean(key))
+                "hapticFeedback" -> next.copy(
+                    hapticFeedback = patch.optBoolean(key))
+                "hapticIntensity" -> next.copy(hapticIntensity =
+                    patch.optDouble(key).toFloat()
+                        .coerceIn(0f, 1f))
+                "backgroundPlay" -> next.copy(
+                    backgroundPlay = patch.optBoolean(key))
+                "autoPip" -> next.copy(
+                    autoPip = patch.optBoolean(key))
+                "defaultSpeed" -> next.copy(defaultSpeed =
+                    patch.optDouble(key).toFloat()
+                        .coerceIn(0.25f, 4f))
+                "longPressSpeed" -> next.copy(longPressSpeed =
+                    patch.optDouble(key).toFloat()
+                        .coerceIn(0.25f, 4f))
+                "skipIntroSec" -> next.copy(skipIntroSec =
+                    patch.optInt(key).coerceIn(0, 600))
+                "skipOutroSec" -> next.copy(skipOutroSec =
+                    patch.optInt(key).coerceIn(0, 600))
+                "showClock" -> next.copy(
+                    showClock = patch.optBoolean(key))
+                "showSpeedMeter" -> next.copy(
+                    showSpeedMeter = patch.optBoolean(key))
+                "swipeLevels" -> next.copy(
+                    swipeLevels = patch.optBoolean(key))
+                "startMuted" -> next.copy(
+                    startMuted = patch.optBoolean(key))
+                "keepScreenAwake" -> next.copy(
+                    keepScreenAwake = patch.optBoolean(key))
+                "doubleTapSeek" -> next.copy(
+                    doubleTapSeek = patch.optBoolean(key))
+                "swipeEpisodes" -> next.copy(
+                    swipeEpisodes = patch.optBoolean(key))
+                "longPressBoostEnabled" -> next.copy(
+                    longPressBoostEnabled = patch.optBoolean(key))
+                "videoFit" -> next.copy(
+                    videoFit = patch.optString(key))
+                "autoAdvance" -> next.copy(
+                    autoAdvance = patch.optBoolean(key))
+                "danmakuEnabled" -> next.copy(
+                    danmakuEnabled = patch.optBoolean(key))
+                "volumeBalance" -> next.copy(
+                    volumeBalance = patch.optBoolean(key))
+                "sleepTimerMin" -> next.copy(sleepTimerMin =
+                    patch.optInt(key).coerceIn(0, 600))
+                "downloadWifiOnly" -> next.copy(
+                    downloadWifiOnly = patch.optBoolean(key))
+                "downloadConcurrency" -> next.copy(
+                    downloadConcurrency =
+                        patch.optInt(key).coerceIn(1, 8))
+                "downloadQuality" -> next.copy(
+                    downloadQuality = patch.optInt(key))
+                "pushEnabled" -> next.copy(
+                    pushEnabled = patch.optBoolean(key))
+                "tvHomeLayout" -> next.copy(tvHomeLayout =
+                    patch.optString(key).takeIf {
+                        it in listOf("cattv", "grid", "rows")
+                    } ?: next.tvHomeLayout)
+                "tvHomeGrid" -> next.copy(
+                    tvHomeGrid = patch.optBoolean(key))
+                "tvImmersiveBackdrop" -> next.copy(
+                    tvImmersiveBackdrop = patch.optBoolean(key))
+                "tvThemeMode" -> next.copy(tvThemeMode =
+                    if (patch.optString(key) == "light") "light"
+                    else "dark")
+                "tvFontScale" -> next.copy(tvFontScale =
+                    patch.optDouble(key).toFloat()
+                        .coerceIn(0.9f, 1.3f))
+                "tvGridDensity" -> next.copy(tvGridDensity =
+                    patch.optString(key).takeIf {
+                        it in listOf("compact", "standard", "large")
+                    } ?: next.tvGridDensity)
+                "tvShowQualityBadge" -> next.copy(
+                    tvShowQualityBadge = patch.optBoolean(key))
+                else -> before
+            }
+            // 信息键（回滚快照带回）忽略不报错
+            if (key in setOf("homeMode", "currentSource", "tvDevice")) {
+                continue
+            }
+            if (next !== before || key in mcpUiJsonKeys) {
+                if (key in mcpUiJsonKeys) applied.put(key)
+                else rejected.put(key)
+            } else {
+                rejected.put(key)
+            }
+        }
+        if (applied.length() > 0) updateSettings(next)
+        return JSONObject()
+            .put("ok", rejected.length() == 0)
+            .put("applied", applied)
+            .put("rejected", rejected)
+            .put("ui", mcpUiJson())
+    }
+
+    private val mcpUiJsonKeys = setOf(
+        "appearance", "pureBlack", "themeColor", "displayMode",
+        "screenOrientation", "followSystemColor", "historyTab",
+        "launchOnFavorites", "homeRandom", "homeCarousel",
+        "homeLongPressDislike", "pullRefreshBatch", "eyeCare",
+        "hapticFeedback", "hapticIntensity", "backgroundPlay",
+        "autoPip", "defaultSpeed", "longPressSpeed",
+        "skipIntroSec", "skipOutroSec", "showClock",
+        "showSpeedMeter", "swipeLevels", "startMuted",
+        "keepScreenAwake", "doubleTapSeek", "swipeEpisodes",
+        "longPressBoostEnabled", "videoFit", "autoAdvance",
+        "danmakuEnabled", "volumeBalance", "sleepTimerMin",
+        "downloadWifiOnly", "downloadConcurrency",
+        "downloadQuality", "pushEnabled", "tvHomeLayout",
+        "tvHomeGrid", "tvImmersiveBackdrop", "tvThemeMode",
+        "tvFontScale", "tvGridDensity", "tvShowQualityBadge",
+    )
+
+    private fun mcpSourceAction(
+        action: String,
+        id: String,
+        value: String,
+    ): JSONObject {
+        val module = modules.firstOrNull { it.id == id }
+            ?: return JSONObject().put("ok", false)
+                .put("error", "source not found: $id")
+        // 18+ 源不经 MCP 启用/设当前（密码门只在应用内）
+        if (module.adult && action != "setEnabled") {
+            return JSONObject().put("ok", false)
+                .put("error", "adult source via app only")
+        }
+        if (module.adult && action == "setEnabled" &&
+            value == "true"
+        ) {
+            return JSONObject().put("ok", false)
+                .put("error", "adult source via app only")
+        }
+        when (action) {
+            "setCurrent" -> setCurrentModule(module)
+            "setEnabled" ->
+                setModuleEnabled(module, value == "true")
+            "homeMode" -> setModuleHomeMode(id, value)
+            else -> return JSONObject().put("ok", false)
+                .put("error", "unknown action: $action")
+        }
+        return JSONObject().put("ok", true)
+            .put("action", action).put("id", id)
+            .put("value", value)
+    }
+
     // MARK: - 启动
 
     fun load() {
@@ -3167,7 +3405,14 @@ class AppState(context: Context) {
             },
             currentSource = { moduleStore.currentSourceId },
             version = { APP_VERSION },
+            ui = { mcpUiJson() },
+            uiApply = { patch -> mcpUiApply(patch) },
+            sourceAct = { action, id, value ->
+                mcpSourceAction(action, id, value)
+            },
+            platform = { if (tvDevice) "tv" else "android" },
         )
+        McpRelay.start(lvguoSync)
         lvguoSync.onAccountSwitch = {
             clearLocalSourceSessionsForAccountSwitch()
         }
@@ -8262,7 +8507,17 @@ class AppState(context: Context) {
         explicitChapter: Boolean = false,
     ) {
         if (positionMs < 0 || chapterIndex < 0) return
-        if (!settings.recordHistory || settings.privacyMode) return
+        if (!settings.recordHistory || settings.privacyMode) {
+            // 516 写入被开关拦必须留痕：此前静默返回，
+            // 历史全断无从定位（隐私模式关掉后
+            // recordHistory 不恢复即此坑）
+            DiaryStore.add(
+                "历史写入被拦：《${drama.title}》" +
+                    "记录开关=${settings.recordHistory} " +
+                    "隐私模式=${settings.privacyMode}",
+            )
+            return
+        }
         // 423 进度只前进：点回旧集的 0 位不顶掉已看
         // 到的更后集进度
         val existing = historyStore.bestProgressEntry(
@@ -8673,12 +8928,15 @@ class AppState(context: Context) {
     private fun updateSettingsNow(nextIn: UiSettings) {
         // 隐私模式开着时记录历史强制关（设置页已联动，
         // 这里守门防整包回写把 recordHistory 又打开）
-        val next = if (nextIn.privacyMode &&
-            nextIn.recordHistory
-        ) {
-            nextIn.copy(recordHistory = false)
-        } else {
-            nextIn
+        val next = when {
+            nextIn.privacyMode && nextIn.recordHistory ->
+                nextIn.copy(recordHistory = false)
+            // 516 隐私模式关掉必须恢复记录：旧版关隐私
+            // 不恢复 recordHistory，写入链永久全断，
+            // 新观看不产生记录、进度一点不更新
+            !nextIn.privacyMode && settings.privacyMode ->
+                nextIn.copy(recordHistory = true)
+            else -> nextIn
         }
         if (next.youthMode && !settings.youthMode &&
             manifestFor(moduleStore.currentSourceId)
@@ -9017,8 +9275,22 @@ class AppState(context: Context) {
         startMuted = settingsStore.getBoolean("startMuted"),
         keepScreenAwake = settingsStore.getBoolean("keepScreenAwake", true),
         // 隐私模式开着时历史强制不记（旧存档两键同开也收口）
-        recordHistory = settingsStore.getBoolean("recordHistory", true) &&
-            !settingsStore.getBoolean("privacyMode"),
+        // 516 一次性恢复：隐私关着却被旧版联动把
+        // recordHistory 永久关死的存档，恢复记录一次；
+        // 之后用户手动关记录照旧尊重
+        recordHistory = run {
+            val privacy = settingsStore.getBoolean("privacyMode")
+            val stored = settingsStore.getBoolean("recordHistory", true)
+            if (!privacy && !stored &&
+                !settingsStore.getBoolean("historyRestored516")
+            ) {
+                settingsStore.put("historyRestored516", true)
+                settingsStore.put("recordHistory", true)
+                true
+            } else {
+                stored && !privacy
+            }
+        },
         doubleTapSeek = settingsStore.getBoolean("doubleTapSeek", true),
         swipeEpisodes = settingsStore.getBoolean("swipeEpisodes"),
         longPressBoostEnabled = settingsStore.getBoolean("longPressBoostEnabled", true),

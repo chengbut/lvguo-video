@@ -5697,7 +5697,7 @@ fun MineScreen(
                 onSettingsChange(settings.copy(eyeCare = it))
             }
             if (!isTv) SwitchRow("隐私模式", "开启后不记录观看历史（记录观看历史同时关闭）", settings.privacyMode) {
-                onSettingsChange(settings.copy(privacyMode = it, recordHistory = if (it) false else settings.recordHistory))
+                onSettingsChange(settings.copy(privacyMode = it, recordHistory = !it))
             }
             if (!isTv) ChoiceRow("主题色", when (settings.themeColor) {
                 "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"

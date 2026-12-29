@@ -603,6 +603,38 @@ class LvguoSyncClient(context: Context) {
         return result.code in 200..299
     }
 
+
+    /** 516 MCP 安全中继：手机主动轮询自有服务器取
+     * 命令（不开公网口）。须已登录绿果账号，账号
+     * 令牌鉴权；未登录/服务端未部署回 null 静默。 */
+    fun mcpRelayPoll(): JSONObject? {
+        if (!isLoggedIn) return null
+        return runCatching {
+            val body = JSONObject()
+                .put("v", 1)
+                .put("deviceId", devicePayload().optString("key"))
+                .put("platform", if (devicePayload()
+                        .optString("form") == "tv") "tv" else "android")
+                .put("appVersion", BuildConfig.VERSION_NAME)
+            val r = http("POST", "/mcp-relay/poll", body, auth = true)
+            if (r.code == 200) r.json else null
+        }.getOrNull()
+    }
+
+    /** 中继命令执行结果回写（同账号令牌鉴权）。 */
+    fun mcpRelayResult(commandId: String, result: JSONObject): Boolean {
+        if (!isLoggedIn) return false
+        return runCatching {
+            val body = JSONObject()
+                .put("v", 1)
+                .put("deviceId", devicePayload().optString("key"))
+                .put("commandId", commandId)
+                .put("result", result)
+            http("POST", "/mcp-relay/result", body, auth = true)
+                .code in 200..299
+        }.getOrDefault(false)
+    }
+
     /** 换号隔离基线：切到另一绿果账号时记时刻，基线前
      *  的本地旧账本不推入新账号（只推换号后新变更+
      *  新账号拉下来的记录）；首登无基线全量汇入。 */

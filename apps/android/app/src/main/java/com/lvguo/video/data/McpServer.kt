@@ -1,6 +1,9 @@
 package com.lvguo.video.data
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
@@ -16,8 +19,9 @@ import java.util.concurrent.Executors
  *   黄豆接入走 adb forward / 同机回环。
  * - 鉴权令牌首次启动自动生成（SecureRandom 32 字节），
  *   存本机 SharedPreferences，不进日记/界面/同步。
- * - 只读工具：状态/历史/收藏/进度/源状态，
- *   不暴露账号凭据、不提供写操作。
+ * - 记录类只读：状态/历史/收藏/进度/源状态；
+ *   515 界面/设置/源管理受控写（白名单，记录类/
+ *   凭据/青少年/18+ 不开放），不暴露账号凭据。
  * - 协议：MCP Streamable HTTP 子集（JSON-RPC 2.0，
  *   initialize / ping / tools/list / tools/call）。
  */
@@ -45,6 +49,25 @@ object McpServer {
         { emptyList() }
     @Volatile private var currentSourceProvider: () -> String = { "" }
     @Volatile private var versionProvider: () -> String = { "" }
+    // 515 界面/设置/源管理受控（记录类不开放写）：
+    // AppState 注入白名单映射，MCP 层不耦合 UI 类型
+    @Volatile private var uiProvider: () -> JSONObject =
+        { JSONObject() }
+    @Volatile private var uiApplier: (JSONObject) -> JSONObject =
+        { JSONObject().put("ok", false) }
+    @Volatile private var sourceAction:
+        (String, String, String) -> JSONObject =
+        { _, _, _ -> JSONObject().put("ok", false) }
+
+    // 安全：鉴权失败限速（1 分钟 10 次失败锁 5 分钟）
+    @Volatile private var authFailWindowStart = 0L
+    @Volatile private var authFailCount = 0
+    @Volatile private var authLockedUntil = 0L
+    // 安全：写操作留痕（最近 50 条）+ 界面快照回滚
+    private val opTrace = ArrayDeque<JSONObject>()
+    @Volatile private var lastUiSnapshot: JSONObject? = null
+    @Volatile private var platformProvider: () -> String = { "android" }
+    @Volatile private var appContext: Context? = null
 
     private val pool = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "lvguo-mcp").apply { isDaemon = true }
@@ -58,11 +81,22 @@ object McpServer {
         sources: () -> List<SourceRow>,
         currentSource: () -> String,
         version: () -> String,
+        ui: () -> JSONObject = { JSONObject() },
+        uiApply: (JSONObject) -> JSONObject =
+            { JSONObject().put("ok", false) },
+        sourceAct: (String, String, String) -> JSONObject =
+            { _, _, _ -> JSONObject().put("ok", false) },
+        platform: () -> String = { "android" },
     ) {
         historyProvider = history
         sourcesProvider = sources
         currentSourceProvider = currentSource
         versionProvider = version
+        uiProvider = ui
+        uiApplier = uiApply
+        sourceAction = sourceAct
+        platformProvider = platform
+        appContext = context.applicationContext
         if (serverSocket?.isClosed == false) return
         token = loadOrCreateToken(context)
         runCatching {
@@ -170,7 +204,23 @@ object McpServer {
                     respond(socket, 405, errorJson(null, -32600, "method not allowed"))
                     return
                 }
+                val nowMs = System.currentTimeMillis()
+                if (nowMs < authLockedUntil) {
+                    respond(socket, 429, errorJson(null, -32001, "rate limited"))
+                    return
+                }
                 if (!authorized(headers)) {
+                    synchronized(this@McpServer) {
+                        if (nowMs - authFailWindowStart > 60_000) {
+                            authFailWindowStart = nowMs
+                            authFailCount = 0
+                        }
+                        authFailCount++
+                        if (authFailCount >= 10) {
+                            authLockedUntil = nowMs + 300_000
+                            authFailCount = 0
+                        }
+                    }
                     respond(socket, 401, errorJson(null, -32001, "unauthorized"))
                     return
                 }
@@ -194,51 +244,73 @@ object McpServer {
                     respond(socket, 400, errorJson(null, -32700, "parse error"))
                     return
                 }
-                val id = if (request.has("id")) request.opt("id") else null
                 val rpcMethod = request.optString("method")
-                val params = request.optJSONObject("params")
-                    ?: JSONObject()
-                when (rpcMethod) {
-                    "initialize" -> respond(
-                        socket, 200,
-                        resultJson(id, JSONObject()
-                            .put("protocolVersion", "2025-03-26")
-                            .put("capabilities", JSONObject()
-                                .put("tools", JSONObject()))
-                            .put("serverInfo", JSONObject()
-                                .put("name", "lvguo-android")
-                                .put("version", versionProvider()))),
-                    )
-                    "notifications/initialized",
-                    "notifications/cancelled" ->
-                        respond(socket, 202, "")
-                    "ping" -> respond(
-                        socket, 200, resultJson(id, JSONObject()),
-                    )
-                    "tools/list" -> respond(
-                        socket, 200,
-                        resultJson(id, JSONObject()
-                            .put("tools", toolsList())),
-                    )
-                    "tools/call" -> {
-                        val name = params.optString("name")
-                        val args = params.optJSONObject("arguments")
-                            ?: JSONObject()
-                        val result = callTool(name, args)
-                        if (result == null) {
-                            respond(socket, 200, errorJson(
-                                id, -32602, "unknown tool: $name",
-                            ))
-                        } else {
-                            respond(socket, 200, resultJson(id, result))
-                        }
-                    }
-                    else -> respond(socket, 200, errorJson(
-                        id, -32601, "method not found: $rpcMethod",
-                    ))
+                if (rpcMethod.startsWith("notifications/")) {
+                    respond(socket, 202, "")
+                } else {
+                    respond(socket, 200, handleRpc(request))
                 }
             }
         }
+    }
+
+
+    /** 516 安全中继共用分发：本地回环与手机主动
+     * 轮询中继走同一 JSON-RPC 处理，工具口径一致。 */
+    fun handleRpc(request: JSONObject): String {
+        val id = if (request.has("id")) request.opt("id") else null
+        val rpcMethod = request.optString("method")
+        val params = request.optJSONObject("params") ?: JSONObject()
+        return when (rpcMethod) {
+            "initialize" -> resultJson(id, JSONObject()
+                .put("protocolVersion", "2025-03-26")
+                .put("capabilities", JSONObject()
+                    .put("tools", JSONObject()))
+                .put("serverInfo", JSONObject()
+                    .put("name", "lvguo-" + platformProvider())
+                    .put("version", versionProvider())
+                    .put("platform", platformProvider())))
+            "ping" -> resultJson(id, JSONObject())
+            "tools/list" -> resultJson(id, JSONObject()
+                .put("tools", toolsList()))
+            "tools/call" -> {
+                val name = params.optString("name")
+                val args = params.optJSONObject("arguments")
+                    ?: JSONObject()
+                val result = callTool(name, args)
+                if (result == null) {
+                    errorJson(id, -32602, "unknown tool: $name")
+                } else {
+                    resultJson(id, result)
+                }
+            }
+            else -> errorJson(
+                id, -32601, "method not found: $rpcMethod",
+            )
+        }
+    }
+
+    /** 设备信息只读：型号/系统/形态/应用版本，
+     * 不取串号/IMEI/位置/通讯录/照片。 */
+    private fun deviceJson(): JSONObject {
+        val ctx = appContext
+        val uiMode = (ctx?.getSystemService(Context.UI_MODE_SERVICE)
+            as? UiModeManager)?.currentModeType
+        val form = when {
+            uiMode == Configuration.UI_MODE_TYPE_TELEVISION -> "tv"
+            (ctx?.resources?.configuration
+                ?.smallestScreenWidthDp ?: 0) >= 600 -> "pad"
+            else -> "phone"
+        }
+        return JSONObject()
+            .put("manufacturer", Build.MANUFACTURER ?: "")
+            .put("model", Build.MODEL ?: "")
+            .put("brand", Build.BRAND ?: "")
+            .put("os", "Android " + (Build.VERSION.RELEASE ?: ""))
+            .put("sdkInt", Build.VERSION.SDK_INT)
+            .put("form", form)
+            .put("platform", platformProvider())
+            .put("appVersion", versionProvider())
     }
 
     private fun toolsList(): JSONArray {
@@ -260,6 +332,11 @@ object McpServer {
             .put(tool(
                 "lvguo_status",
                 "绿果状态：版本、当前源、历史/收藏计数（只读）",
+                JSONObject(),
+            ))
+            .put(tool(
+                "lvguo_device",
+                "设备信息只读：型号/系统/形态/应用版本（无串号位置）",
                 JSONObject(),
             ))
             .put(tool(
@@ -287,13 +364,60 @@ object McpServer {
                 "已安装源状态：启用/当前/版本（只读）",
                 JSONObject(),
             ))
+            .put(tool(
+                "lvguo_ui_get",
+                "界面/设置当前值（布局/分组/入口显示隐藏/外观/播放设置）",
+                JSONObject(),
+            ))
+            .put(tool(
+                "lvguo_ui_set",
+                "界面调整受控写：patch 对象只含白名单字段，" +
+                    "记录类/凭据/青少年/18+ 不开放",
+                JSONObject().put("patch", JSONObject()
+                    .put("type", "object")
+                    .put("description", "字段名到新值")),
+            ))
+            .put(tool(
+                "lvguo_source_set_current",
+                "设当前源（18+ 源拒绝，须应用内过密码门）",
+                JSONObject().put("id", JSONObject()
+                    .put("type", "string")),
+            ))
+            .put(tool(
+                "lvguo_source_set_enabled",
+                "启停源（启用 18+ 源拒绝，停用允许）",
+                JSONObject()
+                    .put("id", JSONObject().put("type", "string"))
+                    .put("enabled", JSONObject()
+                        .put("type", "boolean")),
+            ))
+            .put(tool(
+                "lvguo_ops",
+                "MCP 写操作留痕（最近 50 条，只读）",
+                JSONObject(),
+            ))
+            .put(tool(
+                "lvguo_rollback",
+                "回滚上一次界面调整到改前快照",
+                JSONObject(),
+            ))
+            .put(tool(
+                "lvguo_home_mode_set",
+                "首页形态：feed 推荐流 / grid 网格（按源存）",
+                JSONObject()
+                    .put("id", JSONObject().put("type", "string"))
+                    .put("mode", JSONObject()
+                        .put("type", "string")
+                        .put("enum", JSONArray()
+                            .put("feed").put("grid"))),
+            ))
     }
 
     /** 18+ 源条目不进 MCP 结果（隔离口径同界面）。 */
     private fun visibleHistory(): List<HistoryEntry> {
         val adult = sourcesProvider()
             .filter { it.adult }.map { it.id }.toSet()
-        return visibleHistory().filter { it.source !in adult }
+        return historyProvider().filter { it.source !in adult }
     }
 
     private fun callTool(name: String, args: JSONObject): JSONObject? {
@@ -302,12 +426,15 @@ object McpServer {
                 val entries = visibleHistory()
                 JSONObject()
                     .put("version", versionProvider())
+                    .put("platform", platformProvider())
                     .put("currentSource", currentSourceProvider())
                     .put("historyCount", entries.size)
                     .put("favoriteCount",
                         entries.count { it.favorite })
                     .put("sourceCount", sourcesProvider().size)
+                    .put("device", deviceJson())
             }
+            "lvguo_device" -> deviceJson()
             "lvguo_history" -> {
                 val limit = args.optInt("limit", 50)
                     .coerceIn(1, 200)
@@ -362,6 +489,54 @@ object McpServer {
                     }
                 },
             )
+            "lvguo_ui_get" -> uiProvider()
+            "lvguo_ui_set" -> {
+                val before = uiProvider()
+                val patch = args.optJSONObject("patch")
+                    ?: JSONObject()
+                val result = uiApplier(patch)
+                if (result.optBoolean("ok")) {
+                    lastUiSnapshot = before
+                    traceOp("ui_set", patch.toString())
+                }
+                result
+            }
+            "lvguo_ops" -> JSONObject().put(
+                "items",
+                JSONArray().also { arr ->
+                    synchronized(opTrace) {
+                        opTrace.forEach { arr.put(it) }
+                    }
+                },
+            )
+            "lvguo_rollback" -> {
+                val snapshot = lastUiSnapshot
+                if (snapshot == null) {
+                    JSONObject().put("ok", false)
+                        .put("error", "no snapshot")
+                } else {
+                    val current = uiProvider()
+                    val result = uiApplier(snapshot)
+                    if (result.optBoolean("ok")) {
+                        lastUiSnapshot = current
+                        traceOp("rollback", "")
+                    }
+                    result
+                }
+            }
+            "lvguo_source_set_current" -> sourceAction(
+                "setCurrent", args.optString("id"), "",
+            ).also { traceOp("source_set_current", args.optString("id")) }
+            "lvguo_source_set_enabled" -> sourceAction(
+                "setEnabled", args.optString("id"),
+                args.optBoolean("enabled").toString(),
+            ).also {
+                traceOp("source_set_enabled", args.optString("id"))
+            }
+            "lvguo_home_mode_set" -> sourceAction(
+                "homeMode", args.optString("id"),
+                args.optString("mode"),
+            ).also { traceOp("home_mode_set", args.optString("id")) }
             else -> return null
         }
         return JSONObject()
@@ -370,6 +545,16 @@ object McpServer {
                 .put("text", payload.toString())))
             .put("structuredContent", payload)
             .put("isError", false)
+    }
+
+    private fun traceOp(op: String, detail: String) {
+        synchronized(opTrace) {
+            opTrace.addLast(JSONObject()
+                .put("at", System.currentTimeMillis())
+                .put("op", op)
+                .put("detail", detail.take(512)))
+            while (opTrace.size > 50) opTrace.removeFirst()
+        }
     }
 
     private fun entryJson(entry: HistoryEntry): JSONObject =
@@ -417,6 +602,7 @@ object McpServer {
             404 -> "Not Found"
             405 -> "Method Not Allowed"
             413 -> "Payload Too Large"
+            429 -> "Too Many Requests"
             else -> "Error"
         }
         val out = socket.getOutputStream()
