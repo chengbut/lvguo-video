@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# build264 publish retry3
+# build264 publish retry4 sequential
 # iOS 244: fetch successful build-ios run artifacts (ubuntu, no mac queue),
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="906842fadb50542046c9d3e4b184df2674d0629f"; EXPECT_BUILD="264"
+REPO="${REPO:?}"; HEAD_SHA="1a3533d8704de428fa79ce73ccef72e45f091766"; EXPECT_BUILD="264"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
