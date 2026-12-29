@@ -136,6 +136,8 @@ import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
@@ -1331,6 +1333,21 @@ fun HomeScreen(
         tvShortIndex != null && items.isNotEmpty() && !searching
     // 搜后收键盘（TV）：结果上屏键盘让位，改词再展开
     var tvSearchKeyboardOpen by remember { mutableStateOf(true) }
+    // TV 语音搜索：系统语音识别，结果填查询并搜索；无识别服务静默
+    val voiceSearchLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val text = result.data
+            ?.getStringArrayListExtra(
+                android.speech.RecognizerIntent.EXTRA_RESULTS,
+            )?.firstOrNull()?.trim().orEmpty()
+        if (text.isNotEmpty()) {
+            query = text
+            searching = true
+            tvSearchKeyboardOpen = false
+            onSearch(text)
+        }
+    }
     // 返回落回原卡：进详情前记 id，HomeScreen 重建时消费
     var restoreFocusId by remember {
         mutableStateOf(
@@ -1990,6 +2007,40 @@ fun HomeScreen(
                         tvSearchKeyboardOpen = true
                         onResetSearch()
                         searching = true
+                    }
+                    Spacer(Modifier.size(8.dp))
+                    // 语音搜索钮（文字钮，遥控可聚焦）
+                    Box(
+                        Modifier.heightIn(min = 44.dp)
+                            .tvFocusHighlight(RoundedCornerShape(50))
+                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true)
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = "语音搜索"
+                            }
+                            .clickable {
+                                runCatching {
+                                    voiceSearchLauncher.launch(
+                                        android.content.Intent(
+                                            android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH,
+                                        ).putExtra(
+                                            android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                            android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                                        ).putExtra(
+                                            android.speech.RecognizerIntent.EXTRA_LANGUAGE,
+                                            "zh-CN",
+                                        ).putExtra(
+                                            android.speech.RecognizerIntent.EXTRA_PROMPT,
+                                            "说出剧名",
+                                        ),
+                                    )
+                                }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("语音", fontSize = 14.sp, maxLines = 1,
+                            color = MaterialTheme.colorScheme.onSurface)
                     }
                     Spacer(Modifier.size(8.dp))
                     GlassIconButton(

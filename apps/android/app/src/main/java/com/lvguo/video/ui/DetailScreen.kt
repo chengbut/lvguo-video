@@ -45,6 +45,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.nativeKeyCode
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import kotlinx.coroutines.delay
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.heightIn
@@ -158,6 +163,7 @@ fun DetailScreen(
     var descending by remember { mutableStateOf(false) }
     var rangeIndex by remember { mutableStateOf(0) }
     var downloadMode by remember { mutableStateOf(false) }
+    var tvNumberBuffer by remember { mutableStateOf("") }
     var queuedIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var localNotice by remember { mutableStateOf<String?>(null) }
     var errorExpanded by remember(errorText) { mutableStateOf(false) }
@@ -350,7 +356,38 @@ fun DetailScreen(
         )
         else -> "播放"
     }
-    Box(Modifier.fillMaxSize()) {
+    // TV 数字键选集：连按数字停 1.1s 直达该集播放（断点续播同 playAt）
+    LaunchedEffect(tvNumberBuffer) {
+        if (tvNumberBuffer.isEmpty()) return@LaunchedEffect
+        delay(1100)
+        val ep = tvNumberBuffer.toIntOrNull()
+        tvNumberBuffer = ""
+        if (ep != null) {
+            val idx = chapters.indexOfFirst {
+                it.episodeLabel.trim().toIntOrNull() == ep
+            }.takeIf { it >= 0 } ?: (ep - 1)
+            if (idx in chapters.indices) playAt(idx)
+            else localNotice = "没有第 $ep 集"
+        }
+    }
+    Box(
+        Modifier.fillMaxSize().then(
+            if (isTv) Modifier.onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val code = ev.nativeKeyCode
+                val digit = when (code) {
+                    in android.view.KeyEvent.KEYCODE_0..android.view.KeyEvent.KEYCODE_9 ->
+                        code - android.view.KeyEvent.KEYCODE_0
+                    in android.view.KeyEvent.KEYCODE_NUMPAD_0..android.view.KeyEvent.KEYCODE_NUMPAD_9 ->
+                        code - android.view.KeyEvent.KEYCODE_NUMPAD_0
+                    else -> return@onPreviewKeyEvent false
+                }
+                tvNumberBuffer = (tvNumberBuffer + digit).takeLast(4)
+                localNotice = "第 $tvNumberBuffer 集"
+                true
+            } else Modifier,
+        ),
+    ) {
       BoxWithConstraints(Modifier.fillMaxSize()) {
         // iOS LazyVGrid adaptive(minimum: 76) spacing 10：列数按
         // 可用宽算（TV 最小宽 108）。选集按行进 LazyColumn，
