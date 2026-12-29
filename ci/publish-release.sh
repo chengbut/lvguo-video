@@ -88,7 +88,7 @@ copy_single_apk() {
 
 echo "绿果手机 $VERSION ($CODE) -> Release $TAG"
 echo "绿果TV $TV_VERSION ($TV_CODE) -> Release $TV_TAG"
-copy_single_apk apps/android/app/build/outputs/apk/phone/debug "$PHONE"
+cp apps/android/app/build/outputs/apk/phone/debug/*arm64-v8a*.apk "$PHONE"
 # 10125 分架构：TV 两包按 ABI token 拷，缺一即红
 TV_DIR=apps/android/app/build/outputs/apk/tv/debug
 cp "$TV_DIR"/*arm64-v8a*.apk "$TV_ARM64"
