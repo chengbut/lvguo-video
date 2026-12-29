@@ -2123,7 +2123,7 @@ fun HomeScreen(
                 if (isTv && !shortVideoMode &&
                     continueItems.isNotEmpty()
                 ) {
-                    item(span = { StaggeredGridItemSpan.FullLine }) {
+                    item(span = StaggeredGridItemSpan.FullLine) {
                         TvContinueRow()
                     }
                 }
@@ -3232,7 +3232,7 @@ fun HomeScreen(
                     ) { TvHomeHeader() }
                     // 只分类固定：吸顶液态玻璃透明条，
                     // 页头滚走、继续观看与网格从其下滚过
-                    stickyHeader(key = "tv-chips") {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "tv-chips") {
                         HomeChips()
                     }
                     if (continueItems.isNotEmpty()) {
