@@ -1988,17 +1988,24 @@ fun HomeScreen(
                         .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // 左侧干净整洁不放标志；换源只要源名称+换源控件（右上角）
-                    Spacer(Modifier.weight(1f))
-                    if (sourceName.isNotBlank()) {
-                        Text(
-                            sourceName,
-                            fontSize = 16.sp, maxLines = 1,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Spacer(Modifier.size(8.dp))
+                    // 左上绿果图标+大字源名；右上源图标+齿轮
+                    Box(
+                        Modifier.size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF22C55E)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("绿", fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold, color = Color.White)
                     }
+                    Spacer(Modifier.size(12.dp))
+                    Text(
+                        sourceName.ifBlank { "绿果视频" },
+                        fontSize = 28.sp, maxLines = 1,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.weight(1f))
                     GlassIconButton(
                         LvIcon.SEARCH, size = 38.dp,
                         contentDescription = "搜索",
@@ -2009,39 +2016,6 @@ fun HomeScreen(
                         searching = true
                     }
                     Spacer(Modifier.size(8.dp))
-                    // 语音搜索钮（文字钮，遥控可聚焦）
-                    Box(
-                        Modifier.heightIn(min = 44.dp)
-                            .tvFocusHighlight(RoundedCornerShape(50))
-                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true)
-                            .semantics {
-                                role = Role.Button
-                                contentDescription = "语音搜索"
-                            }
-                            .clickable {
-                                runCatching {
-                                    voiceSearchLauncher.launch(
-                                        android.content.Intent(
-                                            android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH,
-                                        ).putExtra(
-                                            android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                                            android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
-                                        ).putExtra(
-                                            android.speech.RecognizerIntent.EXTRA_LANGUAGE,
-                                            "zh-CN",
-                                        ).putExtra(
-                                            android.speech.RecognizerIntent.EXTRA_PROMPT,
-                                            "说出剧名",
-                                        ),
-                                    )
-                                }
-                            }
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("语音", fontSize = 14.sp, maxLines = 1,
-                            color = MaterialTheme.colorScheme.onSurface)
-                    }
                     Spacer(Modifier.size(8.dp))
                     GlassIconButton(
                         LvIcon.SOURCE, size = 38.dp,
@@ -2104,6 +2078,46 @@ fun HomeScreen(
                         }
                     }
                 }
+                // 推荐热门横排：当前源最新分类、更新/新集优先
+                // (集数+年份+热度)、真随机(按日种子洗牌不老推
+                // 老的)、去重已看(继续观看同剧不重复推)
+                if (!shortVideoMode && items.isNotEmpty()) {
+                    val watchedIds = continueItems.map { it.drama.id }.toSet()
+                    val hotItems = remember(items, sourceId, selectedCategoryId, watchedIds) {
+                        val daySeed = java.time.LocalDate.now().toEpochDay()
+                        items.distinctBy { it.id }
+                            .filter { it.id !in watchedIds && !it.watched }
+                            .sortedWith(
+                                compareByDescending<UiDrama> { it.year.toIntOrNull() ?: 0 }
+                                    .thenByDescending { it.totalEpisodes }
+                                    .thenByDescending { it.likeCount + it.commentCount }
+                                    .thenByDescending { it.score.toDoubleOrNull() ?: 0.0 },
+                            )
+                            .take(24)
+                            .shuffled(kotlin.random.Random(daySeed + sourceId.hashCode() + selectedCategoryId.hashCode()))
+                            .take(12)
+                    }
+                    if (hotItems.isNotEmpty()) {
+                        Text(
+                            "推荐热门", fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(start = 16.dp, top = 6.dp),
+                        )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            lazyItemsIndexed(hotItems, key = { _, d -> "hot:" + d.id }) { index, drama ->
+                                DramaCard(
+                                    drama, blurCover = blurCovers,
+                                    tvLandscape = true,
+                                    modifier = Modifier.width(260.dp),
+                                ) { openCard(drama, index) }
+                            }
+                        }
+                    }
+                }
                 if (!shortVideoMode) {
                     Box(Modifier.fillMaxWidth()) { HomeChips() }
                 }
@@ -2131,6 +2145,35 @@ fun HomeScreen(
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+            }
+            if (isTv) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                    Spacer(Modifier.weight(1f))
+                    Box(
+                        Modifier.heightIn(min = 44.dp)
+                            .tvFocusHighlight(RoundedCornerShape(50))
+                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true)
+                            .semantics { role = Role.Button; contentDescription = "语音搜索" }
+                            .clickable {
+                                runCatching {
+                                    voiceSearchLauncher.launch(
+                                        android.content.Intent(
+                                            android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH,
+                                        ).putExtra(
+                                            android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                            android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                                        ).putExtra(
+                                            android.speech.RecognizerIntent.EXTRA_LANGUAGE, "zh-CN",
+                                        ).putExtra(
+                                            android.speech.RecognizerIntent.EXTRA_PROMPT, "说出剧名",
+                                        ),
+                                    )
+                                }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { Text("语音搜索", fontSize = 14.sp, maxLines = 1) }
+                }
             }
             if (isTv) {
                 // TV 搜索（11.7）：查询行 + 遥控字母键盘，不弹

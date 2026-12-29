@@ -2903,7 +2903,8 @@ fun LvguoApp(
                 // 官方网页上既遮挡又能被 D-pad 聚焦误触
                 // （暂停/关闭）；状态保留，关页后回来续显
                 // 续轮询。手机保持原样不回归
-                if (mini != null && playRequest == null &&
+                // TV 删小窗/后台：迷你窗恒不显（手机保留）
+                if (!isTv && mini != null && playRequest == null &&
                     !(isTv && (login != null ||
                         appState.webPlayRequest != null))
                 ) {
