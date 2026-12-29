@@ -24,6 +24,9 @@ import java.util.concurrent.TimeUnit
 internal fun finiteSeconds(v: Double): Double =
     if (v.isFinite()) v.coerceIn(0.0, 2_592_000.0) else 0.0
 
+internal inline fun Long.ifZero(block: () -> Long): Long =
+    if (this == 0L) block() else this
+
 data class HistoryEntry(
     val dramaId: String = "",       // "source:sourceId"
     val source: String = "",        // 模块 id
@@ -41,6 +44,11 @@ data class HistoryEntry(
     /** 506 共用合并键（规范化标题，只增字段旧版忽略）；
      *  空=旧条目，读时按标题现算，原始条目/源内ID保留。 */
     val sharedKey: String = "",
+    /** 收藏状态最后变更时刻（只增字段旧版忽略）：
+     *  收藏/取消收藏与进度分开记时，进度回写不许
+     *  冒充收藏变更时间把别端取消收藏顶掉。0=旧条目
+     *  未知，同步时收藏真值才退回 updatedAt。 */
+    val favoriteUpdatedAt: Long = 0L,
 ) {
     val resolvedSharedKey: String
         get() = sharedKey.ifEmpty {
@@ -48,7 +56,11 @@ data class HistoryEntry(
         }
     val id: String get() = dramaId
     val finished: Boolean get() = duration > 1 && position >= duration - 1
-    val episodeNumber: Int get() = episodeLabel.toIntOrNull() ?: episodeIndex + 1
+    val episodeNumber: Int
+        get() = episodeLabel.toIntOrNull()
+            ?: Regex("[0-9]+").find(episodeLabel)
+                ?.value?.toIntOrNull()
+            ?: episodeIndex + 1
 
     /** 详情查找用的源内 id：老条目 sourceId 可能为空，从复合键剥出来。 */
     val resolvedSourceId: String
@@ -65,7 +77,17 @@ data class HistoryEntry(
             dramaId.substringBefore(':', "")
         },
         sourceId = resolvedSourceId,
-        sharedKey = resolvedSharedKey,
+        // 标题改过后旧 sharedKey 会 stale，合并/删除
+        // 传播按旧键找不到同伴；标题非空时现算自愈，
+        // 标题空（收藏单独到达）才保留已存键
+        sharedKey = SharedLibrary.normalizeTitle(title)
+            .ifEmpty { sharedKey },
+        episodeIndex = episodeIndex.coerceAtLeast(0),
+        totalEpisodes = totalEpisodes.coerceAtLeast(0),
+        position = finiteSeconds(position),
+        duration = finiteSeconds(duration),
+        favoriteUpdatedAt = favoriteUpdatedAt
+            .coerceAtLeast(0L),
     )
 
     fun toDramaItem(): DramaItem = DramaItem(
@@ -91,6 +113,7 @@ data class HistoryEntry(
         .put("updatedAt", isoString(updatedAt))
         .put("favorite", favorite)
         .put("sharedKey", resolvedSharedKey)
+        .put("favoriteUpdatedAt", favoriteUpdatedAt)
 
     companion object {
         fun fromJSON(dict: JSONObject): HistoryEntry? {
@@ -110,6 +133,9 @@ data class HistoryEntry(
                 updatedAt = parseIso(dict.opt("updatedAt")) ?: 0L,
                 favorite = ModuleJson.bool(dict.opt("favorite")),
                 sharedKey = ModuleJson.str(dict.opt("sharedKey")),
+                favoriteUpdatedAt = epochMillis(
+                    dict.opt("favoriteUpdatedAt"),
+                ),
             )
         }
 
@@ -127,7 +153,28 @@ data class HistoryEntry(
         }
 
         internal fun parseIso(value: Any?): Long? {
+            // 备份/别端可能存 epoch 数字（秒/毫秒）：
+            // 旧版只认 ISO 字符串，数字时间变 0 后条目
+            // 沉底、被墓碑过滤或截断误伤
+            if (value is Number) {
+                val v = value.toDouble()
+                if (!v.isFinite() || v <= 0) return null
+                return if (v > 4_000_000_000.0) {
+                    v.toLong()
+                } else {
+                    (v * 1000).toLong()
+                }
+            }
             val text = value as? String ?: return null
+            text.trim().toDoubleOrNull()?.let { v ->
+                if (v > 0) {
+                    return if (v > 4_000_000_000.0) {
+                        v.toLong()
+                    } else {
+                        (v * 1000).toLong()
+                    }
+                }
+            }
             for (pattern in listOf(
                 "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
                 "yyyy-MM-dd'T'HH:mm:ss'Z'",
@@ -139,6 +186,9 @@ data class HistoryEntry(
             )) {
                 try {
                     val format = SimpleDateFormat(pattern, Locale.US)
+                    // 严格解析：宽容模式会把 2026-13-40
+                    // 滚动成别的日期，时间新旧全乱
+                    format.isLenient = false
                     format.timeZone = TimeZone.getTimeZone("UTC")
                     return format.parse(text)?.time
                 } catch (e: Exception) {
@@ -147,6 +197,9 @@ data class HistoryEntry(
             }
             return null
         }
+
+        internal fun epochMillis(value: Any?): Long =
+            parseIso(value) ?: 0L
     }
 }
 
@@ -200,7 +253,11 @@ object SharedLibrary {
         shared: Set<String>,
     ): List<HistoryEntry> {
         val visible = entries.filter {
-            isVisible(it.source, currentSource, shared)
+            isVisible(it.source, currentSource, shared) &&
+                // 异源条目无合并键（空标题等）无法证明
+                // 同剧，不许借共用串入当前源
+                (it.source == currentSource ||
+                    it.resolvedSharedKey.isNotEmpty())
         }
         val groups = LinkedHashMap<String, MutableList<HistoryEntry>>()
         for (entry in visible) {
@@ -243,6 +300,10 @@ object SharedLibrary {
                     ),
                     updatedAt = latest.updatedAt,
                     favorite = group.any { it.favorite },
+                    favoriteUpdatedAt = group
+                        .filter { it.favorite }
+                        .maxOfOrNull { it.favoriteUpdatedAt }
+                        ?: group.maxOf { it.favoriteUpdatedAt },
                     sharedKey = base.resolvedSharedKey,
                 )
             }
@@ -279,6 +340,13 @@ class HistoryStore(context: Context) {
         }.ifEmpty { listOf(entry) }
     }
 
+    /** 同键勾选源原始条目（含自身），供删除/取消
+     *  收藏时逐源回推官方，不只推合并条目所在源。 */
+    fun counterpartEntries(dramaId: String): List<HistoryEntry> {
+        val entry = entryFor(dramaId) ?: return emptyList()
+        return sharedCounterparts(entry)
+    }
+
     /** 共用口径收藏判定：本源无条目时同键共用源任一
      *  收藏即收藏（详情页星标与收藏页一致）。 */
     fun isFavoriteShared(
@@ -288,10 +356,18 @@ class HistoryStore(context: Context) {
         if (source !in sharedSources) return false
         val key = SharedLibrary.normalizeTitle(title)
         if (key.isEmpty()) return false
-        return entries.any {
+        val peers = entries.filter {
             it.favorite && it.source in sharedSources &&
                 it.resolvedSharedKey == key
         }
+        if (peers.isEmpty()) return false
+        // 本条取消收藏墓碑比共用源收藏变更新时，
+        // 星标不许被共用源旧收藏顶回来
+        val tomb = favoriteTombstones[dramaId] ?: 0L
+        val peerFavAt = peers.maxOf {
+            it.favoriteUpdatedAt.ifZero { it.updatedAt }
+        }
+        return tomb < peerFavAt || tomb == 0L
     }
 
     /** 共用口径最佳进度条目：本源与同键共用源取
@@ -372,10 +448,68 @@ class HistoryStore(context: Context) {
             saveTombstones()
         }
         val old = entryFor(next.dramaId)
-        if ((old != null && old.favorite) ||
-            sharedCounterparts(next).any { it.favorite }
-        ) {
-            next = next.copy(favorite = true)
+        // 元数据保旧：点集即记/同步条目常带空封面、
+        // 0 总集数/0 时长，整条覆盖会把已有信息冲掉
+        if (old != null) {
+            next = next.copy(
+                title = next.title.ifEmpty { old.title },
+                coverURL = next.coverURL.ifEmpty { old.coverURL },
+                totalEpisodes = if (next.totalEpisodes > 0) {
+                    next.totalEpisodes
+                } else {
+                    old.totalEpisodes
+                },
+                duration = if (next.duration > 0) {
+                    next.duration
+                } else {
+                    old.duration
+                },
+                // 同步/迟到回调（非本机真观看）同集位置
+                // 只进不退；真观看拖回旧位照记
+                position = if (!localExplicit &&
+                    next.episodeIndex == old.episodeIndex
+                ) {
+                    maxOf(next.position, old.position)
+                } else {
+                    next.position
+                },
+            )
+        }
+        val favTomb = favoriteTombstones[next.dramaId] ?: 0L
+        val favAt = next.favoriteUpdatedAt
+            .ifZero { next.updatedAt }
+        val peerFavAt = sharedCounterparts(next)
+            .filter { it.favorite }
+            .maxOfOrNull {
+                it.favoriteUpdatedAt.ifZero { it.updatedAt }
+            } ?: 0L
+        next = when {
+            // 收藏墓碑盖住的旧收藏同步不许复活
+            next.favorite && favTomb > 0 &&
+                favTomb >= favAt ->
+                next.copy(favorite = false)
+            next.favorite -> next.copy(
+                favoriteUpdatedAt = maxOf(
+                    next.favoriteUpdatedAt, favAt,
+                ),
+            )
+            old != null && old.favorite &&
+                (favTomb == 0L || favTomb <
+                    old.favoriteUpdatedAt.ifZero {
+                        old.updatedAt
+                    }) -> next.copy(
+                favorite = true,
+                favoriteUpdatedAt = maxOf(
+                    old.favoriteUpdatedAt, next.favoriteUpdatedAt,
+                ),
+            )
+            // 共用源收藏继承，但本条取消墓碑更新时不继承
+            peerFavAt > 0 && favTomb < peerFavAt ->
+                next.copy(
+                    favorite = true,
+                    favoriteUpdatedAt = peerFavAt,
+                )
+            else -> next
         }
         val rest = entries.filter { it.dramaId != next.dramaId }
         entries = capped(listOf(next) + rest)
@@ -414,6 +548,24 @@ class HistoryStore(context: Context) {
             touch -> System.currentTimeMillis()
             else -> 0L
         }
+        // 同步旧收藏/旧取消不许盖新状态：收藏真值
+        // 须新于取消墓碑（本机连点同毫秒 touch 放行），
+        // 取消须新于已知收藏变更时刻
+        val existingEntry = entryFor(dramaId)
+        if (favorite) {
+            val tomb = favoriteTombstones[dramaId]
+            if (tomb != null &&
+                (stamp < tomb || (stamp == tomb && !touch))
+            ) {
+                return
+            }
+        } else if (!touch && existingEntry != null &&
+            existingEntry.favorite &&
+            existingEntry.favoriteUpdatedAt > 0 &&
+            stamp in 1 until existingEntry.favoriteUpdatedAt
+        ) {
+            return
+        }
         // 收藏墓碑逐条记：取消记时刻、重新收藏清墓碑；
         // 无条目（只收藏过又取消）也要记，防同步复活
         if (favorite) {
@@ -437,6 +589,11 @@ class HistoryStore(context: Context) {
         // 本机值才赢得了账号侧旧状态（同步合并路径不 touch）
         next[index] = next[index].copy(
             favorite = favorite,
+            favoriteUpdatedAt = if (stamp > 0) {
+                maxOf(stamp, next[index].favoriteUpdatedAt)
+            } else {
+                next[index].favoriteUpdatedAt
+            },
             updatedAt = if (touch) {
                 maxOf(stamp, next[index].updatedAt)
             } else {
@@ -466,8 +623,25 @@ class HistoryStore(context: Context) {
             setFavorite(entry.dramaId, true, touch = true)
             return
         }
-        entries = capped(listOf(entry.normalized().copy(favorite = true)) + entries)
+        val now = System.currentTimeMillis()
+        entries = capped(
+            listOf(
+                entry.normalized().copy(
+                    favorite = true,
+                    favoriteUpdatedAt = entry.favoriteUpdatedAt
+                        .ifZero { entry.updatedAt }
+                        .ifZero { now },
+                ),
+            ) + entries,
+        )
         save()
+        // 新建收藏也跨勾选源传播（旧版只有已有条目
+        // 路径传播，共用源原始条目收藏标记不一致）
+        sharedCounterparts(entryFor(entry.dramaId) ?: entry)
+            .filter { it.dramaId != entry.dramaId }
+            .forEach {
+                setFavorite(it.dramaId, true, touch = true)
+            }
     }
 
     /** 恢复备份：整表替换（同 dramaId 去重，保留靠前一条）。 */
@@ -482,7 +656,11 @@ class HistoryStore(context: Context) {
                 .map { entry ->
                     val favTomb =
                         favoriteTombstones[entry.dramaId] ?: 0L
-                    if (entry.favorite && favTomb >= entry.updatedAt) {
+                    val favAt = entry.favoriteUpdatedAt
+                        .ifZero { entry.updatedAt }
+                    if (entry.favorite && favTomb >= favAt &&
+                        favTomb > 0
+                    ) {
                         entry.copy(favorite = false)
                     } else {
                         entry
@@ -498,6 +676,9 @@ class HistoryStore(context: Context) {
     fun applyRemoteTombstones(
         history: Map<String, Long>,
         favorite: Map<String, Long>,
+        // dramaId -> 合并键：本地条目已删时靠键找
+        // 共用源同伴传播，旧版无条目就断链、换源复活
+        sharedKeys: Map<String, String> = emptyMap(),
     ) {
         // 506 远端墓碑跨勾选源传播：墓碑命中的本地
         // 条目同键共用源条目一并墓碑（同刻），防换源
@@ -507,8 +688,22 @@ class HistoryStore(context: Context) {
         ): Map<String, Long> {
             val out = tombs.toMutableMap()
             for ((id, at) in tombs) {
-                val entry = entryFor(id) ?: continue
-                for (peer in sharedCounterparts(entry)) {
+                val entry = entryFor(id)
+                val peers = if (entry != null) {
+                    sharedCounterparts(entry)
+                } else {
+                    val key = sharedKeys[id].orEmpty()
+                    val src = id.substringBefore(':', "")
+                    if (key.isEmpty() || src !in sharedSources) {
+                        emptyList()
+                    } else {
+                        entries.filter {
+                            it.source in sharedSources &&
+                                it.resolvedSharedKey == key
+                        }
+                    }
+                }
+                for (peer in peers) {
                     if (at > (out[peer.dramaId] ?: 0L)) {
                         out[peer.dramaId] = at
                     }
@@ -546,7 +741,11 @@ class HistoryStore(context: Context) {
             (tombstones[entry.dramaId] ?: 0L) < entry.updatedAt
         }.map { entry ->
             val favTomb = favoriteTombstones[entry.dramaId] ?: 0L
-            if (entry.favorite && favTomb >= entry.updatedAt) {
+            val favAt = entry.favoriteUpdatedAt
+                .ifZero { entry.updatedAt }
+            if (entry.favorite && favTomb > 0 &&
+                favTomb >= favAt
+            ) {
                 entry.copy(favorite = false)
             } else {
                 entry
@@ -578,14 +777,47 @@ class HistoryStore(context: Context) {
         val ids = expanded.filter { it.isNotEmpty() }
         if (ids.isEmpty()) return
         val base = System.currentTimeMillis()
+        // 删掉的收藏条目同时记收藏墓碑：旧版只记
+        // 历史墓碑，收藏单独同步（favOnly/官方收藏
+        // 列表）能把已删剧以收藏形态推回来
+        val favDeleted = entries
+            .filter { it.dramaId in ids && it.favorite }
+            .map { it.dramaId }
         entries = entries.filter { it.dramaId !in ids }
         tombstones = tombstones + ids.associateWith { base }
+        if (favDeleted.isNotEmpty()) {
+            favoriteTombstones = favoriteTombstones +
+                favDeleted.associateWith { base }
+            saveFavoriteTombstones()
+        }
         save()
         saveTombstones()
     }
 
     private fun capped(list: List<HistoryEntry>): List<HistoryEntry> {
-        if (list.size <= LIMIT) return list
+        // 同 dramaId 重复时先按新者去重（收藏取或、
+        // 收藏时刻取大），旧版按 id 集合截断会把
+        // 重复行一起留下、条数超上限且界面重复
+        val deduped = list.groupBy { it.dramaId }.values
+            .map { group ->
+                if (group.size == 1) {
+                    group[0]
+                } else {
+                    val winner = group.maxByOrNull {
+                        it.updatedAt
+                    }!!
+                    winner.copy(
+                        favorite = group.any { it.favorite },
+                        favoriteUpdatedAt = group.maxOf {
+                            it.favoriteUpdatedAt
+                        },
+                    )
+                }
+            }
+        if (deduped.size <= LIMIT) {
+            return deduped.sortedByDescending { it.updatedAt }
+        }
+        val list = deduped
         // 按更新时间截断：旧版按列表顺序+收藏优先，
         // 收藏满 1000 时刚记的新进度当场被挤掉；
         // 现最新条目恒保留，收藏在其余名额内优先
@@ -623,10 +855,22 @@ class HistoryStore(context: Context) {
         // 历史文件若被旧版本写出重复 dramaId，读时去重，
         // 免得界面重复行、capped 按 id 集合截断时误伤
         val tombs = loadTombstoneMap(KEY_TOMBSTONES)
+        val favTombs = loadTombstoneMap(KEY_FAVORITE_TOMBSTONES)
         return capped(
-            out.distinctBy { it.dramaId }
-                .filter { (tombs[it.dramaId] ?: 0L) < it.updatedAt }
-                .sortedByDescending { it.updatedAt }
+            out.map { entry ->
+                val favTomb = favTombs[entry.dramaId] ?: 0L
+                val favAt = entry.favoriteUpdatedAt
+                    .ifZero { entry.updatedAt }
+                if (entry.favorite && favTomb > 0 &&
+                    favTomb >= favAt
+                ) {
+                    entry.copy(favorite = false)
+                } else {
+                    entry
+                }
+            }.filter {
+                (tombs[it.dramaId] ?: 0L) < it.updatedAt
+            }.sortedByDescending { it.updatedAt }
         )
     }
 
@@ -646,10 +890,19 @@ class HistoryStore(context: Context) {
     private val pendingFavoriteTombstones =
         AtomicReference<Map<String, Long>?>(null)
     private val saveScheduled = AtomicBoolean(false)
+    /** 落盘代次：cancelPendingSaves 递增，已取走
+     *  快照但未 commit 的在飞任务据此放弃写回
+     *  （删全部数据后旧历史复活即此竞态）。 */
+    @Volatile private var saveGeneration = 0L
 
     private fun scheduleSave() {
         if (!saveScheduled.compareAndSet(false, true)) return
+        val generation = saveGeneration
         saveExecutor.execute {
+            var failed = false
+            var inFlightEntries: List<HistoryEntry>? = null
+            var inFlightTombs: Map<String, Long>? = null
+            var inFlightFavTombs: Map<String, Long>? = null
             try {
                 while (true) {
                     // 原子取走快照：旧版读后置 null 两步
@@ -659,9 +912,18 @@ class HistoryStore(context: Context) {
                     val tombs = pendingTombstones.getAndSet(null)
                     val favTombs =
                         pendingFavoriteTombstones.getAndSet(null)
+                    inFlightEntries = snapshot
+                    inFlightTombs = tombs
+                    inFlightFavTombs = favTombs
                     if (snapshot == null && tombs == null &&
                         favTombs == null
                     ) break
+                    if (generation != saveGeneration) {
+                        // 已被取消（删全部数据）：快照
+                        // 丢弃不写回；退出本任务，finally
+                        // 按新代次重排后续保存
+                        break
+                    }
                     // 三键单 Editor 一次 commit：旧版三次
                     // apply 非原子且进程被杀丢最后一笔；
                     // 执行器在后台线程，commit 可承受
@@ -679,7 +941,7 @@ class HistoryStore(context: Context) {
                         val dict = JSONObject()
                         tombs.entries
                             .sortedByDescending { it.value }
-                            .take(2000)
+                            .take(5000)
                             .forEach { dict.put(it.key, it.value) }
                         editor.putString(
                             KEY_TOMBSTONES, dict.toString(),
@@ -689,7 +951,7 @@ class HistoryStore(context: Context) {
                         val dict = JSONObject()
                         favTombs.entries
                             .sortedByDescending { it.value }
-                            .take(2000)
+                            .take(5000)
                             .forEach { dict.put(it.key, it.value) }
                         editor.putString(
                             KEY_FAVORITE_TOMBSTONES,
@@ -698,15 +960,58 @@ class HistoryStore(context: Context) {
                     }
                     if (!editor.commit()) {
                         DiaryStore.add("历史落盘 commit 失败")
+                        // commit 失败快照回填 pending，
+                        // 下次 save/flush 重写不丢最后一笔
+                        if (snapshot != null &&
+                            pendingEntries.get() == null
+                        ) {
+                            pendingEntries.set(snapshot)
+                        }
+                        if (tombs != null &&
+                            pendingTombstones.get() == null
+                        ) {
+                            pendingTombstones.set(tombs)
+                        }
+                        if (favTombs != null &&
+                            pendingFavoriteTombstones.get() == null
+                        ) {
+                            pendingFavoriteTombstones.set(favTombs)
+                        }
+                        failed = true
+                        break
                     }
+                    inFlightEntries = null
+                    inFlightTombs = null
+                    inFlightFavTombs = null
                 }
             } catch (e: Exception) {
+                failed = true
+                // 异常时在飞快照回填，下次保存重试；
+                // 旧版快照取走即丢，磁盘停在旧进度
+                if (inFlightEntries != null &&
+                    pendingEntries.get() == null
+                ) {
+                    pendingEntries.set(inFlightEntries)
+                }
+                if (inFlightTombs != null &&
+                    pendingTombstones.get() == null
+                ) {
+                    pendingTombstones.set(inFlightTombs)
+                }
+                if (inFlightFavTombs != null &&
+                    pendingFavoriteTombstones.get() == null
+                ) {
+                    pendingFavoriteTombstones.set(inFlightFavTombs)
+                }
                 DiaryStore.add("历史落盘异常：${e.message}")
             } finally {
                 saveScheduled.set(false)
-                if (pendingEntries.get() != null ||
-                    pendingTombstones.get() != null ||
-                    pendingFavoriteTombstones.get() != null
+                // 失败不立即重试防死循环；快照仍在
+                // pending 时等下次 save/flush 再写
+                if (!failed &&
+                    (pendingEntries.get() != null ||
+                        pendingTombstones.get() != null ||
+                        pendingFavoriteTombstones.get() != null)
                 ) {
                     scheduleSave()
                 }
@@ -717,11 +1022,30 @@ class HistoryStore(context: Context) {
     /** 等排队落盘写完（退后台/退出播放时调用）。 */
     fun flushSync(timeoutMs: Long = 2_000L) {
         if (Thread.currentThread().name == "history-save") return
-        scheduleSave()
-        val latch = CountDownLatch(1)
-        saveExecutor.execute { latch.countDown() }
-        runCatching {
-            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var rounds = 0
+        // 旧版只等一轮 latch：flush 期间新记的进度
+        // 排在 latch 后，flush 返回时还没落盘。
+        // 循环等到 pending 与在飞都清空或超时
+        while (true) {
+            // 落盘持续失败时不空转重试到超时
+            if (++rounds > 4) return
+            scheduleSave()
+            val latch = CountDownLatch(1)
+            saveExecutor.execute { latch.countDown() }
+            val remain = deadline - System.currentTimeMillis()
+            if (remain <= 0) return
+            runCatching {
+                latch.await(remain, TimeUnit.MILLISECONDS)
+            }
+            if (pendingEntries.get() == null &&
+                pendingTombstones.get() == null &&
+                pendingFavoriteTombstones.get() == null &&
+                !saveScheduled.get()
+            ) {
+                return
+            }
+            if (System.currentTimeMillis() >= deadline) return
         }
     }
 
@@ -732,6 +1056,7 @@ class HistoryStore(context: Context) {
 
     /** 363 删全部数据前撤掉排队中的落盘快照，防写回。 */
     fun cancelPendingSaves() {
+        saveGeneration++
         pendingEntries.set(null)
         pendingTombstones.set(null)
         pendingFavoriteTombstones.set(null)
@@ -744,6 +1069,14 @@ class HistoryStore(context: Context) {
         val text = prefs.getString(prefsKey, null)
             ?: return emptyMap()
         val dict = try { JSONObject(text) } catch (e: Exception) {
+            // 墓碑损坏不静默清空：原文隔离备份，
+            // 否则下一次保存冲掉后已删历史全复活
+            runCatching {
+                prefs.edit().putString(
+                    prefsKey + "_corrupt_backup", text,
+                ).commit()
+            }
+            DiaryStore.add("墓碑落盘损坏已隔离备份：$prefsKey")
             return emptyMap()
         }
         val out = LinkedHashMap<String, Long>()
@@ -1052,6 +1385,28 @@ class SettingsStore(context: Context) {
     private fun writeNow() {
         val text = synchronized(this) { dict.toString() }
         prefs.edit().putString(KEY_SETTINGS, text).apply()
+    }
+
+    /** 退后台同步落盘：共用勾选等设置旧版只有
+     *  300ms 防抖+apply，改完立刻杀进程会回退。 */
+    fun flushSync() {
+        saveHandler.removeCallbacks(saveRunnable)
+        val text = synchronized(this) {
+            batchDirty = false
+            dict.toString()
+        }
+        prefs.edit().putString(KEY_SETTINGS, text).commit()
+    }
+
+    /** 按前缀删键（恢复备份后清官方回推水位，
+     *  恢复条目才推得出去）。 */
+    @Synchronized
+    fun removeByPrefix(prefix: String) {
+        val keys = dict.keys().asSequence()
+            .filter { it.startsWith(prefix) }.toList()
+        if (keys.isEmpty()) return
+        keys.forEach { dict.remove(it) }
+        save()
     }
 
     companion object {

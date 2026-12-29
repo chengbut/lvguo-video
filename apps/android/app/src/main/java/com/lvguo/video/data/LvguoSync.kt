@@ -54,6 +54,8 @@ data class SyncHistoryRecord(
     val position: Double = 0.0,
     val duration: Double = 0.0,
     val favorite: Boolean = false,
+    /** 收藏变更时刻，与进度 updatedAt 分开比较。 */
+    val favoriteUpdatedAt: Long = 0L,
     val updatedAt: Long = 0L,
     val deleted: Boolean = false,
     /** 506 共用合并键（只增字段，旧端/旧服务端忽略；
@@ -82,11 +84,20 @@ data class SyncHistoryRecord(
                 position = entry.position,
                 duration = entry.duration,
                 favorite = entry.favorite,
+                favoriteUpdatedAt = entry.favoriteUpdatedAt,
                 updatedAt = entry.updatedAt,
                 sharedKey = entry.resolvedSharedKey,
             )
     }
 }
+
+private data class RemoteFav(
+    val favorite: Boolean,
+    val at: Long,
+    val title: String = "",
+    val coverURL: String = "",
+    val sharedKey: String = "",
+)
 
 /** 同步用追剧一条：对齐 FollowEntry，同样带墓碑。 */
 data class SyncFollowRecord(
@@ -162,8 +173,15 @@ object LvguoSyncMerge {
                 byKey[record.key] = winner
                 return
             }
+            // 输家是墓碑时不借它的集号/位置：删后
+            // 重看第1集不许被已删的第18集顶回去
+            val progressLoser = if (loser.deleted) {
+                winner
+            } else {
+                loser
+            }
             val episode = maxOf(
-                winner.episodeIndex, loser.episodeIndex,
+                winner.episodeIndex, progressLoser.episodeIndex,
             )
             byKey[record.key] = winner.copy(
                 title = winner.title.ifEmpty { loser.title },
@@ -176,22 +194,40 @@ object LvguoSyncMerge {
                     episode == winner.episodeIndex &&
                         winner.episodeLabel.isNotEmpty() ->
                         winner.episodeLabel
-                    episode == loser.episodeIndex &&
-                        loser.episodeLabel.isNotEmpty() ->
-                        loser.episodeLabel
+                    episode == progressLoser.episodeIndex &&
+                        progressLoser.episodeLabel.isNotEmpty() ->
+                        progressLoser.episodeLabel
                     else -> (episode + 1).toString()
                 },
                 position = when {
-                    winner.episodeIndex == loser.episodeIndex ->
-                        maxOf(winner.position, loser.position)
+                    winner.episodeIndex ==
+                        progressLoser.episodeIndex ->
+                        maxOf(
+                            winner.position,
+                            progressLoser.position,
+                        )
                     episode == winner.episodeIndex ->
                         winner.position
-                    else -> loser.position
+                    else -> progressLoser.position
                 },
                 duration = maxOf(winner.duration, loser.duration),
-                // 423 收藏新者胜：取 winner 值，OR 合并
-                // 会让取消收藏永远传不过来
-                favorite = winner.favorite,
+                // 收藏按收藏变更时刻新者胜（与进度
+                // 时间分开）：一端看剧推进 updatedAt
+                // 不许把另一端取消收藏顶掉；旧记录无
+                // 收藏时刻时退回 winner 口径
+                favorite = when {
+                    winner.favoriteUpdatedAt == 0L &&
+                        loser.favoriteUpdatedAt == 0L ->
+                        winner.favorite
+                    winner.favoriteUpdatedAt >=
+                        loser.favoriteUpdatedAt ->
+                        winner.favorite
+                    else -> loser.favorite
+                },
+                favoriteUpdatedAt = maxOf(
+                    winner.favoriteUpdatedAt,
+                    loser.favoriteUpdatedAt,
+                ),
                 sharedKey = winner.sharedKey
                     .ifEmpty { loser.sharedKey },
                 updatedAt = maxOf(
@@ -649,7 +685,12 @@ class LvguoSyncClient(context: Context) {
 
     private fun saveAuth(json: JSONObject) {
         val newName = json.optString("username")
-        val previousName = username
+        // 退出后 username 已清：靠 lastUsername 认
+        // 上一账号，否则退出再登另一账号时旧账本
+        // 无基线、全量推入新账号串账
+        val previousName = username.ifEmpty {
+            prefs.getString("lastUsername", "") ?: ""
+        }
         // 换账号隔离：没先退出就登新账号，清旧账号
         // 同步密钥/信封标记/核验标记，不串到新账号
         if (previousName.isNotEmpty() &&
@@ -698,6 +739,7 @@ class LvguoSyncClient(context: Context) {
             }
         prefs.edit()
             .putString("username", newName)
+            .putString("lastUsername", newName)
             .putString("phone", json.optString("phone"))
             .putLong("since", 0L)
             .apply()
@@ -876,8 +918,26 @@ class LvguoSyncClient(context: Context) {
                     )
                     .put("deleted", false)
                     .put("sharedKey", e.resolvedSharedKey)
+                    .put("totalEpisodes", e.totalEpisodes)
+                    .put("episodeLabel", e.episodeLabel)
+                    .put(
+                        "favoriteUpdatedAt",
+                        e.favoriteUpdatedAt,
+                    )
                     .put("updatedAt", e.updatedAt),
             )
+        }
+        // 收藏记录只在收藏变更时推、时间用收藏变更
+        // 时刻：旧版每条历史都附带收藏记录且时间=
+        // 进度时间，看剧推进就会把别端取消/收藏顶掉
+        for (e in store.entries) {
+            if (e.source.isEmpty()) continue
+            val favAt = when {
+                e.favoriteUpdatedAt > 0 -> e.favoriteUpdatedAt
+                e.favorite -> e.updatedAt
+                else -> 0L
+            }
+            if (favAt <= baseline) continue
             out.add(
                 JSONObject()
                     .put("kind", "favorite")
@@ -888,7 +948,7 @@ class LvguoSyncClient(context: Context) {
                     .put("cover", e.coverURL)
                     .put("deleted", !e.favorite)
                     .put("sharedKey", e.resolvedSharedKey)
-                    .put("updatedAt", e.updatedAt),
+                    .put("updatedAt", favAt),
             )
         }
         for ((dramaId, deletedAt) in store.tombstones) {
@@ -918,10 +978,19 @@ class LvguoSyncClient(context: Context) {
         }
         // 收藏墓碑逐条推（无历史条目的取消收藏也要到
         // 服务端，别端才不会把收藏推回来）
-        val entryIds = store.entries.map { it.dramaId }.toSet()
+        val entryById = store.entries
+            .associateBy { it.dramaId }
         for ((dramaId, deletedAt) in store.favoriteTombstones) {
             if (deletedAt <= baseline) continue
-            if (dramaId in entryIds) continue
+            // 条目还在但收藏时刻旧于墓碑（旧版取消
+            // 收藏）也要推墓碑；已由收藏记录带出的
+            // 同刻墓碑不重复推
+            val existing = entryById[dramaId]
+            if (existing != null &&
+                deletedAt <= existing.favoriteUpdatedAt
+            ) {
+                continue
+            }
             val colon = dramaId.indexOf(':')
             if (colon <= 0) continue
             out.add(
@@ -1020,7 +1089,7 @@ class LvguoSyncClient(context: Context) {
                 ?: JSONArray()
             // 远端 history/favorite 按 source:dramaId 汇合
             val remoteByKey = LinkedHashMap<String, SyncHistoryRecord>()
-            val remoteFav = HashMap<String, Pair<Boolean, Long>>()
+            val remoteFav = HashMap<String, RemoteFav>()
             val remoteFollows = ArrayList<SyncFollowRecord>()
             for (i in 0 until remote.length()) {
                 val r = remote.optJSONObject(i) ?: continue
@@ -1040,12 +1109,20 @@ class LvguoSyncClient(context: Context) {
                             dramaId = key,
                             title = r.optString("title"),
                             coverURL = r.optString("cover"),
+                            totalEpisodes = r
+                                .optInt("totalEpisodes"),
                             episodeIndex = r.optString("chapterId")
                                 .toIntOrNull() ?: 0,
-                            episodeLabel = (
-                                (r.optString("chapterId")
-                                    .toIntOrNull() ?: 0) + 1
-                                ).toString(),
+                            episodeLabel = r
+                                .optString("episodeLabel")
+                                .ifEmpty {
+                                    (
+                                        (r.optString("chapterId")
+                                            .toIntOrNull() ?: 0) + 1
+                                        ).toString()
+                                },
+                            favoriteUpdatedAt = r
+                                .optLong("favoriteUpdatedAt"),
                             position = r.optLong("positionMs") / 1000.0,
                             duration = r.optLong("durationMs") / 1000.0,
                             updatedAt = r.optLong("updatedAt"),
@@ -1106,9 +1183,16 @@ class LvguoSyncClient(context: Context) {
                     "favorite" -> {
                         val at = r.optLong("updatedAt")
                         val cur = remoteFav[key]
-                        if (cur == null || at >= cur.second) {
-                            remoteFav[key] =
-                                (!r.optBoolean("deleted")) to at
+                        if (cur == null || at >= cur.at) {
+                            remoteFav[key] = RemoteFav(
+                                favorite =
+                                    !r.optBoolean("deleted"),
+                                at = at,
+                                title = r.optString("title"),
+                                coverURL = r.optString("cover"),
+                                sharedKey =
+                                    r.optString("sharedKey"),
+                            )
                         }
                     }
                 }
@@ -1135,10 +1219,14 @@ class LvguoSyncClient(context: Context) {
             }
             val remoteList = remoteByKey.values.map { rec ->
                 val fav = remoteFav[rec.key]
-                if (fav != null) {
+                if (fav != null &&
+                    fav.at >= rec.favoriteUpdatedAt
+                ) {
                     rec.copy(
-                        favorite = fav.first,
-                        updatedAt = maxOf(rec.updatedAt, fav.second),
+                        favorite = fav.favorite,
+                        favoriteUpdatedAt = maxOf(
+                            rec.favoriteUpdatedAt, fav.at,
+                        ),
                     )
                 } else {
                     rec
@@ -1151,8 +1239,13 @@ class LvguoSyncClient(context: Context) {
                     .filter { it.deleted }
                     .associate { it.key to it.updatedAt },
                 favorite = remoteFav.entries
-                    .filter { !it.value.first }
-                    .associate { it.key to it.value.second },
+                    .filter { !it.value.favorite }
+                    .associate { it.key to it.value.at },
+                sharedKeys = remoteByKey.values
+                    .associate { it.key to it.sharedKey } +
+                    remoteFav.entries.associate {
+                        it.key to it.value.sharedKey
+                    },
             )
             val merged = LvguoSyncMerge.mergeHistory(
                 local, remoteList,
@@ -1160,29 +1253,46 @@ class LvguoSyncClient(context: Context) {
             // 收藏远端单独到达（无 history 同批）也要落
             val mergedKeys = merged.map { it.key }.toSet()
             val favOnly = remoteFav.entries
-                .filter { it.key !in mergedKeys && it.value.first }
+                .filter {
+                    it.key !in mergedKeys && it.value.favorite
+                }
                 .map { (key, fav) ->
                     val colon = key.indexOf(':')
                     SyncHistoryRecord(
                         source = key.substring(0, colon),
                         sourceId = key.substring(colon + 1),
                         dramaId = key,
+                        // 旧版丢标题/封面，收藏单独到达
+                        // 落成空标题行；现带回远端字段
+                        title = fav.title,
+                        coverURL = fav.coverURL,
                         favorite = true,
-                        updatedAt = fav.second,
+                        favoriteUpdatedAt = fav.at,
+                        updatedAt = fav.at,
+                        sharedKey = fav.sharedKey.ifEmpty {
+                            SharedLibrary.normalizeTitle(
+                                fav.title,
+                            )
+                        },
                     )
                 }
             // 423 收藏单独到达（含取消）也要落到已有
             // 条目：新者为准，只认 true 会丢取消收藏
             val mergedFavApplied = merged.map { rec ->
                 val fav = remoteFav[rec.key]
+                // 收藏按收藏时刻比较，不拿进度时间
+                // 当门槛（看剧推进不吞取消收藏）
                 if (fav != null && !rec.deleted &&
-                    fav.second >= rec.updatedAt
+                    fav.at >= rec.favoriteUpdatedAt
                 ) {
                     rec.copy(
-                        favorite = fav.first,
-                        updatedAt = maxOf(
-                            rec.updatedAt, fav.second,
+                        favorite = fav.favorite,
+                        favoriteUpdatedAt = maxOf(
+                            rec.favoriteUpdatedAt, fav.at,
                         ),
+                        title = rec.title.ifEmpty { fav.title },
+                        coverURL = rec.coverURL
+                            .ifEmpty { fav.coverURL },
                     )
                 } else {
                     rec
@@ -1212,6 +1322,7 @@ class LvguoSyncClient(context: Context) {
                         duration = it.duration,
                         updatedAt = it.updatedAt,
                         favorite = it.favorite,
+                        favoriteUpdatedAt = it.favoriteUpdatedAt,
                         sharedKey = it.sharedKey.ifEmpty {
                             SharedLibrary.normalizeTitle(it.title)
                         },

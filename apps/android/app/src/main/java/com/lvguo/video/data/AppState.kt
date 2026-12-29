@@ -8240,7 +8240,7 @@ class AppState(context: Context) {
         // 恒记第1集走默认 false，仍受守卫防覆盖。
         explicitChapter: Boolean = false,
     ) {
-        if (positionMs < 0) return
+        if (positionMs < 0 || chapterIndex < 0) return
         if (!settings.recordHistory || settings.privacyMode) return
         // 423 进度只前进：点回旧集的 0 位不顶掉已看
         // 到的更后集进度
@@ -8262,6 +8262,14 @@ class AppState(context: Context) {
         if (existing != null && positionMs == 0L &&
             existing.episodeIndex == chapterIndex &&
             existing.position > 0.0
+        ) {
+            return
+        }
+        // 推荐流恒记第1集小位置不许把同集已看进度
+        // 顶回去（真观看拖回旧位 explicit 照记）
+        if (!explicitChapter && existing != null &&
+            existing.episodeIndex == chapterIndex &&
+            positionMs < existing.position * 1000
         ) {
             return
         }
@@ -8351,16 +8359,22 @@ class AppState(context: Context) {
         // 删除/取消收藏防复活：启动补收藏与源追剧同步
         // 不许把用户删掉的历史/取消的收藏推回来；
         // 用户明确点追剧（force）才复活
-        if (!force && historyStore.entryFor(dramaId) == null &&
-            (dramaId in historyStore.tombstones ||
-                dramaId in historyStore.favoriteTombstones)
+        // 取消收藏墓碑在时启动补收藏/源追剧同步
+        // 不许复活（旧版条目还在就不查墓碑，追剧
+        // 剧取消收藏后每次重启都被补回来）
+        if (!force &&
+            (dramaId in historyStore.favoriteTombstones ||
+                (historyStore.entryFor(dramaId) == null &&
+                    dramaId in historyStore.tombstones))
         ) {
             return
         }
         historyStore.favoriteEntry(
             HistoryEntry(
                 dramaId = dramaId,
-                source = source,
+                source = source.ifEmpty {
+                    moduleStore.currentSourceId
+                },
                 sourceId = sourceId,
                 title = title,
                 coverURL = coverUrl,
@@ -8391,7 +8405,11 @@ class AppState(context: Context) {
             historyStore.favoriteEntry(
                 HistoryEntry(
                     dramaId = drama.id,
-                    source = drama.source,
+                    // 源为空时收藏条目不可见（同
+                    // recordProgress 本地修复口径）
+                    source = drama.source.ifEmpty {
+                        moduleStore.currentSourceId
+                    },
                     sourceId = sourceIdOf(drama),
                     title = drama.title,
                     coverURL = drama.coverUrl,
@@ -8418,13 +8436,14 @@ class AppState(context: Context) {
         val source = drama.source.ifEmpty {
             moduleStore.currentSourceId
         }
-        if (source !in settings.sharedHistorySources) {
+        val shared = effectiveSharedSources()
+        if (source !in shared) {
             return null
         }
         val key = SharedLibrary.normalizeTitle(drama.title)
         if (key.isEmpty()) return null
         return historyItems.firstOrNull {
-            it.source in settings.sharedHistorySources &&
+            it.source in shared &&
                 SharedLibrary.normalizeTitle(it.drama.title) ==
                 key
         }
@@ -8445,7 +8464,7 @@ class AppState(context: Context) {
         val source = drama.source.ifEmpty {
             moduleStore.currentSourceId
         }
-        val shared = settings.sharedHistorySources
+        val shared = effectiveSharedSources()
         if (source !in shared) return drama
         val key = SharedLibrary.normalizeTitle(drama.title)
         if (key.isEmpty()) return drama
@@ -8487,6 +8506,10 @@ class AppState(context: Context) {
         if (items.isEmpty()) return
         val sources = LinkedHashSet<String>()
         for (item in items.distinctBy { it.drama.id }) {
+            // 合并条目删除传播到共用源同伴，官方
+            // 回推也要逐源推，不只推合并条目所在源
+            historyStore.counterpartEntries(item.drama.id)
+                .forEach { sources.add(it.source) }
             historyStore.remove(item.drama.id)
             sources.add(
                 item.source.ifEmpty {
@@ -8513,6 +8536,8 @@ class AppState(context: Context) {
         if (items.isEmpty()) return
         val sources = LinkedHashSet<String>()
         for (item in items.distinctBy { it.drama.id }) {
+            historyStore.counterpartEntries(item.drama.id)
+                .forEach { sources.add(it.source) }
             historyStore.setFavorite(
                 item.drama.id, false, touch = true,
             )
@@ -8534,6 +8559,15 @@ class AppState(context: Context) {
     fun unfavoriteBatch(items: List<UiHistoryItem>) =
         unfavoriteHistoryItems(items)
 
+    /** 有效共用勾选集：18+ 源即使被旧设置/备份
+     *  导入勾选也不进共用（设置页列表已排除，
+     *  落盘值本身也要守 18+ 隔离红线）。未安装源
+     *  manifest 为空保留（默认勾选装好后生效）。 */
+    private fun effectiveSharedSources(): Set<String> =
+        settingsStore.sharedHistorySources.filter {
+            manifestFor(it)?.adult != true
+        }.toSet()
+
     private fun publishHistory() {
         // 374 显式发布作废待发防抖，防 600ms 内重复全表发布
         publishHistoryJob?.cancel()
@@ -8544,8 +8578,7 @@ class AppState(context: Context) {
         // 共用同一份 historyItems，未勾选异源绝不串入，
         // 勾选源换源可见。原始条目全量保留在 store，
         // 同步/删除仍按原始条目逐条走。
-        historyStore.sharedSources =
-            settingsStore.sharedHistorySources
+        historyStore.sharedSources = effectiveSharedSources()
         val moduleNames = moduleStore.modules
             .associate { it.id to it.name }
         // 当前源未就绪/被卸载时不整表隐藏：回退最近
@@ -8558,7 +8591,7 @@ class AppState(context: Context) {
         historyItems = SharedLibrary.mergeForDisplay(
             historyStore.entries,
             displaySource,
-            settingsStore.sharedHistorySources,
+            effectiveSharedSources(),
         ).map { entry ->
             UiHistoryItem(
                 drama = entry.toDramaItem().toUi(watched = true),
@@ -8594,11 +8627,15 @@ class AppState(context: Context) {
     }
 
     fun toggleHistoryFavorite(item: UiHistoryItem) {
+        val sources = historyStore
+            .counterpartEntries(item.drama.id)
+            .map { it.source }.toSet()
         historyStore.setFavorite(item.drama.id, !item.favorite, touch = true)
         publishHistory()
-        scheduleHistoryPush(
-            item.drama.source.ifEmpty { moduleStore.currentSourceId },
-        )
+        (sources + item.drama.source.ifEmpty {
+            moduleStore.currentSourceId
+        }).filter { it.isNotEmpty() }
+            .forEach { scheduleHistoryPush(it) }
         // 423 取消/加收藏都要推自有总账本，不等下次变更
         scheduleLvguoSync()
     }
@@ -9829,6 +9866,9 @@ class AppState(context: Context) {
             }
             if (wasCurrent && !enabled) applyCurrentModuleHomeMode()
             publishModules()
+            // 当前源可能已变：历史合并视图按新源重发，
+            // 旧版禁用当前源后历史仍按旧源合并显示
+            publishHistory()
             if (enabled) refreshAccountStatus(module.id)
             if (wasCurrent && !enabled) {
                 clearHomeCaches()
@@ -9848,6 +9888,7 @@ class AppState(context: Context) {
             }
             if (wasCurrent) applyCurrentModuleHomeMode()
             publishModules()
+            publishHistory()
             message = "已删除模块「${module.name}」"
             if (wasCurrent) {
                 clearHomeCaches()
@@ -13116,9 +13157,14 @@ class AppState(context: Context) {
             .filter {
                 (it.source == moduleId ||
                     it.dramaId.startsWith("$moduleId:")) &&
-                    it.updatedAt > watermark
+                    // 收藏变更时刻也算变更（取消收藏
+                    // 不再靠刷新进度时间才推得出去）
+                    maxOf(it.updatedAt, it.favoriteUpdatedAt) >
+                        watermark
             }
-            .sortedBy { it.updatedAt }
+            .sortedBy {
+                maxOf(it.updatedAt, it.favoriteUpdatedAt)
+            }
         val isLibrarySync =
             "librarySync" in engine.manifest.capabilities
         val changed = if (isLibrarySync) {
@@ -13135,7 +13181,9 @@ class AppState(context: Context) {
         // 只有墓碑的轮次水位不推进、每轮重发删除
         val maxSentAt = maxOf(
             watermark,
-            changed.maxOfOrNull { it.updatedAt } ?: watermark,
+            changed.maxOfOrNull {
+                maxOf(it.updatedAt, it.favoriteUpdatedAt)
+            } ?: watermark,
             tombstoneEntries.maxOfOrNull { it.second } ?: watermark,
         )
         // 424 librarySync 源（triple）是单条写契约：
@@ -13226,8 +13274,9 @@ class AppState(context: Context) {
         }
         val batchMaxAt = maxOf(
             currentWatermark,
-            batch.maxOfOrNull { it.updatedAt }
-                ?: currentWatermark,
+            batch.maxOfOrNull {
+                maxOf(it.updatedAt, it.favoriteUpdatedAt)
+            } ?: currentWatermark,
             if (batchIndex == 0) {
                 tombstoneEntries.maxOfOrNull { it.second }
                     ?: currentWatermark
@@ -13235,7 +13284,9 @@ class AppState(context: Context) {
                 currentWatermark
             },
         )
-        if (result.accepted > 0 &&
+        // 部分接受不推进水位：旧版 accepted>0 就
+        // 把整批时间推进，未接受条目从此推不出去
+        if (result.accepted >= items.length() &&
             batchMaxAt > currentWatermark
         ) {
             settingsStore.put(
@@ -13319,7 +13370,7 @@ class AppState(context: Context) {
             if (platform !in LIBRARY_SYNC_PLATFORMS) {
                 sent++
                 skipped++
-                if (entry.favorite) {
+                if (entry.favoriteUpdatedAt > watermark) {
                     sent++
                     skipped++
                 }
@@ -13338,15 +13389,22 @@ class AppState(context: Context) {
                     .put("durationSec", entry.duration)
                     .put("updatedAt", entry.updatedAt),
             )
-            if (entry.favorite) {
+            // 收藏与取消收藏都发：旧版只发 true，
+            // librarySync 源取消收藏永远传不到官方，
+            // 下轮拉收藏列表又把标记推回来。只在
+            // 收藏变更晚于水位时发，进度推进不冒充
+            if (entry.favoriteUpdatedAt > watermark) {
                 dispatch(
                     "setFavorite",
                     JSONObject()
                         .put("accountId", platform)
                         .put("platform", platform)
                         .put("sourceId", sourceId)
-                        .put("favorite", true)
-                        .put("updatedAt", entry.updatedAt),
+                        .put("favorite", entry.favorite)
+                        .put(
+                            "updatedAt",
+                            entry.favoriteUpdatedAt,
+                        ),
                 )
             }
         }
@@ -13532,6 +13590,19 @@ class AppState(context: Context) {
             }
             if (sourceId.isEmpty()) sourceId = "title:$rawTitle"
             val dramaId = "$moduleId:$sourceId"
+            // 远端删除标记行：记墓碑并传播共用源，
+            // 旧版当普通条目合并、已删历史被推回来
+            if (ModuleJson.bool(dict.opt("deleted"))) {
+                val deletedAt = syncedTimeMillis(dict)
+                    .takeIf { it > 0 }
+                    ?: System.currentTimeMillis()
+                historyStore.applyRemoteTombstones(
+                    mapOf(dramaId to deletedAt),
+                    mapOf(dramaId to deletedAt),
+                )
+                merged++
+                continue
+            }
             val existing = historyStore.entryFor(dramaId)
             // 标题为空但本机有旧条目时保留旧标题，不整条丢弃
             // （进度/收藏更新照常并入）
@@ -13619,8 +13690,12 @@ class AppState(context: Context) {
                 if (remoteFavorite != null &&
                     existing.favorite != remoteFavorite
                 ) {
+                    // 带远端时间：store 按收藏时刻/
+                    // 墓碑判定，旧收藏不复活、旧取消
+                    // 不盖新收藏
                     historyStore.setFavorite(
                         dramaId, remoteFavorite,
+                        at = updatedAt,
                     )
                     merged++
                 }
@@ -13712,6 +13787,14 @@ class AppState(context: Context) {
                         existing?.updatedAt ?: 0L
                     },
                     favorite = favoriteValue,
+                    favoriteUpdatedAt = if (
+                        dict.has("favorite") ||
+                        dict.has("isFavorite")
+                    ) {
+                        updatedAt
+                    } else {
+                        existing?.favoriteUpdatedAt ?: 0L
+                    },
                 )
             )
             // record 保留旧收藏标记；模块明确给了收藏状态时以模块为准
@@ -13917,7 +14000,11 @@ class AppState(context: Context) {
         downloadStore.wifiOnly = settings.downloadWifiOnly
         downloadStore.maxConcurrent = settings.downloadConcurrency
         downloadStore.bySource = settings.downloadBySource
+        // 恢复条目时间多在旧水位前：清官方回推
+        // 水位并排绿果同步，恢复完不推等于没恢复
+        settingsStore.removeByPrefix("historyPushWatermark:")
         publishHistory()
+        scheduleLvguoSync()
         message = "已恢复 ${result.fileCount} 个文件，" +
             "请从后台划掉应用后重新打开"
     }
@@ -13940,7 +14027,9 @@ class AppState(context: Context) {
         settings = readSettings()
         applyProxySettings(settings)
         downloadStore.wifiOnly = settings.downloadWifiOnly
+        settingsStore.removeByPrefix("historyPushWatermark:")
         publishHistory()
+        scheduleLvguoSync()
         message = "已恢复备份（历史/收藏 $count 条，设置已还原）"
     }
 
@@ -13972,8 +14061,11 @@ class AppState(context: Context) {
                 ).forEach { dir ->
                     dir.listFiles()?.forEach { it.deleteRecursively() }
                 }
-                // 363 历史异步落盘排队中的快照先撤，
-                // 防 clear 后后台又把 history 写回
+                // 先等在飞落盘写完再撤排队快照+清表，
+                // 旧版只撤 pending，在飞 commit 在
+                // clear 后落盘把已删历史写回来
+                historyStore.flushSync()
+                settingsStore.flushSync()
                 historyStore.cancelPendingSaves()
                 appContext.getSharedPreferences(
                     "lvguo_data", Context.MODE_PRIVATE,
@@ -14023,6 +14115,8 @@ class AppState(context: Context) {
         DeviceHeartbeat.setForeground(false)
         // 退后台等历史落盘写完，进程被杀不丢最后一笔
         historyStore.flushSync()
+        // 共用勾选等设置同步落盘，改完杀进程不回退
+        settingsStore.flushSync()
     }
 
     /** 播放失败落日记（触发自动上报钩子，与 iOS 同口径）。 */

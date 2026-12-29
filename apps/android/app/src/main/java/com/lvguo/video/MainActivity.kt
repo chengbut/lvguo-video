@@ -2537,6 +2537,9 @@ fun LvguoApp(
                             longPressBoostEnabled =
                                 settings.longPressBoostEnabled,
                             backgroundPlay = settings.backgroundPlay,
+                            // 首页播放学 iOS：默认倍速/跳片头进推荐流
+                            defaultSpeed = settings.defaultSpeed,
+                            skipIntroSec = settings.skipIntroSec,
                             homeCarousel = settings.homeCarousel,
                             danmakuEnabled = settings.danmakuEnabled,
                             danmakuPrefs = settings.danmakuPrefs,

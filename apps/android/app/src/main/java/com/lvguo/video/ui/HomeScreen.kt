@@ -902,6 +902,26 @@ private object HomeGridStateCache {
 
 /** 394 大海报轮播（参考布局）：现有数据前5条，标题/信息胶囊/
  *  简介两行压渐变，指示点，点按进详情。字体控件功能不变。 */
+/**
+ * 自动轮播开关（同 iOS homeHeroAutoplay，默认关）：
+ * 自包含落盘（同自动检查更新口径，不经整包设置），
+ * 设置页「首页推荐设置」读写、轮播组件读。旧版无此
+ * 开关恒自动推进，与 iOS 默认关不一致。
+ */
+object HomeHeroAutoplay {
+    private const val PREFS = "lvguo_home_hero"
+    private const val KEY = "autoplay"
+    fun enabled(context: android.content.Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+            .getBoolean(KEY, false)
+    fun setEnabled(context: android.content.Context, on: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY, on).apply()
+    }
+}
+
 @Composable
 private fun HeroCarousel(
     items: List<UiDrama>,
@@ -912,11 +932,14 @@ private fun HeroCarousel(
     val heroes = items.take(5)
     if (heroes.isEmpty()) return
     val pager = rememberPagerState(pageCount = { heroes.size })
-    // 466 海报轮播自动推进（原只有手滑）：4 秒一页、350ms
+    // 466 海报轮播自动推进：4 秒一页、350ms；开关默认
+    // 关（同 iOS 自动轮播），关时只手滑
     // LvMotion.enter 滑动，末页回首页；手滑中（isScrollInProgress）
     // 本轮跳过不抢手，TV/系统关动画不自动轮播。effect 随
     // heroes 规模重起，离屏组合销毁即停，不后台空转。
+    val heroContext = LocalContext.current
     val heroAutoPlay = !LocalIsTv.current &&
+        HomeHeroAutoplay.enabled(heroContext) &&
         lvMotionDuration(LvMotion.MEDIUM) != 0 && heroes.size > 1
     LaunchedEffect(pager, heroes.size, heroAutoPlay) {
         if (!heroAutoPlay) return@LaunchedEffect
@@ -1205,6 +1228,12 @@ fun HomeScreen(
         { _, callback -> callback(emptyList()) },
     /** 大海报轮播（设置 homeCarousel）：关则网格顶部不摆轮播。 */
     homeCarousel: Boolean = true,
+    /** 默认倍速（设置 defaultSpeed）：推荐流原速同 iOS
+     *  套 settings.speed，旧版流内恒 1x 改了没反应。 */
+    defaultSpeed: Float = 1f,
+    /** 跳过片头秒数（设置 skipIntroSec）：推荐流同 iOS
+     *  effectiveRequest 套跳片头，短视频不套。 */
+    skipIntroSec: Int = 0,
 ) {
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     LaunchedEffect(shortVideoMode) {
@@ -2706,6 +2735,8 @@ fun HomeScreen(
                             longPressSpeed = longPressSpeed,
                             longPressBoostEnabled = longPressBoostEnabled,
                             backgroundPlay = backgroundPlay,
+                            defaultSpeed = defaultSpeed,
+                            skipIntroSec = skipIntroSec,
                             danmakuEnabled = danmakuEnabled,
                             danmakuPrefs = danmakuPrefs,
                             onLoadFeedDanmaku = onLoadFeedDanmaku,
@@ -2735,6 +2766,8 @@ fun HomeScreen(
                     longPressSpeed = longPressSpeed,
                     longPressBoostEnabled = longPressBoostEnabled,
                     backgroundPlay = backgroundPlay,
+                    defaultSpeed = defaultSpeed,
+                    skipIntroSec = skipIntroSec,
                     danmakuEnabled = danmakuEnabled,
                     danmakuPrefs = danmakuPrefs,
                     onLoadFeedDanmaku = onLoadFeedDanmaku,
@@ -3443,6 +3476,8 @@ fun HomeScreen(
                                 longPressBoostEnabled =
                                     longPressBoostEnabled,
                                 backgroundPlay = backgroundPlay,
+                                defaultSpeed = defaultSpeed,
+                                skipIntroSec = skipIntroSec,
                                 danmakuEnabled = danmakuEnabled,
                                 danmakuPrefs = danmakuPrefs,
                                 onLoadFeedDanmaku =
@@ -3814,6 +3849,10 @@ private fun FeedPage(
     longPressBoostEnabled: Boolean = true,
     /** 后台播放（设置 backgroundPlay，默认开；TV 不走）。 */
     backgroundPlay: Boolean = true,
+    /** 默认倍速（设置 defaultSpeed）：流内原速，非长按档。 */
+    defaultSpeed: Float = 1f,
+    /** 跳过片头秒数（设置 skipIntroSec，短视频不套）。 */
+    skipIntroSec: Int = 0,
     /** 流内弹幕开关/偏好（设置 danmakuEnabled/danmakuPrefs）。 */
     danmakuEnabled: Boolean = true,
     danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
@@ -4184,6 +4223,15 @@ private fun FeedPage(
             if (positionMs.longValue > 0 && (drift > 1_500 || drift < -1_500)) {
                 player.seekTo(positionMs.longValue)
             }
+            // 跳过片头（同 iOS effectiveRequest）：进度在
+            // 片头内直接 seek 到片头后，预载页同样先跳好
+            // 滑到即播正片；短视频不套。只在借出时判一次，
+            // 用户拖回片头内不反复跳
+            if (!shortVideoMode && skipIntroSec > 0 &&
+                player.currentPosition < skipIntroSec * 1_000L
+            ) {
+                player.seekTo(skipIntroSec * 1_000L)
+            }
             onDispose {
                 // 滑走/进全屏/切 tab：记进度后交回影子池停放
                 // （暂停静音、保留缓冲，滑回即播）；出过错的释放
@@ -4428,7 +4476,17 @@ private fun FeedPage(
                     url = mpvVariant.url,
                     headers = sanitizeHeaders(mpvVariant.headers),
                     keyHex = mpvKeyHex(mpvVariant) ?: "",
-                    startMs = positionMs.longValue,
+                    // 跳过片头同系统内核口径（短视频不套）
+                    startMs = if (!shortVideoMode &&
+                        skipIntroSec > 0
+                    ) {
+                        maxOf(
+                            positionMs.longValue,
+                            skipIntroSec * 1_000L,
+                        )
+                    } else {
+                        positionMs.longValue
+                    },
                     // 不循环第 1 集：播完 onEnded 进播放页
                     loop = false,
                     autoplay = isCurrent,
@@ -4559,7 +4617,7 @@ private fun FeedPage(
     // 与短视频同口径），进播放页只走底部信息胶囊
     // （handleCapsuleTap 带实时进度，取流未就绪也直进
     // 不吞点按）；长按 0.45s 倍速松手恢复原速（流内
-    // 原速恒 1x，倍速档走设置 longPressSpeed）。失败
+    // 原速=默认倍速，倍速档走设置 longPressSpeed）。失败
     // 态点按/点胶囊都先重试。
     // 363 失败重试完整动作（与重试按钮共用）：只调
     // onRetry 清不掉 playError，新变体回来也建不了
@@ -4615,11 +4673,16 @@ private fun FeedPage(
     }
 
     // 长按倍速应用（双核）：boostActive 变化即套速，
-    // 松手/滑走/播完复位回 1x；播放器换实例时按当前
-    // boost 态重套，不把倍速带进下一条（park/释放
-    // 另有复位兜底）
-    LaunchedEffect(player, mpvEngine, boostActive, longPressSpeed) {
-        val speed = if (boostActive) longPressSpeed else 1f
+    // 松手/滑走/播完复位回默认倍速（同 iOS 流内原速=
+    // settings.speed，旧版恒 1x）；播放器换实例时按
+    // 当前 boost 态重套，不把长按倍速带进下一条
+    // （park/释放另有复位兜底，复位后本效应重套）
+    LaunchedEffect(
+        player, mpvEngine, boostActive, longPressSpeed,
+        defaultSpeed,
+    ) {
+        val base = defaultSpeed.takeIf { it > 0f } ?: 1f
+        val speed = if (boostActive) longPressSpeed else base
         player?.setPlaybackSpeed(speed)
         mpvEngine?.setSpeed(speed)
     }

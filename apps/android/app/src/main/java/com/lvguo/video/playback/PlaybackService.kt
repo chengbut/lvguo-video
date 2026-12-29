@@ -229,14 +229,20 @@ class PlaybackService : MediaSessionService() {
     // 首页 feed 当前条挂/摘：挂上 session 指 feed
     // 播放器（通知栏播控当前条、无上下集钮——feed
     // 只播第 1 集）；摘下指回持有播放器并恢复
-    // 上下集钮。持有播放器不存在时现建空实例，
-    // session 恒有合法 player 不指已释放实例
+    // 上下集钮。持有播放器不存在时停服（不现建空实例
+    // 留无标题通知），session 不指已释放实例
     private val feedPlayerCallback: (ExoPlayer?) -> Unit = { feed ->
         val session = mediaSession
         if (session != null) {
             if (feed != null) {
                 session.setPlayer(feed)
                 session.setCustomLayout(ImmutableList.of())
+            } else if (PlaybackHolder.peek() == null) {
+                // 首页 feed 是唯一播放源且已摘下：没有持有
+                // 播放器可指回，现建空实例只会留一条无标题
+                // 媒体通知+前台服务空转。直接停服，播放页
+                // 再进时 MediaController 会重新拉起
+                stopSelf()
             } else {
                 session.setPlayer(PlaybackHolder.acquire(this))
                 val prev = prevButton

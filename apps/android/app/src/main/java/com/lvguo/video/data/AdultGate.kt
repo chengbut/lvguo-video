@@ -49,9 +49,43 @@ class AdultGate(context: Context) {
                 .apply()
         }
 
-    /** 设/改密码：新盐+迭代哈希落盘，旧无盐键清掉。 */
-    fun setPassword(password: String): Boolean {
-        if (password.length < 4) return false
+    /** 输错次数（落盘：关弹窗/杀进程重开不清零，
+     *  防 4 位密码靠反复重开弹窗无限试；输对清零）。 */
+    val failedAttempts: Int
+        get() = prefs.getInt(KEY_FAILS, 0)
+
+    fun recordFailure(): Int {
+        val next = failedAttempts + 1
+        prefs.edit().putInt(KEY_FAILS, next).apply()
+        return next
+    }
+
+    private fun resetFailures() {
+        if (failedAttempts != 0) {
+            prefs.edit().remove(KEY_FAILS).apply()
+        }
+    }
+
+    /** 面容/指纹解锁成功：会话解锁+输错清零。
+     *  调用方须先确认已设密码，没设密码不许走指纹
+     *  绕过「首次开启必须先设密码」。 */
+    fun unlockByBiometric() {
+        resetFailures()
+        sessionUnlocked = true
+    }
+
+    /** 设/改密码：新盐+迭代哈希落盘，旧无盐键清掉。
+     *  unlockSession=false 时只落盘不解锁会话
+     *  （改密码中途取消不许已解锁）。 */
+    fun setPassword(
+        password: String,
+        unlockSession: Boolean = true,
+    ): Boolean {
+        // 长度下限由设置界面把关；此处只拒空白，
+        // 免得存量旧短密码输对升级时被自己锁在门外
+        if (password.isBlank()) {
+            return false
+        }
         val salt = ByteArray(16).also {
             SecureRandom().nextBytes(it)
         }
@@ -67,13 +101,20 @@ class AdultGate(context: Context) {
                 ),
             )
             .remove(KEY_LEGACY_HASH)
+            .remove(KEY_FAILS)
             .commit()
-        if (ok) sessionUnlocked = true
+        if (ok && unlockSession) sessionUnlocked = true
         return ok
     }
 
-    /** 校验密码；旧无盐值输对即升级加盐哈希。 */
-    fun verify(password: String): Boolean {
+    /** 校验密码；旧无盐值输对即升级加盐哈希。
+     *  unlockSession=false 只验不解锁（改密码验旧
+     *  密码时用：新密码没设成/取消不许会话已解锁，
+     *  否则关弹窗重进资源页 18+ 已显示）。 */
+    fun verify(
+        password: String,
+        unlockSession: Boolean = true,
+    ): Boolean {
         val saltText = prefs.getString(KEY_SALT, "") ?: ""
         val hashText = prefs.getString(KEY_HASH, "") ?: ""
         if (saltText.isNotEmpty() && hashText.isNotEmpty()) {
@@ -86,7 +127,10 @@ class AdultGate(context: Context) {
             val ok = MessageDigest.isEqual(
                 hash(password, salt), expected,
             )
-            if (ok) sessionUnlocked = true
+            if (ok) {
+                resetFailures()
+                if (unlockSession) sessionUnlocked = true
+            }
             return ok
         }
         val legacy = prefs.getString(KEY_LEGACY_HASH, "")
@@ -95,7 +139,7 @@ class AdultGate(context: Context) {
             password.hashCode().toString() == legacy
         ) {
             // 存量旧密码输对：当场升级加盐哈希
-            return setPassword(password)
+            return setPassword(password, unlockSession)
         }
         return false
     }
@@ -122,6 +166,7 @@ class AdultGate(context: Context) {
         private const val KEY_LEGACY_HASH = "hash"
         private const val KEY_BIOMETRIC = "biometric"
         private const val KEY_PREFERRED = "preferredSource"
+        private const val KEY_FAILS = "failedAttempts"
         const val DEFAULT_PREFERRED = "lvguo"
 
         /**

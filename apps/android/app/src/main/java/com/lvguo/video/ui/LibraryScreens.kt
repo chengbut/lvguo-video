@@ -835,10 +835,13 @@ fun HistoryScreen(
     ) {
         items.filter { item ->
         // 506 隔离：未勾选共用的异源历史绝不串入；
-        // 勾选源之间才合并可见（三处显示同口径）
-        com.lvguo.video.data.SharedLibrary.isVisible(
-            item.source, currentSourceId, sharedSources,
-        ) &&
+        // 勾选源之间才合并可见（三处显示同口径）。
+        // 当前源为空（模块未就绪/已卸载）时不整表
+        // 隐藏，与 publishHistory 回退口径一致
+        (currentSourceId.isEmpty() ||
+            com.lvguo.video.data.SharedLibrary.isVisible(
+                item.source, currentSourceId, sharedSources,
+            )) &&
             (!favoritesOnly || item.favorite) &&
             (keyword.isEmpty() ||
                 item.drama.title.lowercase().contains(keyword) ||
@@ -1212,7 +1215,10 @@ fun HistoryScreen(
                         showBatchConfirm = false
                         dialogClosedAtMs =
                             System.currentTimeMillis()
-                        val picked = shown.filter {
+                        // 按全量 items 取已选：搜索词/
+                        // 切源把已选行过滤出 shown 时
+                        // 旧版静默少删、计数与实删不符
+                        val picked = items.filter {
                             (it.source + "|" + it.drama.id) in
                                 selectedKeys
                         }
@@ -3492,6 +3498,8 @@ fun MineScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
+                    // 空内容点提交不关弹窗假装已提交
+                    if (feedbackDraft.isBlank()) return@TextButton
                     if (feedbackDraft.isNotBlank()) {
                         com.lvguo.video.data.DiaryStore.add(
                             "意见反馈：" + feedbackDraft.trim(),
@@ -3577,36 +3585,73 @@ fun MineScreen(
                         shape = RoundedCornerShape(18.dp),
                         colors = glassFieldColors(),
                     )
+                    val proxyInvalid = proxyDraft.isNotBlank() &&
+                        com.lvguo.video.data.ProxySettings
+                            .parseProxy(proxyDraft) == null
                     Text(
-                        "支持 HTTP、HTTPS、SOCKS5",
+                        when {
+                            proxyInvalid ->
+                                "地址格式无效，改对后才能保存"
+                            proxyDraft.isBlank() ->
+                                "支持 HTTP、HTTPS、SOCKS5；留空保存将清除代理地址" +
+                                    if (target.isEmpty()) {
+                                        "，连接方式改为自动"
+                                    } else {
+                                        "，该站源改为跟随全局"
+                                    }
+                            else -> "支持 HTTP、HTTPS、SOCKS5"
+                        },
                         fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (proxyInvalid) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     )
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
                     val url = proxyDraft.trim()
-                    if (url.isNotEmpty()) {
-                        onSettingsChange(
-                            if (target.isEmpty()) {
-                                settings.copy(
-                                    proxyMode = "manual", proxyUrl = url,
-                                    proxyEnabled = true,
-                                    proxyAddress = url,
-                                )
-                            } else {
-                                settings.copy(
-                                    sourceProxyModes =
-                                        settings.sourceProxyModes +
-                                            (target to "manual"),
-                                    sourceProxyUrls =
-                                        settings.sourceProxyUrls +
-                                            (target to url),
-                                )
-                            },
-                        )
+                    // 格式无效不保存不关窗（旧版存下无效地址
+                    // 再在关于页报格式无效按直连，等于假设置）
+                    if (url.isNotEmpty() &&
+                        com.lvguo.video.data.ProxySettings
+                            .parseProxy(url) == null
+                    ) {
+                        return@TextButton
                     }
+                    // 留空保存=清除（同 iOS）：全局改自动、
+                    // 站源改跟随全局；旧版留空点保存静默无事
+                    onSettingsChange(
+                        when {
+                            url.isEmpty() && target.isEmpty() ->
+                                settings.copy(
+                                    proxyMode = "auto", proxyUrl = "",
+                                    proxyEnabled = false,
+                                    proxyAddress = "",
+                                )
+                            url.isEmpty() -> settings.copy(
+                                sourceProxyModes =
+                                    settings.sourceProxyModes - target,
+                                sourceProxyUrls =
+                                    settings.sourceProxyUrls - target,
+                            )
+                            target.isEmpty() -> settings.copy(
+                                proxyMode = "manual", proxyUrl = url,
+                                proxyEnabled = true,
+                                proxyAddress = url,
+                            )
+                            else -> settings.copy(
+                                sourceProxyModes =
+                                    settings.sourceProxyModes +
+                                        (target to "manual"),
+                                sourceProxyUrls =
+                                    settings.sourceProxyUrls +
+                                        (target to url),
+                            )
+                        },
+                    )
                     proxyEditTarget = null
                 }) { Text("保存") }
             },
@@ -4201,18 +4246,9 @@ fun MineScreen(
                     ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (currentModule != null &&
-                    currentModule.accountAvatarUrl.isNotBlank()
-                ) {
-                    CoverImage(
-                        currentModule.accountAvatarUrl,
-                        currentModule.accountName
-                            .ifBlank { currentModule.name },
-                        Modifier.size(48.dp).clip(CircleShape),
-                        maxPixelSize = 160,
-                        placeholderIcon = LvIcon.PERSON,
-                    )
-                } else {
+                // 头像只显绿果自定义新头像，源头像一律
+                // 不显（定规）；源账号卡只摆通用人像图标
+                run {
                     Box(
                         Modifier.size(48.dp).then(
                             if (isTv) {
@@ -4515,6 +4551,16 @@ fun MineScreen(
                 }
             }
             var syncBusy by remember { mutableStateOf(false) }
+            // 「同步中…」是瞬时提示，无完成回调时 3 秒
+            // 后自动收起，不永久挂在账号卡底部像卡死
+            LaunchedEffect(syncNotice) {
+                if (syncNotice == "同步中…") {
+                    kotlinx.coroutines.delay(3_000)
+                    if (syncNotice == "同步中…") {
+                        syncNotice = null
+                    }
+                }
+            }
             var pairCode by remember { mutableStateOf("") }
             var userDraft by remember { mutableStateOf("") }
             var passDraft by remember { mutableStateOf("") }
@@ -4530,6 +4576,12 @@ fun MineScreen(
                     { it.message ?: "操作失败，稍后重试" },
                 )
                 if (result.isSuccess) {
+                    // 登录/注册/对齐成功即清密码与邀请码
+                    // 草稿，不留在输入框里；头像 tick 同步
+                    //  bump，换号/同号重登外层卡不显旧头像
+                    passDraft = ""
+                    inviteDraft = ""
+                    accountAvatarTick++
                     syncTick++
                     onLvguoSyncNow()
                 }
@@ -4644,7 +4696,10 @@ fun MineScreen(
                             mineScope.launch {
                                 val r = syncClient
                                     .requestPairingCode()
-                                syncBusy = false
+                                // 轮询确认期间保持 busy：旧版
+                                // 生成码即放行，可重复点配对/
+                                // 并发账密登录，两条轮询竞态
+                                // 重复 afterAuth
                                 r.fold(
                                     { code ->
                                         pairCode = code
@@ -4669,10 +4724,12 @@ fun MineScreen(
                                         syncNotice =
                                             "配对码已过期，请重新生成"
                                         pairCode = ""
+                                        syncBusy = false
                                     },
                                     {
                                         syncNotice = it.message
                                             ?: "配对暂不可用"
+                                        syncBusy = false
                                     },
                                 )
                             }
@@ -4719,18 +4776,22 @@ fun MineScreen(
                         "登录", "已有绿果账号直接登录",
                         grouped = true,
                     ) {
-                        if (!syncBusy &&
-                            userDraft.isNotBlank() &&
-                            passDraft.isNotEmpty()
-                        ) {
-                            syncBusy = true
-                            mineScope.launch {
-                                afterAuth(
-                                    syncClient.login(
-                                        userDraft, passDraft,
-                                    ),
-                                    "登录成功，正在同步",
-                                )
+                        when {
+                            syncBusy -> Unit
+                            userDraft.isBlank() ->
+                                syncNotice = "请输入账号（或手机号）"
+                            passDraft.isEmpty() ->
+                                syncNotice = "请输入密码"
+                            else -> {
+                                syncBusy = true
+                                mineScope.launch {
+                                    afterAuth(
+                                        syncClient.login(
+                                            userDraft, passDraft,
+                                        ),
+                                        "登录成功，正在同步",
+                                    )
+                                }
                             }
                         }
                     }
@@ -4739,20 +4800,25 @@ fun MineScreen(
                         "注册", "新账号需邀请码",
                         grouped = true,
                     ) {
-                        if (!syncBusy &&
-                            userDraft.isNotBlank() &&
-                            passDraft.isNotEmpty() &&
-                            inviteDraft.isNotBlank()
-                        ) {
-                            syncBusy = true
-                            mineScope.launch {
-                                afterAuth(
-                                    syncClient.register(
-                                        userDraft, passDraft,
-                                        inviteDraft,
-                                    ),
-                                    "注册成功，正在同步",
-                                )
+                        when {
+                            syncBusy -> Unit
+                            userDraft.isBlank() ->
+                                syncNotice = "请输入账号（或手机号）"
+                            passDraft.isEmpty() ->
+                                syncNotice = "请输入密码"
+                            inviteDraft.isBlank() ->
+                                syncNotice = "注册需要邀请码"
+                            else -> {
+                                syncBusy = true
+                                mineScope.launch {
+                                    afterAuth(
+                                        syncClient.register(
+                                            userDraft, passDraft,
+                                            inviteDraft,
+                                        ),
+                                        "注册成功，正在同步",
+                                    )
+                                }
                             }
                         }
                     }
@@ -4797,8 +4863,9 @@ fun MineScreen(
                             "爱优腾等三平台未同步时输入密码点此对齐",
                             grouped = true,
                         ) {
-                            if (!syncBusy &&
-                                passDraft.isNotEmpty() &&
+                            if (!syncBusy && passDraft.isEmpty()) {
+                                syncNotice = "请输入绿果账号密码"
+                            } else if (!syncBusy &&
                                 accountName.isNotBlank()
                             ) {
                                 syncBusy = true
@@ -5087,6 +5154,7 @@ fun MineScreen(
                                 TextButton(onClick = {
                                     confirmLogout = false
                                     syncClient.logout()
+                                    accountAvatarTick++
                                     syncTick++
                                     syncNotice = "已退出登录"
                                     onLvguoSyncNow()
@@ -5267,6 +5335,23 @@ fun MineScreen(
             SwitchRow("大海报轮播", "网格顶部横版16:9轮播", settings.homeCarousel) {
                 onSettingsChange(settings.copy(homeCarousel = it))
             }
+            // 自动轮播同 iOS：默认关，关时轮播只手滑；
+            // 自包含落盘（HomeHeroAutoplay），不经整包设置
+            var heroAutoplay by remember {
+                mutableStateOf(HomeHeroAutoplay.enabled(mineContext))
+            }
+            SwitchRow(
+                "自动轮播",
+                if (settings.homeCarousel) {
+                    "轮播大卡每 4 秒自动进下一张"
+                } else {
+                    "需先打开大海报轮播"
+                },
+                heroAutoplay,
+            ) {
+                heroAutoplay = it
+                HomeHeroAutoplay.setEnabled(mineContext, it)
+            }
             SwitchRow("长按不感兴趣", "长按卡片可标记不感兴趣，标记后首页不再显示（已标记的关开关也不恢复）", settings.homeLongPressDislike) {
                 onSettingsChange(settings.copy(homeLongPressDislike = it))
             }
@@ -5357,12 +5442,13 @@ fun MineScreen(
                 "默认倍速", "${settings.defaultSpeed}x",
                 listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
                     .map { it.toString() to "${it}x" },
+                subtitle = "播放页与首页推荐流的原速",
             ) {
                 onSettingsChange(
                     settings.copy(defaultSpeed = it.toFloat()),
                 )
             }
-            SwitchRow("默认静音播放", "打开后每次进播放先静音，点音量按钮恢复声音", settings.startMuted) {
+            SwitchRow("默认静音播放", "进播放页先静音，点音量按钮恢复声音；首页推荐流恒有声不套此项（同 iOS）", settings.startMuted) {
                 onSettingsChange(settings.copy(startMuted = it))
             }
             ChoiceRow(
@@ -5372,6 +5458,7 @@ fun MineScreen(
                 listOf(0, 5, 10, 15, 30).map {
                     it.toString() to if (it == 0) "关闭" else "$it 秒"
                 },
+                subtitle = "播放页与首页推荐流（短视频不跳）",
             ) {
                 onSettingsChange(
                     settings.copy(skipIntroSec = it.toInt()),
@@ -5389,7 +5476,7 @@ fun MineScreen(
                     settings.copy(skipOutroSec = it.toInt()),
                 )
             }
-            SwitchRow("播放时保持屏幕常亮", "", settings.keepScreenAwake) {
+            SwitchRow("播放时保持屏幕常亮", "播放中恒常亮；关闭后暂停时允许息屏", settings.keepScreenAwake) {
                 onSettingsChange(settings.copy(keepScreenAwake = it))
             }
             SwitchRow("记录观看历史", "", settings.recordHistory) {
@@ -5418,7 +5505,7 @@ fun MineScreen(
                 )
                 com.lvguo.video.playback.LiveCompat
                     .CapsuleState.NOT_ALLOWED -> Text(
-                    "实时活动胶囊未开启：去系统设置允许本应用的提升通知后，" +
+                    "实时活动胶囊未开启：去系统设置允许本应用的通知与提升通知后，" +
                         "后台播放会在状态栏显示胶囊；未开启时用媒体通知播控。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -5427,13 +5514,13 @@ fun MineScreen(
                 com.lvguo.video.playback.LiveCompat
                     .CapsuleState.UNSUPPORTED_SDK -> Unit
             }
-            SwitchRow("自动播放下一集", "", settings.autoAdvance) {
+            SwitchRow("自动播放下一集", "播放页播完自动下一集；首页推荐流播完进播放页续播", settings.autoAdvance) {
                 onSettingsChange(settings.copy(autoAdvance = it))
             }
             SwitchRow("音量均衡", "减小集与集之间音量忽大忽小", settings.volumeBalance) {
                 onSettingsChange(settings.copy(volumeBalance = it))
             }
-            SwitchRow("流量播放提醒", "蜂窝网络下本次打开应用首次点播前提醒确认", settings.trafficWarn) {
+            SwitchRow("流量播放提醒", "蜂窝网络下首次点播进播放页前提醒确认；首页推荐流自动播放不提醒（同 iOS）", settings.trafficWarn) {
                 onSettingsChange(settings.copy(trafficWarn = it))
             }
             // 字幕设置已删：播放器字幕显示已删、无字幕管线，
@@ -5766,14 +5853,9 @@ fun MineScreen(
                 }
             }
             // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
-            if (!isTv) SwitchRow(
-                "收藏页里显示历史切换",
-                "历史与收藏已合并，关闭后收藏页只看收藏，" +
-                    "观看记录仍可在「我的系统」里打开",
-                settings.historyTab,
-            ) {
-                onSettingsChange(settings.copy(historyTab = it))
-            }
+            // 「收藏页里显示历史切换」已删：收藏页恒只显收藏、
+            // 历史走底栏独立页签，historyTab 开关改了无任何
+            // 可见变化属假开关（字段保留落盘/同步兼容，不摆 UI）
             SwitchRow(
                 "打开应用时显示收藏页",
                 "打开后进应用直接显示收藏页，关闭则显示首页",
@@ -5816,6 +5898,11 @@ fun MineScreen(
                     "off" to "关闭", "adult" to "仅限制级",
                     "all" to "全部",
                 ),
+                subtitle = if (settings.blurCoversButton) {
+                    ""
+                } else {
+                    "需先打开主页模糊封面按钮才生效"
+                },
             ) { onSettingsChange(settings.copy(blurCoversLaunch = it)) }
         }
         MineEntryCard(
@@ -5868,11 +5955,20 @@ fun MineScreen(
             ) {
                 onSettingsChange(settings.copy(downloadBySource = it))
             }
-            ValueRow("我的下载", "查看已下载与下载中") { onOpenDownloads() }
+            // 手机「我的下载」只在账号卡一处（去重复入口）；
+            // TV 账号卡无下载行，此处保留 TV 入口
+            if (isTv) ValueRow("我的下载", "查看已下载与下载中") { onOpenDownloads() }
             // 下载完成通知手机只在推送设置一处（去重复入口）；
             // TV 无推送卡，此处保留 TV 开关
-            if (isTv) SwitchRow("下载完成通知", "下载完成时通知（需先开启推送通知）", settings.downloadNotify) {
-                onSettingsChange(settings.copy(downloadNotify = it))
+            if (isTv) SwitchRow("下载完成通知", "下载完成时通知", settings.downloadNotify) {
+                // TV 无推送设置卡：通知门控要求 pushEnabled，
+                // 只切 downloadNotify 永远发不出（假开关）；
+                // 此开关连带总开关，关掉一并关总开关
+                onSettingsChange(
+                    settings.copy(
+                        downloadNotify = it, pushEnabled = it,
+                    ),
+                )
             }
             Text(
                 "加密流（如部分 VIP 内容）不可下载，会如实提示。",
@@ -5976,8 +6072,43 @@ fun MineScreen(
             },
         ) {
             SectionTitle("通知")
-            SwitchRow("推送通知", "开启后请求系统通知权限，下载完成通知才发得出；关闭后不再请求权限、不发通知", settings.pushEnabled) {
+            // 系统通知权限状态如实显（同 iOS）：开关开着但
+            // 权限被拒时通知发不出，摆出去系统设置入口，
+            // 不让开关假装生效。回前台重组即重读权限
+            val notifyGranted = android.os.Build.VERSION.SDK_INT < 33 ||
+                mineContext.checkSelfPermission(
+                    android.Manifest.permission.POST_NOTIFICATIONS,
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            SwitchRow(
+                "推送通知",
+                when {
+                    settings.pushEnabled && !notifyGranted ->
+                        "系统通知权限未允许，通知发不出；去系统设置允许后才生效"
+                    settings.pushEnabled ->
+                        "系统通知权限已允许，下载完成通知可投递"
+                    else ->
+                        "开启后请求系统通知权限，下载完成通知才发得出；关闭后不再请求权限、不发通知"
+                },
+                settings.pushEnabled,
+            ) {
                 onSettingsChange(settings.copy(pushEnabled = it))
+            }
+            if (!notifyGranted) ValueRow(
+                "去系统设置打开通知",
+                "在系统设置里允许绿果视频发送通知后，回来打开上方开关",
+            ) {
+                runCatching {
+                    mineContext.startActivity(
+                        android.content.Intent(
+                            android.provider.Settings
+                                .ACTION_APP_NOTIFICATION_SETTINGS,
+                        ).putExtra(
+                            android.provider.Settings
+                                .EXTRA_APP_PACKAGE,
+                            mineContext.packageName,
+                        ),
+                    )
+                }
             }
             SwitchRow("下载完成通知", "下载完成时通知（需先开启上方推送通知）", settings.downloadNotify) {
                 onSettingsChange(settings.copy(downloadNotify = it))
@@ -5985,7 +6116,7 @@ fun MineScreen(
         }
         if (!isTv) MineEntryCard(
             kind = "storage", title = "定时关闭",
-            subtitle = "播放中计时，到时退出应用 · " +
+            subtitle = "进播放页后计时，到时退出应用 · " +
                 if (settings.sleepTimerMin == 0) "关闭" else "${settings.sleepTimerMin} 分钟后关闭",
             expanded = expandedSection == "定时",
             onToggle = {
@@ -6315,12 +6446,8 @@ fun MineScreen(
             // 使用条款点开真条款内容（showTerms 弹窗）
             SectionTitle(if (isTv) "诊断" else "更多")
             AboutCard {
-            ValueRow(
-                "观看记录",
-                if (settings.historyTab) "" else "收藏页历史切换已关闭，从这里打开",
-                grouped = !isTv,
-            ) { onOpenHistory() }
-            AboutDivider()
+            // 「观看记录」已删：底栏/顶栏历史页签恒在，
+            // 此处重复入口（onOpenHistory 参数保留兼容）
             ValueRow("诊断", "", grouped = !isTv) { onDiagnostics() }
             AboutDivider()
             ValueRow(
@@ -7100,12 +7227,45 @@ private fun InstalledModuleCard(
  *  成功回调解锁，失败/不支持/取消回退密码输入。 */
 private fun launchAdultBiometric(
     context: android.content.Context,
+    // 自动弹出时不可用静默回退密码（不吓用户），
+    // 手动点按时才说明设备没设面容/指纹
+    silentUnavailable: Boolean = false,
     onSuccess: () -> Unit,
     onFallback: (String) -> Unit,
-) {
+): android.os.CancellationSignal? {
     if (android.os.Build.VERSION.SDK_INT < 28) {
-        onFallback("设备不支持面容/指纹，只用密码")
-        return
+        onFallback(
+            if (silentUnavailable) {
+                ""
+            } else {
+                "设备不支持面容/指纹，只用密码"
+            },
+        )
+        return null
+    }
+    // 没录面容/指纹的设备旧版直接弹系统验证必报错
+    // 「系统验证未通过」，像输错了一样；先查可用性，
+    // 不可用直接回退密码输入
+    if (android.os.Build.VERSION.SDK_INT >= 29) {
+        val can = runCatching {
+            context.getSystemService(
+                android.hardware.biometrics
+                    .BiometricManager::class.java,
+            )?.canAuthenticate()
+        }.getOrNull()
+        if (can != null && can !=
+            android.hardware.biometrics.BiometricManager
+                .BIOMETRIC_SUCCESS
+        ) {
+            onFallback(
+                if (silentUnavailable) {
+                    ""
+                } else {
+                    "设备未设置面容/指纹，请输入密码"
+                },
+            )
+            return null
+        }
     }
     val executor = androidx.core.content.ContextCompat
         .getMainExecutor(context)
@@ -7117,8 +7277,12 @@ private fun launchAdultBiometric(
             onFallback("")
         }
         .build()
+    // 返回取消信号：弹窗关闭时调用方取消，防弹窗
+    // 已关系统验证框才冒出来、成功回调解锁已取消
+    // 的操作
+    val signal = android.os.CancellationSignal()
     prompt.authenticate(
-        android.os.CancellationSignal(),
+        signal,
         executor,
         object : android.hardware.biometrics
             .BiometricPrompt.AuthenticationCallback() {
@@ -7133,15 +7297,34 @@ private fun launchAdultBiometric(
                 errorCode: Int,
                 errString: CharSequence?,
             ) {
+                // 用户点「使用密码」/主动取消不报错文案
                 onFallback(
-                    errString?.toString()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?.let { "系统验证未通过（$it），请输入密码" }
-                        ?: "",
+                    if (errorCode ==
+                        android.hardware.biometrics
+                            .BiometricPrompt
+                            .BIOMETRIC_ERROR_NEGATIVE_BUTTON ||
+                        errorCode ==
+                        android.hardware.biometrics
+                            .BiometricPrompt
+                            .BIOMETRIC_ERROR_USER_CANCELED ||
+                        errorCode ==
+                        android.hardware.biometrics
+                            .BiometricPrompt
+                            .BIOMETRIC_ERROR_CANCELED
+                    ) {
+                        ""
+                    } else {
+                        errString?.toString()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?.let {
+                                "系统验证未通过（$it），请输入密码"
+                            } ?: ""
+                    },
                 )
             }
         },
     )
+    return signal
 }
 
 /**
@@ -7164,23 +7347,91 @@ private fun AdultPasswordDialog(
     }
     var draft by remember { mutableStateOf("") }
     var newDraft by remember { mutableStateOf("") }
-    var fails by remember { mutableStateOf(0) }
+    // 输错次数读落盘值：关弹窗/杀进程重开不清零
+    var fails by remember {
+        mutableStateOf(gate.failedAttempts)
+    }
     var notice by remember { mutableStateOf("") }
-    var biometricTried by remember { mutableStateOf(false) }
-    if (mode == "verify" && gate.biometricEnabled &&
-        !biometricTried
-    ) {
-        biometricTried = true
-        LaunchedEffect(Unit) {
-            launchAdultBiometric(
-                context,
-                onSuccess = {
-                    com.lvguo.video.data.AdultGate
-                        .sessionUnlocked = true
-                    onSuccess()
-                },
-                onFallback = { notice = it },
-            )
+    // 没设密码绝不走指纹：开应用门在未设密码时旧版
+    // 靠默认开的指纹直接解锁，绕过「首次开启必须
+    // 先设密码」
+    val biometricUsable = mode == "verify" &&
+        gate.hasPassword && gate.biometricEnabled
+    var biometricSignal by remember {
+        mutableStateOf<android.os.CancellationSignal?>(null)
+    }
+    DisposableEffect(Unit) {
+        onDispose { biometricSignal?.cancel() }
+    }
+    fun tryBiometric(silent: Boolean) {
+        biometricSignal = launchAdultBiometric(
+            context,
+            silentUnavailable = silent,
+            onSuccess = {
+                gate.unlockByBiometric()
+                onSuccess()
+            },
+            onFallback = { notice = it },
+        )
+    }
+    // 自动走一次系统验证（组合期不写状态，旧版在
+    // 组合中改 biometricTried 触发重组、效应被移出
+    // 组合取消，靠回调侥幸工作）
+    LaunchedEffect(Unit) {
+        if (biometricUsable) tryBiometric(silent = true)
+    }
+    fun confirm() {
+        when (mode) {
+            "set" -> {
+                when {
+                    draft.isBlank() ->
+                        notice = "请输入密码（至少 4 位）"
+                    draft.length < 4 ->
+                        notice = "密码至少 4 位"
+                    gate.setPassword(draft) -> onSuccess()
+                    else -> notice = "设置失败，稍后重试"
+                }
+            }
+            "change" -> {
+                when {
+                    draft.isEmpty() ->
+                        notice = "请输入当前密码"
+                    // 只验不解锁：新密码不合规/取消时
+                    // 会话不能已解锁（旧版验对即解锁，
+                    // 关弹窗重进资源页 18+ 已显示）
+                    !gate.verify(
+                        draft, unlockSession = false,
+                    ) -> {
+                        fails = gate.recordFailure()
+                        notice = "当前密码错误（$fails/3）"
+                        draft = ""
+                        if (fails >= 3) onDismiss()
+                    }
+                    newDraft.length < 4 || newDraft.isBlank() ->
+                        notice = "新密码至少 4 位"
+                    gate.setPassword(newDraft) -> onSuccess()
+                    else -> notice = "修改失败，稍后重试"
+                }
+            }
+            else -> {
+                when {
+                    !gate.hasPassword ->
+                        notice = "还没设置 18+ 密码，" +
+                            "请切换到首选源后在资源页设置"
+                    draft.isEmpty() ->
+                        notice = "请输入密码"
+                    gate.verify(draft) -> onSuccess()
+                    else -> {
+                        fails = gate.recordFailure()
+                        notice = "密码错误（$fails/3）"
+                        draft = ""
+                        if (fails >= 3) {
+                            onFailThree?.invoke()
+                                ?: onDismiss()
+                        }
+                    }
+                }
+            }
         }
     }
     GlassAlertDialog(
@@ -7206,6 +7457,14 @@ private fun AdultPasswordDialog(
                             .onSurfaceVariant,
                     )
                 }
+                if (mode == "verify" && !gate.hasPassword) {
+                    Text(
+                        "还没设置 18+ 密码，不能解锁 18+ 源。请切换到首选源，再到资源页「显示 18+ 站源」设置密码。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                }
                 OutlinedTextField(
                     draft, { draft = it },
                     placeholder = {
@@ -7223,6 +7482,22 @@ private fun AdultPasswordDialog(
                     visualTransformation =
                         androidx.compose.ui.text.input
                             .PasswordVisualTransformation(),
+                    keyboardOptions =
+                        androidx.compose.foundation.text
+                            .KeyboardOptions(
+                                keyboardType =
+                                    androidx.compose.ui.text
+                                        .input.KeyboardType
+                                        .Password,
+                                imeAction =
+                                    androidx.compose.ui.text
+                                        .input.ImeAction.Done,
+                            ),
+                    keyboardActions =
+                        androidx.compose.foundation.text
+                            .KeyboardActions(
+                                onDone = { confirm() },
+                            ),
                 )
                 if (mode == "change") {
                     OutlinedTextField(
@@ -7242,17 +7517,9 @@ private fun AdultPasswordDialog(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                if (mode == "verify" && gate.biometricEnabled) {
+                if (biometricUsable) {
                     TextButton(onClick = {
-                        launchAdultBiometric(
-                            context,
-                            onSuccess = {
-                                com.lvguo.video.data.AdultGate
-                                    .sessionUnlocked = true
-                                onSuccess()
-                            },
-                            onFallback = { notice = it },
-                        )
+                        tryBiometric(silent = false)
                     }) { Text("面容 / 指纹解锁") }
                 }
                 if (onSwitchPreferred != null) {
@@ -7263,41 +7530,9 @@ private fun AdultPasswordDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                when (mode) {
-                    "set" -> {
-                        if (gate.setPassword(draft)) {
-                            onSuccess()
-                        } else {
-                            notice = "密码至少 4 位"
-                        }
-                    }
-                    "change" -> {
-                        when {
-                            !gate.verify(draft) ->
-                                notice = "当前密码错误"
-                            newDraft.length < 4 ->
-                                notice = "新密码至少 4 位"
-                            gate.setPassword(newDraft) ->
-                                onSuccess()
-                            else -> notice = "修改失败，稍后重试"
-                        }
-                    }
-                    else -> {
-                        if (gate.verify(draft)) {
-                            onSuccess()
-                        } else {
-                            fails++
-                            notice = "密码错误（$fails/3）"
-                            draft = ""
-                            if (fails >= 3) {
-                                onFailThree?.invoke()
-                                    ?: run { fails = 0 }
-                            }
-                        }
-                    }
-                }
-            }) { Text("确定") }
+            TextButton(onClick = { confirm() }) {
+                Text("确定")
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
@@ -7361,11 +7596,12 @@ fun ResourcesScreen(
     val adultGate = remember {
         com.lvguo.video.data.AdultGate(adultContext)
     }
-    var adultUnlocked by remember {
-        mutableStateOf(
-            com.lvguo.video.data.AdultGate.sessionUnlocked,
-        )
-    }
+    // 直读会话解锁态（不 remember 缓存）：开应用门
+    // 在资源页上方解锁后，旧版 remember 旧值让开关
+    // 仍关、18+ 仍隐藏，要再输一次密码。本地开关
+    // 动作靠 adultTick 强制重组刷新
+    val adultUnlocked =
+        com.lvguo.video.data.AdultGate.sessionUnlocked
     var adultDialogMode by remember {
         mutableStateOf<String?>(null)
     }
@@ -7376,7 +7612,8 @@ fun ResourcesScreen(
             onDismiss = { adultDialogMode = null },
             onSuccess = {
                 adultDialogMode = null
-                adultUnlocked = true
+                com.lvguo.video.data.AdultGate
+                    .sessionUnlocked = true
                 adultTick++
             },
             onFailThree = {
@@ -7391,16 +7628,24 @@ fun ResourcesScreen(
                             it.module.adult
                     })
                 ) {
+                    // 成人判定含仓库索引兜底：manifest
+                    // 没声明但索引标 18+ 的源不能当首选
+                    // 回退落点（旧版只看 it.adult）
+                    fun isAdultPref(m: UiModuleItem) =
+                        m.adult || catalogItems.any {
+                            it.module.id == m.id &&
+                                it.module.adult
+                        }
                     val pref = modules.firstOrNull {
                         it.id == adultGate.preferredSourceId &&
-                            it.enabled && !it.adult
+                            it.enabled && !isAdultPref(it)
                     } ?: modules.firstOrNull {
                         it.id ==
                             com.lvguo.video.data.AdultGate
                                 .DEFAULT_PREFERRED &&
-                            it.enabled && !it.adult
+                            it.enabled && !isAdultPref(it)
                     } ?: modules.firstOrNull {
-                        it.enabled && !it.adult
+                        it.enabled && !isAdultPref(it)
                     }
                     pref?.let { onSetCurrent(it) }
                 }
@@ -7642,7 +7887,13 @@ fun ResourcesScreen(
                         )
                     }
                 }
-                if (adultCatalog.isNotEmpty()) {
+                // 18+ 默认隐藏含仓库：未解锁不露 18+
+                // 模块名/安装/设为当前（旧版已安装隐藏
+                // 了、仓库却全露，定规只做了一半）；
+                // 开启「显示 18+ 站源」输密码后才显示
+                if (adultCatalog.isNotEmpty() &&
+                    (isTv || adultUnlocked)
+                ) {
                     item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("18+") }
                     items(
                         adultCatalog,
@@ -7655,6 +7906,17 @@ fun ResourcesScreen(
                             },
                             onInstall = { requestStoreInstall(item) },
                             onSetCurrent = onSetCurrent,
+                        )
+                    }
+                } else if (adultCatalog.isNotEmpty() && !isTv) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Text(
+                            "18+ 模块已按默认隐藏。回资源页开启" +
+                                "「显示 18+ 站源」并输入密码后显示。",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(4.dp),
                         )
                     }
                 }
@@ -7945,9 +8207,9 @@ fun ResourcesScreen(
                                             "set"
                                         }
                                 } else {
-                                    adultUnlocked = false
                                     com.lvguo.video.data.AdultGate
                                         .sessionUnlocked = false
+                                    adultTick++
                                 }
                             }
                             AboutDivider()
@@ -7964,10 +8226,17 @@ fun ResourcesScreen(
                             }
                             AboutDivider()
                             val prefOptions = remember(
-                                modules, adultTick,
+                                modules, adultTick, catalogItems,
                             ) {
+                                // 只给启用且非 18+ 的源（含
+                                // 索引成人判定）：选了停用/
+                                // 成人源实际回退别处，界面
+                                // 却显已选，误导
                                 val opts = modules
-                                    .filter { !it.adult }
+                                    .filter {
+                                        it.enabled &&
+                                            !isAdultModule(it)
+                                    }
                                     .map { it.id to it.name }
                                 if (opts.none {
                                         it.first ==
