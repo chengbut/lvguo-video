@@ -7621,7 +7621,13 @@ class AppState(context: Context) {
             } else {
                 0L
             }
-            recordProgress(drama, chapterIndex, pos, dur)
+            // 点集即记是真观看：pos 可能为 0（新集从头），
+            // 集号先落历史；守卫对 0 位仍拦更后集回退，
+            // 但同集/更后集照记
+            recordProgress(
+                drama, chapterIndex, pos, dur,
+                explicitChapter = true,
+            )
         }
         // 311 抖音开播即预找免费映射，后续锁集无感顶播
         prefindDouyinFree(drama)
@@ -8227,6 +8233,12 @@ class AppState(context: Context) {
         chapterIndex: Int,
         positionMs: Long,
         durationMs: Long,
+        // 播放页/小窗/点集的真观看=true：用户实际在看
+        // 这一集，集号必须落历史，不许被「只进不退」
+        // 守卫拦掉（旧条目集号虚高/共用源更远时，
+        // 看到第18集历史永远不更新即此因）。推荐流
+        // 恒记第1集走默认 false，仍受守卫防覆盖。
+        explicitChapter: Boolean = false,
     ) {
         if (positionMs < 0) return
         if (!settings.recordHistory || settings.privacyMode) return
@@ -8240,7 +8252,10 @@ class AppState(context: Context) {
         // 已看到的更后集；退页先 release 后 dispose
         // 回报的 0 位不许把同集进度清零
         if (existing != null &&
-            existing.episodeIndex > chapterIndex
+            existing.episodeIndex > chapterIndex &&
+            // 真观看照记当前集（含切集即记的 0 位）；
+            // 只有推荐流恒记第1集受此守卫
+            !explicitChapter
         ) {
             return
         }
@@ -8272,6 +8287,18 @@ class AppState(context: Context) {
             ),
             localExplicit = true,
         )
+        // 历史集号变化留日记痕迹（此前零痕迹，历史
+        // 不更新无从定位写入/显示哪环断）；同集周期
+        // 落盘不记，免刷爆环形缓冲
+        if (existing == null ||
+            existing.episodeIndex != chapterIndex
+        ) {
+            DiaryStore.add(
+                "历史进度写入：《${drama.title}》" +
+                    "第${chapterIndex + 1}集 " +
+                    "位置=${positionMs}ms 源=${drama.source}",
+            )
+        }
         // 374 流畅：publishHistory 是主线程全表排序+映射（上限
         // 1000 条），连滑每页都发会卡落定帧；进度路径 600ms
         // 合并防抖只发一次，收藏/删除等显式操作仍立即发布

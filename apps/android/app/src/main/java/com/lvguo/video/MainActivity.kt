@@ -2130,6 +2130,7 @@ fun LvguoApp(
                                 if (req.chapterVariants.isEmpty()) {
                                     appState.recordProgress(
                                         req.drama, idx, pos, dur,
+                                        explicitChapter = true,
                                     )
                                 }
                             },
@@ -2924,6 +2925,7 @@ fun LvguoApp(
                                         .coerceAtLeast(0),
                                     p.duration.takeIf { it > 0 }
                                         ?: current.durationMs,
+                                    explicitChapter = true,
                                 )
                             }
                             appState.noteNowPlaying(
@@ -3020,6 +3022,7 @@ fun LvguoApp(
                                             p.duration
                                                 .takeIf { it > 0 }
                                                 ?: mini.durationMs,
+                                            explicitChapter = true,
                                         )
                                         p.pause()
                                     } else p.play()
@@ -3049,6 +3052,7 @@ fun LvguoApp(
                                             p.duration
                                                 .takeIf { it > 0 }
                                                 ?: mini.durationMs,
+                                            explicitChapter = true,
                                         )
                                     }
                                 // 286 关小窗 = 显式停播：撤卡+

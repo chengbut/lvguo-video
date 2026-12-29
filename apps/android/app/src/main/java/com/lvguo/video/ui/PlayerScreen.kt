@@ -1376,6 +1376,13 @@ fun PlayerScreen(
         // 恢复为切集前（暂停切集保持暂停）
         intentPlaying = wasIntentPlaying
         chapterIndex = target
+        // 切集即记新集：旧版只在切集前记旧集，新集
+        // 要等 10 秒周期落盘，短看/播完连跳/切完
+        // 立刻退出时历史停在旧集（看到第18集历史
+        // 不更新）。起始位照记，位置随后周期补
+        if (recordHistory) {
+            onProgress(target, startMs, durationMs)
+        }
         onChapterChange(target)
         if (canAdopt) {
             // 接管后 onRenderedFirstFrame 未必再触发，手动续上
