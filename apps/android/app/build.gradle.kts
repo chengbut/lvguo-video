@@ -44,9 +44,8 @@ android {
     productFlavors {
         create("phone") {
             dimension = "formFactor"
-            // 256 瘦身：手机只留 arm64（libmpv 双 ABI 占包
-            // 一半，255 包 60MB）；TV 多 32 位保留双 ABI
-            ndk { abiFilters += listOf("arm64-v8a") }
+            // 10126：ABI 只由 splits 控制（手机发布只取 arm64 包），
+            // flavor 里再写 ndk abiFilters 会与 splits 冲突构建失败
         }
         create("tv") {
             dimension = "formFactor"
@@ -57,9 +56,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10125 // 10125 TV预览v4自适应/播放单会话串行内部取消不落失败页/分类空重试/分架构瘦身/海报横版高清/详情预取/MCP布局快照,手机不动
-            versionName = "1.0.0.26"
-            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+            versionCode = 10126 // 10126 修10125 splits与ndk abiFilters冲突/10125 TV预览v4自适应/播放单会话串行内部取消不落失败页/分类空重试/分架构瘦身/海报横版高清/详情预取/MCP布局快照,手机不动
+            versionName = "1.0.0.27"
         }
     }
     // 固定签名：CI 每轮随机 debug 签名会导致覆盖安装失败，keystore 以 base64 文本随仓保存、构建时解码
