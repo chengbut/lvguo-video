@@ -2041,9 +2041,9 @@ fun PlayerScreen(
         onNeedVariants(chapterIndex)
         var ok = false
         var lastResolveError = ""
-        for (tryIndex in 0..(if (isTv) 1 else 0)) {
+        for (tryIndex in 0..(if (isTv) 2 else 0)) {
             val resolved = withTimeoutOrNull(
-                if (isTv) 20_000L else 32_000L,
+                if (isTv) 45_000L else 32_000L,
             ) {
                 runCatching {
                     onRecoverResolve(chapterIndex, "", "")
@@ -2057,7 +2057,16 @@ fun PlayerScreen(
             }
             // 下架/官方空返回冷却期重试只会放大限流，直接落失败页透传原因
             if (Regex("下架|返回为空|冷却中|限流|稍后重试|请求频繁|操作频繁|访问频繁").containsMatchIn(lastResolveError)) break
-            if (tryIndex == 0) delay(1500L)
+            // 内部取消绝不进失败页：串行再取一次
+            if (Regex("已取消|DeferredCoroutine|cancelled|canceled", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(lastResolveError)
+            ) {
+                DiaryStore.add("首播取流内部取消，串行重试不落失败页")
+                lastResolveError = ""
+                delay(800L)
+                continue
+            }
+            if (tryIndex < 2) delay(1500L)
         }
         // 266 取址成功即撤「正在准备播放」：旧版只在首帧+
         // 位置越过起点 1s 时清，首帧信号一丢/低速位置慢，
@@ -2066,7 +2075,13 @@ fun PlayerScreen(
         if (!ok && variant == null) {
             terminalFailure(
                 "open_exception",
-                lastResolveError.ifBlank { "取播放地址失败" },
+                lastResolveError
+                    .takeUnless {
+                        Regex("已取消|DeferredCoroutine|cancelled|canceled", RegexOption.IGNORE_CASE)
+                            .containsMatchIn(it)
+                    }
+                    ?.ifBlank { "取播放地址失败" }
+                    ?: "取播放地址失败，请重试",
             )
         }
     }

@@ -135,6 +135,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -193,6 +194,7 @@ data class UiCategory(
 data class UiDrama(
     val id: String = "", val source: String = "", val sourceId: String = "",
     val title: String = "", val desc: String = "", val coverUrl: String = "",
+    val backdropUrl: String = "",
     val totalEpisodes: Int = 0, val score: String = "", val year: String = "",
     val tags: List<String> = emptyList(), val watched: Boolean = false,
     val author: String = "", val authorId: String = "",
@@ -499,6 +501,9 @@ fun DramaCard(
     /** TV 横卡：16:9 封面裁切（源封面放大
      *  裁切，不假造横图），标题一行、集数角标、进度条。 */
     tvLandscape: Boolean = false,
+    /** TV 预览 v4：标题/副标题压卡内底部，不在卡下占行。 */
+    tvOverlaySub: String = "",
+    tvNewBadge: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -562,7 +567,13 @@ fun DramaCard(
                     null
                 }
             }
-            CoverImage(drama.coverUrl, drama.title,
+            CoverImage(
+                if (isTvLandscape && drama.backdropUrl.isNotBlank()) {
+                    drama.backdropUrl
+                } else {
+                    drama.coverUrl
+                },
+                drama.title,
                 Modifier.fillMaxWidth()
                     .aspectRatio(
                         if (isWide || isTvLandscape) 16f / 9f
@@ -572,7 +583,7 @@ fun DramaCard(
                 blur = blurCover,
                 // TV 卡宽约 124dp，512 解码是
                 // 显示尺寸 2-3 倍，解码/上传/采样全浪费；320 足够
-                maxPixelSize = if (isTv) 320 else 448,
+                maxPixelSize = if (isTvLandscape) 1080 else if (isTv) 512 else 448,
                 fade = !isTv,
                 onBitmapRatio = ratioCallback)
             // TV 定版：非焦点海报盖黑 18%（只盖图，标题
@@ -599,6 +610,36 @@ fun DramaCard(
                     .background(Color.Black.copy(alpha = 0.45f))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
+            if (isTvLandscape && tvNewBadge) Text(
+                "新集", fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                color = Color.White,
+                modifier = Modifier.align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFFE5484D))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+            if (isTvLandscape) Column(
+                Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)),
+                        ),
+                    )
+                    .padding(start = 12.dp, end = 12.dp, top = 22.dp, bottom = 10.dp),
+            ) {
+                Text(
+                    drama.title.ifBlank { "短剧" }, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+                if (tvOverlaySub.isNotBlank()) Text(
+                    tvOverlaySub, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 13.sp, color = Color.White.copy(alpha = 0.82f),
+                )
+            }
             if (progress > 0f) Box(Modifier.align(Alignment.BottomStart)
                 .clip(RoundedCornerShape(
                     bottomStart = coverRadius, bottomEnd = coverRadius,
@@ -606,11 +647,11 @@ fun DramaCard(
                 .fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp)
                 .background(MaterialTheme.colorScheme.primary))
         }
-        Spacer(Modifier.height(if (isWide) 8.dp else 6.dp))
+        if (!isTvLandscape) Spacer(Modifier.height(if (isWide) 8.dp else 6.dp))
         // 片名收口 onSurface：TV 深色为白、浅色为黑，
         // 随 tvThemeMode 翻；TV/宽卡 1 行省略保行高齐，
         // 手机保持原 2 行
-        Text(drama.title.ifBlank { "短剧" },
+        if (!isTvLandscape) Text(drama.title.ifBlank { "短剧" },
             maxLines = if (isTv || isWide) 1 else 2,
             minLines = if (isTv || isWide) 1 else 2,
             fontSize = if (isWide) 16.sp else if (isTv) 15.sp else 13.sp,
@@ -1407,7 +1448,7 @@ fun HomeScreen(
     // TV 首页（用户 2026-12-16）：不要大海报 hero、不要
     // 继续观看行，分类行下直接网格推荐（默认网格，页头
     // 钮可切行式墙）；点分类同样落网格浏览
-    val tvBrowseGrid = tvHomeLayout != "rows"
+    val tvBrowseGrid = true // 10125 TV 照预览 v4 固定网格，行式残留不进首页
     // TV 减负：无沉浸壳，恒原网格/行式
     val tvRowsState = remember { HomeGridStateCache.rows() }
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
@@ -1974,21 +2015,28 @@ fun HomeScreen(
                 ) {
                     // 左上绿果图标+大字源名；右上源图标+齿轮
                     Box(
-                        Modifier.size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                        Modifier.size(48.dp)
+                            .clip(RoundedCornerShape(13.dp))
                             .background(Color(0xFF22C55E)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("绿", fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold, color = Color.White)
+                        LvIconView(
+                            LvIcon.PLAY, size = 26.dp, tint = Color.White,
+                        )
                     }
                     Spacer(Modifier.size(12.dp))
-                    Text(
-                        sourceName.ifBlank { "绿果视频" },
-                        fontSize = 28.sp, maxLines = 1,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                    Column {
+                        Text(
+                            "绿果视频",
+                            fontSize = 28.sp, maxLines = 1,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (sourceName.isNotBlank()) Text(
+                            sourceName, fontSize = 14.sp, maxLines = 1,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Spacer(Modifier.weight(1f))
                     GlassIconButton(
                         LvIcon.SEARCH, size = 38.dp,
@@ -1999,7 +2047,6 @@ fun HomeScreen(
                         onResetSearch()
                         searching = true
                     }
-                    Spacer(Modifier.size(8.dp))
                     Spacer(Modifier.size(8.dp))
                     GlassIconButton(
                         LvIcon.SOURCE, size = 38.dp,
@@ -2028,7 +2075,10 @@ fun HomeScreen(
                             continueItems,
                             key = { _, it -> "tvcontinue:" + it.drama.id },
                         ) { index, item ->
-                            Column(Modifier.width(300.dp)) {
+                            val tvScreenW = LocalConfiguration.current.screenWidthDp
+                            val continueCardW = ((tvScreenW - 32 - 36) / 4)
+                                .coerceIn(180, 420).dp
+                            Column(Modifier.width(continueCardW)) {
                                 DramaCard(
                                     item.drama,
                                     progress = if (item.durationMs > 0) {
@@ -2036,6 +2086,24 @@ fun HomeScreen(
                                     } else 0f,
                                     blurCover = blurCovers,
                                     tvLandscape = true,
+                                    tvOverlaySub = run {
+                                        val ep0 = if (item.episodeNumber > 0) {
+                                            item.episodeNumber
+                                        } else {
+                                            item.chapterIndex + 1
+                                        }
+                                        val remainMin = if (item.durationMs > item.positionMs) {
+                                            ((item.durationMs - item.positionMs) / 60000)
+                                                .coerceAtLeast(1)
+                                        } else {
+                                            0L
+                                        }
+                                        if (remainMin > 0) {
+                                            "第${ep0}集 · 剩${remainMin}分钟"
+                                        } else {
+                                            "第${ep0}集"
+                                        }
+                                    },
                                     modifier = when {
                                         item.drama.id == restoreFocusId ->
                                             Modifier.tvInitialFocusOnce(restoreFocusGuard)
@@ -2048,58 +2116,25 @@ fun HomeScreen(
                                     HomeGridStateCache.restorePending = true
                                     onContinueDrama(item)
                                 }
-                                val ep = if (item.episodeNumber > 0) item.episodeNumber
-                                    else item.chapterIndex + 1
-                                val mins = item.positionMs / 60000
-                                val secs = (item.positionMs / 1000) % 60
-                                Text(
-                                    "第${ep}集 · 看到 %02d:%02d".format(mins, secs),
-                                    fontSize = 13.sp, maxLines = 1,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(start = 5.dp),
-                                )
                             }
                         }
                     }
                 }
-                // 推荐热门横排：当前源最新分类、更新/新集优先
-                // (集数+年份+热度)、真随机(按日种子洗牌不老推
-                // 老的)、去重已看(继续观看同剧不重复推)
                 if (!shortVideoMode && items.isNotEmpty()) {
-                    val watchedIds = continueItems.map { it.drama.id }.toSet()
-                    val hotItems = remember(items, sourceId, selectedCategoryId, watchedIds) {
-                        val daySeed = java.time.LocalDate.now().toEpochDay()
-                        items.distinctBy { it.id }
-                            .filter { it.id !in watchedIds && !it.watched }
-                            .sortedWith(
-                                compareByDescending<UiDrama> { it.year.toIntOrNull() ?: 0 }
-                                    .thenByDescending { it.totalEpisodes }
-                                    .thenByDescending { it.likeCount + it.commentCount }
-                                    .thenByDescending { it.score.toDoubleOrNull() ?: 0.0 },
-                            )
-                            .take(24)
-                            .shuffled(kotlin.random.Random(daySeed + sourceId.hashCode() + selectedCategoryId.hashCode()))
-                            .take(12)
-                    }
-                    if (hotItems.isNotEmpty()) {
+                    Row(
+                        Modifier.padding(start = 16.dp, top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            "推荐热门", fontSize = 18.sp,
+                            "最新推荐", fontSize = 22.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(start = 16.dp, top = 6.dp),
                         )
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            lazyItemsIndexed(hotItems, key = { _, d -> "hot:" + d.id }) { index, drama ->
-                                DramaCard(
-                                    drama, blurCover = blurCovers,
-                                    tvLandscape = true,
-                                    modifier = Modifier.width(260.dp),
-                                ) { openCard(drama, index) }
-                            }
-                        }
+                        Spacer(Modifier.size(12.dp))
+                        Text(
+                            "按更新时间 · 新集优先", fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
                 if (!shortVideoMode) {
@@ -3403,7 +3438,9 @@ fun HomeScreen(
                 // 大卡 1 列横卡（设置 gridDensity 真生效）
                 val phoneGridDensity = LocalGridDensity.current
                 LazyVerticalGrid(
-                if (isTv || LocalIsPad.current) {
+                if (isTv) {
+                    GridCells.Fixed(5)
+                } else if (LocalIsPad.current) {
                     GridCells.Fixed(columns)
                 } else {
                     GridCells.Fixed(
@@ -3445,6 +3482,17 @@ fun HomeScreen(
                         drama, blurCover = blurCovers,
                         wide = !isTv && !LocalIsPad.current &&
                             phoneGridDensity != "compact",
+                        tvLandscape = isTv,
+                        tvOverlaySub = if (drama.totalEpisodes > 0) {
+                            "更新至第${drama.totalEpisodes}集"
+                        } else {
+                            listOf(drama.year, drama.score)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" · ")
+                        },
+                        tvNewBadge = isTv && drama.totalEpisodes > 0 &&
+                            (drama.year.toIntOrNull() ?: 0) >=
+                            java.time.LocalDate.now().year - 1,
                         modifier = when {
                             drama.id == restoreFocusId ->
                                 Modifier.tvInitialFocusOnce(

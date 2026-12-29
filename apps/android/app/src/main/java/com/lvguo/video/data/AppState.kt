@@ -4882,6 +4882,54 @@ class AppState(context: Context) {
             // 上屏内容、不写落盘缓存、warning 解析冷却
             // 立闸（到期自动探活重试），无冷却文案也如实
             // 显 warning 可手动重试
+            if (fresh.isEmpty() && warning.isBlank() &&
+                generation == homeGeneration
+            ) {
+                // 10125 分类空修复：空返回不直接上屏空网格，
+                // 带 refresh 串行重试一次绕模块缓存
+                DiaryStore.add(
+                    "首页第一页空返回，refresh 重试一次 类别=$categoryId",
+                )
+                val retryPage = withTimeoutOrNull(homeCallTimeoutMs) {
+                    runInterruptible(Dispatchers.IO) {
+                        engine.catalogPage(
+                            1, categoryId,
+                            JSONObject().put("refresh", true),
+                        )
+                    }
+                }
+                if (retryPage != null && retryPage.items.isNotEmpty() &&
+                    generation == homeGeneration
+                ) {
+                    val retryFresh = shortOnly(
+                        deduped(
+                            retryPage.items.map { cacheAndMap(it) },
+                            filterDisliked = true,
+                        ),
+                    )
+                    if (retryFresh.isNotEmpty()) {
+                        homeItems = retryFresh
+                        itemsModuleId = moduleId
+                        homePage = 1
+                        homeHasMore = retryPage.hasMore
+                        homeWarning = ""
+                        rememberCategoryPage(
+                            moduleId, categoryId, homeItems,
+                            homeHasMore, homePage,
+                        )
+                        prefetchHomeCovers()
+                        prefetchGridDetails(homeItems)
+                        DiaryStore.add(
+                            "首页第一页空返回重试成功 ${retryFresh.size}条",
+                        )
+                        return
+                    }
+                }
+                if (homeItems.isNotEmpty()) {
+                    DiaryStore.add("首页第一页重试仍空，保留已上屏内容不空网格")
+                    return
+                }
+            }
             if (fresh.isEmpty() && warning.isNotBlank()) {
                 DiaryStore.add(
                     "首页第一页空返回带warning按失败保留内容" +
@@ -6264,6 +6312,27 @@ class AppState(context: Context) {
                         loaded.second.map { it.toUi() }
                 }
                 message = null
+                // 10125 详情预取当前集取流：停详情点播放不等现取，
+                // 低优先串行不抢详情/播放（已缓存跳过）
+                if (tvDevice && loaded.second.isNotEmpty()) {
+                    val hist = historyStore.entryFor(drama.id)
+                    val target = (hist?.episodeIndex ?: 0)
+                        .coerceIn(0, loaded.second.lastIndex)
+                    if (freshVariantCache(drama.id, target) == null) {
+                        scope.launch {
+                            delay(600L)
+                            if (detailRequestId == drama.id) {
+                                runCatching {
+                                    resolveVariants(
+                                        detailDrama ?: drama, target,
+                                        force = false, probe = false,
+                                        priority = 2,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -6374,6 +6443,7 @@ class AppState(context: Context) {
             title = detail.drama.title.ifEmpty { drama.title },
             desc = detail.drama.desc.ifEmpty { drama.desc },
             coverURL = detail.drama.coverURL.ifEmpty { drama.coverUrl },
+            backdropURL = detail.drama.backdropURL.ifEmpty { drama.backdropUrl },
             totalEpisodes = when {
                 detail.drama.totalEpisodes > 0 ->
                     detail.drama.totalEpisodes
@@ -8125,7 +8195,7 @@ class AppState(context: Context) {
                 // TV 等待封顶 10s（原口径）；手机首路封顶
                 // 15s（实测取流上限 13.8s，不误杀将成链）
                 withTimeoutOrNull(
-                    if (tvDevice) 10_000L else 15_000L,
+                    if (tvDevice) 6_000L else 15_000L,
                 ) { pending.join() }
                 if (playDramaId == drama.id &&
                     playVariantsChapter == chapterIndex &&
@@ -8147,11 +8217,13 @@ class AppState(context: Context) {
                     )
                     cancelInFlightIfSoleWaiter(key)
                     pending.cancel()
+                    // 单会话串行：旧链真退出才 force，不并发互杀
+                    withTimeoutOrNull(3_000L) { pending.join() }
                 }
             }
         }
-        if (!tvDevice) {
-            // 490 当前集优先于下一集预载：预载链占闸（红果
+        run {
+            // 490 当前集优先于下一集预载（TV 同口径，旧版 TV 漏取消）：预载链占闸（红果
             // 串行 1）时 force 会排在它后面叠时；独占等待
             // 才取消，首帧后 onPrefetchNeighbors 会重预载
             val neighborKey = "${drama.id}#${chapterIndex + 1}"
@@ -14721,6 +14793,7 @@ class AppState(context: Context) {
         title = title,
         desc = desc,
         coverUrl = coverURL,
+        backdropUrl = backdropURL,
         totalEpisodes = totalEpisodes,
         author = author, authorId = authorId,
         authorAvatar = authorAvatar, awemeId = awemeId,
