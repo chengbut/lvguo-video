@@ -1316,6 +1316,9 @@ struct PlayerPage: View {
     @EnvironmentObject private var danmakuPreferences: DanmakuPreferencesStore
     @StateObject private var engine = PlaybackEngine()
     @StateObject private var danmakuController = DanmakuController()
+    /// build263 弹幕延迟加载任务（首帧/缓冲≥3 秒
+    /// 或起播后 2 秒才真加载，切集取消旧任务）
+    @State private var danmakuDelayTask: Task<Void, Never>?
     @StateObject private var pipBridge = PiPBridge()
     @StateObject private var softwarePipBridge = SoftwarePiPBridge()
     /// 播放界面在场（小窗规则）：自动小窗只限播放
@@ -1813,7 +1816,7 @@ struct PlayerPage: View {
                 request: softwareRequest,
                 engine: engine,
                 fit: fit,
-                muted: engine.player.isMuted,
+                muted: engine.effectiveMuted,
                 pipBridge: softwarePipBridge
             )
             // 小窗回 App 无画面修复：表面重建代次变化即
@@ -2613,6 +2616,17 @@ struct PlayerPage: View {
                 episodeLabel: activityEpisodeLabel
             )
         }
+        .onChange(of: danmakuPreferences.enabled) { _, enabled in
+            // build263：关弹幕立即清、开弹幕重新加载
+            // （旧版关着也拉取，开后要等切集才有）
+            if enabled {
+                loadDanmaku()
+            } else {
+                danmakuDelayTask?.cancel()
+                danmakuDelayTask = nil
+                danmakuController.reset()
+            }
+        }
         .onChange(of: danmakuPreferences.words) { _, _ in
             danmakuController.reprocess(preferences: danmakuPreferences)
         }
@@ -2812,9 +2826,10 @@ struct PlayerPage: View {
         engine.playbackRate = Float(currentSpeed)
         engine.outroThreshold = settings.autoAdvance
             ? Double(settings.skipOutroSeconds) : 0
-        if settings.startMuted {
-            engine.player.isMuted = true
-        }
+        // build263：按 startMuted 无条件复位静音
+        // 出口（旧版只置真不置假，引擎被影子临时
+        // 静音污染后进播放页整段无声）
+        engine.setMuted(settings.startMuted)
         if settings.keepScreenAwake {
             UIApplication.shared.isIdleTimerDisabled = true
         }
@@ -3318,23 +3333,48 @@ struct PlayerPage: View {
     /// 日记留痕，服务未通如实记不崩
     private func loadDanmaku() {
         danmakuController.reset()
+        danmakuDelayTask?.cancel()
+        danmakuDelayTask = nil
         guard let session else { return }
+        // build263：弹幕关不拉取（旧版本源仍整集拉）
+        guard danmakuPreferences.enabled else { return }
+        let index = session.index
         let label = session.episodeLabels.indices
-            .contains(session.index)
-            ? session.episodeLabels[session.index] : ""
-        let episode = Int(label) ?? session.index + 1
+            .contains(index)
+            ? session.episodeLabels[index] : ""
+        let episode = Int(label) ?? index + 1
         let expected = (currentRequest ?? request)
             .expectedDuration
-        danmakuController.load(
-            provider: session.danmakuProvider,
-            task: session.danmakuTask(for: session.index),
-            preferences: danmakuPreferences,
-            auto: DanmakuController.AutoContext(
-                title: session.displayTitle,
-                episode: episode,
-                localDuration: engine.duration > 60
-                    ? engine.duration : expected)
-        )
+        let title = session.displayTitle
+        // build263 降载：真加载延迟到首帧就绪且
+        // 缓冲领先≥3 秒、或起播后 2 秒（先到为准），
+        // 不与起播/切集装载重叠抢主线程与带宽；
+        // 切集/关弹幕取消旧任务
+        danmakuDelayTask = Task { @MainActor in
+            let startedAt = Date()
+            while !Task.isCancelled {
+                let elapsed = Date()
+                    .timeIntervalSince(startedAt)
+                let bufferedEnough = engine.phase == .ready
+                    && engine.bufferedLeadSeconds >= 3
+                if bufferedEnough || elapsed >= 2 { break }
+                try? await Task.sleep(
+                    nanoseconds: 200_000_000)
+            }
+            guard !Task.isCancelled,
+                  session.index == index,
+                  danmakuPreferences.enabled else { return }
+            danmakuController.load(
+                provider: session.danmakuProvider,
+                task: session.danmakuTask(for: index),
+                preferences: danmakuPreferences,
+                auto: DanmakuController.AutoContext(
+                    title: title,
+                    episode: episode,
+                    localDuration: engine.duration > 60
+                        ? engine.duration : expected)
+            )
+        }
     }
 
     /// 跳过片头：起始位置不足片头秒数时抬到片头结束处
@@ -3789,6 +3829,36 @@ struct PlayerPage: View {
                 // 命中（取址失败/无缓存）直接跳过。只
                 // 预热下一集，上一集不做
                 if let nextRequest = session.cachedEpisode(index + 1) {
+                    // build263 预加载闸：当前缓冲领先
+                    // <8 秒或 stalled 时不启动整集预下/
+                    // 影子解码与当前播放抢带宽 CPU，
+                    // 等缓冲恢复（最多等 30 秒，超时
+                    // 本轮放弃预开、切集走原路；缓冲已
+                    // 到片尾不算不足）。整集预下另有
+                    // LocalFileServer 闸兜底排队
+                    let waitStartedAt = Date()
+                    while !Task.isCancelled,
+                          session.index == index {
+                        let bufferedToEnd = engine.duration > 0
+                            && engine.bufferedPosition
+                                >= engine.duration - 0.5
+                        let healthy = !engine.isStalled
+                            && (bufferedToEnd
+                                || engine.bufferedLeadSeconds >= 8)
+                        if healthy { break }
+                        if Date().timeIntervalSince(
+                            waitStartedAt) >= 30 {
+                            DiaryStore.shared.add(
+                                "下一集预开跳过：当前缓冲"
+                                    + "领先不足 8 秒已等 30 秒，"
+                                    + "不与当前播放抢带宽")
+                            return
+                        }
+                        try? await Task.sleep(
+                            nanoseconds: 500_000_000)
+                    }
+                    guard !Task.isCancelled,
+                          session.index == index else { return }
                     PlaybackEngine.warmVariantGate(for: nextRequest)
                     LocalFileServer.shared.warmProxyFull(for: nextRequest)
                     // 下一集影子预开（2.2.6 线 2）：在
@@ -3900,7 +3970,26 @@ struct PlayerPage: View {
         isScrubbingProgress = false
         dragSeekTarget = nil
         episodeHint = nil
+        // build263 切集取消旧整集预下目标：只保留
+        // 新下一集的预下，旧目标（多半是刚切到的
+        // 这一集）整下与切集起播同抢带宽
+        var keepWarmURLs = Set<String>()
+        if let session,
+           let nextCached = session.cachedEpisode(
+               session.index + 1),
+           let url = nextCached.url?.absoluteString {
+            keepWarmURLs.insert(url)
+        }
+        LocalFileServer.shared.cancelFullWarms(
+            keepingURLs: keepWarmURLs, reason: "播放页切集")
+        // build263：切集按 startMuted 复位静音出口
+        // （旧版不复位，影子/上一集静音污染带到
+        // 新集整段无声；软件层经 setMuted 同步）
+        engine.setMuted(settings.startMuted)
         engine.load(effectiveRequest(next), autoplay: true, isSwitch: true)
+        DiaryStore.shared.add(
+            "切集声音：startMuted=\(settings.startMuted) "
+                + engine.mutedStateDescription)
         // 切集新集开始建记录+立即推（159；旧集已在
         // 切集前 saveProgressNow 立即推）
         if let session {

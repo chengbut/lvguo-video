@@ -651,7 +651,7 @@ struct HomeView: View {
                         .onScrollPhaseChange { _, phase in
                             // build262 停稳导航栏出现
                             if phase == .idle {
-                                tabSelection.tabBarExpanded = true
+                                tabSelection.setTabBarExpanded(true)
                             }
                         }
                         .onScrollGeometryChange(for: CGFloat.self) {
@@ -661,9 +661,9 @@ struct HomeView: View {
                             // 下滑）导航栏出现；上滑浏览
                             // 才允许收起
                             if y < oldY - 8 {
-                                tabSelection.tabBarExpanded = true
+                                tabSelection.setTabBarExpanded(true)
                             } else if y > oldY + 24, y > 120 {
-                                tabSelection.tabBarExpanded = false
+                                tabSelection.setTabBarExpanded(false)
                             }
                             let show = y > 600
                             if show != showBackToTop {

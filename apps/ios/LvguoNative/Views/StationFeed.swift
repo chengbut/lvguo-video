@@ -997,6 +997,22 @@ final class FeedResolveCache {
         return entry.request
     }
 
+    /// 已缓存预解析地址（build263 切条取消旧整下
+    /// 目标时算保留集：新 +1 的预下不误杀）
+    func cachedRequestURL(forItemId id: String) -> String? {
+        storage[id]?.request.url?.absoluteString
+    }
+
+    /// 整下被切条取消后复位资格标记（build263）：
+    /// 不复位的话条目再变 +1 时 prefetch 见
+    /// warmFullRequested 已真就不再补发整下
+    func resetWarmFullFlags(keepingItemIds: Set<String>) {
+        for id in Array(storage.keys)
+        where !keepingItemIds.contains(id) {
+            storage[id]?.warmFullRequested = false
+        }
+    }
+
     /// 等在途预解析落地（没有在途任务立即返回）：
     /// 任务落地前已把结果写进 storage，调用方随后
     /// 用 take 取用（集号/新鲜度在那里统一把关）
@@ -1230,6 +1246,24 @@ final class FeedShadowBox: ObservableObject {
 
     // MARK: 内嵌梯子首播（抖音 1.0.8）
 
+    /// 推荐流激活出声准备（build263 没声音修复）：
+    /// 退小窗 + 出声仲裁 + 无条件解静音 + 补激活
+    /// 音频会话 + 声音状态日记。旧版解静音被
+    /// shadowEngaged/takingOverShadow 守门，影子
+    /// 身份先被摘掉时整段静音；推荐流规格恒有声，
+    /// 不套播放页 startMuted
+    private func prepareAudibleActivation() {
+        PlaybackKeepAlive.shared
+            .retireAdoptedPiPForHomePlayback(excluding: engine)
+        engine.claimAudibleFocus()
+        engine.setMuted(false)
+        PlaybackEngine.ensureAudioSessionActive(
+            reason: "推荐流激活")
+        DiaryStore.shared.add(
+            "推荐流激活声音：《\(item.title)》"
+                + engine.mutedStateDescription)
+    }
+
     /// 内嵌集激活：预解析缓存优先，其次直取址；
     /// 返回 nil = 内嵌失败可回落详情路径，锁集直
     /// 接 .failed 不重复打详情。装载成功后后台拉
@@ -1292,11 +1326,7 @@ final class FeedShadowBox: ObservableObject {
             "推荐流激活：《\(item.title)》内嵌梯子直播第 "
                 + "\(chapter.episodeLabel) 集，跳过详情"
         )
-        if autoplay {
-            // 首页播放自动退小窗保存进度（用户定）：出声前先退托管小窗，防双窗双声
-            PlaybackKeepAlive.shared.retireAdoptedPiPForHomePlayback(excluding: engine)
-            engine.claimAudibleFocus()
-        }
+        if autoplay { prepareAudibleActivation() }
         engine.load(effectiveRequest(request), autoplay: autoplay)
         upgradePreviewSessionInBackground(chapter: chapter)
         return .loaded
@@ -1437,11 +1467,7 @@ final class FeedShadowBox: ObservableObject {
             // 载。预热不走本函数（走 loadShadowFrom
             // Caches、autoplay 恒假），autoplay 为假
             // 时同样不调，不误伤影子
-            if autoplay {
-                // 首页播放自动退小窗保存进度（用户定）：出声前先退托管小窗，防双窗双声
-                PlaybackKeepAlive.shared.retireAdoptedPiPForHomePlayback(excluding: engine)
-                engine.claimAudibleFocus()
-            }
+            if autoplay { prepareAudibleActivation() }
             engine.load(effectiveRequest(request), autoplay: autoplay)
             return .loaded
         }
@@ -1473,11 +1499,7 @@ final class FeedShadowBox: ObservableObject {
         )
         // 出声仲裁（2.2.16 补，格子侧）：与缓存命中
         // 支同口径，装载出声前先 claim（见上）
-        if autoplay {
-            // 首页播放自动退小窗保存进度（用户定）：出声前先退托管小窗，防双窗双声
-            PlaybackKeepAlive.shared.retireAdoptedPiPForHomePlayback(excluding: engine)
-            engine.claimAudibleFocus()
-        }
+        if autoplay { prepareAudibleActivation() }
         engine.load(effectiveRequest(resolved), autoplay: autoplay)
         return .loaded
     }
@@ -1510,7 +1532,9 @@ final class FeedShadowBox: ObservableObject {
         shadowReady = false
         shadowGeneration += 1
         let generation = shadowGeneration
-        engine.player.isMuted = true
+        // build263：影子临时静音只动 effective，
+        // desiredMuted 保留供摘身份/释放恢复
+        engine.applyTemporaryMuted(true)
         let delay: UInt64 = candidateOffset >= 2 ? 350_000_000 : 0
         preheatTask = Task { [weak self] in
             guard let self else { return }
@@ -1632,6 +1656,9 @@ final class FeedShadowBox: ObservableObject {
         engine.feedShadowPreheatNeedsFrame = false
         shadowEngaged = false
         shadowReady = false
+        // build263：摘影子身份必须恢复 desiredMuted，
+        // 旧版漏解静音、激活守门又跳过，整段无声
+        engine.restoreDesiredMuted()
         DiaryStore.shared.add(
             "推荐流预热：《\(item.title)》详情/地址缓存未落地，"
                 + "本轮不装载（等下轮调度）"
@@ -1703,8 +1730,7 @@ final class FeedShadowBox: ObservableObject {
     private func freezeShadow() {
         engine.feedShadowPreheatNeedsFrame = false
         engine.pause()
-        engine.player.isMuted = true
-        engine.softwareControl?.kernelSetMuted(true)
+        engine.applyTemporaryMuted(true)
         shadowReady = true
         DiaryStore.shared.add(
             "推荐流影子预开：首帧就绪（《\(item.title)》）"
@@ -1726,6 +1752,8 @@ final class FeedShadowBox: ObservableObject {
         shadowWaitTask = nil
         engine.feedShadowPreheatNeedsFrame = false
         engine.pause()
+        // build263：释放摘身份恢复 desiredMuted
+        engine.restoreDesiredMuted()
         // 装载作废（2.2.9）：释放只是 pause + 摘身
         // 份，引擎的装载仍是其当前代次、phase 停在
         // .loading——首帧看门狗不会自己停，8 秒后开
@@ -1930,6 +1958,9 @@ final class FeedShadowBox: ObservableObject {
                 if let request = await session.onSelectEpisode?(
                     session, historyIndex
                 ), !self.context.gate.suspended {
+                    // build263：历史对齐切集装载前无条件
+                    // 解静音（推荐流恒有声）
+                    self.engine.setMuted(false)
                     self.engine.load(
                         self.effectiveRequest(request),
                         autoplay: true, isSwitch: true
@@ -2140,7 +2171,7 @@ struct StationFeedView: View {
             // build262 停稳导航栏出现
             .onScrollPhaseChange { _, phase in
                 if phase == .idle {
-                    tabSelection.tabBarExpanded = true
+                    tabSelection.setTabBarExpanded(true)
                 }
             }
             // 下拉刷新换批（抖音 1.0.15）：第一条处
@@ -2212,8 +2243,28 @@ struct StationFeedView: View {
             pauseAllFeedEngines()
         }
         .onChange(of: activeId) { _, newId in
-            tabSelection.tabBarExpanded = true
+            tabSelection.setTabBarExpanded(true)
             if let newId { FeedSeenStore.markSeen(newId) }
+            // build263 切条取消旧整集预下目标：只保留
+            // 新 +1 的预下（当前条自己的整下与起播
+            // 同抢带宽，一并取消）；被取消条目的整下
+            // 资格标记复位，再变 +1 时能重新预下
+            if let index = activeIndex {
+                var keepIds = Set<String>()
+                var keepURLs = Set<String>()
+                if items.indices.contains(index + 1) {
+                    let ahead = items[index + 1]
+                    keepIds.insert(ahead.id)
+                    if let url = resolveCache
+                        .cachedRequestURL(forItemId: ahead.id) {
+                        keepURLs.insert(url)
+                    }
+                }
+                LocalFileServer.shared.cancelFullWarms(
+                    keepingURLs: keepURLs, reason: "推荐流切条")
+                resolveCache.resetWarmFullFlags(
+                    keepingItemIds: keepIds)
+            }
             // 首帧闸未放行时滑条也不启动预取/影子
             // （当前条自己起播优先，撤盖后统一补）
             if firstFrameLifted {
@@ -2752,6 +2803,11 @@ private struct FeedCellView: View {
     @StateObject private var danmakuController =
         DanmakuController()
     @State private var danmakuLoadedKey = ""
+    /// build263 弹幕延迟加载：待加载键 + 延迟任务
+    /// （首帧后/缓冲≥3 秒或起播后 2 秒才真加载，
+    /// 不与起播/切条抢主线程与带宽）
+    @State private var danmakuPendingKey = ""
+    @State private var danmakuDelayTask: Task<Void, Never>?
     /// build262 推荐流灵动岛：只要播放就上岛
     @StateObject private var activityManager =
         PlaybackActivityManager()
@@ -2893,7 +2949,7 @@ private struct FeedCellView: View {
                         request: softwareRequest,
                         engine: engine,
                         fit: feedFit,
-                        muted: engine.player.isMuted,
+                        muted: engine.effectiveMuted,
                         pipBridge: nil
                     )
                     // 表面重建代次（2.3.3，问题 2）：容器
@@ -3194,6 +3250,9 @@ private struct FeedCellView: View {
             }
         }
         .onDisappear {
+            danmakuDelayTask?.cancel()
+            danmakuDelayTask = nil
+            danmakuPendingKey = ""
             if !islandKey.isEmpty {
                 activityManager.end()
                 islandKey = ""
@@ -3394,21 +3453,62 @@ private struct FeedCellView: View {
     }
 
     /// build262 流内弹幕加载：当前条起播后按集
-    /// 加载（本源优先、无/空自动适配），切集重载
+    /// 加载（本源优先、无/空自动适配），切集重载。
+    /// build263 降载：弹幕关直接返回不拉取；真
+    /// 加载延迟到首帧后且缓冲领先≥3 秒、或起播
+    /// 后 2 秒（先到为准），不与起播/切条重叠抢
+    /// 主线程解析与带宽；滑走取消待加载
     private func loadFeedDanmakuIfNeeded() {
-        guard isActive, started, let session else { return }
+        guard isActive, started, let session,
+              engine.isPlaying else { return }
+        guard danmakuPreferences.enabled else { return }
         let label = currentEpisodeLabel ?? ""
         let episode = Int(label) ?? session.index + 1
         let key = drama.id + "|" + String(episode)
-        guard key != danmakuLoadedKey else { return }
-        danmakuLoadedKey = key
-        danmakuController.load(
-            provider: session.danmakuProvider,
-            task: session.danmakuTask(for: session.index),
-            preferences: danmakuPreferences,
-            auto: DanmakuController.AutoContext(
-                title: drama.title, episode: episode,
-                localDuration: engine.duration))
+        guard key != danmakuLoadedKey,
+              key != danmakuPendingKey else { return }
+        danmakuPendingKey = key
+        danmakuDelayTask?.cancel()
+        let index = session.index
+        danmakuDelayTask = Task { @MainActor in
+            let startedAt = Date()
+            while !Task.isCancelled {
+                // 滑走即弃（盒子活状态，结构体副本的
+                // isActive 会陈旧不作数）
+                guard box.isActiveItem else {
+                    if danmakuPendingKey == key {
+                        danmakuPendingKey = ""
+                    }
+                    return
+                }
+                let elapsed = Date()
+                    .timeIntervalSince(startedAt)
+                let bufferedEnough = coverLifted
+                    && engine.bufferedLeadSeconds >= 3
+                if bufferedEnough || elapsed >= 2 { break }
+                try? await Task.sleep(
+                    nanoseconds: 200_000_000)
+            }
+            guard !Task.isCancelled, box.isActiveItem, started,
+                  danmakuPendingKey == key,
+                  danmakuPreferences.enabled,
+                  let session = self.session,
+                  session.index == index else {
+                if danmakuPendingKey == key {
+                    danmakuPendingKey = ""
+                }
+                return
+            }
+            danmakuPendingKey = ""
+            danmakuLoadedKey = key
+            danmakuController.load(
+                provider: session.danmakuProvider,
+                task: session.danmakuTask(for: index),
+                preferences: danmakuPreferences,
+                auto: DanmakuController.AutoContext(
+                    title: drama.title, episode: episode,
+                    localDuration: engine.duration))
+        }
     }
 
     /// 信息区点按：直接进播放器模式（全屏播放页）；
@@ -3763,9 +3863,12 @@ private struct FeedCellView: View {
                     box.shadowReady = false
                     box.shadowWaitTask?.cancel()
                     box.shadowWaitTask = nil
-                    engine.player.isMuted = false
-                    engine.softwareControl?.kernelSetMuted(false)
                 }
+                // build263：激活 play 前无条件解静音，
+                // 不再被 takingOverShadow 守门——影子
+                // 身份已被 noteShadowCacheMiss/
+                // releaseShadow 先摘掉时旧版整段无声
+                engine.setMuted(false)
                 let indexBeforeSync = session?.index
                 // 影子首帧已冻结在表面：盖图当刻撤除，
                 // 不等轮询——滑到即画面，零封面零黑屏
@@ -3798,6 +3901,11 @@ private struct FeedCellView: View {
                 // 首页播放自动退小窗保存进度（用户定）：续播出声前先退托管小窗
                 PlaybackKeepAlive.shared.retireAdoptedPiPForHomePlayback(excluding: engine)
                 engine.claimAudibleFocus()
+                PlaybackEngine.ensureAudioSessionActive(
+                    reason: "推荐流接管")
+                DiaryStore.shared.add(
+                    "推荐流激活声音：《\(item.title)》"
+                        + engine.mutedStateDescription)
                 engine.play()
                 // 内嵌单集会话接管后后台升级完整选集
                 if box.previewOnlySession,
@@ -3828,9 +3936,11 @@ private struct FeedCellView: View {
             box.shadowReady = false
             box.shadowWaitTask?.cancel()
             box.shadowWaitTask = nil
-            engine.player.isMuted = false
-            engine.softwareControl?.kernelSetMuted(false)
         }
+        // build263：整段激活装载前无条件解静音
+        // （attemptActivation 出声准备还会再对齐
+        // 并落声音状态日记）
+        engine.setMuted(false)
         box.activationGeneration += 1
         let generation = box.activationGeneration
         started = true

@@ -183,6 +183,18 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         // 进度为 0，要等下一秒才自愈
         let durationChanged = duration.isFinite
             && lastReportedDuration != duration
+        // build263 灵动岛节流：纯进度 update 5 秒
+        // 一次（旧版每 tick/每秒都 update 岛 +
+        // NowPlaying，与播放同抢主线程）；播放态/
+        // 集数/总长变化即时放行，seek 大跳（进度
+        // 差≥5 秒）也即时
+        let progressOnly = !episodeChanged
+            && !playingChanged && !durationChanged
+        if progressOnly,
+           lastReportedSecond >= 0,
+           abs(second - lastReportedSecond) < 5 {
+            return
+        }
         guard episodeChanged || playingChanged || durationChanged
                 || second != lastReportedSecond
         else { return }

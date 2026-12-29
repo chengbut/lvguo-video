@@ -12,6 +12,14 @@ final class TabSelectionStore: ObservableObject {
     /// 系统下滑收起。首页网格/历史/推荐流滚动
     /// 信号写它，ContentView 据此切 minimize 行为
     @Published var tabBarExpanded = true
+
+    /// build263：判等赋值——同值重复写 @Published
+    /// 仍发 objectWillChange，整 TabView 失效重算，
+    /// 滚动信号高频同值赋值是首页卡顿一因
+    func setTabBarExpanded(_ expanded: Bool) {
+        guard tabBarExpanded != expanded else { return }
+        tabBarExpanded = expanded
+    }
     static let home = 0
     static let history = 1
     static let favorites = 2

@@ -5798,6 +5798,54 @@ final class PlaybackEngine: ObservableObject {
     /// 矩形要用，系统内核走 presentationSize（修复轮 11）
     @Published private(set) var softwarePresentationSize: CGSize = .zero
     @Published private(set) var networkSpeedText = ""
+    /// 静音唯一出口（build263 没声音修复）：desiredMuted
+    /// 是正式播放意图（播放页 startMuted / 推荐流恒
+    /// 有声），effectiveMuted 是当前实际下发值——影子
+    /// 预热临时静音只动 effective、不污染 desired，
+    /// 影子摘身份/释放恢复 desired。旧版各处直写
+    /// player.isMuted / kernelSetMuted，影子置静音后
+    /// 多条摘身份路径不解静音，整段静音播放
+    private(set) var desiredMuted = false
+    @Published private(set) var effectiveMuted = false
+
+    /// 正式静音意图变更：desired 与实际同步下发
+    /// 系统内核 player + 软件内核控制面
+    func setMuted(_ muted: Bool) {
+        desiredMuted = muted
+        applyMuted(muted)
+    }
+
+    /// 临时静音（影子预热/冻结）：只动实际值，
+    /// desired 原样保留供恢复
+    func applyTemporaryMuted(_ muted: Bool) {
+        applyMuted(muted)
+    }
+
+    /// 摘影子身份/释放后恢复正式意图
+    func restoreDesiredMuted() {
+        applyMuted(desiredMuted)
+    }
+
+    private func applyMuted(_ muted: Bool) {
+        if effectiveMuted != muted { effectiveMuted = muted }
+        if player.isMuted != muted { player.isMuted = muted }
+        // 软件层可能刚换层/接管重置过静音，每次都
+        // 下发对齐，不因 effective 未变就跳过
+        softwareControl?.kernelSetMuted(muted)
+    }
+
+    /// 激活/切集日记的声音状态行（build263 取证）
+    var mutedStateDescription: String {
+        "desiredMuted=\(desiredMuted)"
+            + " effectiveMuted=\(effectiveMuted)"
+            + " player.isMuted=\(player.isMuted)"
+            + " 音频会话已激活=\(Self.audioSessionActivated)"
+    }
+
+    /// 当前缓冲领先秒数（整集预下闸 / 弹幕延迟共用）
+    var bufferedLeadSeconds: Double {
+        max(0, bufferedPosition - currentTime)
+    }
     @Published private(set) var audioOptions: [TrackOption] = []
     @Published private(set) var subtitleOptions: [TrackOption] = []
 
@@ -6479,6 +6527,10 @@ final class PlaybackEngine: ObservableObject {
             // 软件内核晚挂载/切内核时补应用音量均衡
             softwareControl?.kernelSetVolume(
                 volumeNormalizeEnabled ? 0.8 : 1.0)
+            // build263：新控制面按当前实际静音对齐
+            // （影子期临时静音 / 正式 desiredMuted），
+            // 不吃表面 attach 时的陈旧 prop
+            softwareControl?.kernelSetMuted(effectiveMuted)
         }
     }
     /// 音量均衡开关镜像（播放页入页下发）
@@ -6664,6 +6716,10 @@ final class PlaybackEngine: ObservableObject {
                     rawValue: raw) else { return }
             switch type {
             case .began:
+                // 中断开始系统已停用会话（build263）：
+                // 激活标记如实清掉，续播 play() 补激活
+                // 时才会真调 setActive 并留日记
+                Self.audioSessionActivated = false
                 self.wasPlayingBeforeInterruption =
                     self.intentToPlay && !self.didShutdown
                     && !self.loadRetired
@@ -6936,6 +6992,67 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
+    /// 起播补激活（build263 没声音修复）：load(autoplay)/
+    /// play 入口统一调用——切集/影子接管旧版不补
+    /// 激活，会话被中断/其他 App 停用后整段无声。
+    /// 每次真调 setActive(true)（标记可能陈旧），
+    /// 成功且此前已激活时不刷日记，失败/由未激活
+    /// 转激活才落行
+    @discardableResult
+    static func ensureAudioSessionActive(reason: String) -> Bool {
+        let wasActivated = audioSessionActivated
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            audioSessionActivated = true
+            audioSessionActivationRetries = 0
+            if !wasActivated {
+                DiaryStore.shared.add(
+                    "音频会话补激活：\(reason)"
+                        + " setActive(true) 成功")
+            }
+            return true
+        } catch {
+            audioSessionActivated = false
+            let nsError = error as NSError
+            DiaryStore.shared.add(
+                "音频会话补激活失败：\(reason)"
+                    + " \(error.localizedDescription)"
+                    + "（code=\(nsError.code)"
+                    + " domain=\(nsError.domain)）")
+            return false
+        }
+    }
+
+    /// 整集预下闸刷新（build263 卡顿修复）：任一有
+    /// 出声意图的引擎缓冲领先 <8 秒或 stalled，
+    /// 整集预下暂停/不启动，与当前播放抢带宽的
+    /// 后台整下先让路；缓冲已到片尾不算不足
+    /// （近片尾领先天然 <8，正是该预下下一集时）。
+    /// 2Hz 节流，状态变化才真正 suspend/resume
+    private static var lastFullWarmGateRefreshAt =
+        Date.distantPast
+    static func refreshFullWarmGate(force: Bool = false) {
+        let now = Date()
+        guard force
+            || now.timeIntervalSince(
+                lastFullWarmGateRefreshAt) >= 0.5
+        else { return }
+        lastFullWarmGateRefreshAt = now
+        audibleRegistry.removeAll { $0.engine == nil }
+        let blocked = audibleRegistry.contains { box in
+            guard let engine = box.engine,
+                  engine.intentToPlay,
+                  !engine.playbackEnded else { return false }
+            if engine.isStalled { return true }
+            let bufferedToEnd = engine.duration > 0
+                && engine.bufferedPosition
+                    >= engine.duration - 0.5
+            return !bufferedToEnd
+                && engine.bufferedLeadSeconds < 8
+        }
+        LocalFileServer.shared.setFullWarmSuspended(blocked)
+    }
+
     /// 前台补激活（2.3.3，问题 3；2.3.7 放宽，R4）：
     /// scene 回 .active 后补调一次；仍失败则 1s/2s/4s
     /// 退避最多 3 次，且仅当前台态才重试，退后台不
@@ -7032,7 +7149,13 @@ final class PlaybackEngine: ObservableObject {
         // 出声意图的引擎，别等它出声了才仲裁（那时
         // 俩声音已叠上）。影子预热 autoplay:false
         // 不 claim、不误伤正在播的正式条
-        if autoplay { claimAudibleFocus() }
+        if autoplay {
+            claimAudibleFocus()
+            // build263：装载起播补激活音频会话
+            // （切集同口径，旧版只在进页时激活一次）
+            Self.ensureAudioSessionActive(
+                reason: isSwitch ? "切集装载" : "装载起播")
+        }
         // 403 主机避让（起播口统一兜底）：所选主机
         // 近期实播 403 且有其他主机备用线路时直接
         // 以备用起播——推荐流影子/激活、详情页继续
@@ -7111,6 +7234,8 @@ final class PlaybackEngine: ObservableObject {
         currentTime = pendingStartPosition
         duration = sanitizedSeconds(request.expectedDuration)
         bufferedPosition = 0
+        // build263：新装载缓冲归零，整集预下立即让路
+        Self.refreshFullWarmGate(force: true)
         presentationSize = .zero
         lastPosition = 0
         lastProgressAt = Date()
@@ -10302,6 +10427,7 @@ final class PlaybackEngine: ObservableObject {
             lastProgressCallbackAt = Date()
             onProgress?(currentTime, self.duration)
         }
+        Self.refreshFullWarmGate()
         if outroThreshold > 0, !outroFired,
            self.duration > 0, self.duration - time <= outroThreshold, time > 0 {
             outroFired = true
@@ -11414,7 +11540,11 @@ final class PlaybackEngine: ObservableObject {
         // 出声意图的引擎（含缓冲中未 isPlaying 的），
         // 不靠各调用方记得 claim
         claimAudibleFocus()
+        // build263：play 入口补激活音频会话（影子
+        // 接管/续播/切集后 play 都经此，不再无声）
+        Self.ensureAudioSessionActive(reason: "play 起播")
         intentToPlay = true
+        Self.refreshFullWarmGate(force: true)
         // 后台链前台接管（2.2.17）：play() 是装载被
         // 呈现给用户的落点（影子接管/续播/手势播放
         // 都经此），链自此按前台链对待——之后终局
@@ -11458,6 +11588,9 @@ final class PlaybackEngine: ObservableObject {
 
     func pause() {
         intentToPlay = false
+        // build263：暂停后整集预下可恢复（无出声
+        // 意图时不与播放抢带宽）
+        Self.refreshFullWarmGate(force: true)
         if !stallHintText.isEmpty { stallHintText = "" }
         // 中断中用户明确暂停：中断结束不再续播
         wasPlayingBeforeInterruption = false
@@ -13961,6 +14094,7 @@ final class PlaybackEngine: ObservableObject {
             lastProgressAt = Date()
             handleFailure(reason: "position_stalled_20s", raw: lastRawError)
         }
+        Self.refreshFullWarmGate()
         if outroThreshold > 0, !outroFired,
            duration > 0, duration - position <= outroThreshold, position > 0 {
             outroFired = true

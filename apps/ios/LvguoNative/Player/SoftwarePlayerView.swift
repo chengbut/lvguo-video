@@ -2426,7 +2426,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ container: SoftwarePlayerContainerView, context: Context) {
-        context.coordinator.update(request: request, fit: fit)
+        // build263：muted 变化必须下发软件层，旧版
+        // 只在 attach 落一次、update 忽略 prop，
+        // 影子静音后解静音到不了软件内核整段无声
+        context.coordinator.update(
+            request: request, fit: fit, muted: muted)
     }
 
     static func dismantleUIView(
@@ -2814,7 +2818,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 不再靠三档 contentMode 近似，帧由容器按
             // 系统侧同一公式算，视图内拉伸填满
             applyFit(fit)
-            layer.player.isMuted = muted
+            // build263：attach 以引擎现值为准
+            // （desiredMuted，影子期为临时静音
+            // effectiveMuted），不吃 body 求值时
+            // 可能已陈旧的 muted prop
+            layer.player.isMuted = engine.effectiveMuted
             layer.player.playbackRate = engine.playbackRate
             engine.softwareControl = self
             // 解码表面已挂上（2.3.3，问题 1）：影子预开
@@ -2865,9 +2873,18 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             }
         }
 
-        func update(request: PlaybackRequest, fit: VideoFitMode) {
+        func update(
+            request: PlaybackRequest, fit: VideoFitMode,
+            muted: Bool
+        ) {
             guard let layer else { return }
             applyFit(fit)
+            // build263：静音 prop 变化即时下发主层
+            // （影子层恒静音不动，接管时按
+            // desiredMuted 对齐，见 adoptShadow）
+            if layer.player.isMuted != muted {
+                layer.player.isMuted = muted
+            }
             // 同 URL 重开不被吞：url/force 任一变化、或
             // startPosition 差 >0.5 即重开（小窗回 App
             // 同址续播、软解阶梯同址重开都走这里）
@@ -2964,7 +2981,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 一次 live 滤镜串，防预开后用户又拖过滑杆
             applyFit(fit)
             applyCachedEQ(to: shadow)
-            shadow.player.isMuted = engine?.player.isMuted ?? false
+            // build263：影子转正按正式意图
+            // desiredMuted 对齐（applySwitched 已按
+            // startMuted 复位），不读可能被临时
+            // 静音污染的 player.isMuted
+            shadow.player.isMuted = engine?.desiredMuted ?? false
             if let engine {
                 shadow.player.playbackRate = engine.playbackRate
             }

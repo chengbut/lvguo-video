@@ -477,7 +477,7 @@ struct HistoryView: View {
             // build262 停稳导航栏出现
             .onScrollPhaseChange { _, phase in
                 if phase == .idle {
-                    tabSelection.tabBarExpanded = true
+                    tabSelection.setTabBarExpanded(true)
                 }
             }
             // 切源回顶（2.3.1）：源一切换即重建滚动容器、回到顶部

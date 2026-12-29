@@ -1438,6 +1438,13 @@ final class LocalFileServer {
     /// 并发和当前播放/换集抢带宽，排队逐条下
     private var queuedFullWarms: [PlaybackRequest] = []
     private let fullWarmLock = NSLock()
+    /// 整集预下闸（build263）：当前播放缓冲领先
+    /// <8 秒或 stalled 时引擎置真——在途预下
+    /// suspend、新预下只排队不启动，缓冲恢复后
+    /// resume + 推进队列。旧版全速整下不取消，
+    /// 与当前条/切集起播同抢带宽
+    private var fullWarmSuspended = false
+    private var lastFullWarmGateDiaryAt = Date.distantPast
     private init() {}
 
     /// 启动（已启动则直接返回基址）。root 是 downloads 目录，
@@ -1731,6 +1738,67 @@ final class LocalFileServer {
     /// 预热走原逻辑。异步执行、不阻塞，失败静默（只
     /// 记日记）；预下走独立会话，不登记资源在途取流
     /// （与 ⑧ 的 seek 掐断互不干扰，同头部预热口径）
+    /// 整集预下闸开关（引擎按当前缓冲/stalled 驱动，
+    /// 见 PlaybackEngine.refreshFullWarmGate）：只在
+    /// 状态真变化时 suspend/resume 在途任务并落
+    /// 日记（10 秒内不重复记，防缓冲在 8 秒线附近
+    /// 抖动刷屏）；恢复时推进排队目标
+    func setFullWarmSuspended(_ suspended: Bool) {
+        fullWarmLock.lock()
+        guard fullWarmSuspended != suspended else {
+            fullWarmLock.unlock()
+            return
+        }
+        fullWarmSuspended = suspended
+        let active = Array(activeFullWarmers.values)
+        let queuedCount = queuedFullWarms.count
+        let shouldDiary = Date().timeIntervalSince(
+            lastFullWarmGateDiaryAt) >= 10
+        if shouldDiary { lastFullWarmGateDiaryAt = Date() }
+        fullWarmLock.unlock()
+        for warmer in active {
+            if suspended { warmer.suspend() } else { warmer.resume() }
+        }
+        if shouldDiary {
+            DiaryStore.shared.add(
+                suspended
+                    ? "整集预下闸：当前缓冲不足/stalled，"
+                        + "预下暂停让路（在途 \(active.count)"
+                        + " · 排队 \(queuedCount)）"
+                    : "整集预下闸：当前缓冲恢复，预下继续")
+        }
+        if !suspended { advanceFullWarmQueue() }
+    }
+
+    /// 切条/切集取消旧整集预下目标（build263）：
+    /// 排队目标不在保留集直接丢弃，在途目标不在
+    /// 保留集取消下载（.part 残片随取消清理）。
+    /// 保留集是新位置的 +1/+2（推荐流）或下一集
+    /// （播放页），它们的预下不误杀
+    func cancelFullWarms(
+        keepingURLs: Set<String>, reason: String
+    ) {
+        fullWarmLock.lock()
+        let queuedBefore = queuedFullWarms.count
+        queuedFullWarms.removeAll {
+            guard let url = $0.url?.absoluteString
+            else { return true }
+            return !keepingURLs.contains(url)
+        }
+        let queuedDropped = queuedBefore - queuedFullWarms.count
+        let victims = activeFullWarmers.filter {
+            !keepingURLs.contains($0.key)
+        }
+        fullWarmLock.unlock()
+        for (_, warmer) in victims { warmer.cancel() }
+        if queuedDropped > 0 || !victims.isEmpty {
+            DiaryStore.shared.add(
+                "整集预下取消旧目标：\(reason)"
+                    + "（在途 \(victims.count)"
+                    + " · 排队丢弃 \(queuedDropped)）")
+        }
+    }
+
     func warmProxyFull(for request: PlaybackRequest) {
         guard !request.isLocal, let url = request.url,
               url.scheme == "http" || url.scheme == "https" else {
@@ -1758,7 +1826,10 @@ final class LocalFileServer {
             || queuedFullWarms.contains {
                 $0.url?.absoluteString == key
             }
+        // build263 闸：当前缓冲不足/stalled 时不
+        // 启动新整下，只排队等闸恢复推进
         let busy = !activeFullWarmers.isEmpty
+            || fullWarmSuspended
         if busy, !alreadyActive {
             queuedFullWarms.append(request)
             // 队列封顶 2（抖音卡顿修复）：推荐流每滑一
@@ -1791,6 +1862,8 @@ final class LocalFileServer {
                 DiaryStore.shared.add(
                     "代理整集预下完成：\(entry.totalLength) 字节（\(label)）"
                 )
+            } else if warmer.wasCancelled {
+                // 切条/切集主动取消旧目标，不记失败
             } else {
                 DiaryStore.shared.add(
                     "代理整集预下失败（静默）：\(PlaybackResourceLoader.classify(url))"
@@ -1810,6 +1883,7 @@ final class LocalFileServer {
         while true {
             fullWarmLock.lock()
             guard activeFullWarmers.isEmpty,
+                  !fullWarmSuspended,
                   !queuedFullWarms.isEmpty else {
                 fullWarmLock.unlock()
                 return
@@ -2366,6 +2440,54 @@ final class MediaProxyFullWarmer: NSObject, URLSessionDataDelegate {
     private var writeFailed = false
     private var completed = false
     var onComplete: ((ProxyFullPrefetchEntry?) -> Void)?
+    /// build263 闸/取消：任务句柄 + 取消标记（锁护，
+    /// cancel/suspend 从引擎/页面线程调，delegate
+    /// 回调在会话队列）
+    private var dataTask: URLSessionDataTask?
+    private var cancelled = false
+    private let stateLock = NSLock()
+    var wasCancelled: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return cancelled
+    }
+
+    /// 闸暂停：suspend 在途任务（已下字节留 .part，
+    /// resume 续下，不重下）
+    func suspend() {
+        stateLock.lock()
+        let task = dataTask
+        stateLock.unlock()
+        task?.suspend()
+    }
+
+    func resume() {
+        stateLock.lock()
+        let task = dataTask
+        let isCancelled = cancelled
+        stateLock.unlock()
+        if !isCancelled { task?.resume() }
+    }
+
+    /// 切条/切集取消旧目标：取消任务，收尾走
+    /// didCompleteWithError 的残片清理 + onComplete
+    /// （wasCancelled 区分主动取消与真失败）
+    func cancel() {
+        stateLock.lock()
+        cancelled = true
+        let task = dataTask
+        stateLock.unlock()
+        if let task {
+            // 闸暂停中的任务先 resume 再 cancel，
+            // 保证 didComplete 收尾一定送达
+            task.resume()
+            task.cancel()
+        }
+        // 还没 start 出任务就被取消：只标记，
+        // start() 入口见标记直接 finish 收尾
+        // （那时 onComplete 已挂好，不丢清理）；
+        // start 进行中被取消则由建任务后的
+        // alreadyCancelled 检查走任务取消收尾
+    }
 
     private var partURL: URL {
         directory.appendingPathComponent(fileKey + ".part")
@@ -2390,6 +2512,11 @@ final class MediaProxyFullWarmer: NSObject, URLSessionDataDelegate {
     }
 
     func start() {
+        // build263：start 前已被切条/切集取消
+        if wasCancelled {
+            finish(with: nil)
+            return
+        }
         let fileManager = FileManager.default
         do {
             try fileManager.createDirectory(
@@ -2432,7 +2559,17 @@ final class MediaProxyFullWarmer: NSObject, URLSessionDataDelegate {
         // 先行（首页播放卡：预下与当前条同抢带宽，
         // 同优先级时缓冲见底反复卡顿）
         dataTask.priority = URLSessionTask.lowPriority
-        dataTask.resume()
+        stateLock.lock()
+        self.dataTask = dataTask
+        let alreadyCancelled = cancelled
+        stateLock.unlock()
+        // build263：start 前已被切条/切集取消的
+        // 不再开下，直接走取消收尾
+        if alreadyCancelled {
+            dataTask.cancel()
+        } else {
+            dataTask.resume()
+        }
     }
 
     func urlSession(
@@ -2532,8 +2669,13 @@ final class MediaProxyFullWarmer: NSObject, URLSessionDataDelegate {
     }
 
     private func finish(with entry: ProxyFullPrefetchEntry?) {
-        guard !completed else { return }
+        stateLock.lock()
+        guard !completed else {
+            stateLock.unlock()
+            return
+        }
         completed = true
+        stateLock.unlock()
         onComplete?(entry)
     }
 

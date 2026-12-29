@@ -250,6 +250,12 @@ loadTask?.cancel()
 processTask?.cancel()
 items = []
 version += 1
+// build263：弹幕关直接返回不拉取（旧版本源
+// 仍整集拉取+解析，关了也卡起播）
+guard preferences.enabled else {
+loaded = true
+return
+}
 loaded = false
 loadTask = Task { [weak self] in
 guard let self else { return}
@@ -428,9 +434,9 @@ let key = laneKey(size: proxy.size)
 Group {
 if preferences.enabled, !controller.items.isEmpty {
 // 暂停时停帧：旧版暂停也 30fps 全量重建
-// 最多 80 条带阴影 Text，纯耗主线程/GPU
+// 最多 40 条带阴影 Text，纯耗主线程/GPU（build263 降载）
 TimelineView(.animation(
-minimumInterval: 1.0 / 30.0, paused: !basePlaying
+minimumInterval: 1.0 / 20.0, paused: !basePlaying
 )) { context in
 ZStack(alignment:.topLeading) {
 ForEach(
@@ -674,7 +680,7 @@ while low < high {
 // 分配，缓存算好后下一帧切回全集口径
 var laneStates = Array(repeating: LaneState(), count: count)
 var entries: [VisibleEntry] = []
-let densityCap = max(5, Int(80 * preferences.density))
+let densityCap = max(5, Int(40 * preferences.density))
 for index in low..<items.count {
     let item = items[index]
     if Double(item.timeMS) > nowMS { break }
@@ -1071,6 +1077,32 @@ enum DanmakuAutoService {
                 "弹幕自动适配失败：服务地址无效 \(label)")
             return nil
         }
+        // build263：偏好值在主线程摘出后，match/
+        // comment 请求与整集 JSON 解析（上限
+        // 20000 条）全挪 detached，不占主线程
+        // 卡起播/切集；取消经 handler 传给
+        // detached 任务，URLSession 随之取消
+        let offset = preferences.autoOffsetSeconds
+        let work = Task.detached(priority: .utility) {
+            await fetchDetached(
+                title: title, episode: episode,
+                localDuration: localDuration,
+                baseURL: baseURL, token: token,
+                offset: offset, label: label)
+        }
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    private static func fetchDetached(
+        title: String, episode: Int,
+        localDuration: Double,
+        baseURL: URL, token: String,
+        offset: Double, label: String
+    ) async -> [DanmakuItem]? {
         let season = seasonNumber(in: title) ?? 1
         let cacheId = SharedLibrary.normalizeTitle(title)
             + "|S\(season)E\(episode)"
@@ -1089,7 +1121,7 @@ enum DanmakuAutoService {
                 animeTitle: cached.animeTitle,
                 episodeTitle: cached.episodeTitle,
                 label: label, localDuration: localDuration,
-                offset: preferences.autoOffsetSeconds)
+                offset: offset)
         }
         // match
         let fileName = "\(title) S\(pad(season))E\(pad(episode))"
@@ -1161,10 +1193,9 @@ enum DanmakuAutoService {
             episodeId: episodeId, animeTitle: animeTitle,
             episodeTitle: episodeTitle, label: label,
             localDuration: localDuration,
-            offset: preferences.autoOffsetSeconds)
+            offset: offset)
     }
 
-    @MainActor
     private static func fetchComments(
         baseURL: URL, token: String, episodeId: Int64,
         animeTitle: String, episodeTitle: String,
