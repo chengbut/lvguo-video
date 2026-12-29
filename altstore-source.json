@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "263",
+          "date": "2026-12-29",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.0(263)：修首页推荐流卡顿与切集没声音（预热静音污染、弹幕重绘/解析、整集预下竞争、灵动岛节流）。真机未验",
+          "size": 16511648,
+          "version": "1.0.0"
+        },
+        {
           "buildVersion": "262",
           "date": "2026-12-28",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
