@@ -69,7 +69,9 @@ fi
 TAG="v$VERSION"
 PHONE="lvguo-$VERSION-android-phone.apk"
 TV_TAG="tv-v$TV_VERSION"
-TV="lvguo-tv-$TV_VERSION.apk"
+TV_ARM64="lvguo-tv-$TV_VERSION-arm64-v8a.apk"
+TV_V7A="lvguo-tv-$TV_VERSION-armeabi-v7a.apk"
+TV="$TV_ARM64"
 REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY 未设置}"
 
 # 通配断言：每 flavor 必须恰好 1 个 APK。将来加 ABI splits
@@ -87,7 +89,10 @@ copy_single_apk() {
 echo "绿果手机 $VERSION ($CODE) -> Release $TAG"
 echo "绿果TV $TV_VERSION ($TV_CODE) -> Release $TV_TAG"
 copy_single_apk apps/android/app/build/outputs/apk/phone/debug "$PHONE"
-copy_single_apk apps/android/app/build/outputs/apk/tv/debug "$TV"
+# 10125 分架构：TV 两包按 ABI token 拷，缺一即红
+TV_DIR=apps/android/app/build/outputs/apk/tv/debug
+cp "$TV_DIR"/*arm64-v8a*.apk "$TV_ARM64"
+cp "$TV_DIR"/*armeabi-v7a*.apk "$TV_V7A"
 
 # iOS 线先建了同 tag Release 就直接用；两边同时 create 撞车
 # 时回退到 view，不互相打架。第 4 参 latest 标记：TV 创建
@@ -163,10 +168,13 @@ if [ -z "$AAPT2" ]; then
   echo "::error::找不到 aapt2，拒绝跳过包内容核验发布"
   exit 1
 fi
-TV_BADGING=$("$AAPT2" dump badging "$TV")
+TV_BADGING=$("$AAPT2" dump badging "$TV_ARM64")
+TV_V7A_BADGING=$("$AAPT2" dump badging "$TV_V7A")
 PHONE_BADGING=$("$AAPT2" dump badging "$PHONE")
 echo "$TV_BADGING" | grep -q "leanback-launchable-activity" || { echo "::error::TV 包缺 leanback 入口"; exit 1; }
-echo "$TV_BADGING" | grep -q "native-code:.*arm64-v8a.*armeabi-v7a\|native-code:.*armeabi-v7a.*arm64-v8a" || { echo "::error::TV 包缺双 ABI"; exit 1; }
+echo "$TV_BADGING" | grep -q "native-code:.*arm64-v8a" || { echo "::error::TV arm64 包缺 arm64"; exit 1; }
+echo "$TV_V7A_BADGING" | grep -q "native-code:.*armeabi-v7a" || { echo "::error::TV v7a 包缺 armeabi-v7a"; exit 1; }
+echo "$TV_V7A_BADGING" | grep -q "leanback-launchable-activity" || { echo "::error::TV v7a 包缺 leanback"; exit 1; }
 if echo "$PHONE_BADGING" | grep -q "leanback-launchable-activity"; then
   echo "::error::手机包含 leanback 入口，疑似拷反"
   exit 1
@@ -182,6 +190,7 @@ check_badging_version() {
 }
 check_badging_version "$PHONE_BADGING" "$VERSION" "$CODE" "手机"
 check_badging_version "$TV_BADGING" "$TV_VERSION" "$TV_CODE" "TV"
+check_badging_version "$TV_V7A_BADGING" "$TV_VERSION" "$TV_CODE" "TV-v7a"
 echo "包内容核验通过：TV leanback+双 ABI，手机无 leanback，双端包内版本与 gradle 一致"
 
 if [ "$PHONE_BETA" = 1 ]; then
@@ -201,8 +210,10 @@ else
   ensure_release "$TV_TAG" "绿果 TV $TV_VERSION" \
     "安卓 TV $TV_VERSION ($TV_CODE) 自动构建，独立版本号，同版本资产不重复上传，升版才换包。" \
     "false"
-  upload_if_new_version "$TV_TAG" "$TV" "TV"
+  upload_if_new_version "$TV_TAG" "$TV_ARM64" "TV-arm64"
   TV_ACTION="$UPLOAD_ACTION"
+  upload_if_new_version "$TV_TAG" "$TV_V7A" "TV-v7a"
+  TV_ACTION="$TV_ACTION/$UPLOAD_ACTION"
 fi
 
 # --latest 只给手机 tag：手机/iOS 更新走 releases/latest。
