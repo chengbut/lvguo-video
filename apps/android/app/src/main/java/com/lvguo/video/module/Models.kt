@@ -119,6 +119,7 @@ data class DramaItem(
     val title: String = "",
     val desc: String = "",
     val coverURL: String = "",
+    val backdropURL: String = "",
     val totalEpisodes: Int = 0,
     // 355 短视频模式（源提供，宿主只呈现）：作者/头像/计数/状态
     val author: String = "",
@@ -141,6 +142,11 @@ data class DramaItem(
             "cover", "coverUrl", "cover_url", "image", "imageUrl", "image_url",
             "img", "pic", "picture", "poster", "thumb", "thumbnail",
         )
+        private val BACKDROP_KEYS = listOf(
+            "backdrop", "backdropUrl", "backdrop_url", "coverHz",
+            "horizontalCover", "horizThumb", "horiz_thumb_url",
+            "new_pic_hz", "HzImgURL", "hzImgUrl", "landscape",
+        )
         private val EPISODE_KEYS = listOf(
             "totalEpisode", "total_episode", "chapterCount", "chapter_count",
             "episodeCount", "episode_count", "total", "episodes",
@@ -156,6 +162,11 @@ data class DramaItem(
             for (key in COVER_KEYS) {
                 cover = ModuleJson.nativeText(dict.opt(key))
                 if (cover.isNotEmpty()) break
+            }
+            var backdrop = ""
+            for (key in BACKDROP_KEYS) {
+                backdrop = ModuleJson.nativeText(dict.opt(key))
+                if (backdrop.isNotEmpty()) break
             }
             var total = 0
             for (key in EPISODE_KEYS) {
@@ -187,6 +198,7 @@ data class DramaItem(
                 desc = ModuleJson.str(dict.opt("desc"))
                     .ifEmpty { ModuleJson.str(dict.opt("intro")) },
                 coverURL = cover,
+                backdropURL = backdrop,
                 totalEpisodes = total,
                 author = ModuleJson.str(dict.opt("authorName"))
                     .ifEmpty { ModuleJson.str(authorObj?.opt("nickname")) }
