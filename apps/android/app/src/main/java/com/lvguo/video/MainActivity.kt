@@ -957,7 +957,7 @@ fun LvguoApp(
     BackHandler(
         enabled = isTv && tab != Tab.HOME &&
             detailDrama == null && playRequest == null &&
-            login == null && !showResources && !showDiagnostics,
+            appState.loginRequest == null && !showResources && !showDiagnostics,
     ) { tab = Tab.HOME }
     val message = appState.message
     LaunchedEffect(message) {
