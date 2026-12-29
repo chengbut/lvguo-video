@@ -240,11 +240,6 @@ class MainActivity : ComponentActivity() {
                 },
                 onShare = { drama -> shareDrama(drama) },
                 onShareFile = { path -> shareFile(path) },
-                onBossKey = {
-                    // 老板键安卓等价（12.6）：暂停并退到后台快速隐藏
-                    com.lvguo.video.playback.PlaybackHolder.peek()?.pause()
-                    moveTaskToBack(true)
-                },
                 resumeNonce = resumeNonce,
                 pipRestoreNonce = pipRestoreNonce,
                 pipClosedNonce = pipClosedNonce,
@@ -614,7 +609,6 @@ fun LvguoApp(
     onRestoreFromFile: () -> Unit = {},
     onShare: (UiDrama) -> Unit = {},
     onShareFile: (String) -> Unit = {},
-    onBossKey: () -> Unit = {},
     resumeNonce: Int = 0,
     pipRestoreNonce: Int = 0,
     pipClosedNonce: Int = 0,
@@ -2856,7 +2850,6 @@ fun LvguoApp(
                             onDeleteAllData = {
                                 appState.deleteAllData()
                             },
-                            onBossKey = { onBossKey() },
                             onRelationAction = { m, action, extra, cb ->
                                 appState.moduleAccountActionJson(
                                     m.id, action, extra, cb,

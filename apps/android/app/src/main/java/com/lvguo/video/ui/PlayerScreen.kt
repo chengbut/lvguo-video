@@ -1394,6 +1394,18 @@ fun PlayerScreen(
         }
     }
 
+    // 首帧即记当前集：播放页首集进入（收藏/历史点
+    // 继续播放）旧版不即时落盘，只靠 10 秒周期/
+    // 退出回报，短看、切后台被杀、直接回收藏页时
+    // updatedAt 不刷新，条目停在「更早」不进「今天」，
+    // 集数也停旧集。切集已有即记，首帧补齐首集；
+    // 同集 0 位守卫在 recordProgress 内，不清零
+    LaunchedEffect(firstFrameSeen, chapterIndex) {
+        if (firstFrameSeen && recordHistory) {
+            onProgress(chapterIndex, curPosMs(), durationMs)
+        }
+    }
+
     fun terminalFailure(reason: String, raw: String, is403: Boolean = false) {
         // 截流变体终局失败登记，防横跳锁只锁这类失败
         variant?.takeIf { it.id.startsWith("captured-") }
@@ -5585,6 +5597,8 @@ fun PlayerScreen(
                 }) { Text("小窗") }
             }
             if (!isTv) OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
+            // 514 老板键从我的页「更多」移来播放页：暂停并退后台快速隐藏
+            if (!isTv) OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { doPause(); showSettings = false; context.findActivity()?.moveTaskToBack(true) }) { Text("老板键") }
             OutlinedButton(
                 modifier = Modifier.height(36.dp)
                     .focusRequester(tvCastFocusRequester)

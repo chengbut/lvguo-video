@@ -3147,6 +3147,27 @@ class AppState(context: Context) {
         loaded = true
         coldStartAt = System.currentTimeMillis()
         DiaryStore.init(appContext)
+        // 514 本地 MCP（配置内置零填写）：回环只读
+        // 历史/收藏/进度/源状态，令牌自动生成本地存
+        McpServer.start(
+            appContext,
+            history = { historyStore.entries },
+            sources = {
+                moduleStore.modules.map { module ->
+                    McpServer.SourceRow(
+                        id = module.id,
+                        name = module.name,
+                        version = module.manifest?.version ?: "",
+                        enabled = module.enabled,
+                        current = module.id ==
+                            moduleStore.currentSourceId,
+                        adult = module.manifest?.adult == true,
+                    )
+                }
+            },
+            currentSource = { moduleStore.currentSourceId },
+            version = { APP_VERSION },
+        )
         lvguoSync.onAccountSwitch = {
             clearLocalSourceSessionsForAccountSwitch()
         }
@@ -8604,6 +8625,7 @@ class AppState(context: Context) {
                 positionMs = (entry.position * 1000).toLong(),
                 durationMs = (entry.duration * 1000).toLong(),
                 updatedAt = entry.updatedAt,
+                favoriteUpdatedAt = entry.favoriteUpdatedAt,
                 favorite = entry.favorite,
                 source = entry.source,
                 // 源名显示：三平台源显本家名；511 变换

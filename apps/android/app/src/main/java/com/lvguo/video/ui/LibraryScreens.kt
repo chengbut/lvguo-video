@@ -125,6 +125,9 @@ data class UiHistoryItem(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val updatedAt: Long = 0L,
+    // 收藏变更时刻（与观看 updatedAt 分开）：收藏页
+    // 分组/排序取两者新者，刚收藏或刚续看都进今天
+    val favoriteUpdatedAt: Long = 0L,
     val favorite: Boolean = false,
     val source: String = "",
     val sourceName: String = "",
@@ -847,7 +850,13 @@ fun HistoryScreen(
                 item.drama.title.lowercase().contains(keyword) ||
                 item.sourceName.lowercase().contains(keyword) ||
                 item.source.lowercase().contains(keyword))
-    }.sortedByDescending { it.updatedAt }
+    }.sortedByDescending {
+            if (favoritesOnly) {
+                maxOf(it.updatedAt, it.favoriteUpdatedAt)
+            } else {
+                it.updatedAt
+            }
+        }
         // 418 同源同剧同集去重留最新：同步汇合后重复条目
         // 会让懒网格key重复崩组合，收藏页全黑只剩底栏
             .distinctBy {
@@ -857,11 +866,25 @@ fun HistoryScreen(
     }
     // 分组同理记忆化（今天/更早），首卡 key 提前算
     // 一次，不在每格 items lambda 里重复拼
-    val historyGroups = remember(shown) {
+    val historyGroups = remember(shown, favoritesOnly) {
         val todayStart = startOfDayOffset(0)
+        // 收藏页分组认最近活动（续看刷新 updatedAt、
+        // 收藏刷新 favoriteUpdatedAt，取新者）；历史页
+        // 只认观看时刻。旧版收藏页只认 updatedAt 且
+        // 首集进入不落盘，续看后仍停「更早」
+        fun activityAt(item: UiHistoryItem): Long =
+            if (favoritesOnly) {
+                maxOf(item.updatedAt, item.favoriteUpdatedAt)
+            } else {
+                item.updatedAt
+            }
         listOf(
-            "今天" to shown.filter { it.updatedAt >= todayStart },
-            "更早" to shown.filter { it.updatedAt < todayStart },
+            "今天" to shown.filter {
+                activityAt(it) >= todayStart
+            },
+            "更早" to shown.filter {
+                activityAt(it) < todayStart
+            },
         ).filter { it.second.isNotEmpty() }
     }
     val firstHistoryKey = shown.firstOrNull()
@@ -3450,8 +3473,6 @@ fun MineScreen(
     onRefreshStorage: () -> Unit = {},
     onClearCache: () -> Unit = {},
     onDeleteAllData: () -> Unit = {},
-    // 老板键（快速隐藏）
-    onBossKey: () -> Unit = {},
     // 357 我的页关注/粉丝列表与取消关注（源提供功能）
     onRelationAction: (
         UiModuleItem, String, String, (String) -> Unit,
@@ -6146,7 +6167,7 @@ fun MineScreen(
             // 关于页照抄 iOS 两张截图（手机）：顶部图标+版本
             // 卡（检查更新/更新日志并入）、模块状态、连接
             // 方式+各站源跟随全局、日记上报、意见反馈；
-            // 使用条款等安卓入口保留在下方「更多」卡不删。
+            // 使用条款并入意见反馈卡（514 删「更多」整合）。
             // 每项真接现有逻辑：更新走 updateFlow、连接方式
             // 走 ProxySettings 代理、日记开关控自动上报、
             // 手动上报/意见反馈真触发 manualDiaryUpload
@@ -6213,6 +6234,17 @@ fun MineScreen(
                         updateFlow.startCheck(
                             manual = true, autoDownload = false,
                         )
+                    }
+                    AboutDivider()
+                    SwitchRow(
+                        "自动检查更新",
+                        "启动时自动检查并下载新版本，下载完提示安装；" +
+                            "关掉即不再自动更新",
+                        autoUpdate,
+                        grouped = true,
+                    ) {
+                        autoUpdate = it
+                        UpdateChecker.setCheckEnabled(mineContext, it)
                     }
                 }
                 AboutCard {
@@ -6431,6 +6463,12 @@ fun MineScreen(
                             ),
                         )
                     }
+                    AboutDivider()
+                    ValueRow(
+                        "诊断", "",
+                        grouped = true,
+                        subtitle = "查看本机运行与源状态诊断",
+                    ) { onDiagnostics() }
                 }
                 AboutCard {
                     ValueRow(
@@ -6438,30 +6476,24 @@ fun MineScreen(
                         grouped = true,
                         subtitle = "写下问题或建议，随日记一起上报",
                     ) { showFeedback = true }
+                    AboutDivider()
+                    ValueRow("使用条款", "", grouped = true) {
+                        showTerms = true
+                    }
                 }
             }
             // 496 本地备份导出/恢复已删（云端账号同步保留）
-            // 安卓保留入口（照抄 iOS 不删）：观看记录/诊断/
-            // 老板键/使用条款/自动检查更新收进「更多」卡，
-            // 使用条款点开真条款内容（showTerms 弹窗）
-            SectionTitle(if (isTv) "诊断" else "更多")
-            AboutCard {
-            // 「观看记录」已删：底栏/顶栏历史页签恒在，
-            // 此处重复入口（onOpenHistory 参数保留兼容）
-            ValueRow("诊断", "", grouped = !isTv) { onDiagnostics() }
+            // 514 底部「更多」整块已删整合：诊断并入日记
+            // 卡、使用条款并入意见反馈卡、自动检查更新
+            // 并入关于顶部卡、老板键移播放页更多（我的页
+            // 点它无播放可藏属无用入口）；TV 无上述卡，
+            // 必要项留在诊断卡内、不再重复子标题。
+            if (isTv) AboutCard {
+            ValueRow("诊断", "") { onDiagnostics() }
+            AboutDivider()
+            ValueRow("使用条款", "") { showTerms = true }
             AboutDivider()
             ValueRow(
-                "老板键（快速隐藏）", "暂停播放并退到后台",
-                grouped = !isTv,
-            ) { onBossKey() }
-            AboutDivider()
-            ValueRow("使用条款", "", grouped = !isTv) {
-                showTerms = true
-            }
-            // 检查更新（自动更新流程）：手动点下即查，查到
-            // 新版自动下载，下完弹「立即安装」；下载中再点
-            // 重新打开进度弹窗
-            if (isTv) ValueRow(
                 "检查更新",
                 when {
                     updateFlow.statusText.isNotEmpty() ->
@@ -6479,7 +6511,6 @@ fun MineScreen(
                 "启动时自动检查并下载新版本，下载完提示安装；" +
                     "关掉即不再自动更新",
                 autoUpdate,
-                grouped = !isTv,
             ) {
                 autoUpdate = it
                 UpdateChecker.setCheckEnabled(mineContext, it)
