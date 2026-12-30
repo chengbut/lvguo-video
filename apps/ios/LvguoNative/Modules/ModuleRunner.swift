@@ -267,7 +267,9 @@ final class ModuleHostBridge {
             configuration,
             effective: ProxySettings.effective(forModule: manifest.id)
         )
-        let gate = RedirectGate(sameOriginOnly: sameOriginOnly)
+        let gate = RedirectGate(
+            sameOriginOnly: sameOriginOnly,
+            insecureHosts: manifest.insecureHosts)
         let created = URLSession(
             configuration: configuration,
             delegate: gate,
@@ -308,7 +310,9 @@ final class ModuleHostBridge {
                 configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
                 configuration.tlsMaximumSupportedProtocolVersion = .TLSv12
             }
-            let gate = RedirectGate(sameOriginOnly: sameOriginOnly)
+            let gate = RedirectGate(
+                sameOriginOnly: sameOriginOnly,
+                insecureHosts: manifest.insecureHosts)
             let created = URLSession(
                 configuration: configuration,
                 delegate: gate,
@@ -353,8 +357,10 @@ final class ModuleHostBridge {
     private final class RedirectGate: NSObject,
         URLSessionDataDelegate {
 
-    /// IP 字面量主机证书放行（网飞猫配套，口径见
-    /// IPLiteralTLS）：只放 IP 主机，域名照常校验
+    /// 证书放行：IP 字面量主机（IPLiteralTLS）
+    /// 或清单 insecureHosts 精确声明的私有 NAS
+    /// 主机（自签证书，build268）；其余域名照常
+    /// 系统校验。
     func urlSession(
         _ session: URLSession, task: URLSessionTask,
         didReceive challenge: URLAuthenticationChallenge,
@@ -362,12 +368,25 @@ final class ModuleHostBridge {
             URLSession.AuthChallengeDisposition, URLCredential?
         ) -> Void
     ) {
+        let space = challenge.protectionSpace
+        if space.authenticationMethod
+            == NSURLAuthenticationMethodServerTrust,
+           insecureHosts.contains(where: {
+               $0.lowercased() == space.host.lowercased()
+           }),
+           let trust = space.serverTrust {
+            completionHandler(
+                .useCredential, URLCredential(trust: trust))
+            return
+        }
         IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
     }
         let sameOriginOnly: Bool
+        let insecureHosts: [String]
 
-        init(sameOriginOnly: Bool) {
+        init(sameOriginOnly: Bool, insecureHosts: [String] = []) {
             self.sameOriginOnly = sameOriginOnly
+            self.insecureHosts = insecureHosts
         }
 
         // 流式接收登记（批次 D）：performOnce 的任务
@@ -651,6 +670,7 @@ final class ModuleHostBridge {
         // 明文出网等于交会话；无凭据的 http
         // 目录请求保持旧行为
         if url.scheme?.lowercased() == "http",
+           !manifest.allowsInsecureHost(host),
            let headers = payload["headers"]
                as? [String: Any],
            headers.keys.contains(where: {

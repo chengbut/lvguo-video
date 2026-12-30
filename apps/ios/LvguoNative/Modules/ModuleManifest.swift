@@ -10,6 +10,17 @@ struct ModuleManifest: Equatable {
     var runtime: String = ""
     var api: Int = 0
     var hosts: [String] = []
+    /// 私有 NAS 放行（build268）：清单显式声明
+    /// insecureHosts 的精确主机（须同时在 hosts
+    /// 内），宿主允许其 http 带登录凭据请求与
+    /// https 自签证书；未声明主机口径不变，
+    /// 公开源不得声明（上架校验另行把关）。
+    var insecureHosts: [String] = []
+    func allowsInsecureHost(_ host: String) -> Bool {
+        allowsHost(host) && insecureHosts.contains {
+            $0.lowercased() == host.lowercased()
+        }
+    }
     var capabilities: [String] = []
     /// 榜单板声明（模块仓库全适配）：manifest.rankings
     /// 数组，每项 {id, name, description}；未声明
@@ -473,6 +484,9 @@ struct ModuleManifest: Equatable {
         // allowsHost 逐条匹配
         manifest.hosts = Array(
             JSON.dictStringArray(dict["hosts"]).prefix(256)
+        )
+        manifest.insecureHosts = Array(
+            JSON.dictStringArray(dict["insecureHosts"]).prefix(16)
         )
         manifest.capabilities = Array(
             JSON.dictStringArray(dict["capabilities"]).prefix(64)
