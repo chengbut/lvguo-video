@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+// ios267 retrigger
 
 /// 首页：当前模块的推荐流 / 分类网格（榜单、站源纯图标在页头，搜索在底栏）。
 struct HomeView: View {
