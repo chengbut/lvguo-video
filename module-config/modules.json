@@ -119,6 +119,16 @@
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/dsxys.zip",
       "sha256": "94755ce4bf9eb126bb8a509834c5530e81aa226e1d04dd1fc01a9f8ee1ffbffc",
       "size": 13520
+    },
+    {
+      "id": "cmsagg",
+      "name": "聚合资源",
+      "version": "1.0.0",
+      "description": "聚合资源源 1.0.0：飞流内置苹果CMS资源站11条线路聚合（量子/光速/极速/优酷资源/电影天堂/无尽/如意/暴风/非凡/新狼/360），串行容错、403熔断该线、聚合搜索去重、m3u8直链优先、缓存分级18/15/30、成人分类不展示。真机未验。",
+      "adult": false,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/cmsagg.zip",
+      "sha256": "934533ca05cb29ca4829ef1ddeaa034cb73bb9c861ca05970a964a8a4f2dd2a5",
+      "size": 7216
     }
   ]
 }
