@@ -840,16 +840,17 @@ struct HomeView: View {
             // 览 01）：黑胶囊白字「源名 · 首页」压
             // Hero 图，分类名由全部分类区/吸顶条
             // 承担不再占页头
-            Text("\(currentSourceName) · 首页")
-                .font(.subheadline.weight(.semibold))
+            // build270 左上只字：源名纯文字+阴影，
+            // 不再黑胶囊底
+            Text(currentSourceName)
+                .font(.headline.weight(.bold))
                 .foregroundStyle(.white)
+                .shadow(
+                    color: .black.opacity(0.45),
+                    radius: 6, y: 1)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .padding(.horizontal, 16)
                 .frame(minHeight: 40)
-                .background(
-                    Color.black.opacity(0.55),
-                    in: Capsule())
                 .layoutPriority(1)
             Spacer(minLength: 8)
             stationHeaderActions(
@@ -1348,7 +1349,7 @@ struct HomeView: View {
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
         .glassEffect(
             .clear, in: RoundedRectangle(cornerRadius: 24))
         .shadow(
@@ -1853,195 +1854,29 @@ struct HomeView: View {
         .frame(width: 172, alignment: .leading)
     }
 
-    /// 全部分类（build267，老板预览 01）：分类
-    /// 海报拼图卡+分类名横滚，点选切分类（同路
-    /// selectCategory）；拼图只取当前源已有封面
-    /// （选中类用当前条目、其余类用页面缓存里
-    /// 预拉到的条目，不为拼图新打源、不串异源，
-    /// 18+ 隔离不破），封面不足两张退化胶囊。
-    /// 整区滚到页头下即挂吸顶玻璃分类条
+    /// 分类栏（build270，老板定）：分类大图/拼图
+    /// 不要了，只留悬浮玻璃胶囊小条。流内一条，
+    /// 下滑碰顶（条顶到页头下）触发挂最上面悬浮，
+    /// 回滚自动撤下；悬浮条只有胶囊条本身吃触摸，
+    /// 条外区域不挡下面网格滑动点按
     @ViewBuilder
     private func catTVCategorySection() -> some View {
         if !categories.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("全部分类")
-                    .font(.system(size: 20, weight: .bold))
-                    .padding(.horizontal, 16)
-                ScrollViewReader { chipProxy in
-                    ScrollView(
-                        .horizontal, showsIndicators: false
-                    ) {
-                        LazyHStack(
-                            alignment: .top, spacing: 12
-                        ) {
-                            ForEach(categories) { category in
-                                Button {
-                                    selectCategory(category.id)
-                                } label: {
-                                    categoryCard(category)
-                                }
-                                .buttonStyle(.plain)
-                                .id(category.id)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                    .onChange(of: selectedCategory) { _, newId in
-                        withAnimation(GlassAnim.select) {
-                            chipProxy.scrollTo(
-                                newId, anchor: .center)
+            stickyCategoryBar
+                .opacity(categoryBarPinned ? 0 : 1)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.frame(in: .global).minY
+                } action: { _, minY in
+                    // 碰顶触发：条顶滚到页头下方即挂
+                    // 最上面；回滚上来自动撤下
+                    let pinned = minY < 64
+                    if pinned != categoryBarPinned {
+                        withAnimation(GlassAnim.fade) {
+                            categoryBarPinned = pinned
                         }
                     }
                 }
-            }
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.frame(in: .global).minY
-            } action: { _, minY in
-                // 分类区顶部滚到页头下方（约 96pt）
-                // 即吸顶：大图与历史已滚走，顶部改
-                // 挂玻璃分类条；回滚上来自动撤下
-                let pinned = minY < 96
-                if pinned != categoryBarPinned {
-                    withAnimation(GlassAnim.fade) {
-                        categoryBarPinned = pinned
-                    }
-                }
-            }
         }
-    }
-
-    /// 分类拼图封面：当前源内取图（选中类当前
-    /// 条目、其余类页面缓存），去重去空最多 3 张
-    private func categoryPosters(
-        _ category: CatalogCategory
-    ) -> [String] {
-        let sourceItems: [DramaItem]
-        if category.id == selectedCategory {
-            sourceItems = items
-        } else {
-            sourceItems = PageDataCache.list(
-                key: PageDataCache.catalogKey(
-                    moduleId: store.currentSourceId,
-                    category: category.id))?.items ?? []
-        }
-        var seen = Set<String>()
-        var posters: [String] = []
-        for item in sourceItems {
-            let cover = item.coverURL
-            guard !cover.isEmpty,
-                  seen.insert(cover).inserted
-            else { continue }
-            posters.append(cover)
-            if posters.count >= 3 { break }
-        }
-        return posters
-    }
-
-    /// 分类卡（build267）：有两张以上封面走海
-    /// 报拼图（左大右小）+分类名压图，数据不
-    /// 够退化胶囊；选中描边两态一致
-    @ViewBuilder
-    private func categoryCard(
-        _ category: CatalogCategory
-    ) -> some View {
-        let posters = categoryPosters(category)
-        let selected = selectedCategory == category.id
-        if posters.count >= 2 {
-            ZStack(alignment: .bottomLeading) {
-                HStack(spacing: 2) {
-                    mosaicImage(posters[0])
-                        .frame(width: 74, height: 100)
-                    if posters.count >= 3 {
-                        VStack(spacing: 2) {
-                            mosaicImage(posters[1])
-                                .frame(width: 74, height: 49)
-                            mosaicImage(posters[2])
-                                .frame(width: 74, height: 49)
-                        }
-                    } else {
-                        mosaicImage(posters[1])
-                            .frame(width: 74, height: 100)
-                    }
-                }
-                LinearGradient(
-                    colors: [
-                        .clear,
-                        Color.black.opacity(0.72),
-                    ],
-                    startPoint: .center,
-                    endPoint: .bottom
-                )
-                Text(category.name)
-                    .font(.system(
-                        size: 16,
-                        weight: selected
-                            ? .semibold : .medium))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
-            }
-            .frame(width: 150, height: 100)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                if selected {
-                    RoundedRectangle(cornerRadius: 16)
-                        .stroke(
-                            Color.primary.opacity(0.55),
-                            lineWidth: 2)
-                }
-            }
-            .contentShape(
-                RoundedRectangle(cornerRadius: 16))
-        } else {
-            // 数据不够退化胶囊（build267）：实体
-            // 底胶囊+分类名，与拼图卡同高对齐
-            Text(category.name)
-                .font(.system(
-                    size: 16,
-                    weight: selected
-                        ? .semibold : .regular))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.horizontal, 16)
-                .frame(width: 150, height: 44)
-                .background(
-                    selected
-                        ? Color.primary.opacity(0.16)
-                        : Color.primary.opacity(0.06),
-                    in: Capsule())
-                .overlay {
-                    if selected {
-                        Capsule().stroke(
-                            Color.primary.opacity(0.35),
-                            lineWidth: 1)
-                    }
-                }
-                .frame(height: 100)
-                .contentShape(Capsule())
-        }
-    }
-
-    /// 拼图单格：定框裁切（颜色层定框、图层定
-    /// 界，与 CoverFrame 同口径防串格），封面模
-    /// 糊跟随当前源判定
-    private func mosaicImage(_ coverURL: String) -> some View {
-        Color.clear
-            .overlay {
-                CoverImageView(
-                    url: CoverURL.make(coverURL),
-                    maxPixelSize: 320)
-                    .frame(
-                        maxWidth: .infinity,
-                        maxHeight: .infinity)
-                    .clipped()
-            }
-            .clipped()
-            .coverBlur(
-                source: store.currentSourceId,
-                explore: true)
     }
 
     @ViewBuilder

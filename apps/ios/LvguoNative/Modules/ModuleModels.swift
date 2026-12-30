@@ -121,6 +121,10 @@ struct DramaItem: Identifiable, Equatable {
     var backdropURL: String = ""
     var totalEpisodes: Int = 0
     var actors: [String] = []
+    /// 演员照片（build270）：源给演员对象带头像
+    /// 才有，名字→照片地址；没给为空，详情页
+    /// 再向共用源同剧补，补不到只显名字不假造
+    var actorPhotoURLs: [String: String] = [:]
     /// 参考布局元信息（161）：源给才呈现，宿主不合成。
     /// 年份/类型/时长/评分/标签胶囊与资料卡共用
     var year: String = ""
@@ -282,8 +286,29 @@ struct DramaItem: Identifiable, Equatable {
         }
         for key in ["actors", "actor", "cast", "starring"] {
             if let list = dict[key] as? [Any] {
-                item.actors = list.map { JSON.dictString($0) }
-                    .filter { !$0.isEmpty }
+                for raw in list {
+                    if let obj = raw as? [String: Any] {
+                        let name = ["name", "title", "actorName"]
+                            .map { JSON.dictString(obj[$0]) }
+                            .first { !$0.isEmpty } ?? ""
+                        guard !name.isEmpty else { continue }
+                        item.actors.append(name)
+                        let photo = ["avatar", "avatarUrl",
+                                     "photo", "photoUrl",
+                                     "image", "cover", "pic"]
+                            .map { JSON.dictString(obj[$0]) }
+                            .first { $0.hasPrefix("http") }
+                            ?? ""
+                        if !photo.isEmpty {
+                            item.actorPhotoURLs[name] = photo
+                        }
+                    } else {
+                        let name = JSON.dictString(raw)
+                        if !name.isEmpty {
+                            item.actors.append(name)
+                        }
+                    }
+                }
             } else {
                 let text = JSON.dictString(dict[key])
                 if !text.isEmpty {

@@ -1129,7 +1129,7 @@ private fun HeroCarousel(
                     color = Color.White, maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(if (isTv) 6.dp else 4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     val chips = listOf(
                         drama.year,
@@ -1178,7 +1178,7 @@ private fun HeroCarousel(
                     }
                 }
                 if (drama.desc.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(if (isTv) 6.dp else 4.dp))
                     Text(
                         drama.desc,
                         fontSize = if (isTv) 16.sp else 15.sp,
@@ -1610,29 +1610,6 @@ fun HomeScreen(
     }
     val selectedCategoryName = chipCategories
         .firstOrNull { it.id == selectedCategoryId }?.name ?: ""
-    // 分类拼图海报缓存：只记已加载过的分类前 4 张
-    // （当前分类 items），未加载分类数据不够退化胶囊，
-    // 不为拼图额外打源请求（防限流口径）
-    var categoryPosters by remember(sourceId) {
-        mutableStateOf<Map<String, List<String>>>(emptyMap())
-    }
-    LaunchedEffect(selectedCategoryId, distinctItems) {
-        // 10130 TV 删拼图行，不再攒拼图海报
-        if (!isTv && selectedCategoryId.isNotBlank() &&
-            distinctItems.isNotEmpty()
-        ) {
-            val posters = distinctItems
-                .map { it.backdropUrl.ifBlank { it.coverUrl } }
-                .filter { it.isNotBlank() }
-                .distinct().take(4)
-            if (posters.isNotEmpty() &&
-                categoryPosters[selectedCategoryId] != posters
-            ) {
-                categoryPosters = categoryPosters +
-                    (selectedCategoryId to posters)
-            }
-        }
-    }
     // 背景主色渐变：跟随当前 hero 海报主色（小图取色
     // 缓存），低饱和与底色混合；取不到退化默认底色
     var currentHero by remember { mutableStateOf<UiDrama?>(null) }
@@ -1674,9 +1651,10 @@ fun HomeScreen(
     // 分类条 item；滚过它（或它正滚出顶部）悬浮条钉顶
     val showHero = homeCarousel && heroItems.isNotEmpty()
     val showHistory = continueItems.isNotEmpty()
-    // 10130 TV 删全部分类拼图行（与分类胶囊重复，
-    // 老板真机指出）；手机拼图区不变
-    val showCategorySection = !isTv && chipCategories.isNotEmpty()
+    // 520 手机分类大图不要了（10130 TV 已删）：
+    // 只留分类栏悬浮玻璃胶囊小条，流内一条，
+    // 下滑碰顶触发挂最上面，条外不挡触摸
+    val showCategorySection = false // 520 恒关，留位算吸顶下标
     val showStickyBar = chipCategories.isNotEmpty() ||
         chipBoards.isNotEmpty()
     // TV 分类不露：网格内不放分类条，焦点下移到子
@@ -2233,13 +2211,13 @@ fun HomeScreen(
                             )
                         },
                     )
-                    .padding(vertical = 6.dp),
+                    .padding(vertical = if (isTv) 6.dp else 4.dp),
             ) {
                 HomeChips(
                     state = state, inGlassBar = true,
                     focusable = focusable, showWarning = false,
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(if (isTv) 6.dp else 4.dp))
                 LazyRow(
                     contentPadding = PaddingValues(
                         start = 12.dp, end = 16.dp,
@@ -2266,208 +2244,6 @@ fun HomeScreen(
                         ) {
                             homeInitialFocusGuard.consumed = true
                             subFilter = key
-                        }
-                    }
-                }
-            }
-        }
-        /**
-         * 519/10129 全部分类拼图区：每分类一张海报拼图
-         * 卡（该分类已加载前几条海报拼图+分类名），
-         * 点选切分类；未加载过的分类数据不够退化
-         * 玻璃胶囊卡，不为拼图额外打源。
-         */
-        @Composable
-        fun CategoryMosaicSection() {
-            if (chipCategories.isEmpty()) return
-            Column {
-                Text(
-                    "全部分类",
-                    fontSize = if (isTv) 22.sp else 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(
-                        start = 16.dp, top = 10.dp, bottom = 8.dp,
-                    ),
-                )
-                LazyRow(
-                    contentPadding = PaddingValues(
-                        horizontal = if (isTv) 11.dp else 16.dp,
-                        vertical = 4.dp,
-                    ),
-                    horizontalArrangement =
-                        Arrangement.spacedBy(10.dp),
-                ) {
-                    items(
-                        chipCategories,
-                        key = { "mosaic:" + it.id },
-                    ) { c ->
-                        val posters = categoryPosters[c.id]
-                            .orEmpty()
-                        val selected = !showRankings &&
-                            c.id == selectedCategoryId
-                        Column(
-                            Modifier.width(
-                                if (isTv) 186.dp else 132.dp,
-                            ).then(
-                                if (isTv) {
-                                    Modifier.padding(
-                                        horizontal = 5.dp,
-                                        vertical = 4.dp,
-                                    )
-                                } else {
-                                    Modifier
-                                },
-                            ),
-                        ) {
-                            Box(
-                                Modifier.fillMaxWidth()
-                                    .aspectRatio(4f / 3f)
-                                    .tvFocusHighlight(
-                                        RoundedCornerShape(16.dp),
-                                    )
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .then(
-                                        if (selected) {
-                                            Modifier.border(
-                                                2.dp,
-                                                MaterialTheme
-                                                    .colorScheme
-                                                    .onSurface,
-                                                RoundedCornerShape(16.dp),
-                                            )
-                                        } else {
-                                            Modifier
-                                        },
-                                    )
-                                    .clickable {
-                                        homeInitialFocusGuard
-                                            .consumed = true
-                                        if (selected) {
-                                            onRefresh()
-                                        } else {
-                                            showRankings = false
-                                            onCategory(c)
-                                        }
-                                    },
-                            ) {
-                                when {
-                                    posters.size >= 4 -> Column(
-                                        Modifier.fillMaxSize(),
-                                    ) {
-                                        Row(
-                                            Modifier.weight(1f)
-                                                .fillMaxWidth(),
-                                        ) {
-                                            CoverImage(
-                                                posters[0], c.name,
-                                                Modifier.weight(1f)
-                                                    .fillMaxHeight(),
-                                                maxPixelSize = 256,
-                                            )
-                                            CoverImage(
-                                                posters[1], c.name,
-                                                Modifier.weight(1f)
-                                                    .fillMaxHeight(),
-                                                maxPixelSize = 256,
-                                            )
-                                        }
-                                        Row(
-                                            Modifier.weight(1f)
-                                                .fillMaxWidth(),
-                                        ) {
-                                            CoverImage(
-                                                posters[2], c.name,
-                                                Modifier.weight(1f)
-                                                    .fillMaxHeight(),
-                                                maxPixelSize = 256,
-                                            )
-                                            CoverImage(
-                                                posters[3], c.name,
-                                                Modifier.weight(1f)
-                                                    .fillMaxHeight(),
-                                                maxPixelSize = 256,
-                                            )
-                                        }
-                                    }
-                                    posters.isNotEmpty() -> Row(
-                                        Modifier.fillMaxSize(),
-                                    ) {
-                                        posters.take(3)
-                                            .forEach { url ->
-                                                CoverImage(
-                                                    url, c.name,
-                                                    Modifier
-                                                        .weight(1f)
-                                                        .fillMaxHeight(),
-                                                    maxPixelSize = 256,
-                                                )
-                                            }
-                                    }
-                                    else -> Box(
-                                        Modifier.fillMaxSize()
-                                            .glassSurface(
-                                                RoundedCornerShape(16.dp),
-                                                elevation = 2.dp,
-                                                dense = true,
-                                            ),
-                                        contentAlignment =
-                                            Alignment.Center,
-                                    ) {
-                                        Text(
-                                            c.name,
-                                            fontSize = 16.sp,
-                                            fontWeight =
-                                                FontWeight.SemiBold,
-                                            color = MaterialTheme
-                                                .colorScheme
-                                                .onSurface,
-                                            maxLines = 1,
-                                            overflow =
-                                                TextOverflow.Ellipsis,
-                                            modifier = Modifier
-                                                .padding(
-                                                    horizontal = 10.dp,
-                                                ),
-                                        )
-                                    }
-                                }
-                                if (posters.isNotEmpty()) {
-                                    Box(
-                                        Modifier.align(
-                                            Alignment.BottomStart,
-                                        ).fillMaxWidth()
-                                            .background(
-                                                Brush.verticalGradient(
-                                                    listOf(
-                                                        Color.Transparent,
-                                                        Color.Black
-                                                            .copy(
-                                                                alpha = 0.72f,
-                                                            ),
-                                                    ),
-                                                ),
-                                            )
-                                            .padding(
-                                                start = 10.dp,
-                                                end = 10.dp,
-                                                top = 18.dp,
-                                                bottom = 8.dp,
-                                            ),
-                                    ) {
-                                        Text(
-                                            c.name,
-                                            fontSize = 15.sp,
-                                            fontWeight =
-                                                FontWeight.Bold,
-                                            color = Color.White,
-                                            maxLines = 1,
-                                            overflow =
-                                                TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -3863,12 +3639,6 @@ fun HomeScreen(
                             ContinueRow(initialFocus = !showHero)
                         }
                     }
-                    if (showCategorySection) {
-                        item(
-                            span = { GridItemSpan(maxLineSpan) },
-                            key = "home-categories",
-                        ) { CategoryMosaicSection() }
-                    }
                     // 10130 TV 分类不露：网格内不放分类条，
                     // 焦点下移子网格才悬浮吸顶（见 stickyPinned）
                     if (showStickyBar && !isTv) {
@@ -4240,9 +4010,9 @@ fun HomeScreen(
                 Modifier.align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .padding(
-                        start = if (isTv) 4.dp else 16.dp,
-                        end = if (isTv) 4.dp else 16.dp,
-                        top = if (isTv) 2.dp else 6.dp,
+                        start = if (isTv) 4.dp else 12.dp,
+                        end = if (isTv) 4.dp else 12.dp,
+                        top = if (isTv) 2.dp else 4.dp,
                     ),
             ) {
                 StickyCategoryBar(

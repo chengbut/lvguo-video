@@ -116,6 +116,9 @@ struct DramaDetailView: View {
     @State private var warmedTask: Task<PlaybackRequest?, Never>?
     @State private var warmedAt: Date?
     @State private var downloadMode = false
+    /// 共用源补来的演员照片（build270）
+    @State private var supplementedActorPhotos:
+        [String: String] = [:]
     @State private var selectedGroup = 0
     @State private var errorExpanded = false
     /// 多季合并（修复轮 30）：在详情页内切季时替换的
@@ -193,6 +196,9 @@ struct DramaDetailView: View {
         }
         if merged.tags.isEmpty { merged.tags = activeItem.tags }
         if merged.actors.isEmpty { merged.actors = activeItem.actors }
+        if merged.actorPhotoURLs.isEmpty {
+            merged.actorPhotoURLs = activeItem.actorPhotoURLs
+        }
         return merged
     }
 
@@ -300,7 +306,7 @@ struct DramaDetailView: View {
         let derived = shortVideoDetail
             ? EpisodeDerived() : makeEpisodeDerived()
         return ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 0) {
                 // 沉浸大图头（161 参考布局）：整宽出血，
                 // 其余内容左右留白
                 header(drama: drama)
@@ -315,6 +321,12 @@ struct DramaDetailView: View {
                 }
                 if let errorText {
                     errorNotice(errorText)
+                }
+                // build270 资料同选集：演职+资料紧贴
+                // 选集上方同屏，不再沉到选集下面
+                if !shortVideoDetail {
+                    castRow(drama: drama)
+                    infoCard(drama: drama)
                 }
                 // message 不再内嵌在滚动区顶部：用户
                 // 在底部点继续播放被拦时提示出现在
@@ -334,15 +346,15 @@ struct DramaDetailView: View {
                     episodeList(derived)
                         .id(activeItem.id)
                 }
-                if !shortVideoDetail {
-                    castRow(drama: drama)
-                    infoCard(drama: drama)
-                }
                 }
                 .padding(.horizontal, 16)
+                .padding(.top, 12)
             }
             .padding(.bottom, 16)
         }
+        // build270 大图顶满：滚动区出血到屏顶，
+        // 大图贴顶无空白带
+        .ignoresSafeArea(.container, edges: .top)
         // 整页封面模糊染色背景（161 参考布局；
         // 181 轻量化）：旧组件 720px 图整页
         // blur60 + ultraThinMaterial 滚动逐帧
@@ -874,8 +886,8 @@ struct DramaDetailView: View {
         }
     }
 
-    /// 演职行（161 参考布局）：源给演员才显示，
-    /// 横滑玻璃胶囊；纯呈现不合成
+    /// 演职行（build270 演员补照片）：有照片显
+    /// 圆形头像+名字，补不到只显名字胶囊
     @ViewBuilder
     private func castRow(drama: DramaItem) -> some View {
         if !drama.actors.isEmpty {
@@ -883,19 +895,93 @@ struct DramaDetailView: View {
                 Text("演职人员")
                     .font(.subheadline.weight(.semibold))
                 ScrollView(.horizontal, showsIndicators: false) {
-                    GlassEffectContainer(spacing: 8) {
-                        HStack(spacing: 8) {
-                            ForEach(drama.actors, id: \.self) {
-                                actor in
-                                MetaChip(
-                                    text: actor,
-                                    systemImage: "person.crop.circle"
-                                )
+                    HStack(spacing: 14) {
+                        ForEach(drama.actors, id: \.self) {
+                            actor in
+                            VStack(spacing: 6) {
+                                let photo = drama
+                                    .actorPhotoURLs[actor]
+                                    ?? supplementedActorPhotos[actor]
+                                    ?? ""
+                                if photo.isEmpty {
+                                    Image(systemName:
+                                        "person.crop.circle.fill")
+                                        .font(.system(size: 44))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 52, height: 52)
+                                } else {
+                                    CoverImageView(
+                                        url: CoverURL.make(photo),
+                                        maxPixelSize: 160)
+                                        .frame(width: 52, height: 52)
+                                        .clipShape(Circle())
+                                }
+                                Text(actor)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 72)
                             }
                         }
-                        .padding(.vertical, 2)
                     }
+                    .padding(.vertical, 2)
                 }
+            }
+            .task(id: drama.id) {
+                await supplementActorPhotos(drama: drama)
+            }
+        }
+    }
+
+    /// 演员照片补源（build270）：本源没给照片时，
+    /// 只向勾选共用源同剧详情补（串行、未勾选
+    /// 不查）；补不到保持名字，不假造头像
+    private func supplementActorPhotos(
+        drama: DramaItem
+    ) async {
+        let missing = drama.actors.filter {
+            drama.actorPhotoURLs[$0] == nil
+                && supplementedActorPhotos[$0] == nil
+        }
+        guard !missing.isEmpty else { return }
+        let currentId = provider.manifest.id
+        let shared = Set(settings.sharedHistorySources)
+        guard shared.contains(currentId) else { return }
+        let titleKey = SharedLibrary
+            .normalizeTitle(drama.title)
+        guard !titleKey.isEmpty else { return }
+        for otherId in settings.sharedHistorySources
+        where otherId != currentId
+            && shared.contains(otherId) {
+            guard let other = moduleStore
+                .provider(for: otherId),
+                  other.manifest.adult != true
+            else { continue }
+            guard let page = try? await other.search(
+                page: 1, query: drama.title, timeout: 12),
+                  let hit = page.items.first(where: {
+                      SharedLibrary.normalizeTitle($0.title)
+                          == titleKey
+                  }),
+                  let detail = try? await other.detail(
+                      sourceId: hit.sourceId)
+            else { continue }
+            var found: [String: String] = [:]
+            for (name, photo) in detail.drama
+                .actorPhotoURLs
+            where missing.contains(name) {
+                found[name] = photo
+            }
+            if !found.isEmpty {
+                supplementedActorPhotos.merge(found) {
+                    _, new in new
+                }
+                DiaryStore.shared.add(
+                    "演员照片：\(other.manifest.name) 补到 "
+                        + "\(found.count) 张")
+                if drama.actors.allSatisfy({
+                    drama.actorPhotoURLs[$0] != nil
+                        || supplementedActorPhotos[$0] != nil
+                }) { return }
             }
         }
     }
@@ -1537,8 +1623,9 @@ struct DramaDetailView: View {
                     } else {
                         Image(systemName: "play.fill")
                     }
-                    Text("播放")
+                    Text(playTitle)
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 18)
                 .frame(minHeight: 44)
@@ -1546,8 +1633,8 @@ struct DramaDetailView: View {
             }
             .buttonStyle(.plain)
             .glassEffect(
-                .regular.tint(
-                    appearance.themeColor.seed.opacity(0.30)
+                .clear.tint(
+                    appearance.themeColor.seed.opacity(0.45)
                 ).interactive(),
                 in: Capsule()
             )
