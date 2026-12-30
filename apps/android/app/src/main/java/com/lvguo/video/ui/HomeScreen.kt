@@ -599,8 +599,13 @@ fun DramaCard(
                 // 2 倍过采样，再大只多解码/GPU 采样成本）；
                 // TV 竖卡 512、手机竖卡 448
                 maxPixelSize = when {
-                    isTvLandscape || isWide -> 720
-                    isTv -> 512
+                    // 10130 TV 降档解码修卡顿：历史横卡
+                    // 宽约223dp/子网格竖卡约150dp，2倍
+                    // 密度 512/384 已够清，720/512 只多
+                    // 占解码与 GPU 采样；手机宽卡不变
+                    isTvLandscape -> 512
+                    isWide -> 720
+                    isTv -> 384
                     else -> 448
                 },
                 fade = !isTv,
@@ -622,7 +627,7 @@ fun DramaCard(
                     .drawBehind {
                         if (!tvFocusedState.value) {
                             drawRect(
-                                Color.Black, alpha = 0.18f,
+                                Color.Black, alpha = 0.28f,
                             )
                         }
                     },
@@ -642,7 +647,7 @@ fun DramaCard(
                     .background(Color.Black.copy(alpha = 0.45f))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
-            if (isTvLandscape && tvNewBadge) Text(
+            if (isTv && tvNewBadge) Text(
                 "新集", fontSize = 12.sp, fontWeight = FontWeight.Bold,
                 color = Color.White,
                 modifier = Modifier.align(Alignment.TopEnd)
@@ -1052,9 +1057,10 @@ private fun HeroCarousel(
     onCurrentChange: (UiDrama?) -> Unit = {},
     onOpen: (UiDrama, Int) -> Unit,
 ) {
-    val heroes = items.take(5)
-    if (heroes.isEmpty()) return
     val isTv = LocalIsTv.current
+    // 10130 TV 大图三四个轮换（老板定），手机仍 5 张
+    val heroes = items.take(if (isTv) 4 else 5)
+    if (heroes.isEmpty()) return
     val pager = rememberPagerState(pageCount = { heroes.size })
     var tvIndex by remember(heroes.map { it.id }) {
         mutableIntStateOf(0)
@@ -1093,7 +1099,9 @@ private fun HeroCarousel(
                 // 无横图竖封面上部对齐少裁头
                 drama.backdropUrl.ifBlank { drama.coverUrl },
                 drama.title,
-                Modifier.fillMaxSize(), maxPixelSize = 960,
+                Modifier.fillMaxSize(),
+                // TV 大图宽约1800px，960档放大糊；1280高清档只解一张
+                maxPixelSize = if (isTv) 1280 else 960,
                 alignment = if (drama.backdropUrl.isBlank()) {
                     Alignment.TopCenter
                 } else {
@@ -1116,7 +1124,7 @@ private fun HeroCarousel(
                     .padding(16.dp),
             ) {
                 Text(
-                    drama.title, fontSize = if (isTv) 34.sp else 24.sp,
+                    drama.title, fontSize = if (isTv) 30.sp else 24.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White, maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1175,7 +1183,7 @@ private fun HeroCarousel(
                         drama.desc,
                         fontSize = if (isTv) 16.sp else 15.sp,
                         color = Color.White.copy(alpha = 0.92f),
-                        maxLines = if (isTv) 2 else 1,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -1217,14 +1225,21 @@ private fun HeroCarousel(
         }
     }
     if (isTv) {
-        // TV hero：整图一个焦点位，白框放大邻居避让
-        // （外层 padding 预留放大空间）；左右键换图不
-        // 移焦，上下键照常去页头/历史行
+        // TV hero：整图一个焦点位，白框放大；左右键换图
+        // 不移焦，7 秒自动轮换（手动换图重置计时）；
+        // 10130 占屏高约一半（32:9，旧 21:9 占 3/4
+        // 历史被挤没），上下键照常去页头/历史行
+        LaunchedEffect(currentIndex, heroes.size) {
+            if (heroes.size > 1) {
+                delay(7_000L)
+                tvIndex = (currentIndex + 1) % heroes.size
+            }
+        }
         val drama = heroes[currentIndex]
         Box(
             Modifier.fillMaxWidth()
-                .padding(horizontal = 5.dp, vertical = 4.dp)
-                .aspectRatio(21f / 9f)
+                .padding(horizontal = 0.dp, vertical = 2.dp)
+                .aspectRatio(32f / 9f)
                 .then(initialFocusModifier)
                 .tvFocusHighlight(
                     RoundedCornerShape(16.dp),
@@ -1602,7 +1617,8 @@ fun HomeScreen(
         mutableStateOf<Map<String, List<String>>>(emptyMap())
     }
     LaunchedEffect(selectedCategoryId, distinctItems) {
-        if (selectedCategoryId.isNotBlank() &&
+        // 10130 TV 删拼图行，不再攒拼图海报
+        if (!isTv && selectedCategoryId.isNotBlank() &&
             distinctItems.isNotEmpty()
         ) {
             val posters = distinctItems
@@ -1636,7 +1652,7 @@ fun HomeScreen(
     }
     val homeBgColor = MaterialTheme.colorScheme.background
     val heroTintTarget = heroTint?.let {
-        HeroTint.blend(homeBgColor, HeroTint.desaturate(it), 0.38f)
+        HeroTint.blend(homeBgColor, HeroTint.desaturate(it), if (isTv) 0.25f else 0.38f)
     } ?: homeBgColor
     val animatedHeroTint by animateColorAsState(
         targetValue = heroTintTarget,
@@ -1645,20 +1661,29 @@ fun HomeScreen(
         ),
         label = "heroTint",
     )
-    val homeBackgroundBrush = Brush.verticalGradient(
-        listOf(
-            animatedHeroTint,
-            HeroTint.blend(homeBgColor, animatedHeroTint, 0.45f),
-            homeBgColor,
-        ),
-    )
+    val homeBackgroundBrush = remember(animatedHeroTint, homeBgColor) {
+        Brush.verticalGradient(
+            listOf(
+                animatedHeroTint,
+                HeroTint.blend(homeBgColor, animatedHeroTint, 0.45f),
+                homeBgColor,
+            ),
+        )
+    }
     // 吸顶条位置：页头(1)+hero?+历史?+拼图区? 之后即
     // 分类条 item；滚过它（或它正滚出顶部）悬浮条钉顶
     val showHero = homeCarousel && heroItems.isNotEmpty()
     val showHistory = continueItems.isNotEmpty()
-    val showCategorySection = chipCategories.isNotEmpty()
+    // 10130 TV 删全部分类拼图行（与分类胶囊重复，
+    // 老板真机指出）；手机拼图区不变
+    val showCategorySection = !isTv && chipCategories.isNotEmpty()
     val showStickyBar = chipCategories.isNotEmpty() ||
         chipBoards.isNotEmpty()
+    // TV 分类不露：网格内不放分类条，焦点下移到子
+    // 网格（或滚过子网格标题）才悬浮吸顶露出；手机
+    // 仍网格内一条+滚过吸顶。stickyItemIndex TV 指
+    // 子网格标题位，手机指网格内分类条位
+    var tvGridCardFocused by remember { mutableStateOf(false) }
     val stickyItemIndex = if (!showStickyBar) {
         -1
     } else {
@@ -1666,10 +1691,11 @@ fun HomeScreen(
             (if (showHistory) 1 else 0) +
             (if (showCategorySection) 1 else 0)
     }
-    val stickyPinned by remember(stickyItemIndex, wholeScroll) {
+    val stickyPinned by remember(stickyItemIndex, wholeScroll, isTv) {
         derivedStateOf {
             wholeScroll && stickyItemIndex >= 0 &&
-                (homeGridState.firstVisibleItemIndex >
+                ((isTv && tvGridCardFocused) ||
+                    homeGridState.firstVisibleItemIndex >
                     stickyItemIndex ||
                     (homeGridState.firstVisibleItemIndex ==
                         stickyItemIndex &&
@@ -2182,14 +2208,30 @@ fun HomeScreen(
         ) {
             Column(
                 Modifier.fillMaxWidth()
-                    .background(
-                        MaterialTheme.colorScheme.background
-                            .copy(alpha = 0.38f),
-                        RoundedCornerShape(28.dp),
-                    )
-                    .glassSurface(
-                        RoundedCornerShape(28.dp),
-                        elevation = 4.dp, dense = true,
+                    .then(
+                        if (isTv) {
+                            // 10130 TV 吸顶条实体底：半透玻璃
+                            // 压滚动海报逐帧混合是卡顿源，
+                            // 改近实体+细边，液态感保留圆角
+                            Modifier.background(
+                                MaterialTheme.colorScheme.background
+                                    .copy(alpha = 0.94f),
+                                RoundedCornerShape(28.dp),
+                            ).border(
+                                1.dp,
+                                Color.White.copy(alpha = 0.18f),
+                                RoundedCornerShape(28.dp),
+                            )
+                        } else {
+                            Modifier.background(
+                                MaterialTheme.colorScheme.background
+                                    .copy(alpha = 0.38f),
+                                RoundedCornerShape(28.dp),
+                            ).glassSurface(
+                                RoundedCornerShape(28.dp),
+                                elevation = 4.dp, dense = true,
+                            )
+                        },
                     )
                     .padding(vertical = 6.dp),
             ) {
@@ -2438,7 +2480,7 @@ fun HomeScreen(
                 // 玻璃圆钮，点开换源）+ 齿轮设置；搜索保留
                 Row(
                     Modifier.fillMaxWidth()
-                        .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 2.dp),
+                        .padding(start = 8.dp, end = 8.dp, top = 0.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     // 10129 左上源胶囊（源名 · 分类，同手机
@@ -2491,19 +2533,26 @@ fun HomeScreen(
         @Composable
         fun ContinueRow(initialFocus: Boolean = true) {
             if (shortVideoMode || continueItems.isEmpty()) return
-            Column {
+            Column(
+                Modifier.onFocusChanged {
+                    if (isTv && it.hasFocus) {
+                        tvGridCardFocused = false
+                    }
+                },
+            ) {
                 Text(
                     "历史观看",
                     fontSize = if (isTv) 20.sp else 20.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(
-                        start = 16.dp, top = 10.dp,
+                        start = if (isTv) 8.dp else 16.dp,
+                        top = if (isTv) 6.dp else 10.dp,
                     ),
                 )
                 LazyRow(
                     contentPadding = PaddingValues(
-                        horizontal = if (isTv) 11.dp else 16.dp,
+                        horizontal = if (isTv) 5.dp else 16.dp,
                         vertical = 6.dp,
                     ),
                     horizontalArrangement =
@@ -3384,9 +3433,14 @@ fun HomeScreen(
                         // 预取全白做、卡片现下现解
                         CoverLoader.prefetch(
                             itemsNow.subList(from, to).map {
-                                it.backdropUrl.ifBlank { it.coverUrl }
+                                // 10130 TV 子网格竖卡预取竖封面
+                                if (isTv) {
+                                    it.coverUrl
+                                } else {
+                                    it.backdropUrl.ifBlank { it.coverUrl }
+                                }
                             },
-                            maxPixelSize = 720,
+                            maxPixelSize = if (isTv) 384 else 720,
                         )
                     }
                 }
@@ -3728,13 +3782,10 @@ fun HomeScreen(
                 val phoneGridDensity = LocalGridDensity.current
                 LazyVerticalGrid(
                 if (isTv) {
-                    // 横卡列数随屏宽/密度档（gridColumns
-                    // 已含密度偏移）：960dp 标准 5 列、
-                    // 大卡 4、紧凑 6，宽屏递增；旧写死
-                    // 5 列让网格密度设置在首页成假开关
-                    GridCells.Fixed(
-                        (columns - 1).coerceIn(4, 7),
-                    )
+                    // 10130 TV 子网格竖版海报（老板定，
+                    // 横卡裁切标题压图被否）：gridColumns
+                    // 960dp 标准 6 列，密度档偏移照常
+                    GridCells.Fixed(columns)
                 } else if (LocalIsPad.current) {
                     GridCells.Fixed(columns)
                 } else {
@@ -3749,16 +3800,16 @@ fun HomeScreen(
                 Modifier.fillMaxSize(),
                 state = homeGridState,
                 contentPadding = PaddingValues(
-                    start = if (isTv) 8.dp else 16.dp,
-                    end = if (isTv) 8.dp else 16.dp,
-                    top = if (isTv) 4.dp else 8.dp, // 305 避悬浮胶囊
-                    bottom = if (isTv) 24.dp else 96.dp,
+                    start = if (isTv) 4.dp else 16.dp,
+                    end = if (isTv) 4.dp else 16.dp,
+                    top = if (isTv) 2.dp else 8.dp,
+                    bottom = if (isTv) 16.dp else 96.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(
-                    if (isTv) 8.dp else 12.dp,
+                    if (isTv) 6.dp else 12.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(
-                    if (isTv) 10.dp else 18.dp,
+                    if (isTv) 12.dp else 18.dp,
                 ),
             ) {
                 if (wholeScroll) {
@@ -3777,6 +3828,13 @@ fun HomeScreen(
                             span = { GridItemSpan(maxLineSpan) },
                             key = "home-hero",
                         ) {
+                            Box(
+                                Modifier.onFocusChanged {
+                                    if (isTv && it.hasFocus) {
+                                        tvGridCardFocused = false
+                                    }
+                                },
+                            ) {
                             HeroCarousel(
                                 heroItems, sourceName,
                                 doubanScores = doubanScores,
@@ -3794,6 +3852,7 @@ fun HomeScreen(
                                     currentHero = it
                                 },
                             ) { d, _ -> openFromHome(d) }
+                            }
                         }
                     }
                     if (showHistory) {
@@ -3810,7 +3869,9 @@ fun HomeScreen(
                             key = "home-categories",
                         ) { CategoryMosaicSection() }
                     }
-                    if (showStickyBar) {
+                    // 10130 TV 分类不露：网格内不放分类条，
+                    // 焦点下移子网格才悬浮吸顶（见 stickyPinned）
+                    if (showStickyBar && !isTv) {
                         item(
                             span = { GridItemSpan(maxLineSpan) },
                             key = "home-sticky",
@@ -3871,7 +3932,7 @@ fun HomeScreen(
                         ) {
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .padding(top = 6.dp),
+                                    .padding(start = if (isTv) 8.dp else 0.dp, top = 6.dp),
                                 verticalAlignment =
                                     Alignment.CenterVertically,
                             ) {
@@ -4037,12 +4098,13 @@ fun HomeScreen(
                         drama, blurCover = blurCovers,
                         wide = !isTv && !LocalIsPad.current &&
                             phoneGridDensity != "compact",
-                        tvLandscape = isTv,
+                        // 10130 TV 子网格竖版海报标题卡下
+                        tvLandscape = false,
                         // 集数口径：完结「已完结 · 全N集」、
                         // 未完结源 remark/更新至N集，与评分
                         // 年份同行；旧版恒「更新至」且新集
                         // 徽标按年份猜，完结剧也挂新集
-                        tvOverlaySub = listOf(
+                        tvOverlaySub = if (isTv) "" else listOf(
                             com.lvguo.video.data.DetailText
                                 .episodeBadge(
                                     drama.finished, drama.remark,
@@ -4056,7 +4118,11 @@ fun HomeScreen(
                         tvNewBadge = isTv && !drama.finished &&
                             drama.remark.contains("新"),
                         doubanScore = doubanScores[drama.id] ?: "",
-                        modifier = when {
+                        modifier = Modifier.onFocusChanged {
+                            if (isTv && it.hasFocus) {
+                                tvGridCardFocused = true
+                            }
+                        }.then(when {
                             drama.id == restoreFocusId ->
                                 Modifier.tvInitialFocusOnce(
                                     restoreFocusGuard,
@@ -4072,7 +4138,7 @@ fun HomeScreen(
                                     homeInitialFocusGuard,
                                 )
                             else -> Modifier
-                        },
+                        }),
                     ) { openCard(drama, index) }
                 }
                 if (hasMore) item(span = { GridItemSpan(maxLineSpan) }) {
@@ -4174,9 +4240,9 @@ fun HomeScreen(
                 Modifier.align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .padding(
-                        start = if (isTv) 8.dp else 16.dp,
-                        end = if (isTv) 8.dp else 16.dp,
-                        top = 6.dp,
+                        start = if (isTv) 4.dp else 16.dp,
+                        end = if (isTv) 4.dp else 16.dp,
+                        top = if (isTv) 2.dp else 6.dp,
                     ),
             ) {
                 StickyCategoryBar(

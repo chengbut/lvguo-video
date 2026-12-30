@@ -1474,9 +1474,9 @@ fun LvguoApp(
                 if (isTv && playRequest == null &&
                     appState.webPlayRequest == null &&
                     !tvShortFullscreen) {
-                    // overscan 安全边距：左右 48/上下 32，
+                    // overscan 安全边距：左右 24/上下 16（10130 老板真机四周蓝边太宽收窄铺满），
                     // 导航胶囊与内容都不贴屏边（真机反馈贴边）
-                    PaddingValues(horizontal = 48.dp, vertical = 32.dp)
+                    PaddingValues(horizontal = 24.dp, vertical = 16.dp)
                 } else {
                     PaddingValues(0.dp)
                 }

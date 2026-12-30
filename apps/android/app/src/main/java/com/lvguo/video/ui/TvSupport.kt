@@ -231,10 +231,10 @@ fun Modifier.tvContentExitUpToTab(
  * 标题常显。对比环 outline 经 drawWithCache 按尺寸缓存，
  * draw 阶段零分配；只挂获焦项，失焦零绘制成本。
  */
-private const val TV_FOCUS_MAX_SCALE = 1.08f
+private const val TV_FOCUS_MAX_SCALE = 1.10f
 private const val TV_FOCUS_CONTROL_MAX_SCALE = 1.10f
-private val TV_FOCUS_BORDER_WIDTH = 3.dp
-private const val TV_FOCUS_ANIM_MS = 160
+private val TV_FOCUS_BORDER_WIDTH = 4.dp
+private const val TV_FOCUS_ANIM_MS = 100
 
 private fun Modifier.tvFocusContrastRing(
     shape: Shape,
