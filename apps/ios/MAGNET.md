@@ -73,3 +73,4 @@ CI 补丁（只打克隆副本，锚点断言防上游变更静默失效）：
   系统挂起即停（不做后台下载保活）。
 
 <!-- build272 retrigger: previous run cancelled in queue -->
+<!-- build272 retrigger2 -->
