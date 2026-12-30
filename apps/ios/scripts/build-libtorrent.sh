@@ -57,6 +57,7 @@ fi
 # 依赖：cmake + boost 头文件（libtorrent 只用
 # boost 头文件，桥工程 HEADER_SEARCH_PATHS
 # 已含 /opt/homebrew/include）
+echo "::notice::stage $(date +%H:%M:%S) if"
 if ! command -v cmake >/dev/null 2>&1; then
   brew install cmake
 fi
@@ -70,6 +71,7 @@ xcodebuild -version
 
 WORK="$(mktemp -d)"
 echo "workdir: $WORK"
+echo "::notice::stage $(date +%H:%M:%S) git"
 git clone --filter=blob:none \
   https://github.com/XITRIX/LibTorrent-Swift.git \
   "$WORK/src"
@@ -152,10 +154,11 @@ PYEOF
 # 生成 libtorrent 的 Xcode 工程到桥工程预期的
 # libtorrent-build/（桥 pbxproj 以相对路径引用
 # libtorrent-build/libtorrent.xcodeproj）
+echo "::notice::stage $(date +%H:%M:%S) cmake"
 cmake -S "$WORK/src/Thirdparty/libtorrent" \
   -B "$WORK/src/libtorrent-build" \
   -G Xcode \
-  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_BUILD_TYPE=MinSizeRel \
   -DCMAKE_CXX_STANDARD=17 \
   -DBUILD_SHARED_LIBS=OFF \
   -Ddeprecated-functions=OFF \
@@ -167,8 +170,8 @@ cmake -S "$WORK/src/Thirdparty/libtorrent" \
   -DBOOST_ROOT="$BOOST_ROOT" \
   -DCMAKE_CXX_FLAGS="-DTORRENT_HAVE_MMAP=0 -DNDEBUG" \
   -DCMAKE_XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-  -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS="iphoneos" \
-  -DCMAKE_XCODE_ATTRIBUTE_ARCHS="arm64"
+  -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS="iphoneos iphonesimulator" \
+  -DCMAKE_XCODE_ATTRIBUTE_ARCHS="\$(ARCHS_STANDARD)"
 
 # 编桥框架（静态形态：链进主程序，不需嵌入
 # Frameworks，侧载重签少一处动态库签名面；
@@ -177,7 +180,8 @@ cmake -S "$WORK/src/Thirdparty/libtorrent" \
 # 上游开着它编的是动态框架，静态形态下
 # 验证器多一处无谓失败面，头文件问题消费
 # 侧编译照样会报
-xcodebuild build \
+echo "::notice::stage $(date +%H:%M:%S) xcodebuild"
+xcodebuild build -parallelizeTargets \
   -project "$WORK/src/LibTorrent.xcodeproj" \
   -scheme LibTorrent \
   -configuration Release \
@@ -189,7 +193,10 @@ xcodebuild build \
   MACH_O_TYPE=staticlib \
   ENABLE_MODULE_VERIFIER=NO \
   IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-  ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+  ONLY_ACTIVE_ARCH=YES \
+  ARCHS=arm64 \
+  COMPILER_INDEX_STORE_ENABLE=NO \
+  GCC_OPTIMIZATION_LEVEL=s \
   2>&1 | tee "$WORK/libtorrent-build.log"
 
 FRAMEWORK="$(find "$WORK/dd/Build/Products" \
