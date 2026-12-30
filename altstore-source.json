@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "266",
+          "date": "2026-12-30",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.0(266)：CatTV界面对齐，横版图简介评分，详情一屏选集定位，设置真生效。真机未验",
+          "size": 16553149,
+          "version": "1.0.0"
+        },
+        {
           "buildVersion": "264",
           "date": "2026-12-29",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
