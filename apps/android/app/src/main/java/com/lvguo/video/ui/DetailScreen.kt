@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,6 +60,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import com.lvguo.video.data.DetailActor
 import com.lvguo.video.data.DetailText
 import com.lvguo.video.data.UiSeasonEntry
 import kotlinx.coroutines.Dispatchers
@@ -135,6 +137,12 @@ fun DetailScreen(
     onOpenResources: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     danmakuEnabled: Boolean = true,
+    /**
+     * 521 演职（手机详情演职行）：UiDrama 无演员字段，
+     * 经此入参扩展由 AppState.detailActors 透传
+     * （源给/补源/维基补图合并结果）；TV 不显。
+     */
+    actors: List<DetailActor> = emptyList(),
 ) {
     val isTv = LocalIsTv.current
     // TV 详情集 JSON 解析挪后台预计算：每集 rawJson 的
@@ -511,7 +519,6 @@ fun DetailScreen(
             WindowInsets.navigationBars.getBottom(this).toDp()
         }
         // 286 封面缩小（旧 0.24/84-120 占高挤选集），宽屏仍封顶
-        val posterW = (maxWidth * 0.20f).coerceIn(72.dp, 96.dp)
         val contentMax = when {
             // TV 大屏放宽到 1100：旧 760 在 960dp 宽电视上
             // 只用中间一截、选集格被挤小
@@ -579,167 +586,225 @@ fun DetailScreen(
                         )
                     }
                 } else {
-                // 导航行：玻璃圆钮返回/分享（iOS inline 标题栏）
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = pagePad, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        Modifier.size(44.dp)
-                            .tvFocusHighlight(RoundedCornerShape(50))
-                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .semantics {
-                                role = Role.Button
-                                contentDescription = "返回"
-                            }
-                            .clickable { onBack() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp,
-                            tint = MaterialTheme.colorScheme.onSurface)
-                    }
-                    // 286 删冗余「详情」标题（头部卡已有剧名），
-                    // 只留返回/分享，高度还给封面与选集
-                    Spacer(Modifier.weight(1f))
-                    Box(
-                        Modifier.size(44.dp)
-                            .tvFocusHighlight(RoundedCornerShape(50))
-                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .semantics {
-                                role = Role.Button
-                                contentDescription = "分享"
-                            }
-                            .clickable { onShare() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        LvIconView(LvIcon.SHARE, size = 18.dp,
-                            tint = MaterialTheme.colorScheme.onSurface)
-                    }
+                // 521 手机详情整宽竖版海报贴顶：coverUrl
+                // 优先、backdrop 兜底，约 340dp；返回/分享
+                // 悬浮海报上（带状态栏内边距，MainActivity
+                // 详情分支已去状态栏垫），标题/元信息压
+                // 图底渐变，收藏随标题行。TV 头部不变。
+                val statusTop = with(LocalDensity.current) {
+                    WindowInsets.statusBars
+                        .getTop(this).toDp()
                 }
-                // 头部卡（286 紧凑）：封面+标题/收藏、集数与追剧同行，
-                // 简介移到卡内全宽（旧版挤在封面右侧窄栏、右偏且
-                // 展开独占一行，卡下再空一截，选集被顶到屏外）
-                Column(
-                    Modifier.fillMaxWidth().padding(horizontal = pagePad)
-                        .glassSurface(RoundedCornerShape(24.dp), elevation = 4.dp)
-                        .padding(12.dp),
+                Box(
+                    Modifier.fillMaxWidth().height(340.dp),
                 ) {
-                    Row {
-                        CoverImage(
-                            drama.coverUrl, drama.title,
-                            Modifier.size(width = posterW, height = posterW * 1.42f)
-                                .clip(RoundedCornerShape(16.dp)),
-                            blur = blurCover,
-                            maxPixelSize = 384,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.Top) {
-                                Text(
-                                    drama.title.ifBlank { "短剧" },
-                                    fontSize = 17.sp, lineHeight = 22.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
+                    CoverImage(
+                        drama.coverUrl.ifBlank {
+                            drama.backdropUrl
+                        },
+                        drama.title,
+                        Modifier.fillMaxSize(),
+                        blur = blurCover,
+                        maxPixelSize = 720,
+                        alignment = Alignment.TopCenter,
+                    )
+                    // 顶渐变衬悬浮钮/状态栏图标可读
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .height(110.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color.Black.copy(
+                                            alpha = 0.38f,
+                                        ),
+                                        Color.Transparent,
+                                    ),
+                                ),
+                            ),
+                    )
+                    // 图底渐变衬标题/元信息
+                    Box(
+                        Modifier.align(Alignment.BottomCenter)
+                            .fillMaxWidth().height(190.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color.Transparent,
+                                        Color.Black.copy(
+                                            alpha = 0.82f,
+                                        ),
+                                    ),
+                                ),
+                            ),
+                    )
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(
+                                start = pagePad, end = pagePad,
+                                top = statusTop + 8.dp,
+                            ),
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(44.dp)
+                                .glassSurface(
+                                    RoundedCornerShape(50),
+                                    elevation = 2.dp,
                                 )
-                                Spacer(Modifier.width(4.dp))
-                                Box(
-                                    Modifier.size(44.dp)
-                                        .tvFocusHighlight(RoundedCornerShape(50))
-                                        .semantics {
-                                            role = Role.Button
-                                            contentDescription = if (isFavorite) {
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "返回"
+                                }
+                                .clickable { onBack() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LvIconView(
+                                LvIcon.CHEVRON_LEFT,
+                                size = 18.dp,
+                                tint = Color.White,
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Box(
+                            Modifier.size(44.dp)
+                                .glassSurface(
+                                    RoundedCornerShape(50),
+                                    elevation = 2.dp,
+                                )
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "分享"
+                                }
+                                .clickable { onShare() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LvIconView(
+                                LvIcon.SHARE, size = 18.dp,
+                                tint = Color.White,
+                            )
+                        }
+                    }
+                    Column(
+                        Modifier.align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(
+                                start = pagePad, end = pagePad,
+                                bottom = 14.dp,
+                            ),
+                    ) {
+                        Row(
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                drama.title.ifBlank { "短剧" },
+                                fontSize = 24.sp,
+                                lineHeight = 30.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 2,
+                                overflow =
+                                    TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Box(
+                                Modifier.size(44.dp)
+                                    .semantics {
+                                        role = Role.Button
+                                        contentDescription =
+                                            if (isFavorite) {
                                                 "取消收藏"
                                             } else {
                                                 "收藏"
                                             }
-                                            selected = isFavorite
-                                        }
-                                        .clickable { onToggleFavorite() },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    LvIconView(
-                                        if (isFavorite) LvIcon.STAR_FILL else LvIcon.STAR,
-                                        size = 18.dp,
-                                        tint = if (isFavorite) primary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            val meta = listOf(
-                                drama.score.takeIf { it.isNotBlank() }
-                                    ?.let { "★ $it" } ?: "",
-                                drama.year,
-                                DetailText.episodeBadge(
-                                    drama.finished, drama.remark,
-                                    maxOf(
-                                        drama.totalEpisodes,
-                                        chapters.size,
-                                    ),
-                                ),
-                            ).filter { it.isNotBlank() }.joinToString(" · ")
-                            // 集数/评分/年份与追剧同行，不再各占一行
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (meta.isNotBlank()) {
-                                    Text(
-                                        meta, fontSize = 13.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                } else {
-                                    Spacer(Modifier.weight(1f))
-                                }
-                                // 496 追剧功能全去除：详情不再有追剧钮
-                            }
-                            if (drama.tags.isNotEmpty()) {
-                                Spacer(Modifier.height(6.dp))
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    drama.tags.take(4).forEach { tag ->
-                                        Text(
-                                            tag, fontSize = 11.sp,
-                                            modifier = Modifier
-                                                .background(
-                                                    MaterialTheme.colorScheme.onSurface
-                                                        .copy(alpha = 0.06f),
-                                                    RoundedCornerShape(50),
-                                                )
-                                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                                        )
+                                        selected = isFavorite
                                     }
-                                }
-                            }
-                        }
-                    }
-                    if (drama.desc.isNotBlank()) {
-                        Spacer(Modifier.height(8.dp))
-                        // 简介全宽两行，展开/收起与简介同行靠右，
-                        // 不再右偏窄栏+展开独占一行；短简介全显时
-                        // 不挂无用的展开钮（无内容被折叠）
-                        Row(verticalAlignment = Alignment.Top) {
-                            Text(
-                                drama.desc, fontSize = 13.sp, lineHeight = 18.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = if (expanded) Int.MAX_VALUE else 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (expanded || drama.desc.length > 36) {
-                                Text(
-                                    if (expanded) "收起" else "展开",
-                                    fontSize = 12.sp, fontWeight = FontWeight.Medium,
-                                    color = primary,
-                                    modifier = Modifier
-                                        .tvFocusHighlight(RoundedCornerShape(6.dp))
-                                        .heightIn(min = 44.dp)
-                                        .clickable { expanded = !expanded }
-                                        .padding(start = 8.dp, end = 4.dp, top = 2.dp, bottom = 8.dp),
+                                    .clickable {
+                                        onToggleFavorite()
+                                    },
+                                contentAlignment =
+                                    Alignment.Center,
+                            ) {
+                                LvIconView(
+                                    if (isFavorite) {
+                                        LvIcon.STAR_FILL
+                                    } else {
+                                        LvIcon.STAR
+                                    },
+                                    size = 20.dp,
+                                    tint = Color.White,
                                 )
                             }
+                        }
+                        val meta = listOf(
+                            drama.score.takeIf {
+                                it.isNotBlank()
+                            }?.let { "★ $it" } ?: "",
+                            drama.year,
+                            DetailText.episodeBadge(
+                                drama.finished, drama.remark,
+                                maxOf(
+                                    drama.totalEpisodes,
+                                    chapters.size,
+                                ),
+                            ),
+                        ).filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                        if (meta.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                meta, fontSize = 13.sp,
+                                color = Color.White.copy(
+                                    alpha = 0.85f,
+                                ),
+                                maxLines = 1,
+                                overflow =
+                                    TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                if (drama.desc.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = pagePad),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Text(
+                            drama.desc, fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            color = MaterialTheme
+                                .colorScheme.onSurfaceVariant,
+                            maxLines = if (expanded) {
+                                Int.MAX_VALUE
+                            } else {
+                                2
+                            },
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (expanded ||
+                            drama.desc.length > 36
+                        ) {
+                            Text(
+                                if (expanded) "收起" else "展开",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = primary,
+                                modifier = Modifier
+                                    .heightIn(min = 44.dp)
+                                    .clickable {
+                                        expanded = !expanded
+                                    }
+                                    .padding(
+                                        start = 8.dp, end = 4.dp,
+                                        top = 2.dp, bottom = 8.dp,
+                                    ),
+                            )
                         }
                     }
                 }
@@ -960,6 +1025,88 @@ fun DetailScreen(
                             .padding(12.dp),
                     )
                     Spacer(Modifier.height(8.dp))
+                }
+                // 521 演职行（手机，选集上方）：有照片
+                // 52 圆头像+名字，没照片只名字胶囊、
+                // 不挂灰头像；无演职整行不出现。TV 不显。
+                if (!isTv && actors.isNotEmpty()) {
+                    Column(Modifier.padding(horizontal = pagePad)) {
+                        Text(
+                            "演职", fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme
+                                .colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        LazyRow(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(12.dp),
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                        ) {
+                            itemsIndexed(
+                                actors.take(20),
+                                key = { index, actor ->
+                                    "$index:" + actor.name
+                                },
+                            ) { _, actor ->
+                                if (actor.photoUrl.isNotBlank()) {
+                                    Column(
+                                        Modifier.width(64.dp),
+                                        horizontalAlignment =
+                                            Alignment
+                                                .CenterHorizontally,
+                                    ) {
+                                        CoverImage(
+                                            actor.photoUrl,
+                                            actor.name,
+                                            Modifier.size(52.dp)
+                                                .clip(
+                                                    RoundedCornerShape(
+                                                        50,
+                                                    ),
+                                                ),
+                                            maxPixelSize = 160,
+                                        )
+                                        Spacer(
+                                            Modifier.height(4.dp),
+                                        )
+                                        Text(
+                                            actor.name,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow =
+                                                TextOverflow
+                                                    .Ellipsis,
+                                        )
+                                    }
+                                } else {
+                                    Box(
+                                        Modifier
+                                            .glassSurface(
+                                                RoundedCornerShape(
+                                                    50,
+                                                ),
+                                                elevation = 2.dp,
+                                            )
+                                            .padding(
+                                                horizontal = 14.dp,
+                                                vertical = 8.dp,
+                                            ),
+                                        contentAlignment =
+                                            Alignment.Center,
+                                    ) {
+                                        Text(
+                                            actor.name,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
                 }
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = pagePad),
@@ -1312,6 +1459,115 @@ fun DetailScreen(
                 }
                 }
             }
+            // 521 资料块（手机，选集下方）：格子与选集
+            // 格同 glassSurface/同圆角 16/同高 48，
+            // 不套白卡；字段年份/评分/集数/来源/标签，
+            // 空值过滤，全空整块不出现。TV 不显。
+            if (!isTv) {
+                val episodeCount = maxOf(
+                    drama.totalEpisodes, chapters.size,
+                )
+                val infoFields = listOf(
+                    "年份" to drama.year,
+                    "评分" to drama.score,
+                    "集数" to if (episodeCount > 0) {
+                        "${episodeCount}集"
+                    } else {
+                        ""
+                    },
+                    "来源" to sourceName,
+                    "标签" to drama.tags
+                        .filter { it.isNotBlank() }
+                        .joinToString("、"),
+                ).filter { it.second.isNotBlank() }
+                if (infoFields.isNotEmpty()) {
+                    item(key = "detail-info") {
+                        Column(
+                            Modifier.padding(
+                                horizontal = pagePad,
+                            ),
+                        ) {
+                            Spacer(Modifier.height(16.dp))
+                            Text(
+                                "资料", fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme
+                                    .colorScheme.onSurface,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            infoFields.chunked(episodeColumns)
+                                .forEachIndexed { rowIndex, row ->
+                                    if (rowIndex > 0) {
+                                        Spacer(
+                                            Modifier.height(8.dp),
+                                        )
+                                    }
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement =
+                                            Arrangement
+                                                .spacedBy(8.dp),
+                                    ) {
+                                        row.forEach { (label, value) ->
+                                            Column(
+                                                Modifier.weight(1f)
+                                                    .height(48.dp)
+                                                    .glassSurface(
+                                                        RoundedCornerShape(
+                                                            16.dp,
+                                                        ),
+                                                        elevation =
+                                                            2.dp,
+                                                    )
+                                                    .padding(
+                                                        horizontal =
+                                                            8.dp,
+                                                        vertical =
+                                                            6.dp,
+                                                    ),
+                                                verticalArrangement =
+                                                    Arrangement
+                                                        .Center,
+                                            ) {
+                                                Text(
+                                                    label,
+                                                    fontSize = 10.sp,
+                                                    lineHeight =
+                                                        12.sp,
+                                                    color = MaterialTheme
+                                                        .colorScheme
+                                                        .onSurfaceVariant,
+                                                    maxLines = 1,
+                                                )
+                                                Text(
+                                                    value,
+                                                    fontSize = 13.sp,
+                                                    lineHeight =
+                                                        16.sp,
+                                                    fontWeight =
+                                                        FontWeight
+                                                            .SemiBold,
+                                                    maxLines = 1,
+                                                    overflow =
+                                                        TextOverflow
+                                                            .Ellipsis,
+                                                )
+                                            }
+                                        }
+                                        repeat(
+                                            episodeColumns -
+                                                row.size,
+                                        ) {
+                                            Spacer(
+                                                Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
+                                }
+                        }
+                    }
+                }
+            }
             if (isTv && related.isNotEmpty()) {
                 item(key = "related") {
                     Column(Modifier.padding(horizontal = pagePad)) {
@@ -1356,7 +1612,10 @@ fun DetailScreen(
                 // 266 底部避让按设备算：双胶囊高约 52 + 上下
                 // 间距 16 + 导航栏 inset，末行选集不被遮挡，
                 // 也不再写死 112 在手势条设备上空一大截
-                Spacer(Modifier.height(if (isTv) 56.dp else 76.dp + navBottom))
+                // 521 最下空白收掉：手机只留继续播放
+                // 胶囊本体高（约 60）+导航栏+4 间距，
+                // 末行资料/选集不被遮也不空一大截
+                Spacer(Modifier.height(if (isTv) 56.dp else 64.dp + navBottom))
             }
         }
       }
@@ -1370,10 +1629,18 @@ fun DetailScreen(
             Modifier.align(Alignment.BottomCenter).lvEntrance()
                 .widthIn(max = if (isTv) 1100.dp else 760.dp).fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                // 521 贴底：底距收到 6（导航栏垫在外）
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 6.dp)
                 .tvInitialFocus(drama.id)
                 .tvFocusHighlight(RoundedCornerShape(50))
-                .glassSurface(RoundedCornerShape(50), elevation = 8.dp, specular = true, solid = true)
+                // 521 clear 玻璃近似：去 solid，dense+
+                // specular+主题 tint，透出底下内容
+                .glassSurface(RoundedCornerShape(50), elevation = 8.dp, specular = true, dense = true)
+                .background(
+                    MaterialTheme.colorScheme.primary
+                        .copy(alpha = 0.14f),
+                    RoundedCornerShape(50),
+                )
                 .semantics {
                     role = Role.Button
                     contentDescription = fullPlayTitle

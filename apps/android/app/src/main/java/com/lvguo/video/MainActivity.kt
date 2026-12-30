@@ -1437,7 +1437,8 @@ fun LvguoApp(
         // 栏图标明暗：feed/播放器深底恒浅图标；内容页随主题
         // （浅色深图标、深色浅图标），切 tab/进出子页即时跟随
         val view = LocalView.current
-        val lightBarIcons = immersive || dark
+        // 521 详情海报贴顶+顶渐变，状态栏图标恒浅
+        val lightBarIcons = immersive || dark || showingDetail
         SideEffect {
             (context as? android.app.Activity)?.window?.let { w ->
                 val controller = androidx.core.view.WindowCompat
@@ -1507,11 +1508,10 @@ fun LvguoApp(
                     .then(
                         when {
                             immersive || isTv -> Modifier
+                            // 521 详情手机海报贴顶：去状态栏
+                            // 垫（返回/分享悬浮海报上自带
+                            // 状态栏内边距），只留挖孔横垫
                             showingDetail -> Modifier
-                                .windowInsetsPadding(
-                                    WindowInsets.statusBars
-                                        .only(WindowInsetsSides.Top)
-                                )
                                 .windowInsetsPadding(
                                     WindowInsets.displayCutout
                                         .only(WindowInsetsSides.Horizontal)
@@ -1718,31 +1718,21 @@ fun LvguoApp(
                                     emptyList()
                                 }
                             },
-                            // TV 共用源画质注入：只 TV 且
-                            // 非本地下载才查勾选共用源，
-                            // 手机恒空不查不显（PlayerScreen
-                            // 内再做一层 isTv 门控）
-                            onSharedQualityVariants = {
-                                if (isTv &&
-                                    req.chapterVariants.isEmpty()
-                                ) {
+                            // 521 共用画质：手机开画质面板
+                            // 才调（PlayerScreen 内 !isTv
+                            // 门控），本地下载不查共用源
+                            sourceName = appState.modules
+                                .firstOrNull {
+                                    it.id == req.drama.source
+                                }?.name ?: req.drama.source,
+                            onLoadSharedQuality = { idx, label ->
+                                if (req.chapterVariants.isEmpty()) {
                                     appState.sharedQualityVariants(
-                                        req.drama,
-                                        effective.chapters,
-                                        it,
+                                        req.drama, idx, label,
                                     )
                                 } else {
                                     emptyList()
                                 }
-                            },
-                            sourceName = if (isTv) {
-                                appState.sourceDisplayName(
-                                    req.drama.source.ifEmpty {
-                                        appState.currentSourceId
-                                    },
-                                )
-                            } else {
-                                ""
                             },
                             onLoadDanmaku = { chapterIndex, callback ->
                                 appState.loadDanmaku(
@@ -1881,6 +1871,7 @@ fun LvguoApp(
                         ) {
                         ResourcesScreen(
                         modules = appState.modules,
+                        sharedHistorySources = appState.settings.sharedHistorySources,
                         onBack = {
                             if (exitingKey == null) {
                                 exitingKey = "resources"
@@ -1903,10 +1894,6 @@ fun LvguoApp(
                         onSetShortVideoMode = { m, on ->
                             appState.setShortVideoMode(m.id, on)
                         },
-                        // 共用勾选源在资源页单独分组置顶
-                        // （TV/手机同口径）
-                        sharedHistorySources = appState.settings
-                            .sharedHistorySources,
                         )
                         }
                     }
@@ -2074,6 +2061,16 @@ fun LvguoApp(
                                 tab = Tab.MINE
                             },
                             danmakuEnabled = settings.danmakuEnabled,
+                            // 521 演职透传（UiDrama 无演员
+                            // 字段，详情入参扩展；只认本剧）
+                            actors = if (
+                                appState.detailDrama?.id ==
+                                detail.id
+                            ) {
+                                appState.detailActors
+                            } else {
+                                emptyList()
+                            },
                         )
                         }
                         }

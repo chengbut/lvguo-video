@@ -116,6 +116,30 @@ data class UiRankingItem(
 )
 
 /**
+ * 521 详情演职一行：UiDrama（HomeScreen）无演员字段，
+ * 详情侧经 AppState.detailActors -> DetailScreen 入参
+ * 扩展透传，不改 UiDrama。photoUrl 空 = 无照片
+ * （详情只显名字胶囊，不挂灰头像）。
+ */
+data class DetailActor(
+    val name: String,
+    val photoUrl: String = "",
+)
+
+/**
+ * 521 共用画质一组：UiVariant（HomeScreen）无来源字段，
+ * 变体来源标识用本包装类型带 sourceId/sourceName，
+ * 且异源变体 id 另赋 "shared:<sourceId>:<原id>"
+ * （见 sharedQualityVariants），播放页据此判当前播
+ * 变体属哪源，选中按源+URL 判定。
+ */
+data class SharedQualityGroup(
+    val sourceId: String,
+    val sourceName: String,
+    val variants: List<UiVariant>,
+)
+
+/**
  * 应用内迷你播放器状态（4.29）：点「迷你窗」或系统 PiP 点窗
  * 回 App 时登记当前集并自动回该剧详情页，MainActivity 在
  * 详情/任意页右下角渲染小窗，PlaybackHolder 的同一播放器
@@ -1230,6 +1254,20 @@ class AppState(context: Context) {
         private set
     var detailLoading by mutableStateOf(false)
         private set
+    /** 521 当前详情演职（源给/补源/维基补图合并结果，
+     *  只认 detailRequestId 那部剧，换剧先清防串）。 */
+    var detailActors by mutableStateOf<List<DetailActor>>(
+        emptyList(),
+    )
+        private set
+    private val detailActorEnriching =
+        java.util.Collections.synchronizedSet(
+            mutableSetOf<String>(),
+        )
+    /** 521 演职补全节流：同剧 10 分钟只补一轮，
+     *  无演员剧不每次进详情重复打共用源/维基。 */
+    private val detailActorEnrichAt =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** 全屏播放页当前变体；playVariantsChapter 指明它们属于哪一集，防切集串流。 */
     var playDramaId by mutableStateOf("")
         private set
@@ -3598,8 +3636,7 @@ class AppState(context: Context) {
                 ensureCurrentModule()
                 // 511 开应用当前源为 18+ 且未解锁：
                 // 先弹密码页，首页挂起不加载成人内容
-                // （7 天解锁期内重启不弹，过期才弹）
-                if (!adultGate.isUnlocked() &&
+                if (!AdultGate.sessionUnlocked &&
                     moduleStore.currentModule
                         ?.manifest?.adult == true
                 ) {
@@ -6234,6 +6271,11 @@ class AppState(context: Context) {
         }
         detailRequestId = drama.id
         detailDrama = drama
+        // 521 演职先认本剧原始缓存（预取详情已带演员
+        // 时秒显），无缓存清上一剧防串
+        detailActors = dramaRaw[drama.id]?.let {
+            actorsOf(it)
+        } ?: emptyList()
         detailChapters = chaptersRaw[drama.id]?.map { it.toUi() } ?: emptyList()
         // 已预取到选集：立即展示，后台静默刷新，不转圈
         detailLoading = detailChapters.isEmpty()
@@ -6249,6 +6291,13 @@ class AppState(context: Context) {
             System.currentTimeMillis() - fetchedAt < 300_000L
         ) {
             detailLoading = false
+            // 521 吃新鲜缓存不重拉详情，演职补源/补图
+            // 仍后台跑（手机专用，TV 不查不占池）
+            if (!tvDevice) {
+                dramaRaw[drama.id]?.let {
+                    enrichDetailActors(drama, it)
+                }
+            }
             return
         }
         val startedAt = System.currentTimeMillis()
@@ -6306,6 +6355,12 @@ class AppState(context: Context) {
                 )
                 if (detailRequestId != drama.id) return@launch
                 detailDrama = cacheAndMap(loaded.first)
+                // 521 演职透传上屏+后台补源补图（手机
+                // 专用；失败静默不挡详情/选集）
+                if (!tvDevice) {
+                    detailActors = actorsOf(loaded.first)
+                    enrichDetailActors(drama, loaded.first)
+                }
                 // 439 空集不覆盖已有好选集（fetchDetail
                 // 已保缓存，这里再守一层上屏）
                 if (loaded.second.isNotEmpty() ||
@@ -6439,6 +6494,40 @@ class AppState(context: Context) {
         val engine = engineFor(drama)
             ?: throw ModuleException("该剧所属模块不可用（未安装或已停用）")
         val detail = engine.detail(sourceIdOf(drama))
+        // 521 演职合并：详情给名单认详情（照片缺位
+        // 用旧缓存同名照片填），详情没给认旧缓存，
+        // 不被空返回清掉已补好的演职
+        val oldRaw = dramaRaw[drama.id]
+        val mergedActors: List<String>
+        val mergedActorPhotos: List<String>
+        if (detail.drama.actors.isNotEmpty()) {
+            mergedActors = detail.drama.actors
+            val oldPhotos = oldRaw?.let {
+                it.actors.zip(
+                    it.actorPhotoURLs +
+                        List(
+                            maxOf(
+                                0,
+                                it.actors.size -
+                                    it.actorPhotoURLs.size,
+                            ),
+                        ) { "" },
+                ).toMap()
+            } ?: emptyMap()
+            mergedActorPhotos = mergedActors.mapIndexed {
+                    index, name ->
+                detail.drama.actorPhotoURLs
+                    .getOrElse(index) { "" }
+                    .ifEmpty { oldPhotos[name] ?: "" }
+            }
+        } else {
+            mergedActors = oldRaw?.actors ?: emptyList()
+            mergedActorPhotos = mergedActors.mapIndexed {
+                    index, _ ->
+                oldRaw?.actorPhotoURLs
+                    ?.getOrElse(index) { "" } ?: ""
+            }
+        }
         val merged = detail.drama.copy(
             id = detail.drama.id.ifEmpty { drama.id },
             source = detail.drama.source.ifEmpty { drama.source },
@@ -6461,6 +6550,8 @@ class AppState(context: Context) {
                 // 不被空返回清成0
                 else -> drama.totalEpisodes
             },
+            actors = mergedActors,
+            actorPhotoURLs = mergedActorPhotos,
         )
         dramaRaw[drama.id] = merged
         if (merged.id != drama.id) dramaRaw[merged.id] = merged
@@ -6491,6 +6582,419 @@ class AppState(context: Context) {
             prefindDouyinFree(drama.copy(title = merged.title))
         }
         return merged to effectiveChapters
+    }
+
+    /** 521 DramaItem 平行表 -> 详情演职行。 */
+    private fun actorsOf(item: DramaItem): List<DetailActor> =
+        item.actors.mapIndexed { index, name ->
+            DetailActor(
+                name = name,
+                photoUrl = item.actorPhotoURLs
+                    .getOrElse(index) { "" },
+            )
+        }.filter { it.name.isNotBlank() }
+
+    /**
+     * 521 演职补全（手机详情专用，TV 不调用）：
+     * 本源详情名单/照片不全时，串行只查勾选共用源
+     * （当前源须在勾选集，口径同共用历史；非 18+、
+     * 已装启用）同名剧详情合并演员与照片，仍缺照片
+     * 再查维基百科外部人物图（精确同名+描述含演员
+     * 类词，本机缓存）。18+ 源不外查（共用集本就
+     * 排除 18+，维基也不查）。全程失败静默，只更新
+     * 仍停留在本剧详情的演职行，不挡选集/播放。
+     */
+    private fun enrichDetailActors(
+        drama: UiDrama, item: DramaItem,
+    ) {
+        if (tvDevice) return
+        val source = drama.source.ifEmpty {
+            moduleStore.currentSourceId
+        }
+        // 18+ 不外查：补源与维基都不走
+        if (manifestFor(source)?.adult == true) return
+        val initial = actorsOf(item)
+        if (initial.isNotEmpty() &&
+            initial.all { it.photoUrl.isNotBlank() }
+        ) {
+            return
+        }
+        val lastEnrichAt = detailActorEnrichAt[drama.id] ?: 0L
+        if (System.currentTimeMillis() - lastEnrichAt <
+            600_000L
+        ) {
+            return
+        }
+        if (!detailActorEnriching.add(drama.id)) return
+        detailActorEnrichAt[drama.id] =
+            System.currentTimeMillis()
+        scope.launch {
+            try {
+                var actors = initial
+                fun merge(found: List<DetailActor>) {
+                    if (found.isEmpty()) return
+                    if (actors.isEmpty()) {
+                        actors = found
+                        return
+                    }
+                    val photos = found
+                        .filter { it.photoUrl.isNotBlank() }
+                        .associate { it.name to it.photoUrl }
+                    actors = actors.map { actor ->
+                        if (actor.photoUrl.isBlank()) {
+                            actor.copy(
+                                photoUrl = photos[actor.name]
+                                    ?: "",
+                            )
+                        } else {
+                            actor
+                        }
+                    }
+                }
+                fun publish() {
+                    if (detailRequestId == drama.id) {
+                        detailActors = actors
+                    }
+                }
+                // 补源：串行勾选共用源（当前源在勾选集
+                // 才跨源，未勾选不串），同名规范化精确
+                // 命中才拉详情，不模糊顶替
+                val shared = effectiveSharedSources()
+                if (source in shared) {
+                    val key = SharedLibrary
+                        .normalizeTitle(drama.title)
+                    if (key.isNotEmpty()) {
+                        for (other in shared) {
+                            if (other == source) continue
+                            if (actors.isNotEmpty() &&
+                                actors.all {
+                                    it.photoUrl.isNotBlank()
+                                }
+                            ) {
+                                break
+                            }
+                            val module = moduleStore.modules
+                                .firstOrNull { it.id == other }
+                                ?: continue
+                            if (!module.enabled ||
+                                !module.isUsable ||
+                                module.manifest?.adult == true
+                            ) {
+                                continue
+                            }
+                            val engine = moduleStore
+                                .engineFor(other) ?: continue
+                            val found = run {
+                              try {
+                                val page = withContext(
+                                    Dispatchers.IO,
+                                ) {
+                                    engine.search(
+                                        1, drama.title,
+                                    )
+                                }
+                                val hit = page.items
+                                    .firstOrNull {
+                                        SharedLibrary
+                                            .normalizeTitle(
+                                                it.title,
+                                            ) == key
+                                    } ?: return@run emptyList()
+                                val candidate = cacheAndMap(
+                                    hit.copy(
+                                        source = hit.source
+                                            .ifEmpty { other },
+                                    ),
+                                )
+                                actorsOf(
+                                    fetchDetailShared(
+                                        candidate,
+                                    ).first,
+                                )
+                              } catch (e: CancellationException) {
+                                throw e
+                              } catch (e: Exception) {
+                                emptyList()
+                              }
+                            }
+                            if (found.isNotEmpty()) {
+                                merge(found)
+                                publish()
+                            }
+                        }
+                    }
+                }
+                // 维基补图：只补已有名单里缺照片的人，
+                // 串行逐人查（本机缓存先行），失败静默
+                if (actors.any { it.photoUrl.isBlank() }) {
+                    val filled = ArrayList<DetailActor>(
+                        actors.size,
+                    )
+                    for (actor in actors) {
+                        if (actor.photoUrl.isNotBlank()) {
+                            filled.add(actor)
+                            continue
+                        }
+                        val url = try {
+                            withContext(Dispatchers.IO) {
+                                wikiActorPhoto(actor.name)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            ""
+                        }
+                        filled.add(
+                            actor.copy(photoUrl = url),
+                        )
+                    }
+                    actors = filled
+                    publish()
+                }
+                // 补全结果回写原始缓存，同剧再进详情
+                // 秒显完整演职（fetchDetail 合并认旧缓存）
+                if (actors.isNotEmpty()) {
+                    dramaRaw[drama.id]?.let { raw ->
+                        dramaRaw[drama.id] = raw.copy(
+                            actors = actors.map { it.name },
+                            actorPhotoURLs = actors.map {
+                                it.photoUrl
+                            },
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 补演职失败静默：详情照常，演职行
+                // 有多少显多少
+            } finally {
+                detailActorEnriching.remove(drama.id)
+            }
+        }
+    }
+
+    /**
+     * 521 维基百科人物图（后台线程调用）：精确同名
+     * 条目且描述含演员类词才认图，防同名异人/同名
+     * 作品串图；命中与未命中（7 天）都进本机缓存，
+     * 不反复外查。失败回空串静默。
+     */
+    private fun wikiActorPhoto(name: String): String {
+        val prefs = appContext.getSharedPreferences(
+            "actor_photo_cache_v1", 0,
+        )
+        prefs.getString(name, null)?.let { cached ->
+            if (cached.startsWith("http")) return cached
+            val missAt = cached.removePrefix("miss:")
+                .toLongOrNull() ?: 0L
+            if (System.currentTimeMillis() - missAt <
+                7L * 24 * 3600 * 1000
+            ) {
+                return ""
+            }
+        }
+        fun miss(): String {
+            prefs.edit().putString(
+                name,
+                "miss:" + System.currentTimeMillis(),
+            ).apply()
+            return ""
+        }
+        val encoded = java.net.URLEncoder.encode(
+            name, "UTF-8",
+        )
+        val url = "https://zh.wikipedia.org/w/api.php" +
+            "?action=query&format=json&formatversion=2" +
+            "&prop=pageimages%7Cdescription" +
+            "&piprop=thumbnail&pithumbsize=240" +
+            "&redirects=1&titles=" + encoded
+        val conn = java.net.URL(url).openConnection()
+            as java.net.HttpURLConnection
+        conn.connectTimeout = 4_000
+        conn.readTimeout = 4_000
+        conn.setRequestProperty(
+            "User-Agent",
+            "LvguoVideo/521 (actor photo lookup)",
+        )
+        val text = try {
+            if (conn.responseCode !in 200..299) {
+                return miss()
+            }
+            conn.inputStream.bufferedReader()
+                .use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+        val page = JSONObject(text)
+            .optJSONObject("query")
+            ?.optJSONArray("pages")
+            ?.optJSONObject(0) ?: return miss()
+        // 精确同名：重定向到异名条目不认
+        if (page.optString("title") != name) return miss()
+        val description = page.optString("description")
+        val actorWords = listOf(
+            "演员", "艺人", "歌手", "主持人", "模特",
+        )
+        if (actorWords.none { description.contains(it) }) {
+            return miss()
+        }
+        val thumb = page.optJSONObject("thumbnail")
+            ?.optString("source") ?: ""
+        if (!thumb.startsWith("http")) return miss()
+        prefs.edit().putString(name, thumb).apply()
+        return thumb
+    }
+
+    /**
+     * 521 共用画质（手机播放页开画质面板才调）：
+     * 当前源不在勾选共用集直接回空（不查任何源）；
+     * 在集内串行查勾选的非 18+ 已装启用源——本源
+     * 用当前剧目直达，其余源 search 同名规范化精确
+     * 命中 -> 详情对集（集号标签对位）->
+     * resolveVariants 过滤可播变体。缺剧/缺集/无流
+     * 整组不返回，单源失败静默跳过不拖垮整表。
+     * 异源变体 id 赋 "shared:<sourceId>:<原id>" 作
+     * 来源标识（UiVariant 无来源字段），本源变体
+     * id 原样，播放页选中按源+URL 判定。
+     */
+    suspend fun sharedQualityVariants(
+        drama: UiDrama,
+        chapterIndex: Int,
+        episodeLabel: String = "",
+    ): List<SharedQualityGroup> {
+        val source = drama.source.ifEmpty {
+            moduleStore.currentSourceId
+        }
+        val shared = effectiveSharedSources()
+        if (source !in shared) return emptyList()
+        val key = SharedLibrary.normalizeTitle(drama.title)
+        if (key.isEmpty()) return emptyList()
+        // 对集基准：调用方集号标签优先，空时认本源
+        // 已缓存选集同下标标签，再空认下标+1
+        val wantLabel = episodeLabel.trim().ifEmpty {
+            chaptersRaw[drama.id]
+                ?.getOrNull(chapterIndex)
+                ?.episodeLabel?.trim() ?: ""
+        }
+        val wantNumber = wantLabel.toIntOrNull()
+            ?: (chapterIndex + 1)
+        fun matchChapter(
+            chapters: List<ChapterItem>,
+        ): Int {
+            if (chapters.isEmpty()) return -1
+            val byNumber = chapters.indexOfFirst {
+                it.episodeLabel.trim().toIntOrNull() ==
+                    wantNumber
+            }
+            if (byNumber >= 0) return byNumber
+            if (wantLabel.isNotEmpty() &&
+                wantLabel.toIntOrNull() == null
+            ) {
+                val byLabel = chapters.indexOfFirst {
+                    it.episodeLabel.trim() == wantLabel
+                }
+                if (byLabel >= 0) return byLabel
+            }
+            // 标签全非数字且对不上时才认同下标；
+            // 数字集号对不上 = 缺集，整组不返回
+            val anyNumeric = chapters.any {
+                it.episodeLabel.trim().toIntOrNull() != null
+            }
+            return if (!anyNumeric &&
+                chapterIndex in chapters.indices
+            ) {
+                chapterIndex
+            } else {
+                -1
+            }
+        }
+        // 本源在前，其余按勾选序串行
+        val order = listOf(source) +
+            shared.filter { it != source }
+        val groups = ArrayList<SharedQualityGroup>()
+        for (other in order) {
+            val module = moduleStore.modules
+                .firstOrNull { it.id == other } ?: continue
+            if (!module.enabled || !module.isUsable ||
+                module.manifest?.adult == true
+            ) {
+                continue
+            }
+            val engine = moduleStore.engineFor(other)
+                ?: continue
+            val group = run {
+              try {
+                val candidate: UiDrama
+                val matchedIndex: Int
+                if (other == source) {
+                    candidate = drama
+                    val chapters = chaptersRaw[drama.id]
+                        ?: fetchDetailShared(drama).second
+                    matchedIndex = matchChapter(chapters)
+                } else {
+                    val page = withContext(Dispatchers.IO) {
+                        engine.search(1, drama.title)
+                    }
+                    val hits = page.items.filter {
+                        SharedLibrary.normalizeTitle(
+                            it.title,
+                        ) == key
+                    }
+                    if (hits.isEmpty()) {
+                        return@run null
+                    }
+                    // 同名多条：集数与本源已知集数一致
+                    // 者优先，否则认第一条
+                    val hit = hits.firstOrNull {
+                        drama.totalEpisodes > 0 &&
+                            it.totalEpisodes ==
+                            drama.totalEpisodes
+                    } ?: hits.first()
+                    candidate = cacheAndMap(
+                        hit.copy(
+                            source = hit.source
+                                .ifEmpty { other },
+                        ),
+                    )
+                    val chapters = fetchDetailShared(
+                        candidate,
+                    ).second
+                    matchedIndex = matchChapter(chapters)
+                }
+                if (matchedIndex < 0) {
+                    return@run null
+                }
+                val variants = resolveVariants(
+                    candidate, matchedIndex,
+                    probe = false, priority = 1,
+                ).filter { it.isPlayable }
+                if (variants.isEmpty()) {
+                    return@run null
+                }
+                SharedQualityGroup(
+                    sourceId = other,
+                    sourceName = module.name,
+                    variants = if (other == source) {
+                        variants
+                    } else {
+                        variants.map { variant ->
+                            variant.copy(
+                                id = "shared:" + other +
+                                    ":" + variant.id,
+                            )
+                        }
+                    },
+                )
+              } catch (e: CancellationException) {
+                throw e
+              } catch (e: Exception) {
+                null
+              }
+            }
+            if (group != null) groups.add(group)
+        }
+        return groups
     }
 
     // MARK: - 311 抖音锁集静默顶同集（零弹窗预找映射）
@@ -7797,230 +8301,6 @@ class AppState(context: Context) {
     suspend fun peekVariants(drama: UiDrama, chapterIndex: Int): List<UiVariant> =
         runCatching { resolveVariants(drama, chapterIndex, force = false) }
             .getOrDefault(emptyList())
-
-    // MARK: - TV 共用源画质（对齐 iOS build269
-    // DramaDetailView.sharedQualityVariants 注入段）
-
-    /** 源显示名（画质菜单标源名用）：模块名优先，
-     *  未安装/无名回落源 id，不编造。 */
-    fun sourceDisplayName(sourceId: String): String =
-        moduleStore.modules.firstOrNull { it.id == sourceId }
-            ?.let { displayModuleName(it.id, it.name) }
-            ?.ifBlank { sourceId } ?: sourceId
-
-    /** 集号文本取数（逐行对齐 iOS
-     *  HistoryResume.episodeNumber）：「第2季第5集」
-     *  认集前数字、「S2E03/EP05」认 E 后数字、其余
-     *  取第一段连续数字；「番外/预告」无数字回 null
-     *  不参与匹配。 */
-    private fun sharedEpisodeNumber(label: String): Int? {
-        val chars = label.toList()
-        fun digitsBefore(index: Int): Int? {
-            var text = ""
-            var cursor = index - 1
-            while (cursor >= 0 && chars[cursor].isDigit()) {
-                text = chars[cursor] + text
-                cursor--
-            }
-            return text.toIntOrNull()
-        }
-        fun digitsAfter(index: Int): Int? {
-            var text = ""
-            var cursor = index + 1
-            while (cursor < chars.size &&
-                chars[cursor].isDigit()
-            ) {
-                text += chars[cursor]
-                cursor++
-            }
-            return text.toIntOrNull()
-        }
-        val episodeMark = chars.lastIndexOf('集')
-        if (episodeMark >= 0) {
-            digitsBefore(episodeMark)?.let { return it }
-        }
-        for ((index, ch) in chars.withIndex()) {
-            if (ch == 'E' || ch == 'e') {
-                digitsAfter(index)?.let { return it }
-            }
-        }
-        var text = ""
-        for (ch in chars) {
-            if (ch.isDigit()) {
-                text += ch
-            } else if (text.isNotEmpty()) {
-                break
-            }
-        }
-        return text.toIntOrNull()
-    }
-
-    /**
-     * TV 共用源同集画质查询：只在播放页打开画质
-     * 菜单时由 MainActivity 注入调用（TV 门控在
-     * 注入点与 PlayerScreen，手机不查不显）。当前
-     * 源在「共用历史与收藏」勾选集
-     * （sharedHistorySources）里才查其他勾选源；
-     * 未勾选源绝不查不显，成人源（当前源或目标
-     * 源）不查，短视频不做。串行逐源（防风控不
-     * 并行扇出，顺序按勾选表序）：搜索同名剧
-     * （规范化标题精确相等）→ 详情 → 同集号
-     * （集号取不到才按下标）→ resolveMedia 可播
-     * 变体。没这部剧/没这一集/无可播流（外部/
-     * 网页变体、magnet: 变体不算可播）整源不
-     * 返回、菜单不显示；单源失败/超时只跳该源，
-     * 不打扰正在播的本源。返回变体带 sourceId/
-     * sourceName 标记，label/quality 为源给真值
-     * 不改写，同源多线路全保留。
-     */
-    suspend fun sharedQualityVariants(
-        drama: UiDrama,
-        chapters: List<UiChapter>,
-        chapterIndex: Int,
-    ): List<UiVariant> {
-        if (drama.contentType == "shortVideo") {
-            return emptyList()
-        }
-        val currentId = drama.source
-            .ifEmpty { moduleStore.currentSourceId }
-        if (currentId.isEmpty() ||
-            manifestFor(currentId)?.adult == true
-        ) {
-            return emptyList()
-        }
-        // 有效勾选集已排除成人源（旧设置/备份导入
-        // 勾了成人源也不进共用，18+ 隔离红线）
-        val shared = effectiveSharedSources()
-        if (currentId !in shared) return emptyList()
-        val chapter = chapters.getOrNull(chapterIndex)
-            ?: return emptyList()
-        val titleKey = SharedLibrary
-            .normalizeTitle(drama.title)
-        if (titleKey.isEmpty()) return emptyList()
-        val targetNumber = sharedEpisodeNumber(
-            chapter.episodeLabel.ifBlank { chapter.title },
-        )
-        val result = mutableListOf<UiVariant>()
-        // 串行逐源查，不并行扇出（防风控）；顺序
-        // 按勾选表序，结果稳定可预期
-        for (otherId in settingsStore.sharedHistorySources) {
-            if (otherId == currentId ||
-                otherId !in shared
-            ) {
-                continue
-            }
-            val manifest = manifestFor(otherId) ?: continue
-            if (manifest.adult == true) continue
-            val engine = moduleStore.engineFor(otherId)
-                ?: continue
-            val otherName = sourceDisplayName(otherId)
-                .ifBlank { otherId }
-            var queryFailed = false
-            val found = try {
-                // 单源总预算封顶：搜索+详情+取流串行
-                // 最坏不许把画质菜单无限拖住，超时
-                // 整源不显示、继续下一源
-                withTimeoutOrNull(45_000L) {
-                    val page = runInterruptible(
-                        Dispatchers.IO,
-                    ) {
-                        engine.search(1, drama.title)
-                    }
-                    val hit = page.items.firstOrNull {
-                        SharedLibrary.normalizeTitle(
-                            it.title,
-                        ) == titleKey
-                    }
-                    if (hit == null) {
-                        DiaryStore.add(
-                            "共用源画质：$otherName" +
-                                " 没有《${drama.title}》，不显示",
-                        )
-                        return@withTimeoutOrNull emptyList()
-                    }
-                    val otherDrama = cacheAndMap(hit)
-                        .copy(source = otherId)
-                    val detail = fetchDetailShared(otherDrama)
-                    val otherChapters = detail.second
-                    val targetIndex = if (
-                        targetNumber != null
-                    ) {
-                        otherChapters.indexOfFirst {
-                            sharedEpisodeNumber(
-                                it.episodeLabel,
-                            ) == targetNumber
-                        }
-                    } else if (
-                        chapterIndex in otherChapters.indices
-                    ) {
-                        chapterIndex
-                    } else {
-                        -1
-                    }
-                    if (targetIndex < 0) {
-                        DiaryStore.add(
-                            "共用源画质：$otherName" +
-                                " 没有这一集，不显示",
-                        )
-                        return@withTimeoutOrNull emptyList()
-                    }
-                    val variants = resolveVariants(
-                        otherDrama, targetIndex,
-                        probe = false, priority = 2,
-                        timeoutMs = 15_000L,
-                    )
-                    // 只收宿主可播流：外部/网页变体与
-                    // magnet: 变体不进画质菜单；过滤
-                    // 后为空整源不显示
-                    val playable = variants.filter {
-                        it.isPlayable &&
-                            !it.url.trim().startsWith(
-                                "magnet:",
-                                ignoreCase = true,
-                            )
-                    }
-                    if (playable.isEmpty()) {
-                        DiaryStore.add(
-                            "共用源画质：$otherName" +
-                                " 本集无可播流，不显示",
-                        )
-                        return@withTimeoutOrNull emptyList()
-                    }
-                    DiaryStore.add(
-                        "共用源画质：$otherName" +
-                            " 本集 ${playable.size} 档",
-                    )
-                    playable.mapIndexed { index, variant ->
-                        variant.copy(
-                            id = "shared#$otherId#" +
-                                "${variant.id}#$index",
-                            sourceId = otherId,
-                            sourceName = otherName,
-                            isDefault = false,
-                        )
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                queryFailed = true
-                DiaryStore.add(
-                    "共用源画质：$otherName" +
-                        " 查询失败，不显示",
-                )
-                null
-            }
-            if (found != null) {
-                result += found
-            } else if (!queryFailed) {
-                DiaryStore.add(
-                    "共用源画质：$otherName" +
-                        " 查询超时，不显示",
-                )
-            }
-        }
-        return result
-    }
 
     // MARK: - 全屏播放
 
@@ -10366,10 +10646,9 @@ class AppState(context: Context) {
         setCurrentModule(target)
     }
 
-    /** 511 18+ 密码/指纹解锁成功：解锁 7 天
-     *  （到期落盘），放行首页加载。 */
+    /** 511 18+ 密码/指纹解锁成功：放行首页加载。 */
     fun unlockAdultGate() {
-        adultGate.grantUnlock()
+        AdultGate.sessionUnlocked = true
         val wasPending = adultGatePending
         adultGatePending = false
         if (wasPending) {
@@ -10379,9 +10658,8 @@ class AppState(context: Context) {
     }
 
     fun setCurrentModule(module: UiModuleItem) {
-        // 511 18+ 未解锁不许切到成人源（先过密码门；
-        // 7 天解锁期内含重启直接放行）
-        if (module.adult && !adultGate.isUnlocked()) {
+        // 511 18+ 未解锁不许切到成人源（先过密码门）
+        if (module.adult && !AdultGate.sessionUnlocked) {
             adultGatePending = true
             message = "当前源为 18+ 源，输入密码后显示"
             return

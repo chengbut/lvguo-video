@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -62,6 +63,8 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -505,6 +508,10 @@ fun GlassChip(
     danger: Boolean = false,
     // 304 首页分类/榜单胶囊加实体感（见 glassSurface dense）
     dense: Boolean = false,
+    // 521 手机分类强调档（默认关，TV/其他调用不变）：
+    // SemiBold/选中 Bold、14sp、未选面带 alpha、
+    // 文字 shadow、elevation 6，压海报上也读得清
+    emphasized: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit = {},
 ) {
@@ -521,6 +528,10 @@ fun GlassChip(
         } else if (selected) {
             if (dark) Color.White.copy(alpha = if (dense) 0.28f else 0.22f)
             else Color.Black.copy(alpha = if (dense) 0.16f else 0.10f)
+        } else if (emphasized) {
+            // 未选也给一层面，不再全透明靠海报衬字
+            if (dark) Color.White.copy(alpha = 0.12f)
+            else Color.Black.copy(alpha = 0.07f)
         } else {
             Color.Transparent
         },
@@ -559,7 +570,11 @@ fun GlassChip(
                 }
             },
         )
-            .glassSurface(shape, elevation = 2.dp, dense = dense)
+            .glassSurface(
+                shape,
+                elevation = if (emphasized) 6.dp else 2.dp,
+                dense = dense,
+            )
             // face 在 drawBehind 读：颜色动画不逐帧
             // 重组胶囊（glassSurface 已 clip 到 shape）
             .drawBehind { drawRect(faceState.value) }
@@ -611,15 +626,33 @@ fun GlassChip(
         Text(
             text,
             fontSize = when {
+                emphasized -> 14.sp
                 compact -> if (isTv) 13.sp else 12.sp
                 small -> 13.sp
                 else -> 15.sp
             },
-            // compact 是动作胶囊（登录/退出），恒 semibold
-            fontWeight = if (selected || compact) {
-                FontWeight.SemiBold
+            // compact 是动作胶囊（登录/退出），恒 semibold；
+            // emphasized 未选 SemiBold、选中 Bold
+            fontWeight = when {
+                emphasized && selected -> FontWeight.Bold
+                emphasized || selected || compact ->
+                    FontWeight.SemiBold
+                else -> FontWeight.Normal
+            },
+            // 非强调档透传环境样式，不盖 LocalTextStyle
+            style = if (emphasized) {
+                LocalTextStyle.current.merge(
+                    TextStyle(
+                        shadow = Shadow(
+                            color = Color.Black
+                                .copy(alpha = 0.35f),
+                            offset = Offset(0f, 1f),
+                            blurRadius = 2f,
+                        ),
+                    ),
+                )
             } else {
-                FontWeight.Normal
+                LocalTextStyle.current
             },
             color = if (danger) {
                 dangerColor

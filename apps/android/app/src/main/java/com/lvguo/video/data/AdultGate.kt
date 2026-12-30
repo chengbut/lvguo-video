@@ -10,11 +10,12 @@ import java.security.SecureRandom
  * 511 18+ 站源门（对齐 iOS 资源页 18+ 站源卡）：
  * 默认隐藏；没设密码不许开启，首次开启必须先设密码，
  * 取消设置开关保持关闭。密码只以加盐哈希存本机，
- * 不存明文。解锁一次管 7 天：成功落盘到期时间，
- * 7 天内重启应用仍显示，过期自动隐藏；关闭显示开关
- * 立即隐藏并清到期时间。当前源为 18+ 时开应用输错
- * 三次密码，自动切换到首选源（默认绿果视频）；忘记
- * 密码时可在开应用密码页切换到首选源。
+ * 不存明文。521 解锁有效期 7 天（对齐 iOS）：指纹/
+ * 输对密码/首次设密码写 unlockUntil=now+7天落盘，
+ * 7 天内重启应用也显示，过期重新隐藏；关闭开关
+ * lock() 立即隐藏并清零期限；改密码不续期。当前源为 18+
+ * 时开应用输错三次密码，自动切换到首选源（默认
+ * 绿果视频）；忘记密码时可在开应用密码页切换到首选源。
  *
  * 旧版（496）密码以 hashCode 无盐存 "hash" 键：校验
  * 时兼容旧值，输对即升级为加盐哈希并删旧键，不让
@@ -26,62 +27,49 @@ class AdultGate(context: Context) {
             PREFS, Context.MODE_PRIVATE,
         )
 
+    init {
+        // 521 重启后 AppState 仍读 companion 静态量
+        // sessionUnlocked：构造时先从落盘期限同步，
+        // 7 天内未过期即 true，不再误弹开应用密码页。
+        // AppState 构造 AdultGate 在其判定点之前，
+        // 资源页每次构造也顺带纠正过期/已锁状态。
+        sessionUnlocked = isUnlocked
+    }
+
+    /** 解锁到期时刻（毫秒，0=未解锁/已关闭）。 */
+    val unlockUntil: Long
+        get() = prefs.getLong(KEY_UNLOCK_UNTIL, 0L)
+
+    /** 521 是否在 7 天解锁期内（过期即重新隐藏）。 */
+    val isUnlocked: Boolean
+        get() = unlockUntil > System.currentTimeMillis()
+
+    /** 解锁 7 天：期限落盘 + 兼容镜像置 true。 */
+    fun unlock() {
+        prefs.edit().putLong(
+            KEY_UNLOCK_UNTIL,
+            System.currentTimeMillis() + UNLOCK_DURATION_MS,
+        ).commit()
+        sessionUnlocked = true
+    }
+
+    /** 关闭开关：清零期限立即隐藏 + 镜像置 false。 */
+    fun lock() {
+        prefs.edit().remove(KEY_UNLOCK_UNTIL).commit()
+        sessionUnlocked = false
+    }
+
+    /** 从落盘期限同步兼容镜像，返回当前解锁态。 */
+    fun refreshSession(): Boolean {
+        sessionUnlocked = isUnlocked
+        return sessionUnlocked
+    }
+
     val hasPassword: Boolean
         get() = prefs.getString(KEY_HASH, "").isNullOrEmpty()
             .not() ||
             prefs.getString(KEY_LEGACY_HASH, "")
                 .isNullOrEmpty().not()
-
-    init {
-        // 冷启动恢复 7 天解锁态（过期顺手清掉），
-        // 让只读 sessionUnlocked 的旧口径也不误判
-        isUnlocked()
-    }
-
-    /** 解锁到期时刻（毫秒，0=未解锁/已清）。 */
-    val unlockExpiresAt: Long
-        get() = prefs.getLong(KEY_UNLOCK_EXPIRES, 0L)
-
-    /**
-     * 当前是否已解锁：到期时间未过且已设密码才算，
-     * 7 天内重启仍显示；过期自动隐藏并清到期时间
-     * （含应用常驻跨过到期点，下一次判定即隐藏）。
-     * 无到期时间的旧会话标记不认（解锁成功必落盘）。
-     */
-    fun isUnlocked(): Boolean {
-        val expires = unlockExpiresAt
-        if (expires > System.currentTimeMillis() &&
-            hasPassword
-        ) {
-            sessionUnlocked = true
-            return true
-        }
-        if (expires != 0L) {
-            prefs.edit().remove(KEY_UNLOCK_EXPIRES).apply()
-        }
-        sessionUnlocked = false
-        return false
-    }
-
-    /** 解锁成功：到期时间落盘为 7 天后。没设密码
-     *  不许解锁（防绕过首次先设密码）。 */
-    fun grantUnlock() {
-        if (!hasPassword) {
-            sessionUnlocked = false
-            return
-        }
-        prefs.edit().putLong(
-            KEY_UNLOCK_EXPIRES,
-            System.currentTimeMillis() + UNLOCK_WINDOW_MS,
-        ).apply()
-        sessionUnlocked = true
-    }
-
-    /** 关闭显示开关：立即隐藏并清到期时间。 */
-    fun lock() {
-        sessionUnlocked = false
-        prefs.edit().remove(KEY_UNLOCK_EXPIRES).apply()
-    }
 
     /** 面容/指纹解锁开关（默认开，同 iOS 截图）。 */
     var biometricEnabled: Boolean
@@ -123,13 +111,14 @@ class AdultGate(context: Context) {
      *  绕过「首次开启必须先设密码」。 */
     fun unlockByBiometric() {
         resetFailures()
-        grantUnlock()
+        unlock()
     }
 
     /** 设/改密码：新盐+迭代哈希落盘，旧无盐键清掉。
-     *  unlockSession=false 时只落盘不解锁（改密码
-     *  中途取消/原本未解锁时不许变已解锁）；true
-     *  时解锁 7 天（首次设置/已解锁改密码续期）。 */
+     *  unlockSession=true（首次设密码）同时解锁 7 天；
+     *  unlockSession=false（改密码）只落盘，绝不触碰
+     *  unlockUntil——改密码不续期、原来没解锁也不
+     *  因改密码变解锁（中途取消同理）。 */
     fun setPassword(
         password: String,
         unlockSession: Boolean = true,
@@ -142,7 +131,7 @@ class AdultGate(context: Context) {
         val salt = ByteArray(16).also {
             SecureRandom().nextBytes(it)
         }
-        val ok = prefs.edit()
+        val editor = prefs.edit()
             .putString(
                 KEY_SALT,
                 Base64.encodeToString(salt, Base64.NO_WRAP),
@@ -155,14 +144,24 @@ class AdultGate(context: Context) {
             )
             .remove(KEY_LEGACY_HASH)
             .remove(KEY_FAILS)
-            .commit()
-        if (ok && unlockSession) grantUnlock()
+        // 首次设密码与解锁期限同一次 commit 落盘，
+        // 不留「密码已设、期限没写」的中间态
+        if (unlockSession) {
+            editor.putLong(
+                KEY_UNLOCK_UNTIL,
+                System.currentTimeMillis() +
+                    UNLOCK_DURATION_MS,
+            )
+        }
+        val ok = editor.commit()
+        if (ok && unlockSession) sessionUnlocked = true
         return ok
     }
 
     /** 校验密码；旧无盐值输对即升级加盐哈希。
-     *  unlockSession=false 只验不解锁（改密码验旧
-     *  密码时用：新密码没设成/取消不许变已解锁，
+     *  unlockSession=true 输对解锁 7 天；
+     *  unlockSession=false 只验不解锁不续期（改密码
+     *  验旧密码时用：新密码没设成/取消不许已解锁，
      *  否则关弹窗重进资源页 18+ 已显示）。 */
     fun verify(
         password: String,
@@ -182,7 +181,7 @@ class AdultGate(context: Context) {
             )
             if (ok) {
                 resetFailures()
-                if (unlockSession) grantUnlock()
+                if (unlockSession) unlock()
             }
             return ok
         }
@@ -220,17 +219,18 @@ class AdultGate(context: Context) {
         private const val KEY_BIOMETRIC = "biometric"
         private const val KEY_PREFERRED = "preferredSource"
         private const val KEY_FAILS = "failedAttempts"
-        private const val KEY_UNLOCK_EXPIRES = "unlockExpiresAt"
-
-        /** 解锁一次管 7 天。 */
-        private const val UNLOCK_WINDOW_MS =
-            7L * 24 * 60 * 60 * 1000
+        private const val KEY_UNLOCK_UNTIL = "unlockUntil"
         const val DEFAULT_PREFERRED = "lvguo"
 
+        /** 521 解锁有效期 7 天（毫秒）。 */
+        const val UNLOCK_DURATION_MS: Long =
+            7L * 24 * 60 * 60 * 1000
+
         /**
-         * 已解锁的进程内镜像（真相是落盘到期时间，
-         * 见 isUnlocked/grantUnlock/lock；构造时按
-         * 到期时间恢复，过期/关开关清掉）。
+         * 兼容镜像：AppState 判定点仍读此静态量，
+         * 真值是落盘 unlockUntil。unlock() 置 true、
+         * lock() 置 false、构造与 refreshSession()
+         * 从 prefs 同步，重启后不再恒 false。
          */
         @Volatile
         var sessionUnlocked: Boolean = false

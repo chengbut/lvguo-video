@@ -189,6 +189,37 @@ data class UiCategory(
     val group: String = "", // 308 模块分组，弹窗按组展示
 )
 
+/** 521 手机分类大类（固定六大类，TV 不派生不用）。 */
+private val HOME_MAJOR_CATEGORIES = listOf(
+    "全部", "电影", "剧集", "综艺", "动漫", "短剧",
+)
+
+/**
+ * 521 按模块分类 name+group 关键词归大类：短剧先于
+ * 剧集（「短剧」含「剧」）、番剧归动漫先于剧集；
+ * 未匹配返回 null，只进「全部」。模块分类 id 仍是
+ * 子类选中键，大类只做手机端子类行过滤，不合成
+ * 新分类、不改模块原序。
+ */
+private fun homeMajorOf(c: UiCategory): String? {
+    val text = (c.name + " " + c.group).lowercase()
+    return when {
+        listOf("短剧", "微短", "竖屏", "short")
+            .any { it in text } -> "短剧"
+        listOf(
+            "动漫", "动画", "番剧", "国漫", "日漫",
+            "二次元", "anime", "cartoon",
+        ).any { it in text } -> "动漫"
+        listOf("综艺", "真人秀", "脱口秀", "选秀", "variety")
+            .any { it in text } -> "综艺"
+        listOf("电影", "影片", "院线", "movie", "film")
+            .any { it in text } -> "电影"
+        listOf("剧", "drama", "series")
+            .any { it in text } -> "剧集"
+        else -> null
+    }
+}
+
 // 285 @Immutable：tags/headers 构造后从不原地改（全仓只读），
 // 标注后 FeedPage/DramaCard 参数判稳，滑动期父级重组
 // （预取回填 variants 映射等）不再连带三页全量重组
@@ -232,15 +263,6 @@ data class UiVariant(
      */
     val siteId: String = "",
     val lineName: String = "",
-    /**
-     * TV 共用源画质标记（对齐 iOS PlaybackVariant
-     * sourceId/sourceName）：非空 = 本变体来自勾选
-     * 共用源的同名剧同集，画质菜单标「源名 · 画质/
-     * 线路」；空 = 当前源本源变体。只在内存流转，
-     * 不落盘（CatalogCache 清洗不带此字段）。
-     */
-    val sourceId: String = "",
-    val sourceName: String = "",
     val headers: Map<String, String> = emptyMap(), val isDefault: Boolean = false,
     /** CENC 解密密钥 hex（只在内存流转，不落盘不进日志；空 = 无加密）。 */
     val decryptionKeyHex: String = "",
@@ -1635,6 +1657,49 @@ fun HomeScreen(
             .distinctBy { it.id }
             .distinctBy { it.name.trim() }
     }
+    // 521 手机大类状态（TV 恒「全部」不派生）：空大类
+    // 隐藏；子类行按大类过滤，榜单不随大类过滤丢弃；
+    // 未匹配分类只在「全部」下出现
+    var selectedMajor by remember(sourceId) {
+        mutableStateOf("全部")
+    }
+    val visibleMajors = remember(chipCategories, isTv) {
+        if (isTv) {
+            listOf("全部")
+        } else {
+            HOME_MAJOR_CATEGORIES.filter { major ->
+                major == "全部" || chipCategories.any {
+                    homeMajorOf(it) == major
+                }
+            }
+        }
+    }
+    val majorCategories = remember(
+        chipCategories, selectedMajor, isTv,
+    ) {
+        if (isTv || selectedMajor == "全部") {
+            chipCategories
+        } else {
+            chipCategories.filter {
+                homeMajorOf(it) == selectedMajor
+            }
+        }
+    }
+    // 横滑/外部切到当前大类外的子类时大类跟随，
+    // 免得选中子类不在子类行里（点大类切首子类时
+    // 新子类在大类内，不触发回跳）
+    LaunchedEffect(selectedCategoryId, chipCategories) {
+        if (!isTv && selectedMajor != "全部") {
+            val sel = chipCategories.firstOrNull {
+                it.id == selectedCategoryId
+            }
+            if (sel != null &&
+                homeMajorOf(sel) != selectedMajor
+            ) {
+                selectedMajor = homeMajorOf(sel) ?: "全部"
+            }
+        }
+    }
     val categoryListState = rememberLazyListState()
     // 519 豆瓣热门：进首页拉一次（6 小时缓存，失败
     // 静默空表），只匹配当前源 items 排序/挂徽章，
@@ -2174,6 +2239,66 @@ fun HomeScreen(
             }
         }
         }
+        /**
+         * 521 手机大类行（全部/电影/剧集/综艺/动漫/
+         * 短剧，空大类已在 visibleMajors 隐藏）：点大类
+         * 过滤子类行，当前子类不在该大类时切到该大类
+         * 首个子类（模块 id 仍是选中键）；点「全部」
+         * 只放开过滤不换子类。TV 不渲染。
+         */
+        @Composable
+        fun HomeMajorChips(
+            focusable: Boolean = true,
+            inGlassBar: Boolean = false,
+        ) {
+            if (isTv || visibleMajors.size <= 1) return
+            LazyRow(
+                contentPadding = PaddingValues(
+                    start = if (inGlassBar) 12.dp else 16.dp,
+                    end = 16.dp,
+                ),
+                horizontalArrangement =
+                    Arrangement.spacedBy(8.dp),
+            ) {
+                items(
+                    visibleMajors,
+                    key = { "major:" + it },
+                ) { major ->
+                    GlassChip(
+                        major,
+                        selected = !showRankings &&
+                            major == selectedMajor,
+                        dense = true,
+                        emphasized = true,
+                        modifier = Modifier.focusProperties {
+                            canFocus = focusable
+                        },
+                    ) {
+                        homeInitialFocusGuard.consumed = true
+                        if (major != selectedMajor ||
+                            showRankings
+                        ) {
+                            selectedMajor = major
+                            showRankings = false
+                            if (major != "全部") {
+                                val inMajor = chipCategories
+                                    .filter {
+                                        homeMajorOf(it) == major
+                                    }
+                                if (inMajor.none {
+                                        it.id == selectedCategoryId
+                                    }
+                                ) {
+                                    inMajor.firstOrNull()?.let {
+                                        onCategory(it)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         @Composable
         fun HomeChips(
             state: LazyListState = categoryListState,
@@ -2184,6 +2309,15 @@ fun HomeScreen(
         // 329 类别+榜单合并一行去重（表与行状态 354 上提至
         // HomeScreen 顶部，横滑切类共用同序同状态）。
         if (chipCategories.isNotEmpty() || chipBoards.isNotEmpty()) {
+            // 521 推荐流等单行形态（非吸顶条内）手机也
+            // 加大类行；吸顶条内由 StickyCategoryBar
+            // 在子类行上方摆大类行，这里不重复
+            if (!isTv && !inGlassBar &&
+                visibleMajors.size > 1
+            ) {
+                HomeMajorChips(focusable = focusable)
+                Spacer(Modifier.height(6.dp))
+            }
             // 胶囊横排 spacing 8（iOS LazyHStack）。331 同 iOS：
             // 点选/首屏绝不自动滚到选中项，行首恒为「推荐
             // 发现 题材…」；354 唯一例外是内容区左右滑切类后
@@ -2218,12 +2352,15 @@ fun HomeScreen(
             ) {
                 // GlassChip 已内置焦点环（线3），外层不再包
                 // tvFocusHighlight，免双环双放大
-                items(chipCategories, key = { "cat:" + it.id }) { c ->
+                // 521 手机子类行按大类过滤（TV 原样全量）；
+                // 榜单胶囊恒跟在子类后，不随大类丢弃
+                items(majorCategories, key = { "cat:" + it.id }) { c ->
                     GlassChip(
                         c.name,
                         selected = !showRankings &&
                             c.id == selectedCategoryId,
                         dense = true,
+                        emphasized = !isTv,
                         modifier = Modifier.focusProperties {
                             canFocus = focusable
                         },
@@ -2242,6 +2379,7 @@ fun HomeScreen(
                         selected = showRankings &&
                             b.id == selectedRankingBoardId,
                         dense = true,
+                        emphasized = !isTv,
                         modifier = Modifier.focusProperties {
                             canFocus = focusable
                         },
@@ -2283,9 +2421,10 @@ fun HomeScreen(
         }
         }
         /**
-         * 519/10129 分类吸顶条：液态玻璃透明底容器，
-         * 第一行分类/榜单胶囊、第二行子分类筛选
-         * （最热/最新/高分/完结，真排序过滤）。网格内
+         * 519/10129 分类吸顶条：液态玻璃透明底容器。
+         * 521 手机三行：大类→子类/榜单→排序筛选
+         * （最热/最新/高分/完结，真排序过滤）；TV 仍
+         * 原两行（子类/榜单+排序）。网格内
          * 与吸顶悬浮共用同一组件；悬浮时网格内一份
          * focusable=false 防双焦点位。
          */
@@ -2311,9 +2450,11 @@ fun HomeScreen(
                                 RoundedCornerShape(28.dp),
                             )
                         } else {
+                            // 521 手机吸顶底 alpha 0.62：
+                            // 压海报滚动时分类字读得清
                             Modifier.background(
                                 MaterialTheme.colorScheme.background
-                                    .copy(alpha = 0.38f),
+                                    .copy(alpha = 0.62f),
                                 RoundedCornerShape(28.dp),
                             ).glassSurface(
                                 RoundedCornerShape(28.dp),
@@ -2323,6 +2464,13 @@ fun HomeScreen(
                     )
                     .padding(vertical = 6.dp),
             ) {
+                if (!isTv && visibleMajors.size > 1) {
+                    HomeMajorChips(
+                        focusable = focusable,
+                        inGlassBar = true,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
                 HomeChips(
                     state = state, inGlassBar = true,
                     focusable = focusable, showWarning = false,
@@ -2348,6 +2496,7 @@ fun HomeScreen(
                             label,
                             selected = subFilter == key,
                             small = true, dense = true,
+                            emphasized = !isTv,
                             modifier = Modifier.focusProperties {
                                 canFocus = focusable
                             },

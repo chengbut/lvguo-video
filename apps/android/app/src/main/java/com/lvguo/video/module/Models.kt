@@ -147,6 +147,12 @@ data class DramaItem(
     val tags: List<String> = emptyList(),
     val finished: Boolean = false,
     val remark: String = "",
+    // 521 演职：actors 与 actorPhotoURLs 同长平行表
+    // （无照片处空串），详情演职行/补源/维基补图用；
+    // UiDrama 在 HomeScreen 无此字段，详情侧经
+    // AppState.detailActors 入参透传，不改 UiDrama。
+    val actors: List<String> = emptyList(),
+    val actorPhotoURLs: List<String> = emptyList(),
 ) {
     companion object {
         private val COVER_KEYS = listOf(
@@ -247,6 +253,124 @@ data class DramaItem(
                 }
                 emptyList()
             }
+            // 521 演职解析：actors/actor/cast/starring
+            // 数组（对象取 name 类键+照片类键、字符串
+            // 直取）或分隔字符串；先到先得，任一键给出
+            // 非空名单即停，不跨键拼凑不同口径名单。
+            val actorPairs = run {
+                val nameKeys = listOf(
+                    "name", "actorName", "actor", "title",
+                    "realName", "personName",
+                )
+                val photoKeys = listOf(
+                    "photo", "photoUrl", "photoURL", "avatar",
+                    "avatarUrl", "headshot", "image", "imageUrl",
+                    "pic", "cover", "url",
+                )
+                fun splitNames(text: String): List<String> =
+                    text.split(Regex("[,，/、|;；]+"))
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                for (key in listOf(
+                    "actors", "actor", "cast", "starring",
+                )) {
+                    val value = dict.opt(key) ?: continue
+                    val pairs = ArrayList<Pair<String, String>>()
+                    when (value) {
+                        is JSONArray -> {
+                            for (i in 0 until minOf(
+                                value.length(), 30,
+                            )) {
+                                when (val item = value.opt(i)) {
+                                    is String -> splitNames(item)
+                                        .forEach {
+                                            pairs.add(it to "")
+                                        }
+                                    is JSONObject -> {
+                                        val name = nameKeys
+                                            .firstNotNullOfOrNull { k ->
+                                                ModuleJson.str(
+                                                    item.opt(k),
+                                                ).trim()
+                                                    .takeIf {
+                                                        it.isNotEmpty()
+                                                    }
+                                            } ?: continue
+                                        val photo = photoKeys
+                                            .firstNotNullOfOrNull { k ->
+                                                ModuleJson.nativeText(
+                                                    item.opt(k),
+                                                ).takeIf {
+                                                    it.startsWith(
+                                                        "http",
+                                                    )
+                                                }
+                                            } ?: ""
+                                        pairs.add(name to photo)
+                                    }
+                                }
+                            }
+                        }
+                        is String -> splitNames(value)
+                            .forEach { pairs.add(it to "") }
+                        is JSONObject -> {
+                            // 单对象形态 {name, photo}
+                            val name = nameKeys
+                                .firstNotNullOfOrNull { k ->
+                                    ModuleJson.str(value.opt(k))
+                                        .trim()
+                                        .takeIf { it.isNotEmpty() }
+                                }
+                            if (name != null) {
+                                val photo = photoKeys
+                                    .firstNotNullOfOrNull { k ->
+                                        ModuleJson.nativeText(
+                                            value.opt(k),
+                                        ).takeIf {
+                                            it.startsWith("http")
+                                        }
+                                    } ?: ""
+                                pairs.add(name to photo)
+                            }
+                        }
+                    }
+                    val deduped = pairs
+                        .distinctBy { it.first }
+                        .take(30)
+                    if (deduped.isNotEmpty()) {
+                        return@run deduped
+                    }
+                }
+                emptyList()
+            }
+            // 平行照片表兜底：名单无照片时认顶层
+            // actorPhotoURLs/actorPhotos 同序字符串数组
+            val actorPhotos = run {
+                val own = actorPairs.map { it.second }
+                if (own.any { it.isNotEmpty() }) {
+                    return@run own
+                }
+                for (key in listOf(
+                    "actorPhotoURLs", "actorPhotos",
+                    "castPhotos",
+                )) {
+                    val array = dict.optJSONArray(key)
+                        ?: continue
+                    val list = (0 until array.length())
+                        .map {
+                            ModuleJson.nativeText(array.opt(it))
+                                .takeIf { url ->
+                                    url.startsWith("http")
+                                } ?: ""
+                        }
+                    if (list.any { it.isNotEmpty() }) {
+                        return@run actorPairs.indices.map {
+                            list.getOrElse(it) { "" }
+                        }
+                    }
+                }
+                own
+            }
             return DramaItem(
                 id = id,
                 source = source,
@@ -316,6 +440,8 @@ data class DramaItem(
                 tags = tags,
                 finished = finished,
                 remark = remark,
+                actors = actorPairs.map { it.first },
+                actorPhotoURLs = actorPhotos,
             )
         }
     }
