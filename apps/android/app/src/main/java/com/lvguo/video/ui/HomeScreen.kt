@@ -1743,7 +1743,7 @@ fun HomeScreen(
     val showHistory = continueItems.isNotEmpty()
     // 10130 TV 删全部分类拼图行（与分类胶囊重复，
     // 老板真机指出）；手机拼图区不变
-    val showCategorySection = !isTv && chipCategories.isNotEmpty()
+    val showCategorySection = false // 520 手机分类大图删,分类栏悬浮玻璃胶囊小条碰顶吸顶;TV10131分类固定不变
     val showStickyBar = chipCategories.isNotEmpty() ||
         chipBoards.isNotEmpty()
     // TV 分类不露：网格内不放分类条，焦点下移到子
