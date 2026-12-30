@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# build270 publish retrigger artifact ready
+# build271 publish
 # iOS 244: fetch successful build-ios run artifacts (ubuntu, no mac queue),
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="4a566d52754c4d2c4977d968fdaca86eb0d528ed"; EXPECT_BUILD="270"
+REPO="${REPO:?}"; HEAD_SHA="b36c4966f34b4fd19adce049c0ad13d7a6604c42"; EXPECT_BUILD="271"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
@@ -46,7 +46,7 @@ entry={
  "buildVersion":str(expect),
  "date":datetime.date.today().isoformat(),
  "downloadURL":"https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
- "localizedDescription":f"1.0.0({expect})：共用源画质试点+分类胶囊小条碰顶吸顶+详情大图顶满资料同选集继续播放玻璃演员补照片+首页左上只字。真机未验",
+ "localizedDescription":f"1.0.0({expect})：分类小玻璃胶囊挂顶不挡手+首页大图顶满无灰+详情竖版海报贴顶资料回选集下同背景下空白去继续播放玻璃演员头像补。真机未验",
  "size":size,"version":"1.0.0"}
 for fn,prefix in [('altstore-source.json',''),('altstore-source-cn.json','https://gh-proxy.com/')]:
     d=json.load(open(fn)); vs=d['apps'][0]['versions']
