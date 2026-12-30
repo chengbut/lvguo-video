@@ -47,6 +47,12 @@ struct PlaybackVariant {
     /// 该变体自带的 CENC 密钥（hex；只在内存流转，
     /// 绝不进日记/失败页，口径见 MediaVariant）
     var decryptionKeyHex: String = ""
+    /// 来源源 id/名（build269 共用源画质试点）：
+    /// 清晰度面板把勾选共用源的同集画质一起列出
+    /// 并标源名，点选即切到该源的流；未勾选源
+    /// 永不进面板。普通单源变体可为空
+    var sourceId: String = ""
+    var sourceName: String = ""
 
     /// 显示画质归一标准档（build252，安卓同口径）：
     /// 网飞猫用 quality-v 编码线路优先级
@@ -155,6 +161,13 @@ struct PlaybackRequest {
         copy.lineName = variant.lineName
         copy.siteId = variant.siteId
         copy.decryptionKeyHex = variant.decryptionKeyHex
+        // build269 切到共用源画质：请求来源随变体
+        // 一并换，资源代理/内核记忆按新源走；变体
+        // 没标来源时保持原请求来源不乱改
+        if !variant.sourceId.isEmpty {
+            copy.sourceId = variant.sourceId
+            copy.platformId = ""
+        }
         return copy
     }
 

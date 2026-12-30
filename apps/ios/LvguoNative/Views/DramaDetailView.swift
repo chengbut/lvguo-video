@@ -2124,6 +2124,159 @@ struct DramaDetailView: View {
                 session.lastLockedEpisode = savedLocked
             }
         }
+        // build269 共用源画质试点：当前源在勾选集
+        // 里才注入；只串行查勾选集的其他源，未勾
+        // 选源绝不查不显。共用源没有这部剧（搜索
+        // 无同名）/没有这一集/取不到可播流，整组
+        // 不返回、清晰度面板不显示。短视频不做
+        session.sourceName = provider.manifest.name
+        if !shortVideoDetail {
+            let store = moduleStore
+            let settingsRef = settings
+            let currentId = provider.manifest.id
+            session.sharedQualityVariants = { session in
+                let shared = Set(
+                    settingsRef.sharedHistorySources)
+                guard shared.contains(currentId) else {
+                    return []
+                }
+                let index = session.index
+                guard sessionChapters.indices
+                    .contains(index) else { return [] }
+                let targetNumber = HistoryResume
+                    .episodeNumber(
+                        fromLabel: sessionChapters[index]
+                            .episodeLabel)
+                let titleKey = SharedLibrary
+                    .normalizeTitle(sessionDrama.title)
+                guard !titleKey.isEmpty else { return [] }
+                var result: [PlaybackVariant] = []
+                // 串行逐源查，不并行扇出（防风控）；
+                // 顺序按勾选表序，结果稳定可预期
+                for otherId in settingsRef
+                    .sharedHistorySources
+                where otherId != currentId
+                    && shared.contains(otherId) {
+                    guard let other = store
+                        .provider(for: otherId),
+                          other.manifest.adult != true
+                    else { continue }
+                    do {
+                        let page = try await other.search(
+                            page: 1,
+                            query: sessionDrama.title,
+                            timeout: 12)
+                        guard let hit = page.items.first(
+                            where: {
+                                SharedLibrary
+                                    .normalizeTitle($0.title)
+                                    == titleKey
+                            }) else {
+                            DiaryStore.shared.add(
+                                "共用源画质：\(other.manifest.name)"
+                                    + " 没有《\(sessionDrama.title)》，不显示")
+                            continue
+                        }
+                        let detail = try await other
+                            .detail(sourceId: hit.sourceId)
+                        let chapters = detail.chapters
+                        let targetIndex: Int?
+                        if let targetNumber {
+                            targetIndex = chapters
+                                .firstIndex {
+                                    HistoryResume
+                                        .episodeNumber(
+                                            fromLabel:
+                                                $0.episodeLabel)
+                                        == targetNumber
+                                }
+                        } else {
+                            targetIndex = chapters.indices
+                                .contains(index) ? index : nil
+                        }
+                        guard let targetIndex else {
+                            DiaryStore.shared.add(
+                                "共用源画质：\(other.manifest.name)"
+                                    + " 没有这一集，不显示")
+                            continue
+                        }
+                        let plan = try await other
+                            .resolveMedia(
+                                drama: detail.drama,
+                                chapter: chapters[targetIndex],
+                                index: targetIndex,
+                                total: chapters.count)
+                        guard plan.lockedInfo == nil,
+                              plan.external == nil,
+                              plan.isPlayable else {
+                            DiaryStore.shared.add(
+                                "共用源画质：\(other.manifest.name)"
+                                    + " 本集无可播流，不显示")
+                            continue
+                        }
+                        var variants = plan.variants
+                            .filter(\.isPlayable)
+                            .map { variant in
+                                PlaybackVariant(
+                                    quality: variant.quality,
+                                    url: URL(string: variant.url),
+                                    backupUrls: variant
+                                        .backupUrls.compactMap {
+                                            URL(string: $0)
+                                        },
+                                    playlistText: variant
+                                        .playlistText.isEmpty
+                                        ? nil
+                                        : variant.playlistText,
+                                    headers: variant.headers,
+                                    lineName: variant.lineName,
+                                    siteId: variant.siteId,
+                                    decryptionKeyHex: variant
+                                        .decryptionKeyHex,
+                                    sourceId: otherId,
+                                    sourceName: other
+                                        .manifest.name)
+                            }
+                        if variants.isEmpty {
+                            var single = PlaybackVariant()
+                            single.quality = plan.quality
+                            single.url = URL(string: plan.url)
+                            single.backupUrls = plan
+                                .backupUrls.compactMap {
+                                    URL(string: $0)
+                                }
+                            single.playlistText = plan
+                                .playlistText.isEmpty
+                                ? nil : plan.playlistText
+                            single.headers = plan.headers
+                            single.lineName = plan.lineName
+                            single.siteId = plan.siteId
+                            single.decryptionKeyHex = plan
+                                .decryptionKeyHex
+                            single.sourceId = otherId
+                            single.sourceName = other
+                                .manifest.name
+                            if single.isPlayable {
+                                variants = [single]
+                            }
+                        }
+                        DiaryStore.shared.add(
+                            "共用源画质：\(other.manifest.name)"
+                                + " 本集 \(variants.count) 档")
+                        result.append(
+                            contentsOf: variants)
+                    } catch {
+                        // 查不到/失败整组不显示，不打扰
+                        // 正在播的本源
+                        DiaryStore.shared.add(
+                            "共用源画质：\(other.manifest.name)"
+                                + " 查询失败，不显示")
+                        continue
+                    }
+                }
+                return result
+            }
+        }
         // 弹幕数据源：模块声明弹幕能力才注入（与原版一致——
         // 弹幕只对有弹幕数据的源可用，其余源渲染层保持空）
         if provider.supportsDanmaku {
@@ -2634,7 +2787,9 @@ struct DramaDetailView: View {
                 headers: variant.headers,
                 lineName: variant.lineName,
                 siteId: variant.siteId,
-                decryptionKeyHex: variant.decryptionKeyHex
+                decryptionKeyHex: variant.decryptionKeyHex,
+                sourceId: sourceId ?? provider.manifest.id,
+                sourceName: provider.manifest.name
             )
         }
         return PlaybackRequest(

@@ -1267,6 +1267,17 @@ final class PlaybackSession {
     var lastLockedEpisode: LockedEpisodeInfo?
     /// 弹幕数据源：站源详情页注入（模块声明弹幕能力才有），
     /// 按集生成弹幕任务（与取流任务同源）；无则不渲染弹幕
+    /// 当前源显示名（build269）：清晰度面板给本源
+    /// 画质标源名，与共用源画质并列区分来源
+    var sourceName: String = ""
+    /// 共用源同集画质（build269 试点）：调用方注入，
+    /// 只查「共用历史与收藏」勾选集里的其他源，
+    /// 未勾选源绝不查不显；共用源没有这部剧/没
+    /// 有这一集/取不到可播流时该源整组不返回、
+    /// 面板不显示。nil = 本会话不做共用画质
+    var sharedQualityVariants:
+        (@MainActor (PlaybackSession) async
+            -> [PlaybackVariant])?
     var danmakuProvider: ModuleProvider?
     var danmakuTaskForEpisode: ((Int) -> [String: Any]?)?
 
@@ -1438,6 +1449,14 @@ struct PlayerPage: View {
     /// 一发就 toast「已切换」，新档播不动/被门控
     /// 改选时标签与实际不一致。等引擎 ready 且
     /// 当前请求确为所选变体才报成功
+    /// 共用源画质（build269）：打开清晰度面板时
+    /// 串行查勾选共用源同集画质并缓存到本集；
+    /// 切集后集号对不上自动作废重查。查不到的
+    /// 源不进列表（没有这个视频就不显示）
+    @State private var sharedVariants: [PlaybackVariant] = []
+    @State private var sharedVariantsEpisode: Int = -1
+    @State private var sharedVariantsLoading = false
+    @State private var sharedVariantsTask: Task<Void, Never>?
     @State private var pendingQualityToast:
         (title: String, quality: Int, url: URL?,
          playlistText: String?)?
@@ -2164,8 +2183,8 @@ struct PlayerPage: View {
             PlaybackSettingsSheet(
                 engine: engine,
                 danmakuController: danmakuController,
-                qualityOptions: qualityDisplayOptions(
-                    for: activeRequest
+                qualityOptions: allQualityOptions(
+                    for: qualityRequest
                 ),
                 currentSpeed: currentSpeed,
                 fit: fit,
@@ -2192,7 +2211,10 @@ struct PlayerPage: View {
             // 由 .medium 降到 0.45 高，其余区段上滑
             // 到 .large 看全
             .presentationDetents([.fraction(0.45), .large])
-            .onAppear { Haptics.tap() }
+            .onAppear {
+                Haptics.tap()
+                loadSharedVariantsIfNeeded()
+            }
         }
         .sheet(isPresented: $showEpisodes) {
             EpisodeGridSheet(
@@ -4009,6 +4031,115 @@ struct PlayerPage: View {
         }
     }
 
+    /// 本集共用源画质是否已查过（集号对版才算）
+    private var sharedVariantsReady: Bool {
+        sharedVariantsEpisode == (session?.index ?? -1)
+    }
+
+    /// 打开清晰度/播放设置时查共用源画质：只查
+    /// 勾选共用源（注入方把关），串行不扇出；
+    /// 本集查过不重查，失败/没有整组不显示
+    private func loadSharedVariantsIfNeeded() {
+        guard let session,
+              let fetch = session.sharedQualityVariants,
+              !sharedVariantsReady,
+              !sharedVariantsLoading else { return }
+        let episode = session.index
+        sharedVariantsLoading = true
+        sharedVariantsTask?.cancel()
+        sharedVariantsTask = Task { @MainActor in
+            let variants = await fetch(session)
+            guard !Task.isCancelled else { return }
+            sharedVariantsLoading = false
+            // 查的过程中切了集：结果作废，下次打开重查
+            guard session.index == episode else { return }
+            sharedVariants = variants
+            sharedVariantsEpisode = episode
+            if !variants.isEmpty {
+                DiaryStore.shared.add(
+                    "共用源画质：本集多出 "
+                        + "\(variants.count) 档可选")
+            }
+        }
+    }
+
+    /// 清晰度选项全集：本源画质在前、共用源画质
+    /// 在后，全部标源名可自由选来源；没有共用
+    /// 结果时与旧版完全一致（不标源名不添行）
+    private func allQualityOptions(
+        for request: PlaybackRequest
+    ) -> [QualityDisplayOption] {
+        let base = qualityDisplayOptions(for: request)
+        guard sharedVariantsReady,
+              !sharedVariants.isEmpty else { return base }
+        let ownName = session?.sourceName ?? ""
+        let own = ownName.isEmpty ? base : base.map {
+            QualityDisplayOption(
+                variant: $0.variant,
+                title: "\(ownName) · \($0.title)",
+                isCurrent: $0.isCurrent
+                    && ($0.variant.sourceId.isEmpty
+                        || $0.variant.sourceId
+                            == request.sourceId),
+                id: "own#" + $0.id)
+        }
+        // 共用源按源分组（注入方已串行查好、只含
+        // 有这部剧且取到流的源），组内画质降序，
+        // 线路编码源保持源给的健康序
+        var groups: [(id: String, name: String,
+                      variants: [PlaybackVariant])] = []
+        for variant in sharedVariants {
+            if let i = groups.firstIndex(
+                where: { $0.id == variant.sourceId }) {
+                groups[i].variants.append(variant)
+            } else {
+                groups.append((variant.sourceId,
+                               variant.sourceName,
+                               [variant]))
+            }
+        }
+        var extra: [QualityDisplayOption] = []
+        for group in groups {
+            let lineCoded = group.variants.contains {
+                !$0.siteId.isEmpty
+            }
+            let sorted = lineCoded
+                ? group.variants
+                : group.variants.sorted {
+                    $0.quality > $1.quality
+                }
+            var titleTotals: [String: Int] = [:]
+            for variant in sorted {
+                titleTotals[variant.label, default: 0] += 1
+            }
+            var seen: [String: Int] = [:]
+            for (index, variant) in sorted.enumerated() {
+                var title = variant.label
+                if (titleTotals[title] ?? 0) > 1 {
+                    let line = (seen[title] ?? 0) + 1
+                    seen[title] = line
+                    title = "\(title) · 线路\(line)"
+                }
+                let isCurrent =
+                    variant.sourceId == request.sourceId
+                    && variant.url == request.url
+                    && variant.playlistText
+                        == request.playlistText
+                    && variant.url != nil
+                let rawKey = variant.url?.absoluteString
+                    ?? variant.playlistText ?? ""
+                extra.append(QualityDisplayOption(
+                    variant: variant,
+                    title: group.name.isEmpty
+                        ? title
+                        : "\(group.name) · \(title)",
+                    isCurrent: isCurrent,
+                    id: "shared#\(group.id)#\(rawKey)#\(index)"))
+            }
+        }
+        return own + extra
+    }
+
     private func switchQuality(_ variant: PlaybackVariant) {
         let current = qualityRequest
         // 判重改按变体本体（优化轮 ⑳）：同画质多线
@@ -4018,6 +4149,8 @@ struct PlayerPage: View {
         guard variant.quality != current.quality
             || variant.url != current.url
             || variant.playlistText != current.playlistText
+            || (!variant.sourceId.isEmpty
+                && variant.sourceId != current.sourceId)
         else { return }
         var switched = current.withVariant(variant)
         qualityManuallyChosen = true
@@ -4027,7 +4160,7 @@ struct PlayerPage: View {
         // 画质会被强行播起来。意图在播（含缓冲）才
         // 自动播，暂停中换完停在原位置等用户点播
         engine.load(switched, autoplay: !engine.isPaused)
-        let title = qualityDisplayOptions(for: current)
+        let title = allQualityOptions(for: current)
             .first {
                 $0.variant.quality == variant.quality
                     && $0.variant.url == variant.url
@@ -4257,6 +4390,9 @@ struct PlayerPage: View {
     }
 
     private func openSecondaryPanel(_ panel: SecondaryPanel) {
+        if panel == .quality {
+            loadSharedVariantsIfNeeded()
+        }
         controlsMenuOpened()
         withAnimation(PlayerPage.panelAnim) {
             secondaryPanel = panel
@@ -5984,7 +6120,7 @@ struct PlayerPage: View {
             }
         case .quality:
             ForEach(
-                qualityDisplayOptions(for: qualityRequest)
+                allQualityOptions(for: qualityRequest)
             ) { option in
                 secondaryRow(
                     title: option.title,
@@ -5993,7 +6129,14 @@ struct PlayerPage: View {
                     switchQuality(option.variant)
                 }
             }
-            if qualityDisplayOptions(for: qualityRequest).count == 1 {
+            if sharedVariantsLoading {
+                Text("正在加载共用源画质…")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            if allQualityOptions(for: qualityRequest).count == 1,
+               !sharedVariantsLoading {
                 Text("仅此一档")
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.7))
