@@ -311,8 +311,11 @@ final class MagnetPlaybackCoordinator {
             throw MagnetPlaybackError.noVideoFile
         }
         handle.setAllFilesPriority(.dontDownload)
+        // FileEntry.index 是 ObjC int（Swift Int32），
+        // setFilePriority 的 at: 是 NSInteger（Int），
+        // 不显式转换编译不过
         handle.setFilePriority(
-            .topPriority, at: chosen.index)
+            .topPriority, at: Int(chosen.index))
         // 文件优先变更会按 firstLast 标记重算
         // piece 优先（上游 applyPriority 配置），
         // 再置一次顺序/头尾保证标记不被覆盖
@@ -330,7 +333,7 @@ final class MagnetPlaybackCoordinator {
             .appendingPathComponent(chosen.path)
         let source = MagnetTorrentByteSource(
             handle: handle,
-            fileIndex: chosen.index,
+            fileIndex: Int(chosen.index),
             beginPiece: Int(chosen.begin_idx),
             endPiece: Int(chosen.end_idx),
             fileSize: Int64(chosen.size),
@@ -477,7 +480,10 @@ final class MagnetPlaybackCoordinator {
         settings.isUtpEnabled = true
         settings.isUpnpEnabled = true
         settings.isNatEnabled = true
-        settings.encryptionPolicy = .enabled
+        // 库本体以 encryption=OFF 构建（见
+        // build-libtorrent.sh 补丁 2，无 MSE/HTTPS
+        // tracker），策略同步关，不假装能加密
+        settings.encryptionPolicy = .disabled
         settings.validateHttpsTrackers = false
         settings.listenInterfaces =
             "0.0.0.0:6881,[::]:6881"
