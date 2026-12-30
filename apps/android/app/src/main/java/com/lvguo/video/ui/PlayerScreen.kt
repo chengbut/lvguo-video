@@ -163,6 +163,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.lvguo.video.module.DanmakuItem
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -270,6 +272,15 @@ fun PlayerScreen(
     // 下一集变体窥探（影子预开用；只取址不切集，父级保证无副作用）。
     // 内核按流自动分工：带密钥 MP4 走 libmpv，其余系统内核，无偏好项
     onPeekVariants: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
+    // TV 共用源画质（对齐 iOS sharedQualityVariants）：
+    // 打开画质菜单/播放设置时才查勾选共用源同名剧
+    // 同集可播变体；注入方与本页双重 TV 门控，
+    // 手机恒空不查不显。sourceName 为当前源显示名，
+    // 共用结果在场时本源选项标「源名 · 画质」区分。
+    onSharedQualityVariants: suspend (
+        chapterIndex: Int,
+    ) -> List<UiVariant> = { emptyList() },
+    sourceName: String = "",
     // Batch 8：应用内迷你播放器登记（4.29；MainActivity 渲染小窗）
     onMiniPlayer: (MiniPlayerState) -> Unit = {},
 ) {
@@ -1264,6 +1275,86 @@ fun PlayerScreen(
     // 本地下载直达（chapterVariants 非空）：无重取址可用
     val isLocalSource = request.chapterVariants.isNotEmpty()
 
+    // TV 共用源画质（对齐 iOS PlayerView
+    // loadSharedVariantsIfNeeded）：打开画质菜单/
+    // 播放设置时才查，本集查过不重查；查询串行
+    // 逐源在注入方（AppState）把关勾选集/成人源，
+    // 本页只做 TV 门控与结果呈现。手机永不触发，
+    // 本地下载不查。查的过程中切集结果作废，
+    // 下次打开按新集重查。
+    var sharedVariants by remember(request.drama.id) {
+        mutableStateOf<List<UiVariant>>(emptyList())
+    }
+    var sharedVariantsChapter by remember(request.drama.id) {
+        mutableIntStateOf(-1)
+    }
+    var sharedVariantsLoading by remember(request.drama.id) {
+        mutableStateOf(false)
+    }
+    var sharedVariantsLoadingChapter by remember(request.drama.id) {
+        mutableIntStateOf(-1)
+    }
+    var sharedVariantsJob by remember(request.drama.id) {
+        mutableStateOf<Job?>(null)
+    }
+    fun loadSharedVariantsIfNeeded() {
+        if (!isTv || isLocalSource) return
+        if (sharedVariantsChapter == chapterIndex) return
+        if (sharedVariantsLoading &&
+            sharedVariantsLoadingChapter == chapterIndex
+        ) {
+            return
+        }
+        val episode = chapterIndex
+        sharedVariantsJob?.cancel()
+        sharedVariantsLoading = true
+        sharedVariantsLoadingChapter = episode
+        sharedVariantsJob = scope.launch {
+            try {
+                val result = onSharedQualityVariants(episode)
+                // 切集后迟到结果作废，不串到新集菜单
+                if (episode == chapterIndex) {
+                    sharedVariants = result.filter {
+                        it.isPlayable &&
+                            it.sourceId.isNotEmpty() &&
+                            !it.url.trim().startsWith(
+                                "magnet:",
+                                ignoreCase = true,
+                            )
+                    }
+                    sharedVariantsChapter = episode
+                    if (sharedVariants.isNotEmpty()) {
+                        DiaryStore.add(
+                            "共用源画质：本集多出 " +
+                                "${sharedVariants.size} 档可选",
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 查询失败整组不显示，不打扰本源播放；
+                // 标记本集已查，关开菜单不反复打源
+                if (episode == chapterIndex) {
+                    sharedVariants = emptyList()
+                    sharedVariantsChapter = episode
+                }
+            } finally {
+                if (sharedVariantsLoadingChapter == episode) {
+                    sharedVariantsLoading = false
+                    sharedVariantsLoadingChapter = -1
+                }
+            }
+        }
+    }
+    LaunchedEffect(
+        showQualityPanel, showSettings, chapterIndex, isTv,
+    ) {
+        if (showQualityPanel || showSettings) {
+            loadSharedVariantsIfNeeded()
+        }
+    }
+
     fun hostOf(url: String): String =
         runCatching { java.net.URI(url).host ?: "" }.getOrDefault("")
 
@@ -1450,6 +1541,219 @@ fun PlayerScreen(
         loadTick++
     }
 
+    // 画质芯片全集（快捷画质弹窗与播放设置画质行
+    // 共用一份，对齐 iOS allQualityOptions）：本源
+    // 在前（同标签多线路 ×N 连点轮换，旧口径不变），
+    // TV 共用源在后逐条全显、标「源名 · 画质/线路」
+    // （同源多线路不合并，画质认源给 label/quality
+    // 真值，不拿当前视频高回填异源未知档）；共用
+    // 结果在场时本源也标源名区分来源。手机共用
+    // 结果恒空，呈现与旧版一致。选中保留进度；
+    // TV 保留暂停态（暂停中切完停在原位置等点播），
+    // 手机本源切完自动播的旧口径不变。
+    @Composable
+    fun QualityChips(
+        closeOnPick: Boolean,
+        initialFocus: Boolean,
+    ) {
+        val current = variant ?: return
+        val sharedReady = isTv &&
+            sharedVariantsChapter == chapterIndex &&
+            sharedVariants.isNotEmpty()
+        val currentIsShared = current.sourceId.isNotEmpty()
+        // 本源变体带原下标（过滤后 pick 仍指回
+        // request.variants 的正确位置）
+        val ownIndexed = if (
+            request.chapterVariants.isEmpty() &&
+            request.variantsChapterIndex == chapterIndex
+        ) {
+            request.variants.withIndex().filter {
+                // magnet: 变体不进 TV 画质菜单
+                // （手机旧呈现不变）
+                !isTv || !it.value.url.trim().startsWith(
+                    "magnet:", ignoreCase = true,
+                )
+            }
+        } else {
+            emptyList()
+        }
+        val ownPrefix = if (
+            sharedReady && sourceName.isNotBlank()
+        ) {
+            "$sourceName · "
+        } else {
+            ""
+        }
+        if (ownIndexed.size > 1 ||
+            (sharedReady && ownIndexed.isNotEmpty())
+        ) {
+            val groups = ownIndexed.groupBy {
+                it.value.label
+                    .ifBlank { "线路${it.index + 1}" }
+                    .uppercase()
+            }
+            groups.values.forEach { group ->
+                val label = group.first().value.label
+                    .ifBlank {
+                        "线路${group.first().index + 1}"
+                    }
+                val selected = !currentIsShared &&
+                    label.equals(
+                        current.label, ignoreCase = true,
+                    )
+                PlayerSettingsChip(
+                    ownPrefix + if (group.size > 1) {
+                        "$label ×${group.size}"
+                    } else {
+                        label
+                    },
+                    selected = selected,
+                    modifier = if (
+                        initialFocus && !currentIsShared &&
+                        (selected ||
+                            (group === groups.values.first() &&
+                                groups.values.none {
+                                    it.first().value.label
+                                        .equals(
+                                            current.label,
+                                            ignoreCase = true,
+                                        )
+                                }))
+                    ) {
+                        Modifier.tvInitialFocus(
+                            showQualityPanel,
+                        )
+                    } else {
+                        Modifier
+                    },
+                ) {
+                    val cur = group.indexOfFirst {
+                        it.index == variantIndex &&
+                            !currentIsShared
+                    }
+                    val pick = if (cur >= 0) {
+                        group[(cur + 1) % group.size]
+                    } else {
+                        group.first()
+                    }
+                    pendingStartMs = curPosMs()
+                    overrideVariant = null
+                    overrideChapter = -1
+                    if (pick.value.quality > 0) {
+                        preferredQuality =
+                            pick.value.quality
+                    }
+                    if (!isTv) intentPlaying = true
+                    variantIndex = pick.index
+                    loadTick++
+                    // 同档多线路连点轮换，不关弹窗
+                    if (closeOnPick && group.size <= 1) {
+                        showQualityPanel = false
+                    }
+                }
+            }
+        } else if (!sharedReady) {
+            PlayerSettingsChip(
+                qualityLabelOf(current),
+                selected = !currentIsShared,
+                modifier = if (initialFocus) {
+                    Modifier.tvInitialFocus(showQualityPanel)
+                } else {
+                    Modifier
+                },
+            ) {
+                if (closeOnPick) showQualityPanel = false
+            }
+        }
+        if (sharedReady) {
+            // 共用源按源分组（注入方已串行查好、只含
+            // 有这部剧且取到流的源），组内线路编码源
+            // 保持源给的健康序，其余画质降序；同源
+            // 多线路逐条全显，同名档加线路序号区分
+            sharedVariants.groupBy { it.sourceId }
+                .values.forEach { group ->
+                    val lineCoded = group.any {
+                        it.siteId.isNotEmpty()
+                    }
+                    val sorted = if (lineCoded) {
+                        group
+                    } else {
+                        group.sortedByDescending {
+                            it.quality
+                        }
+                    }
+                    val titleTotals = sorted
+                        .groupingBy { it.label }
+                        .eachCount()
+                    val seen = mutableMapOf<String, Int>()
+                    sorted.forEach { sharedVariant ->
+                        var title = sharedVariant.label
+                            .ifBlank {
+                                if (sharedVariant.quality > 0) {
+                                    "${sharedVariant.quality}P"
+                                } else {
+                                    "线路"
+                                }
+                            }
+                        if ((titleTotals[sharedVariant.label]
+                                ?: 0) > 1
+                        ) {
+                            val line = (seen[
+                                sharedVariant.label
+                            ] ?: 0) + 1
+                            seen[sharedVariant.label] = line
+                            title = "$title · 线路$line"
+                        }
+                        val name = sharedVariant.sourceName
+                            .ifBlank { sharedVariant.sourceId }
+                        val selected =
+                            current.sourceId ==
+                                sharedVariant.sourceId &&
+                                current.id == sharedVariant.id &&
+                                current.url ==
+                                sharedVariant.url
+                        PlayerSettingsChip(
+                            "$name · $title",
+                            selected = selected,
+                            modifier = if (
+                                initialFocus && selected
+                            ) {
+                                Modifier.tvInitialFocus(
+                                    showQualityPanel,
+                                )
+                            } else {
+                                Modifier
+                            },
+                        ) {
+                            pendingStartMs = curPosMs()
+                            if (sharedVariant.quality > 0) {
+                                preferredQuality =
+                                    sharedVariant.quality
+                            }
+                            overrideVariant = sharedVariant
+                            overrideChapter = chapterIndex
+                            // intentPlaying 不动：保留
+                            // 进度与暂停态切换，暂停中
+                            // 切完停在原位置等用户点播
+                            loadTick++
+                            if (closeOnPick) {
+                                showQualityPanel = false
+                            }
+                        }
+                    }
+                }
+        }
+        if (isTv && sharedVariantsLoading &&
+            sharedVariantsChapter != chapterIndex
+        ) {
+            PlayerSettingsChip(
+                "正在加载共用源画质…",
+                selected = false,
+                enabled = false,
+            ) {}
+        }
+    }
+
     // 504 线路标识键：siteId 优先，源未给时用纯线路名；
     // 都没有返回空（不参与坏线降权，照旧按 URL/主机判）。
     fun siteKeyOf(v: UiVariant): String =
@@ -1601,6 +1905,21 @@ fun PlayerScreen(
         // 换变体恢复链，新线仍系统核优先（加密 MP4 只有
         // mpv 能解，不切系统核）
         val failedVariant = variant
+        // TV 共用源变体失败：线路标识属于异源，不记
+        // 本源坏线账、不回传本源模块记健康账（恢复
+        // 重取址仍走本源，等于自动切回本源同集）
+        val failedIsShared =
+            failedVariant?.sourceId?.isNotEmpty() == true
+        val recoverSiteId = if (failedIsShared) {
+            ""
+        } else {
+            failedVariant?.siteId.orEmpty()
+        }
+        val recoverLineName = if (failedIsShared) {
+            ""
+        } else {
+            failedVariant?.lineName.orEmpty()
+        }
         // 294：本地错误（ytdl 子进程/内核）不记主机账，
         // 免误判整台主机坏（日记#230-232）
         val isLocalError = "Subprocess failed" in raw ||
@@ -1627,6 +1946,7 @@ fun PlayerScreen(
         // 本地内核错误不记（同主机账口径）。只降权不判
         // 死：唯一线仍可选（见 chooseVariant）。
         if (failedVariant != null && !isLocalError &&
+            !failedIsShared &&
             (!firstFrameSeen || is403 || is5xx ||
                 reason.startsWith("position_stalled"))
         ) {
@@ -1690,7 +2010,7 @@ fun PlayerScreen(
                     formatConfirmUsed = true
                     recoveryText = "正在重新获取播放地址确认"
                     val resolved = withTimeoutOrNull(20_000L) {
-                        runCatching { onRecoverResolve(recoveryChapter, failedVariant?.siteId.orEmpty(), failedVariant?.lineName.orEmpty()) }.getOrNull()
+                        runCatching { onRecoverResolve(recoveryChapter, recoverSiteId, recoverLineName) }.getOrNull()
                     }
                     if (stale()) break
                     val chosen = resolved?.firstOrNull { it.isDefault }
@@ -1824,7 +2144,7 @@ fun PlayerScreen(
                     break
                 }
                 val resolved = withTimeoutOrNull(20_000L) {
-                    runCatching { onRecoverResolve(recoveryChapter, failedVariant?.siteId.orEmpty(), failedVariant?.lineName.orEmpty()) }.getOrNull()
+                    runCatching { onRecoverResolve(recoveryChapter, recoverSiteId, recoverLineName) }.getOrNull()
                 }
                 if (stale()) break
                 if (resolved.isNullOrEmpty()) {
@@ -1877,7 +2197,7 @@ fun PlayerScreen(
                             "（轮换无变体可换，经模块重新取址换新计划）"
                     )
                     val again = withTimeoutOrNull(20_000L) {
-                        runCatching { onRecoverResolve(recoveryChapter, failedVariant?.siteId.orEmpty(), failedVariant?.lineName.orEmpty()) }.getOrNull()
+                        runCatching { onRecoverResolve(recoveryChapter, recoverSiteId, recoverLineName) }.getOrNull()
                     }
                     if (stale()) break
                     val againChosen = again?.let { chooseVariant(it, currentUrl) }
@@ -5107,80 +5427,14 @@ fun PlayerScreen(
                                 }
                             }
                     } else if (variant != null) {
-                        if (request.chapterVariants.isEmpty() &&
-                            request.variants.size > 1 &&
-                            request.variantsChapterIndex == chapterIndex
-                        ) {
-                            val groups = request.variants.withIndex()
-                                .groupBy {
-                                    it.value.label
-                                        .ifBlank { "线路${it.index + 1}" }
-                                        .uppercase()
-                                }
-                            groups.values.forEach { group ->
-                                val label = group.first().value.label
-                                    .ifBlank {
-                                        "线路${group.first().index + 1}"
-                                    }
-                                PlayerSettingsChip(
-                                    if (group.size > 1) {
-                                        "$label ×${group.size}"
-                                    } else {
-                                        label
-                                    },
-                                    selected = label.equals(
-                                        variant.label, ignoreCase = true,
-                                    ),
-                                    modifier = if (label.equals(
-                                            variant.label, ignoreCase = true,
-                                        ) || (group === groups.values.first() &&
-                                            groups.values.none {
-                                                it.first().value.label.equals(
-                                                    variant.label,
-                                                    ignoreCase = true,
-                                                )
-                                            })
-                                    ) {
-                                        Modifier.tvInitialFocus(
-                                            showQualityPanel,
-                                        )
-                                    } else {
-                                        Modifier
-                                    },
-                                ) {
-                                    val cur = group.indexOfFirst {
-                                        it.index == variantIndex
-                                    }
-                                    val pick = if (cur >= 0) {
-                                        group[(cur + 1) % group.size]
-                                    } else {
-                                        group.first()
-                                    }
-                                    pendingStartMs = curPosMs()
-                                    overrideVariant = null
-                                    overrideChapter = -1
-                                    if (pick.value.quality > 0) {
-                                        preferredQuality =
-                                            pick.value.quality
-                                    }
-                                    intentPlaying = true
-                                    variantIndex = pick.index
-                                    loadTick++
-                                    // 同档多线路连点轮换，不关弹窗
-                                    if (group.size <= 1) {
-                                        showQualityPanel = false
-                                    }
-                                }
-                            }
-                        } else {
-                            PlayerSettingsChip(
-                                qualityLabelOf(variant),
-                                selected = true,
-                                modifier = Modifier.tvInitialFocus(
-                                    showQualityPanel,
-                                ),
-                            ) { showQualityPanel = false }
-                        }
+                        // 本源+TV共用源画质全集（见
+                        // QualityChips）：打开本弹窗时
+                        // 已触发共用源查询，加载中显
+                        // 加载芯片，结果到后自动添行
+                        QualityChips(
+                            closeOnPick = true,
+                            initialFocus = true,
+                        )
                     }
                 }
                 }
@@ -5296,7 +5550,8 @@ fun PlayerScreen(
                 }
             }
         }
-        // 画质（常显；同档多线路只留一档，276 去重）
+        // 画质（常显；本源同档多线路 ×N 轮换，TV
+        // 共用源逐条全显，见 QualityChips）
         if (variant != null) {
             Row(
                 Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp),
@@ -5312,57 +5567,14 @@ fun PlayerScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (request.chapterVariants.isEmpty() &&
-                        request.variants.size > 1 &&
-                        request.variantsChapterIndex == chapterIndex
-                    ) {
-                        // 同标签（如多个 720P 线路）只显示第一条，
-                        // 选中态按当前档标签判定
-                        // 278 同档多线路不丢：芯片显 ×N，
-                        // 已选该档再点轮换下一条线路
-                        val groups = request.variants.withIndex()
-                            .groupBy {
-                                it.value.label.ifBlank { "线路${it.index + 1}" }
-                                    .uppercase()
-                            }
-                        groups.values.forEach { group ->
-                            val label = group.first().value.label
-                                .ifBlank { "线路${group.first().index + 1}" }
-                            PlayerSettingsChip(
-                                if (group.size > 1) {
-                                    "$label ×${group.size}"
-                                } else {
-                                    label
-                                },
-                                selected = label.equals(
-                                    variant.label, ignoreCase = true,
-                                ),
-                            ) {
-                                val cur = group.indexOfFirst {
-                                    it.index == variantIndex
-                                }
-                                val pick = if (cur >= 0) {
-                                    group[(cur + 1) % group.size]
-                                } else {
-                                    group.first()
-                                }
-                                pendingStartMs = curPosMs()
-                                overrideVariant = null; overrideChapter = -1
-                                if (pick.value.quality > 0) {
-                                    preferredQuality =
-                                        pick.value.quality
-                                }
-                                intentPlaying = true
-                                variantIndex = pick.index
-                                loadTick++
-                            }
-                        }
-                    } else {
-                        PlayerSettingsChip(
-                            qualityLabelOf(variant),
-                            selected = true,
-                        ) {}
-                    }
+                    // 本源+TV共用源画质全集（见
+                    // QualityChips；同标签多线路 ×N
+                    // 轮换旧口径在组件内保留），打开
+                    // 播放设置时已触发共用源查询
+                    QualityChips(
+                        closeOnPick = false,
+                        initialFocus = false,
+                    )
                 }
             }
         }

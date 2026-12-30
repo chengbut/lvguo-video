@@ -1718,6 +1718,32 @@ fun LvguoApp(
                                     emptyList()
                                 }
                             },
+                            // TV 共用源画质注入：只 TV 且
+                            // 非本地下载才查勾选共用源，
+                            // 手机恒空不查不显（PlayerScreen
+                            // 内再做一层 isTv 门控）
+                            onSharedQualityVariants = {
+                                if (isTv &&
+                                    req.chapterVariants.isEmpty()
+                                ) {
+                                    appState.sharedQualityVariants(
+                                        req.drama,
+                                        effective.chapters,
+                                        it,
+                                    )
+                                } else {
+                                    emptyList()
+                                }
+                            },
+                            sourceName = if (isTv) {
+                                appState.sourceDisplayName(
+                                    req.drama.source.ifEmpty {
+                                        appState.currentSourceId
+                                    },
+                                )
+                            } else {
+                                ""
+                            },
                             onLoadDanmaku = { chapterIndex, callback ->
                                 appState.loadDanmaku(
                                     req.drama, chapterIndex, callback,
@@ -1877,6 +1903,10 @@ fun LvguoApp(
                         onSetShortVideoMode = { m, on ->
                             appState.setShortVideoMode(m.id, on)
                         },
+                        // 共用勾选源在资源页单独分组置顶
+                        // （TV/手机同口径）
+                        sharedHistorySources = appState.settings
+                            .sharedHistorySources,
                         )
                         }
                     }

@@ -232,6 +232,15 @@ data class UiVariant(
      */
     val siteId: String = "",
     val lineName: String = "",
+    /**
+     * TV 共用源画质标记（对齐 iOS PlaybackVariant
+     * sourceId/sourceName）：非空 = 本变体来自勾选
+     * 共用源的同名剧同集，画质菜单标「源名 · 画质/
+     * 线路」；空 = 当前源本源变体。只在内存流转，
+     * 不落盘（CatalogCache 清洗不带此字段）。
+     */
+    val sourceId: String = "",
+    val sourceName: String = "",
     val headers: Map<String, String> = emptyMap(), val isDefault: Boolean = false,
     /** CENC 解密密钥 hex（只在内存流转，不落盘不进日志；空 = 无加密）。 */
     val decryptionKeyHex: String = "",

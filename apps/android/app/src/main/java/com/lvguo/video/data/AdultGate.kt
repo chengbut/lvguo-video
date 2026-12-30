@@ -10,10 +10,11 @@ import java.security.SecureRandom
  * 511 18+ 站源门（对齐 iOS 资源页 18+ 站源卡）：
  * 默认隐藏；没设密码不许开启，首次开启必须先设密码，
  * 取消设置开关保持关闭。密码只以加盐哈希存本机，
- * 不存明文。输对后本次会话显示，关闭开关或重启应用
- * 后重新隐藏（会话解锁只在进程内存）。当前源为 18+
- * 时开应用输错三次密码，自动切换到首选源（默认
- * 绿果视频）；忘记密码时可在开应用密码页切换到首选源。
+ * 不存明文。解锁一次管 7 天：成功落盘到期时间，
+ * 7 天内重启应用仍显示，过期自动隐藏；关闭显示开关
+ * 立即隐藏并清到期时间。当前源为 18+ 时开应用输错
+ * 三次密码，自动切换到首选源（默认绿果视频）；忘记
+ * 密码时可在开应用密码页切换到首选源。
  *
  * 旧版（496）密码以 hashCode 无盐存 "hash" 键：校验
  * 时兼容旧值，输对即升级为加盐哈希并删旧键，不让
@@ -30,6 +31,57 @@ class AdultGate(context: Context) {
             .not() ||
             prefs.getString(KEY_LEGACY_HASH, "")
                 .isNullOrEmpty().not()
+
+    init {
+        // 冷启动恢复 7 天解锁态（过期顺手清掉），
+        // 让只读 sessionUnlocked 的旧口径也不误判
+        isUnlocked()
+    }
+
+    /** 解锁到期时刻（毫秒，0=未解锁/已清）。 */
+    val unlockExpiresAt: Long
+        get() = prefs.getLong(KEY_UNLOCK_EXPIRES, 0L)
+
+    /**
+     * 当前是否已解锁：到期时间未过且已设密码才算，
+     * 7 天内重启仍显示；过期自动隐藏并清到期时间
+     * （含应用常驻跨过到期点，下一次判定即隐藏）。
+     * 无到期时间的旧会话标记不认（解锁成功必落盘）。
+     */
+    fun isUnlocked(): Boolean {
+        val expires = unlockExpiresAt
+        if (expires > System.currentTimeMillis() &&
+            hasPassword
+        ) {
+            sessionUnlocked = true
+            return true
+        }
+        if (expires != 0L) {
+            prefs.edit().remove(KEY_UNLOCK_EXPIRES).apply()
+        }
+        sessionUnlocked = false
+        return false
+    }
+
+    /** 解锁成功：到期时间落盘为 7 天后。没设密码
+     *  不许解锁（防绕过首次先设密码）。 */
+    fun grantUnlock() {
+        if (!hasPassword) {
+            sessionUnlocked = false
+            return
+        }
+        prefs.edit().putLong(
+            KEY_UNLOCK_EXPIRES,
+            System.currentTimeMillis() + UNLOCK_WINDOW_MS,
+        ).apply()
+        sessionUnlocked = true
+    }
+
+    /** 关闭显示开关：立即隐藏并清到期时间。 */
+    fun lock() {
+        sessionUnlocked = false
+        prefs.edit().remove(KEY_UNLOCK_EXPIRES).apply()
+    }
 
     /** 面容/指纹解锁开关（默认开，同 iOS 截图）。 */
     var biometricEnabled: Boolean
@@ -66,17 +118,18 @@ class AdultGate(context: Context) {
         }
     }
 
-    /** 面容/指纹解锁成功：会话解锁+输错清零。
+    /** 面容/指纹解锁成功：解锁 7 天+输错清零。
      *  调用方须先确认已设密码，没设密码不许走指纹
      *  绕过「首次开启必须先设密码」。 */
     fun unlockByBiometric() {
         resetFailures()
-        sessionUnlocked = true
+        grantUnlock()
     }
 
     /** 设/改密码：新盐+迭代哈希落盘，旧无盐键清掉。
-     *  unlockSession=false 时只落盘不解锁会话
-     *  （改密码中途取消不许已解锁）。 */
+     *  unlockSession=false 时只落盘不解锁（改密码
+     *  中途取消/原本未解锁时不许变已解锁）；true
+     *  时解锁 7 天（首次设置/已解锁改密码续期）。 */
     fun setPassword(
         password: String,
         unlockSession: Boolean = true,
@@ -103,13 +156,13 @@ class AdultGate(context: Context) {
             .remove(KEY_LEGACY_HASH)
             .remove(KEY_FAILS)
             .commit()
-        if (ok && unlockSession) sessionUnlocked = true
+        if (ok && unlockSession) grantUnlock()
         return ok
     }
 
     /** 校验密码；旧无盐值输对即升级加盐哈希。
      *  unlockSession=false 只验不解锁（改密码验旧
-     *  密码时用：新密码没设成/取消不许会话已解锁，
+     *  密码时用：新密码没设成/取消不许变已解锁，
      *  否则关弹窗重进资源页 18+ 已显示）。 */
     fun verify(
         password: String,
@@ -129,7 +182,7 @@ class AdultGate(context: Context) {
             )
             if (ok) {
                 resetFailures()
-                if (unlockSession) sessionUnlocked = true
+                if (unlockSession) grantUnlock()
             }
             return ok
         }
@@ -167,11 +220,17 @@ class AdultGate(context: Context) {
         private const val KEY_BIOMETRIC = "biometric"
         private const val KEY_PREFERRED = "preferredSource"
         private const val KEY_FAILS = "failedAttempts"
+        private const val KEY_UNLOCK_EXPIRES = "unlockExpiresAt"
+
+        /** 解锁一次管 7 天。 */
+        private const val UNLOCK_WINDOW_MS =
+            7L * 24 * 60 * 60 * 1000
         const val DEFAULT_PREFERRED = "lvguo"
 
         /**
-         * 本次会话已解锁（进程内存，重启应用即失效
-         * 重新隐藏，同 iOS）。关显示开关时清掉。
+         * 已解锁的进程内镜像（真相是落盘到期时间，
+         * 见 isUnlocked/grantUnlock/lock；构造时按
+         * 到期时间恢复，过期/关开关清掉）。
          */
         @Volatile
         var sessionUnlocked: Boolean = false

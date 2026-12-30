@@ -7416,7 +7416,12 @@ private fun AdultPasswordDialog(
                     }
                     newDraft.length < 4 || newDraft.isBlank() ->
                         notice = "新密码至少 4 位"
-                    gate.setPassword(newDraft) -> onSuccess()
+                    // 原本已解锁才续 7 天；关开关锁定
+                    // 状态下改密码不许顺带解锁显示
+                    gate.setPassword(
+                        newDraft,
+                        unlockSession = gate.isUnlocked(),
+                    ) -> onSuccess()
                     else -> notice = "修改失败，稍后重试"
                 }
             }
@@ -7606,7 +7611,8 @@ fun AdultLaunchGateDialog(
  * 资源页（354 照 iOS 图分组）：本体顶部「添加模块」大
  * 胶囊行，点它才打开仓库界面（模块仓库非18+/18+分组、
  * 选择本地文件大胶囊、输入下载地址+下载并安装）；
- * 本体只放已安装模块，按非18+/18+分组标题。成人判定
+ * 本体只放已安装模块：共用历史与收藏勾选源单独
+ * 分组置顶、其余非18+源另一组、18+组在后。成人判定
  * 先认 UiModuleItem.adult（manifest 声明），仓库索引
  * 已拉到时再以索引 adult 兜底（本地装的模块不在索引
  * 里时靠前者）。卸载先确认并说明保留数据。
@@ -7628,6 +7634,9 @@ fun ResourcesScreen(
     onInstallCatalogModule: (CatalogModuleItem) -> Unit = {},
     onRemove: (UiModuleItem) -> Unit = {},
     onSetShortVideoMode: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
+    // 共用历史与收藏勾选源：资源页单独分组置顶
+    // （TV/手机同口径，不 gate TV）
+    sharedHistorySources: Set<String> = emptySet(),
 ) {
     val isTv = LocalIsTv.current
     var showStore by remember { mutableStateOf(false) }
@@ -7636,17 +7645,16 @@ fun ResourcesScreen(
         mutableStateOf<UiModuleItem?>(null)
     }
     // 511 18+ 站源门（照 iOS 资源页底卡）：显示开关+
-    // 密码/指纹/首选源/改密码，默认隐藏会话解锁
+    // 密码/指纹/首选源/改密码，默认隐藏，解锁管 7 天
     val adultContext = LocalContext.current
     val adultGate = remember {
         com.lvguo.video.data.AdultGate(adultContext)
     }
-    // 直读会话解锁态（不 remember 缓存）：开应用门
-    // 在资源页上方解锁后，旧版 remember 旧值让开关
-    // 仍关、18+ 仍隐藏，要再输一次密码。本地开关
-    // 动作靠 adultTick 强制重组刷新
-    val adultUnlocked =
-        com.lvguo.video.data.AdultGate.sessionUnlocked
+    // 直读解锁态（不 remember 缓存）：落盘到期时间
+    // 判定，7 天内重启仍显示、过期自动隐藏；开应用
+    // 门在资源页上方解锁后也不吃 remember 旧值。
+    // 本地开关动作靠 adultTick 强制重组刷新
+    val adultUnlocked = adultGate.isUnlocked()
     var adultDialogMode by remember {
         mutableStateOf<String?>(null)
     }
@@ -7657,8 +7665,15 @@ fun ResourcesScreen(
             onDismiss = { adultDialogMode = null },
             onSuccess = {
                 adultDialogMode = null
-                com.lvguo.video.data.AdultGate
-                    .sessionUnlocked = true
+                // 解锁成功落盘到期（7 天）；改密码且
+                // 原本未解锁时弹窗内已拦，这里再 grant
+                // 会把锁定态改密码误解锁，故只在已解锁
+                // 或非改密码模式续期
+                if (mode != "change" ||
+                    adultGate.isUnlocked()
+                ) {
+                    adultGate.grantUnlock()
+                }
                 adultTick++
             },
             onFailThree = {
@@ -7955,7 +7970,8 @@ fun ResourcesScreen(
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Text(
                             "18+ 模块已按默认隐藏。回资源页开启" +
-                                "「显示 18+ 站源」并输入密码后显示。",
+                                "「显示 18+ 站源」并输入密码后显示，" +
+                                "解锁一次管 7 天。",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme
                                 .onSurfaceVariant,
@@ -8088,11 +8104,16 @@ fun ResourcesScreen(
                     )
                 }
             }
-            // 当前源整宽大卡置顶、其余紧凑两列（对齐
-            // iOS 定版）；18+ 默认隐藏，当前源为未解锁
-            // 18+ 时只给占位说明、连名字都不露（同 iOS
+            // 共用历史与收藏勾选源单独分组置顶、其余
+            // 非 18+ 源另一组、18+ 组在后（TV/手机同
+            // 口径，不 gate TV）；当前源整宽大卡进所属
+            // 组组首、其余紧凑两列，焦点/点击逻辑不变。
+            // 18+ 默认隐藏，当前源为未解锁 18+ 时只给
+            // 占位说明、连名字都不露（同 iOS
             // currentSourceSection），还没有当前源也给
-            // 一行说明。当前徽标口径 isCurrent + enabled
+            // 一行说明。当前徽标口径 isCurrent + enabled。
+            // 18+ 源永不进共用组（隔离红线，勾选集里
+            // 混入也按成人组走）
             val currentModule = modules.firstOrNull {
                 it.isCurrent && it.enabled
             }
@@ -8101,17 +8122,48 @@ fun ResourcesScreen(
             val visibleCurrent = currentModule?.takeIf {
                 !currentHiddenAdult
             }
-            val normalModules = modules.filter {
-                !isAdultModule(it) && it.id != visibleCurrent?.id
+            val sharedModules = modules.filter {
+                !isAdultModule(it) &&
+                    it.id in sharedHistorySources
+            }
+            val otherModules = modules.filter {
+                !isAdultModule(it) &&
+                    it.id !in sharedHistorySources
             }
             val adultModules = modules.filter {
-                isAdultModule(it) && it.id != visibleCurrent?.id
+                isAdultModule(it)
+            }
+            // 已安装卡统一入口：当前卡整宽、成人标按
+            // 判定，商店更新/启停/卸载回调同旧逻辑
+            val installedCard:
+                @Composable (UiModuleItem) -> Unit = { m ->
+                InstalledModuleCard(
+                    module = m,
+                    adult = isAdultModule(m),
+                    storeUpdate = catalogItems
+                        .firstOrNull { it.module.id == m.id }
+                        ?.takeIf {
+                            it.state == CatalogModuleState
+                                .UPDATE_AVAILABLE
+                        },
+                    isCurrentCard = m.id == visibleCurrent?.id,
+                    onSetCurrent = onSetCurrent,
+                    onToggleEnabled = onToggleEnabled,
+                    onSetShortVideoMode = onSetShortVideoMode,
+                    onRemoveRequest = {
+                        pendingRemoveModule = it
+                    },
+                    onUpdateRequest = {
+                        requestStoreInstall(it)
+                    },
+                )
             }
             if (currentHiddenAdult) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Text(
                         "当前源为 18+ 源，已按默认隐藏。开启下方" +
-                            "「显示 18+ 站源」并输入密码后显示。",
+                            "「显示 18+ 站源」并输入密码后显示，" +
+                            "解锁一次管 7 天。",
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme
                             .onSurfaceVariant,
@@ -8131,92 +8183,91 @@ fun ResourcesScreen(
                     )
                 }
             }
-            visibleCurrent?.let { current ->
-                item(
-                    span = { GridItemSpan(maxLineSpan) },
-                    key = "current-" + current.id,
-                ) {
-                    InstalledModuleCard(
-                        module = current,
-                        adult = isAdultModule(current),
-                        storeUpdate = catalogItems
-                            .firstOrNull { it.module.id == current.id }
-                            ?.takeIf {
-                                it.state == CatalogModuleState
-                                    .UPDATE_AVAILABLE
-                            },
-                        isCurrentCard = true,
-                        onSetCurrent = onSetCurrent,
-                        onToggleEnabled = onToggleEnabled,
-                        onSetShortVideoMode = onSetShortVideoMode,
-                        onRemoveRequest = {
-                            pendingRemoveModule = it
-                        },
-                        onUpdateRequest = { requestStoreInstall(it) },
-                    )
-                }
-            }
-            if (normalModules.isNotEmpty()) {
+            if (sharedModules.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    ModuleGroupTitle("已安装模块 · 非 18+")
+                    Column {
+                        ModuleGroupTitle("共用历史与收藏")
+                        Text(
+                            "勾选源之间共用历史与收藏（含进度），" +
+                                "换源可见同剧记录；在设置「共用」" +
+                                "里勾选。",
+                            fontSize = 12.sp, lineHeight = 16.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(
+                                start = 4.dp, top = 2.dp,
+                            ),
+                        )
+                    }
+                }
+                visibleCurrent?.takeIf { current ->
+                    sharedModules.any { it.id == current.id }
+                }?.let { current ->
+                    item(
+                        span = { GridItemSpan(maxLineSpan) },
+                        key = "current-" + current.id,
+                    ) { installedCard(current) }
                 }
                 items(
-                    normalModules,
+                    sharedModules.filter {
+                        it.id != visibleCurrent?.id
+                    },
                     key = { "m-" + it.id },
-                ) { m ->
-                    InstalledModuleCard(
-                        module = m,
-                        adult = false,
-                        storeUpdate = catalogItems
-                            .firstOrNull { it.module.id == m.id }
-                            ?.takeIf {
-                                it.state == CatalogModuleState
-                                    .UPDATE_AVAILABLE
-                            },
-                        onSetCurrent = onSetCurrent,
-                        onToggleEnabled = onToggleEnabled,
-                        onSetShortVideoMode = onSetShortVideoMode,
-                        onRemoveRequest = {
-                            pendingRemoveModule = it
+                ) { m -> installedCard(m) }
+            }
+            if (otherModules.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ModuleGroupTitle(
+                        if (sharedModules.isNotEmpty()) {
+                            "其他源"
+                        } else {
+                            "已安装模块 · 非 18+"
                         },
-                        onUpdateRequest = { requestStoreInstall(it) },
                     )
                 }
+                visibleCurrent?.takeIf { current ->
+                    otherModules.any { it.id == current.id }
+                }?.let { current ->
+                    item(
+                        span = { GridItemSpan(maxLineSpan) },
+                        key = "current-" + current.id,
+                    ) { installedCard(current) }
+                }
+                items(
+                    otherModules.filter {
+                        it.id != visibleCurrent?.id
+                    },
+                    key = { "m-" + it.id },
+                ) { m -> installedCard(m) }
             }
             if (adultModules.isNotEmpty() && adultUnlocked) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     ModuleGroupTitle("已安装模块 · 18+")
                 }
-                items(
-                    adultModules,
-                    key = { "m-" + it.id },
-                ) { m ->
-                    InstalledModuleCard(
-                        module = m,
-                        adult = true,
-                        storeUpdate = catalogItems
-                            .firstOrNull { it.module.id == m.id }
-                            ?.takeIf {
-                                it.state == CatalogModuleState
-                                    .UPDATE_AVAILABLE
-                            },
-                        onSetCurrent = onSetCurrent,
-                        onToggleEnabled = onToggleEnabled,
-                        onSetShortVideoMode = onSetShortVideoMode,
-                        onRemoveRequest = {
-                            pendingRemoveModule = it
-                        },
-                        onUpdateRequest = { requestStoreInstall(it) },
-                    )
+                visibleCurrent?.takeIf { current ->
+                    adultModules.any { it.id == current.id }
+                }?.let { current ->
+                    item(
+                        span = { GridItemSpan(maxLineSpan) },
+                        key = "current-" + current.id,
+                    ) { installedCard(current) }
                 }
+                items(
+                    adultModules.filter {
+                        it.id != visibleCurrent?.id
+                    },
+                    key = { "m-" + it.id },
+                ) { m -> installedCard(m) }
             }
-            // 18+ 密码隔离两端同口径：TV 也默认隐藏、
-            // 输密码才显示（旧版 TV 整卡隐藏且 18+ 全露）
+            // 18+ 密码隔离两端同口径：成人锁入口/开关
+            // TV 与手机都可见（不 gate TV），未解锁时
+            // 成人源仍隐藏；解锁一次管 7 天，关开关
+            // 立即隐藏并清到期（旧版 TV 整卡隐藏）
             run {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Column {
                         Text(
-                            "18+ 站源",
+                            "18+ 站源 · 成人锁",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme
@@ -8229,7 +8280,13 @@ fun ResourcesScreen(
                         AboutCard(horizontalPadding = 0.dp) {
                             SwitchRow(
                                 "显示 18+ 站源",
-                                "开启需输入密码，默认隐藏",
+                                if (adultUnlocked) {
+                                    "已解锁：7 天内显示（含重启），" +
+                                        "过期自动隐藏；关开关立即隐藏"
+                                } else {
+                                    "默认隐藏，开启需输入密码，" +
+                                        "解锁一次管 7 天"
+                                },
                                 checked = adultUnlocked,
                                 grouped = true,
                             ) { on ->
@@ -8241,8 +8298,8 @@ fun ResourcesScreen(
                                             "set"
                                         }
                                 } else {
-                                    com.lvguo.video.data.AdultGate
-                                        .sessionUnlocked = false
+                                    // 关开关立即隐藏并清到期
+                                    adultGate.lock()
                                     adultTick++
                                 }
                             }
@@ -8323,7 +8380,7 @@ fun ResourcesScreen(
                             }
                         }
                         Text(
-                            "18+ 源默认不显示；没设密码不许开启，首次开启必须先设置密码，取消设置开关保持关闭。密码只以加盐哈希存在本机，不存明文。输对后本次会话显示，关闭开关或重启应用后重新隐藏。忘记密码时，可在开应用的密码页切换到首选源。",
+                            "18+ 源默认不显示；没设密码不许开启，首次开启必须先设置密码，取消设置开关保持关闭。密码只以加盐哈希存在本机，不存明文。解锁一次管 7 天：7 天内重启应用仍显示，过期自动隐藏；关闭开关立即隐藏并清到期时间。忘记密码时，可在开应用的密码页切换到首选源。",
                             fontSize = 12.sp, lineHeight = 17.sp,
                             color = MaterialTheme.colorScheme
                                 .onSurfaceVariant,

@@ -3598,7 +3598,8 @@ class AppState(context: Context) {
                 ensureCurrentModule()
                 // 511 开应用当前源为 18+ 且未解锁：
                 // 先弹密码页，首页挂起不加载成人内容
-                if (!AdultGate.sessionUnlocked &&
+                // （7 天解锁期内重启不弹，过期才弹）
+                if (!adultGate.isUnlocked() &&
                     moduleStore.currentModule
                         ?.manifest?.adult == true
                 ) {
@@ -7797,6 +7798,230 @@ class AppState(context: Context) {
         runCatching { resolveVariants(drama, chapterIndex, force = false) }
             .getOrDefault(emptyList())
 
+    // MARK: - TV 共用源画质（对齐 iOS build269
+    // DramaDetailView.sharedQualityVariants 注入段）
+
+    /** 源显示名（画质菜单标源名用）：模块名优先，
+     *  未安装/无名回落源 id，不编造。 */
+    fun sourceDisplayName(sourceId: String): String =
+        moduleStore.modules.firstOrNull { it.id == sourceId }
+            ?.let { displayModuleName(it.id, it.name) }
+            ?.ifBlank { sourceId } ?: sourceId
+
+    /** 集号文本取数（逐行对齐 iOS
+     *  HistoryResume.episodeNumber）：「第2季第5集」
+     *  认集前数字、「S2E03/EP05」认 E 后数字、其余
+     *  取第一段连续数字；「番外/预告」无数字回 null
+     *  不参与匹配。 */
+    private fun sharedEpisodeNumber(label: String): Int? {
+        val chars = label.toList()
+        fun digitsBefore(index: Int): Int? {
+            var text = ""
+            var cursor = index - 1
+            while (cursor >= 0 && chars[cursor].isDigit()) {
+                text = chars[cursor] + text
+                cursor--
+            }
+            return text.toIntOrNull()
+        }
+        fun digitsAfter(index: Int): Int? {
+            var text = ""
+            var cursor = index + 1
+            while (cursor < chars.size &&
+                chars[cursor].isDigit()
+            ) {
+                text += chars[cursor]
+                cursor++
+            }
+            return text.toIntOrNull()
+        }
+        val episodeMark = chars.lastIndexOf('集')
+        if (episodeMark >= 0) {
+            digitsBefore(episodeMark)?.let { return it }
+        }
+        for ((index, ch) in chars.withIndex()) {
+            if (ch == 'E' || ch == 'e') {
+                digitsAfter(index)?.let { return it }
+            }
+        }
+        var text = ""
+        for (ch in chars) {
+            if (ch.isDigit()) {
+                text += ch
+            } else if (text.isNotEmpty()) {
+                break
+            }
+        }
+        return text.toIntOrNull()
+    }
+
+    /**
+     * TV 共用源同集画质查询：只在播放页打开画质
+     * 菜单时由 MainActivity 注入调用（TV 门控在
+     * 注入点与 PlayerScreen，手机不查不显）。当前
+     * 源在「共用历史与收藏」勾选集
+     * （sharedHistorySources）里才查其他勾选源；
+     * 未勾选源绝不查不显，成人源（当前源或目标
+     * 源）不查，短视频不做。串行逐源（防风控不
+     * 并行扇出，顺序按勾选表序）：搜索同名剧
+     * （规范化标题精确相等）→ 详情 → 同集号
+     * （集号取不到才按下标）→ resolveMedia 可播
+     * 变体。没这部剧/没这一集/无可播流（外部/
+     * 网页变体、magnet: 变体不算可播）整源不
+     * 返回、菜单不显示；单源失败/超时只跳该源，
+     * 不打扰正在播的本源。返回变体带 sourceId/
+     * sourceName 标记，label/quality 为源给真值
+     * 不改写，同源多线路全保留。
+     */
+    suspend fun sharedQualityVariants(
+        drama: UiDrama,
+        chapters: List<UiChapter>,
+        chapterIndex: Int,
+    ): List<UiVariant> {
+        if (drama.contentType == "shortVideo") {
+            return emptyList()
+        }
+        val currentId = drama.source
+            .ifEmpty { moduleStore.currentSourceId }
+        if (currentId.isEmpty() ||
+            manifestFor(currentId)?.adult == true
+        ) {
+            return emptyList()
+        }
+        // 有效勾选集已排除成人源（旧设置/备份导入
+        // 勾了成人源也不进共用，18+ 隔离红线）
+        val shared = effectiveSharedSources()
+        if (currentId !in shared) return emptyList()
+        val chapter = chapters.getOrNull(chapterIndex)
+            ?: return emptyList()
+        val titleKey = SharedLibrary
+            .normalizeTitle(drama.title)
+        if (titleKey.isEmpty()) return emptyList()
+        val targetNumber = sharedEpisodeNumber(
+            chapter.episodeLabel.ifBlank { chapter.title },
+        )
+        val result = mutableListOf<UiVariant>()
+        // 串行逐源查，不并行扇出（防风控）；顺序
+        // 按勾选表序，结果稳定可预期
+        for (otherId in settingsStore.sharedHistorySources) {
+            if (otherId == currentId ||
+                otherId !in shared
+            ) {
+                continue
+            }
+            val manifest = manifestFor(otherId) ?: continue
+            if (manifest.adult == true) continue
+            val engine = moduleStore.engineFor(otherId)
+                ?: continue
+            val otherName = sourceDisplayName(otherId)
+                .ifBlank { otherId }
+            var queryFailed = false
+            val found = try {
+                // 单源总预算封顶：搜索+详情+取流串行
+                // 最坏不许把画质菜单无限拖住，超时
+                // 整源不显示、继续下一源
+                withTimeoutOrNull(45_000L) {
+                    val page = runInterruptible(
+                        Dispatchers.IO,
+                    ) {
+                        engine.search(1, drama.title)
+                    }
+                    val hit = page.items.firstOrNull {
+                        SharedLibrary.normalizeTitle(
+                            it.title,
+                        ) == titleKey
+                    }
+                    if (hit == null) {
+                        DiaryStore.add(
+                            "共用源画质：$otherName" +
+                                " 没有《${drama.title}》，不显示",
+                        )
+                        return@withTimeoutOrNull emptyList()
+                    }
+                    val otherDrama = cacheAndMap(hit)
+                        .copy(source = otherId)
+                    val detail = fetchDetailShared(otherDrama)
+                    val otherChapters = detail.second
+                    val targetIndex = if (
+                        targetNumber != null
+                    ) {
+                        otherChapters.indexOfFirst {
+                            sharedEpisodeNumber(
+                                it.episodeLabel,
+                            ) == targetNumber
+                        }
+                    } else if (
+                        chapterIndex in otherChapters.indices
+                    ) {
+                        chapterIndex
+                    } else {
+                        -1
+                    }
+                    if (targetIndex < 0) {
+                        DiaryStore.add(
+                            "共用源画质：$otherName" +
+                                " 没有这一集，不显示",
+                        )
+                        return@withTimeoutOrNull emptyList()
+                    }
+                    val variants = resolveVariants(
+                        otherDrama, targetIndex,
+                        probe = false, priority = 2,
+                        timeoutMs = 15_000L,
+                    )
+                    // 只收宿主可播流：外部/网页变体与
+                    // magnet: 变体不进画质菜单；过滤
+                    // 后为空整源不显示
+                    val playable = variants.filter {
+                        it.isPlayable &&
+                            !it.url.trim().startsWith(
+                                "magnet:",
+                                ignoreCase = true,
+                            )
+                    }
+                    if (playable.isEmpty()) {
+                        DiaryStore.add(
+                            "共用源画质：$otherName" +
+                                " 本集无可播流，不显示",
+                        )
+                        return@withTimeoutOrNull emptyList()
+                    }
+                    DiaryStore.add(
+                        "共用源画质：$otherName" +
+                            " 本集 ${playable.size} 档",
+                    )
+                    playable.mapIndexed { index, variant ->
+                        variant.copy(
+                            id = "shared#$otherId#" +
+                                "${variant.id}#$index",
+                            sourceId = otherId,
+                            sourceName = otherName,
+                            isDefault = false,
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                queryFailed = true
+                DiaryStore.add(
+                    "共用源画质：$otherName" +
+                        " 查询失败，不显示",
+                )
+                null
+            }
+            if (found != null) {
+                result += found
+            } else if (!queryFailed) {
+                DiaryStore.add(
+                    "共用源画质：$otherName" +
+                        " 查询超时，不显示",
+                )
+            }
+        }
+        return result
+    }
+
     // MARK: - 全屏播放
 
     /** 进入全屏播放：先用缓存变体（推荐流预取的直接续播），没有再 resolve。 */
@@ -10141,9 +10366,10 @@ class AppState(context: Context) {
         setCurrentModule(target)
     }
 
-    /** 511 18+ 密码/指纹解锁成功：放行首页加载。 */
+    /** 511 18+ 密码/指纹解锁成功：解锁 7 天
+     *  （到期落盘），放行首页加载。 */
     fun unlockAdultGate() {
-        AdultGate.sessionUnlocked = true
+        adultGate.grantUnlock()
         val wasPending = adultGatePending
         adultGatePending = false
         if (wasPending) {
@@ -10153,8 +10379,9 @@ class AppState(context: Context) {
     }
 
     fun setCurrentModule(module: UiModuleItem) {
-        // 511 18+ 未解锁不许切到成人源（先过密码门）
-        if (module.adult && !AdultGate.sessionUnlocked) {
+        // 511 18+ 未解锁不许切到成人源（先过密码门；
+        // 7 天解锁期内含重启直接放行）
+        if (module.adult && !adultGate.isUnlocked()) {
             adultGatePending = true
             message = "当前源为 18+ 源，输入密码后显示"
             return
