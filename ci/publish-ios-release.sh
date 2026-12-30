@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build270 publish
+# build270 publish retrigger artifact ready
 # iOS 244: fetch successful build-ios run artifacts (ubuntu, no mac queue),
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
