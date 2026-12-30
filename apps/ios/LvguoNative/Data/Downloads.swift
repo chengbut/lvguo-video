@@ -1636,7 +1636,10 @@ final class LocalFileServer {
     /// 在途取流——不触发 ⑧ 的 seek 掐断旧取流，也
     /// 不被它掐断
     func warmProxyHead(for request: PlaybackRequest) {
-        guard !request.isLocal, let url = request.url,
+        // 磁力回环流不预热：预热请求会登记成
+        // 播放窗口扰动 piece 优先（见 MagnetEngine）
+        guard !request.isLocal, !request.isMagnetStream,
+              let url = request.url,
               url.scheme == "http" || url.scheme == "https" else {
             return
         }
@@ -1800,7 +1803,10 @@ final class LocalFileServer {
     }
 
     func warmProxyFull(for request: PlaybackRequest) {
-        guard !request.isLocal, let url = request.url,
+        // 磁力回环流不预热：预热请求会登记成
+        // 播放窗口扰动 piece 优先（见 MagnetEngine）
+        guard !request.isLocal, !request.isMagnetStream,
+              let url = request.url,
               url.scheme == "http" || url.scheme == "https" else {
             return
         }

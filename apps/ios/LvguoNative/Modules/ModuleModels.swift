@@ -2696,7 +2696,10 @@ struct MediaPlan {
             }
         }
         // 备用线路：只认 http/https、去空去重、上限
-        // 8 条（防模块塞超大数组）；与主地址相同的丢弃
+        // 16 条（防模块塞超大数组；聚合源 11 条
+        // 线路靠 backupUrls 展开显示，旧上限 8
+        // 会把第 10/11 线截掉露不全）；与主地址
+        // 相同的丢弃
         var seenBackup = Set<String>()
         variant.backupUrls = JSON.dictStringArray(source["backupUrls"])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2707,7 +2710,7 @@ struct MediaPlan {
                 else { return false }
                 return seenBackup.insert(candidate).inserted
             }
-            .prefix(8).map { $0 }
+            .prefix(16).map { $0 }
         variant.playlistText = JSON.dictString(source["playlist"])
         variant.durationMs = JSON.dictInt64(source["durationMs"])
         // 密钥随变体（老版 Go 同口径：nativePlan.Key 取
@@ -2814,7 +2817,9 @@ struct MediaPlan {
         )).sorted(by: >)
         plan.url = effective.url
         // 同档其他可播变体的 url 并入备用线路
-        // （去重、封顶 8）：主线路失败切同档备用，
+        // （去重、封顶 16，与变体 backupUrls 同
+        // 口径，聚合 11 线全显示不截断）：主线路
+        // 失败切同档备用，
         // 不降画质也不必重新问模块取流
         var seenBackup = Set<String>()
         var backups: [String] = []
@@ -2837,7 +2842,7 @@ struct MediaPlan {
                   seenBackup.insert(text).inserted
             else { continue }
             backups.append(text)
-            if backups.count >= 8 { break }
+            if backups.count >= 16 { break }
         }
         plan.backupUrls = backups
         plan.playlistText = effective.playlistText

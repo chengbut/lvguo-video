@@ -119,6 +119,12 @@ struct DramaDetailView: View {
     /// 共用源补来的演员照片（build270）
     @State private var supplementedActorPhotos:
         [String: String] = [:]
+    /// build272 本页已完整查过一轮的演员名
+    /// （归一化键）：详情晚到演员表变长时补图
+    /// 任务重跑，只查新演员，不重复打共用源/
+    /// 外部适配查已查无果的人
+    @State private var actorPhotoAttempted:
+        Set<String> = []
     @State private var selectedGroup = 0
     @State private var errorExpanded = false
     /// 多季合并（修复轮 30）：在详情页内切季时替换的
@@ -195,9 +201,21 @@ struct DramaDetailView: View {
             merged.ratingText = activeItem.ratingText
         }
         if merged.tags.isEmpty { merged.tags = activeItem.tags }
-        if merged.actors.isEmpty { merged.actors = activeItem.actors }
-        if merged.actorPhotoURLs.isEmpty {
-            merged.actorPhotoURLs = activeItem.actorPhotoURLs
+        // build272 演员/头像逐人合并，不再全有
+        // 全无：旧版 detail 只要带了 1 张头像，
+        // 列表条目带的其他演员头像整表被丢弃
+        // （真机「演员只补到 1 个」主因之一）；
+        // detail 演员顺序优先，列表独有演员补
+        // 在后面，头像 detail 优先、列表补缺
+        var seenActors = Set<String>()
+        merged.actors = (merged.actors
+            + activeItem.actors).filter {
+                seenActors.insert(
+                    Self.actorNameKey($0)).inserted
+            }
+        for (name, photo) in activeItem.actorPhotoURLs
+        where merged.actorPhotoURLs[name] == nil {
+            merged.actorPhotoURLs[name] = photo
         }
         return merged
     }
@@ -352,7 +370,12 @@ struct DramaDetailView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
             }
-            .padding(.bottom, 8)
+            // build272 底部胶囊改悬浮 overlay
+            // （见下），滚动内容底部留出胶囊高
+            // 度，最后一块资料不被胶囊盖住；无
+            // 胶囊时只留常规边距
+            .padding(
+                .bottom, chapters.isEmpty ? 8 : 104)
         }
         // build270 大图顶满：滚动区出血到屏顶，
         // 大图贴顶无空白带
@@ -382,13 +405,18 @@ struct DramaDetailView: View {
                         source: provider.manifest.id,
                         explore: false)
                 }
-                Rectangle()
-                    .fill(.ultraThinMaterial)
+                // build272 最下方白块去掉：旧版
+                // ultraThinMaterial 奶白层 + 渐变
+                // 底端 systemBackground 0.72，页
+                // 面越往下越白、底部成一整块白；
+                // 改半透系统底色均匀压住模糊封面
+                // 染色，渐变只轻压顶部、底端不再
+                // 变白，整页同一种封面染色
+                Color(.systemBackground).opacity(0.52)
                 LinearGradient(
                     colors: [
-                        Color.black.opacity(0.18),
-                        Color(.systemBackground)
-                            .opacity(0.72),
+                        Color.black.opacity(0.14),
+                        Color.clear,
                     ],
                     startPoint: .top, endPoint: .bottom)
             }
@@ -471,14 +499,16 @@ struct DramaDetailView: View {
         // 隐藏底部 tab bar，否则详情页底部胶囊会与 tab bar
         // 双层叠加（真机 1.2 截图实证）
         .toolbar(.hidden, for: .tabBar)
-        .safeAreaInset(edge: .bottom) {
+        // build272 最下方白块去掉：旧版
+        // safeAreaInset 在 iOS 26 滚动边缘效
+        // 应下于胶囊后铺一整条奶白带（271 贴
+        // 物理底边也没去掉）；改悬浮 overlay，
+        // 胶囊浮在封面染色背景上，胶囊外区域
+        // 透出背景、滚动内容照常从胶囊后滑过，
+        // 底部不再有白块。内容底部留白见上
+        .overlay(alignment: .bottom) {
             if !chapters.isEmpty {
                 bottomCapsule
-                    // build271 最下空白去掉：胶囊贴
-                    // 物理底边，home 指示条压在玻璃
-                    // 上，不再留一截白条
-                    .ignoresSafeArea(
-                        .container, edges: .bottom)
             }
         }
         .task {
@@ -717,43 +747,69 @@ struct DramaDetailView: View {
         let paidCount = chapters.filter {
             !$0.paidBadge.isEmpty
         }.count
+        // build272 真竖版海报完整显示（老板
+        // 定）：头框按海报比例定形——竖版封面
+        // 2:3（与网格缩略图同比例，缩略图完整
+        // 详情同样完整）、只有横版图时 16:9；
+        // 前景整张 .fit 不裁任何一边（旧版定高
+        // 340 + .fill，390 宽竖版海报上下被裁
+        // 掉近一半）。实际图比例与框不完全一致
+        // 时余白用同图模糊衬底，不留灰块。大布
+        // 局封顶宽 560 居中，海报不撑满大屏高
+        let wideOnly = resolvedCoverURL == nil
+            && displayDrama.coverURL.isEmpty
+            && !displayDrama.backdropURL.isEmpty
+        let posterRatio: CGFloat = wideOnly
+            ? 16.0 / 9.0 : 2.0 / 3.0
         return ZStack(alignment: .bottomLeading) {
-            Color.clear
-                .overlay {
-                    if coverText.isEmpty {
-                        ZStack {
-                            Rectangle().fill(.quaternary)
-                            Image(
-                                systemName:
-                                    "play.rectangle.on.rectangle"
-                            )
-                            .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        CoverImageView(
-                            url: CoverURL.make(coverText),
-                            // 全宽头图 1080 档，旧 720
-                            // 在 390pt@3x 必糊
-                            maxPixelSize: 1080
-                        )
+            if coverText.isEmpty {
+                ZStack {
+                    Rectangle().fill(.quaternary)
+                    Image(
+                        systemName:
+                            "play.rectangle.on.rectangle"
+                    )
+                    .foregroundStyle(.secondary)
+                }
+            } else {
+                ZStack {
+                    Color.black
+                    CoverImageView(
+                        url: CoverURL.make(coverText),
+                        maxPixelSize: 320)
                         .frame(
                             maxWidth: .infinity,
-                            maxHeight: .infinity
-                        )
+                            maxHeight: .infinity)
                         .clipped()
-                    }
+                        .blur(radius: 28)
+                    Color.black.opacity(0.18)
+                    CoverImageView(
+                        url: CoverURL.make(coverText),
+                        // 全宽头图 1080 档，旧 720
+                        // 在 390pt@3x 必糊
+                        maxPixelSize: 1080,
+                        contentMode: .fit)
+                        .frame(
+                            maxWidth: .infinity,
+                            maxHeight: .infinity)
                 }
                 .coverBlur(
-                    source: provider.manifest.id, explore: false
+                    source: provider.manifest.id,
+                    explore: false
                 )
+            }
+            // 渐变只压底部托标题简介，上半幅全
+            // 透明，海报顶部完整露出不压灰
             LinearGradient(
                 colors: [
-                    Color.black.opacity(0.28),
                     .clear,
-                    Color.black.opacity(0.78),
+                    .clear,
+                    Color.black.opacity(0.55),
+                    Color.black.opacity(0.82),
                 ],
                 startPoint: .top, endPoint: .bottom
             )
+            .allowsHitTesting(false)
             VStack(alignment: .leading, spacing: 10) {
                 Text(displayDrama.title)
                     .font(.title2.weight(.bold))
@@ -816,17 +872,19 @@ struct DramaDetailView: View {
             }
             .padding(16)
             .padding(.top, 56)
+            .frame(
+                maxWidth: .infinity,
+                alignment: .leading)
         }
-        .frame(maxWidth: .infinity)
-        // build265 一屏选集：头高 460→340（大
-        // 布局界面模式 420，设置真生效；短剧
-        // 竖版封面 300 不硬拉），标题/评分/
-        // 简介压图，操作行+选集进首屏
-        .frame(minHeight: appearance.prefersLargeLayout
-            ? 420
-            : (displayDrama.isShortDrama
-                && displayDrama.backdropURL.isEmpty
-                ? 300 : 340))
+        // 头框比例定形（见上 posterRatio）：
+        // 手机整宽 2:3 一整张竖版海报；大布局
+        // 封顶 560 宽居中。简介展开变长时框随
+        // 文字长高，海报仍 .fit 完整居中
+        .frame(
+            maxWidth: appearance.prefersLargeLayout
+                ? 560 : .infinity)
+        .aspectRatio(posterRatio, contentMode: .fit)
+        .frame(maxWidth: .infinity, alignment: .center)
         .clipped()
     }
 
@@ -893,39 +951,106 @@ struct DramaDetailView: View {
         }
     }
 
-    /// 演职行（build270 演员补照片）：有照片显
-    /// 圆形头像+名字，补不到只显名字胶囊
+    /// 演员名归一化键（build272 防错脸的精确
+    /// 匹配口径）：去空白（含全角空格）、摘掉
+    /// 「饰 角色」与括号备注，只剩人名本体；
+    /// 补图各路（本源/共用源/缓存/外部）都按
+    /// 此键精确对号，不做模糊/包含匹配，防同
+    /// 名近名错脸。显示名原样不动
+    private static func actorNameKey(
+        _ name: String
+    ) -> String {
+        var text = name
+        for separator in ["饰", "（", "(", "：", ":"] {
+            if let range = text.range(of: separator) {
+                text = String(text[..<range.lowerBound])
+            }
+        }
+        // 中文名去全部空白（「张 三」与「张三」
+        // 同人）；外文名空白是词间分隔，只收拢
+        // 成单个空格，维基查询才查得到
+        let hasCJK = text.unicodeScalars.contains {
+            $0.value > 0x2E7F
+        }
+        if hasCJK {
+            return text.filter {
+                !$0.isWhitespace && $0 != "\u{3000}"
+            }
+        }
+        return text.split(whereSeparator: {
+            $0.isWhitespace
+        }).joined(separator: " ")
+    }
+
+    /// 按归一化键在照片表里精确找（键本身带
+    /// 空格/饰演备注时也能对上）
+    private static func actorPhoto(
+        _ actor: String, in table: [String: String]
+    ) -> String? {
+        if let direct = table[actor],
+           direct.hasPrefix("http") {
+            return direct
+        }
+        let key = actorNameKey(actor)
+        guard !key.isEmpty else { return nil }
+        for (name, photo) in table
+        where photo.hasPrefix("http")
+            && actorNameKey(name) == key {
+            return photo
+        }
+        return nil
+    }
+
+    /// 演职行（build270 演员补照片，build272
+    /// 补齐）：有照片显圆形头像+名字，补不到
+    /// 只显名字胶囊，不假造头像
     @ViewBuilder
     private func castRow(drama: DramaItem) -> some View {
-        if !drama.actors.isEmpty {
+        // 去重（归一化键）：源给重复演员时
+        // ForEach 同 id 身份错乱、头像串人
+        var seen = Set<String>()
+        let actors = drama.actors.filter {
+            seen.insert(Self.actorNameKey($0)).inserted
+        }
+        if !actors.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("演职人员")
                     .font(.subheadline.weight(.semibold))
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(
+                    .horizontal, showsIndicators: false
+                ) {
                     HStack(spacing: 14) {
-                        ForEach(drama.actors, id: \.self) {
+                        ForEach(actors, id: \.self) {
                             actor in
                             VStack(spacing: 6) {
-                                let photo = drama
-                                    .actorPhotoURLs[actor]
-                                    ?? supplementedActorPhotos[actor]
+                                let photo = Self.actorPhoto(
+                                    actor,
+                                    in: drama.actorPhotoURLs)
+                                    ?? Self.actorPhoto(
+                                        actor,
+                                        in: supplementedActorPhotos)
                                     ?? ""
                                 if photo.isEmpty {
                                     // build271 不再灰头像
                                     // 冒充：补不到只显名字
                                     Text(actor)
-                                        .font(.subheadline.weight(
-                                            .semibold))
+                                        .font(.subheadline
+                                            .weight(.semibold))
                                         .lineLimit(1)
-                                        .padding(.horizontal, 14)
+                                        .padding(
+                                            .horizontal, 14)
                                         .frame(height: 52)
                                         .glassEffect(
-                                            .clear, in: Capsule())
+                                            .clear,
+                                            in: Capsule())
                                 } else {
                                     CoverImageView(
-                                        url: CoverURL.make(photo),
+                                        url: CoverURL.make(
+                                            photo),
                                         maxPixelSize: 160)
-                                        .frame(width: 52, height: 52)
+                                        .frame(
+                                            width: 52,
+                                            height: 52)
                                         .clipShape(Circle())
                                     Text(actor)
                                         .font(.caption)
@@ -938,110 +1063,299 @@ struct DramaDetailView: View {
                     .padding(.vertical, 2)
                 }
             }
-            .task(id: drama.id) {
+            // build272 补图任务认演员表本身：旧
+            // 版只认 drama.id，列表条目先带演员
+            // 上屏跑一轮、detail 晚到演员表变长
+            // 时任务不重跑，新演员永远没人补；
+            // 现演员表/自带头像变化即重跑（已查
+            // 过的人靠 actorPhotoAttempted 跳过，
+            // 不重复打源）
+            .task(
+                id: drama.id + "|"
+                    + actors.joined(separator: ",")
+                    + "|"
+                    + drama.actorPhotoURLs.keys
+                        .sorted().joined(separator: ",")
+            ) {
                 await supplementActorPhotos(drama: drama)
             }
         }
     }
 
-    /// 演员照片补源（build271 老板定，和弹幕源
-    /// 一样自动适配）：本源没给照片时，先向勾选
-    /// 共用源同剧详情补（串行、未勾选不查），
-    /// 还缺的再走外部人物图自动适配（维基百科
-    /// 精确同名+演员类描述才用，带本机缓存）；
-    /// 网飞猫/聚合/大师兄都走，补不到只显名字，
-    /// 不假造头像。18+ 源不外查
+    /// 演员照片补源（build271 老板定自动适
+    /// 配，build272 修到全补）：本源没给照片
+    /// 的演员，先查本机缓存，再向勾选共用源
+    /// 同剧补（串行、只查勾选源、18+ 源不
+    /// 查），还缺的走外部人物图（维基百科精
+    /// 确同名，见 fetchWikipediaActorPhotos）。
+    /// 旧版只补到 1 个的原因（逐条已修）：
+    /// 1) detail/列表头像全有全无合并，1 张
+    ///    顶掉整表（displayDrama 已改逐人并）；
+    /// 2) 共用源补图多加了「当前源必须在勾
+    ///    选集里」一道门，从未勾选源（聚合/
+    ///    爱优腾等）进详情时共用源一路全被
+    ///    跳过，只剩维基百科碰运气——现只认
+    ///    「被查的源在勾选集里」，当前源是谁
+    ///    不影响向勾选源查公开演职照片，不合
+    ///    并任何历史/收藏；
+    /// 3) 补图任务只认 drama.id，detail 晚到
+    ///    的新演员不重跑（castRow 已改）；
+    /// 4) 共用源只试第一个同名命中、且只看
+    ///    detail 头像表，命中条目本身带的头
+    ///    像不用、同名多条（不同年份/季）后
+    ///    面带头像的那条试不到——现逐条试至
+    ///    多 3 条同名命中，列表+detail 都收；
+    /// 5) 名字带空格/「饰 角色」时精确键对
+    ///    不上整张丢弃——现归一化键精确对号；
+    /// 6) 外部适配只查前 12 人、只查中文维
+    ///    基精确标题，消歧义页「张三（演员）」
+    ///    与外文名全漏——现全员分批查 + 消歧
+    ///    义搜索兜底 + 英文维基兜底。
+    /// 防错脸：各路都只认归一化后精确同名，
+    /// 外部再加演员类描述/消歧义后缀校验；
+    /// 18+ 源整路不外查（本源自带头像照显）
     private func supplementActorPhotos(
         drama: DramaItem
     ) async {
         func stillMissing() -> [String] {
             drama.actors.filter {
-                drama.actorPhotoURLs[$0] == nil
-                    && supplementedActorPhotos[$0] == nil
+                Self.actorPhoto(
+                    $0, in: drama.actorPhotoURLs) == nil
+                    && Self.actorPhoto(
+                        $0,
+                        in: supplementedActorPhotos) == nil
+                    && !actorPhotoAttempted.contains(
+                        Self.actorNameKey($0))
             }
         }
-        guard !stillMissing().isEmpty,
-              provider.manifest.adult != true
+        guard provider.manifest.adult != true,
+              !stillMissing().isEmpty
         else { return }
-        // 本机缓存先行
-        let cache = UserDefaults.standard
-            .dictionary(forKey: "actorPhotoCache.v1")
-            as? [String: String] ?? [:]
-        let cached = cache.filter {
-            stillMissing().contains($0.key)
-                && $0.value.hasPrefix("http")
-        }
-        if !cached.isEmpty {
-            supplementedActorPhotos.merge(cached) {
-                _, new in new
-            }
-        }
-        if stillMissing().isEmpty { return }
-        // 共用源同剧补（当前源在勾选集里才查）
-        let currentId = provider.manifest.id
-        let shared = Set(settings.sharedHistorySources)
-        let titleKey = SharedLibrary
-            .normalizeTitle(drama.title)
-        if shared.contains(currentId),
-           !titleKey.isEmpty {
-            for otherId in settings.sharedHistorySources
-            where otherId != currentId {
-                guard let other = moduleStore
-                    .provider(for: otherId),
-                      other.manifest.adult != true
-                else { continue }
-                guard let page = try? await other.search(
-                    page: 1, query: drama.title,
-                    timeout: 12),
-                      let hit = page.items.first(where: {
-                          SharedLibrary.normalizeTitle(
-                              $0.title) == titleKey
-                      }),
-                      let detail = try? await other.detail(
-                          sourceId: hit.sourceId)
-                else { continue }
-                let found = detail.drama.actorPhotoURLs
-                    .filter {
-                        stillMissing().contains($0.key)
-                    }
-                if !found.isEmpty {
-                    supplementedActorPhotos.merge(found) {
-                        _, new in new
-                    }
-                    DiaryStore.shared.add(
-                        "演员照片：\(other.manifest.name) "
-                            + "补到 \(found.count) 张")
-                    if stillMissing().isEmpty { return }
+        let attemptedNow = stillMissing()
+        defer {
+            // 完整跑完一轮才记已查：任务中途被
+            // 演员表变化取消时不记，新一轮重查
+            if !Task.isCancelled {
+                for name in attemptedNow {
+                    actorPhotoAttempted.insert(
+                        Self.actorNameKey(name))
                 }
             }
         }
-        // 外部自动适配：维基百科人物图
-        let external = await Self.fetchWikipediaActorPhotos(
-            names: Array(stillMissing().prefix(12)))
-        guard !external.isEmpty else { return }
-        supplementedActorPhotos.merge(external) {
-            _, new in new
+        // 本机缓存先行（归一化键对号）
+        var cache = UserDefaults.standard
+            .dictionary(forKey: "actorPhotoCache.v1")
+            as? [String: String] ?? [:]
+        var newlyFound: [String: String] = [:]
+        for name in stillMissing() {
+            if let photo = Self.actorPhoto(
+                name, in: cache) {
+                newlyFound[name] = photo
+            }
         }
-        var mergedCache = cache
-        for (name, url) in external {
-            mergedCache[name] = url
+        if !newlyFound.isEmpty {
+            supplementedActorPhotos.merge(newlyFound) {
+                _, new in new
+            }
         }
-        UserDefaults.standard.set(
-            mergedCache, forKey: "actorPhotoCache.v1")
+        // 共用源同剧补：只查勾选源（未勾选不
+        // 查、18+ 不查、当前源不重复查自己）
+        let currentId = provider.manifest.id
+        let titleKey = SharedLibrary
+            .normalizeTitle(drama.title)
+        if !titleKey.isEmpty, !stillMissing().isEmpty {
+            for otherId in settings.sharedHistorySources
+            where otherId != currentId {
+                if stillMissing().isEmpty
+                    || Task.isCancelled { break }
+                guard let other = moduleStore
+                    .provider(for: otherId),
+                      other.manifest.adult != true,
+                      let page = try? await other.search(
+                        page: 1, query: drama.title,
+                        timeout: 12)
+                else { continue }
+                // 同名命中逐条试（至多 3 条，防同
+                // 名不同剧把头像查错人：标题归一
+                // 化必须完全相等才算同剧）
+                let hits = page.items.filter {
+                    SharedLibrary.normalizeTitle(
+                        $0.title) == titleKey
+                }.prefix(3)
+                var foundCountHere = 0
+                for hit in hits {
+                    var foundHere: [String: String] = [:]
+                    if stillMissing().isEmpty
+                        || Task.isCancelled { break }
+                    // 命中条目本身带的头像先收
+                    for name in stillMissing() {
+                        if let photo = Self.actorPhoto(
+                            name,
+                            in: hit.actorPhotoURLs) {
+                            foundHere[name] = photo
+                        }
+                    }
+                    // detail 拉不到不丢已从命中条
+                    // 目收到的头像，照常合并（下）
+                    if let detail = try? await other
+                        .detail(sourceId: hit.sourceId) {
+                        for name in stillMissing()
+                        where foundHere[name] == nil {
+                            if let photo = Self.actorPhoto(
+                                name,
+                                in: detail.drama
+                                    .actorPhotoURLs) {
+                                foundHere[name] = photo
+                            }
+                        }
+                    }
+                    // 逐条命中即合并，stillMissing
+                    // 随即缩小，不为已补到的人再打
+                    // 下一条同名命中的 detail
+                    if !foundHere.isEmpty {
+                        supplementedActorPhotos
+                            .merge(foundHere) {
+                                _, new in new
+                            }
+                        newlyFound.merge(foundHere) {
+                            _, new in new
+                        }
+                        foundCountHere += foundHere.count
+                    }
+                }
+                if foundCountHere > 0 {
+                    DiaryStore.shared.add(
+                        "演员照片：\(other.manifest.name) "
+                            + "补到 \(foundCountHere) 张")
+                }
+            }
+        }
+        // 外部自动适配：维基百科人物图（全员）
+        if !stillMissing().isEmpty,
+           !Task.isCancelled {
+            let external = await Self
+                .fetchWikipediaActorPhotos(
+                    names: stillMissing())
+            if !external.isEmpty {
+                supplementedActorPhotos.merge(external) {
+                    _, new in new
+                }
+                newlyFound.merge(external) {
+                    _, new in new
+                }
+                DiaryStore.shared.add(
+                    "演员照片：外部适配补到 "
+                        + "\(external.count) 张")
+            }
+        }
+        // 本轮新补到的全进本机缓存（旧版只缓存
+        // 外部适配的，共用源补的每次进详情重查）
+        if !newlyFound.isEmpty {
+            for (name, photo) in newlyFound {
+                cache[name] = photo
+            }
+            UserDefaults.standard.set(
+                cache, forKey: "actorPhotoCache.v1")
+        }
+        let remaining = drama.actors.filter {
+            Self.actorPhoto(
+                $0, in: drama.actorPhotoURLs) == nil
+                && Self.actorPhoto(
+                    $0,
+                    in: supplementedActorPhotos) == nil
+        }
         DiaryStore.shared.add(
-            "演员照片：外部适配补到 \(external.count) 张")
+            "演员照片：《\(drama.title)》共 "
+                + "\(drama.actors.count) 人，"
+                + "仍缺 \(remaining.count) 人"
+                + (remaining.isEmpty
+                    ? ""
+                    : "（\(remaining.joined(separator: "、"))）"))
     }
 
-    /// 维基百科人物图批量查：精确同名条目、
-    /// 描述带演员/艺人/歌手/导演类词才认，
-    /// 防同名错人；失败静默回空
+    /// 维基百科人物图（build272 全补）：中
+    /// 文维基精确同名批量查（分批 20，不再
+    /// 只查前 12 人）→ 还缺的逐人搜消歧义
+    /// 条目「姓名（演员）」→ 还缺的英文维基
+    /// 精确同名（外文演员）。防错脸：标题必
+    /// 须与演员名精确相等（消歧义页须是
+    /// 「姓名（演员/艺人/歌手/导演/主持人）」
+    /// 形态），且描述（有的话）须带演员类
+    /// 词；搜索兜底描述为空不认（搜索结果
+    /// 本身是模糊的，靠描述/后缀双保险）。
+    /// 失败静默回已找到的部分
     private static func fetchWikipediaActorPhotos(
         names: [String]
+    ) async -> [String: String] {
+        // 查询名用归一化本体（摘饰演备注/空白）
+        var queryNames: [String: String] = [:]
+        for name in names {
+            let key = actorNameKey(name)
+            if !key.isEmpty { queryNames[key] = name }
+        }
+        guard !queryNames.isEmpty else { return [:] }
+        var found: [String: String] = [:]
+        // 中文维基精确标题分批查
+        let keys = Array(queryNames.keys)
+        var index = 0
+        while index < keys.count {
+            if Task.isCancelled { break }
+            let batch = Array(
+                keys[index..<min(index + 20, keys.count)])
+            index += 20
+            let batchFound = await fetchWikipediaExact(
+                host: "zh.wikipedia.org", names: batch)
+            for (key, photo) in batchFound {
+                if let display = queryNames[key] {
+                    found[display] = photo
+                }
+            }
+        }
+        // 消歧义搜索兜底（逐人，仍缺才查）
+        for (key, display) in queryNames
+        where found[display] == nil
+            && key.unicodeScalars.contains(
+                where: { $0.value > 0x2E7F }) {
+            if Task.isCancelled { break }
+            if let photo = await fetchWikipediaSearch(
+                name: key) {
+                found[display] = photo
+            }
+        }
+        // 英文维基精确标题兜底（外文演员名）
+        let stillKeys = queryNames.filter {
+            found[$0.value] == nil
+        }.map(\.key)
+        if !stillKeys.isEmpty, !Task.isCancelled {
+            let enFound = await fetchWikipediaExact(
+                host: "en.wikipedia.org",
+                names: stillKeys)
+            for (key, photo) in enFound {
+                if let display = queryNames[key] {
+                    found[display] = photo
+                }
+            }
+        }
+        return found
+    }
+
+    /// 演员类描述词（防同名错人）
+    private static let actorDescriptionMarks = [
+        "演员", "艺人", "歌手", "导演", "主持人",
+        "actor", "actress", "singer", "director",
+    ]
+
+    /// 维基百科精确标题批量查：标题与演员名
+    /// 精确相等（重定向/规范化映射回原名后
+    /// 再比）、有缩略图、描述为空或带演员类
+    /// 词才认
+    private static func fetchWikipediaExact(
+        host: String, names: [String]
     ) async -> [String: String] {
         guard !names.isEmpty else { return [:] }
         var components = URLComponents()
         components.scheme = "https"
-        components.host = "zh.wikipedia.org"
+        components.host = host
         components.path = "/w/api.php"
         components.queryItems = [
             URLQueryItem(name: "action", value: "query"),
@@ -1083,8 +1397,6 @@ struct DramaDetailView: View {
                 }
             }
         }
-        let marks = ["演员", "艺人", "歌手", "导演",
-                     "主持人", "actor", "actress"]
         var found: [String: String] = [:]
         for (_, raw) in pages {
             guard let page = raw as? [String: Any],
@@ -1099,11 +1411,78 @@ struct DramaDetailView: View {
             let desc = (page["description"] as? String
                 ?? "").lowercased()
             guard desc.isEmpty
-                || marks.contains(where: desc.contains)
+                || actorDescriptionMarks.contains(
+                    where: desc.contains)
             else { continue }
             found[name] = source
         }
         return found
+    }
+
+    /// 中文维基消歧义搜索兜底：搜「姓名 演
+    /// 员」，只认标题为「姓名」或「姓名（演
+    /// 员/艺人/歌手/导演/主持人）」且描述带
+    /// 演员类词、带缩略图的条目，防错脸
+    private static func fetchWikipediaSearch(
+        name: String
+    ) async -> String? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "zh.wikipedia.org"
+        components.path = "/w/api.php"
+        components.queryItems = [
+            URLQueryItem(name: "action", value: "query"),
+            URLQueryItem(name: "generator", value: "search"),
+            URLQueryItem(
+                name: "gsrsearch", value: name + " 演员"),
+            URLQueryItem(name: "gsrlimit", value: "5"),
+            URLQueryItem(
+                name: "prop",
+                value: "pageimages|description"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "pithumbsize", value: "200"),
+        ]
+        guard let url = components.url else { return nil }
+        var request = URLRequest(
+            url: url, timeoutInterval: 6)
+        request.setValue(
+            "LvguoNative/1.0 (iOS; actor photo lookup)",
+            forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession
+            .shared.data(for: request),
+              (response as? HTTPURLResponse)?
+                .statusCode == 200,
+              let root = (try? JSONSerialization
+                .jsonObject(with: data))
+                as? [String: Any],
+              let query = root["query"] as? [String: Any],
+              let pages = query["pages"]
+                as? [String: Any]
+        else { return nil }
+        let suffixes = ["演员", "艺人", "歌手",
+                        "导演", "主持人"]
+        for (_, raw) in pages {
+            guard let page = raw as? [String: Any],
+                  let title = page["title"] as? String,
+                  let thumb = page["thumbnail"]
+                    as? [String: Any],
+                  let source = thumb["source"] as? String,
+                  source.hasPrefix("http")
+            else { continue }
+            let exactTitle = title == name
+                || suffixes.contains {
+                    title == name + "（" + $0 + "）"
+                        || title == name + "(" + $0 + ")"
+                }
+            guard exactTitle else { continue }
+            let desc = (page["description"] as? String
+                ?? "").lowercased()
+            guard actorDescriptionMarks.contains(
+                where: desc.contains)
+            else { continue }
+            return source
+        }
+        return nil
     }
 
     /// 资料卡（161 参考布局）：双列标签胶囊，

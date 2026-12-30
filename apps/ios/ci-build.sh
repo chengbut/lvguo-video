@@ -43,6 +43,46 @@ if [ -n "${LVGUO_DIARY_UPLOAD_TOKEN:-}" ]; then
 else
   echo "diary token: not injected (no CI secret env)"
 fi
+# 磁力引擎现编：workflow 文件经 contents API 改不了
+# （集成无 workflows 权限，push 403 实测），故编
+# LibTorrent.xcframework 这步放 ci-build 里跑，
+# 效果同 workflow step；无缓存每次现编。编失败
+# 整包失败，不许静默出无磁力引擎的包。
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ ! -d Vendor/LibTorrent.xcframework ]; then
+  bash scripts/build-libtorrent.sh || { echo "error: LibTorrent build failed"; exit 1; }
+fi
+# 磁力引擎注入：Vendor/LibTorrent.xcframework
+# 在场（CI 由 build-libtorrent.sh 产出）时把
+# iphoneos 切片的框架目录加进搜索路径并静态
+# 链接；MAGNET_PIECE_DEADLINES 开关告诉 Swift
+# 侧补丁 API 在场。工程文件不引用该框架：
+# 本地无框架构建照常编（canImport 为假，磁力
+# 点播明确报未启用），有框架才启用引擎。
+# 命令行 build settings 对全部 target 生效：
+# 小组件/KSPlayer 包目标也会带上链接旗标，
+# 静态库未引用符号由 dead strip 收掉。
+# 注意 OTHER_LDFLAGS/FRAMEWORK_SEARCH_PATHS/
+# SWIFT_ACTIVE_COMPILATION_CONDITIONS 在工程
+# 里均未设置，命令行覆盖不丢既有值；将来工程
+# 里加了这三项，须改成 $(inherited) 拼接
+MAGNET_FRAMEWORK_DIR=""
+if [ -d Vendor/LibTorrent.xcframework ]; then
+  MAGNET_FRAMEWORK="$(find Vendor/LibTorrent.xcframework \
+    -maxdepth 2 -name LibTorrent.framework -type d \
+    | head -n 1)"
+  if [ -n "$MAGNET_FRAMEWORK" ]; then
+    MAGNET_FRAMEWORK_DIR="$(cd "$(dirname "$MAGNET_FRAMEWORK")" && pwd)"
+    BUILD_ARGS+=(
+      FRAMEWORK_SEARCH_PATHS="$MAGNET_FRAMEWORK_DIR"
+      OTHER_LDFLAGS="-ObjC -framework LibTorrent -lc++ -liconv -framework SystemConfiguration -framework CoreFoundation"
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS="MAGNET_PIECE_DEADLINES"
+    )
+    echo "magnet engine: LibTorrent injected from $MAGNET_FRAMEWORK_DIR"
+  fi
+fi
+if [ -z "$MAGNET_FRAMEWORK_DIR" ]; then
+  echo "magnet engine: LibTorrent.xcframework absent, building without magnet engine"
+fi
 xcodebuild build "${BUILD_ARGS[@]}" 2>&1 | tee build.log
 BUILD_RC=${PIPESTATUS[0]}
 if [ "$BUILD_RC" != "0" ] && grep -q "Build input files cannot be found" build.log; then
@@ -76,6 +116,20 @@ if [ "$BUILD_RC" = "0" ]; then
   if [ -f "$APP_PLIST" ]; then
     TOKEN_LEN="$(plutil -extract LvguoDiaryUploadToken raw -o - "$APP_PLIST" 2>/dev/null | wc -c | tr -d ' ')"
     echo "diary token in built app: length=${TOKEN_LEN:-0} (0/1 = not injected)"
+  fi
+  # 磁力引擎编入核验（fail-closed）：注入了
+  # 框架却没把引擎编进主程序（canImport 假/
+  # 搜索路径错）时整包判失败，不静默出无磁力
+  # 的包。认 Caches 子目录名字面量 lvguo-magnet
+  # （MagnetEngine 独有字符串，strip 前查）
+  if [ -n "$MAGNET_FRAMEWORK_DIR" ]; then
+    APP_BIN="build/DerivedData/Build/Products/Release-iphoneos/LvguoNative.app/LvguoNative"
+    if [ -f "$APP_BIN" ] && grep -a -q "lvguo-magnet" "$APP_BIN"; then
+      echo "magnet engine: verified in app binary"
+    else
+      echo "error: magnet engine injected but not found in app binary" | tee -a build.log
+      exit 1
+    fi
   fi
   # 体积收口（修复轮 32）：xcodebuild build 不做安装期
   # strip，主可执行带着完整符号表出厂（2.1.1 实测

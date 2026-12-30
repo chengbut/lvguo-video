@@ -147,6 +147,28 @@ struct PlaybackRequest {
     /// 掷骰子的 CDN 行为，死路等待的节奏不能动。
     /// withVariant/switchedToBackup 按值复制保留
     var isLocalStreamAttempt = false
+    /// 磁力原始链接（magnetagg 等源 resolveMedia
+    /// 回 type:"magnet"、url 即 magnet: 链接）：
+    /// load 入口认 url 的 magnet scheme 拦截，
+    /// 交 MagnetPlaybackCoordinator 边下边播后
+    /// 以回环流地址重装；本字段在重装请求上
+    /// 保留原链接，恢复链/重试认它复用同一
+    /// BT 会话，不从零重下。withVariant 按值
+    /// 复制保留；切到另一条 magnet 变体时
+    /// load 以变体 url 为准刷新本字段
+    var magnetURI: String = ""
+    /// 已路由的磁力回环流标记：url 是本机
+    /// MagnetStreamServer 的 127.0.0.1 地址，
+    /// 不是远端直链——不走媒体代理二次转发、
+    /// 不做变体审计/格式探针（探针 Range 会
+    /// 扰动 piece 窗口）、强制软件内核
+    /// （MKV 等容器系统内核不认）
+    var isMagnetStream = false
+
+    /// 本请求是否磁力计划（还没路由成交换环流）
+    var isMagnetPlan: Bool {
+        url?.scheme?.lowercased() == "magnet"
+    }
 
     var isPlayable: Bool { url != nil || playlistText != nil }
 
@@ -6836,6 +6858,117 @@ final class PlaybackEngine: ObservableObject {
     /// 兜底（三者同批销毁的窗口期正是 AVKit 脆弱组合）。
     /// 小窗进行中不调用（引擎由 PlaybackKeepAlive 托管）
     private var didShutdown = false
+    /// 本引擎是否持有磁力会话（单会话串行在
+    /// 协调器侧，本标记只管本引擎退出/切内容
+    /// 时停不停任务：推荐流等其他引擎装载
+    /// 非磁力内容不许误停播放页的磁力）
+    private var magnetSessionOwned = false
+    private var magnetTask: Task<Void, Never>?
+
+    /// 磁力计划装载：交协调器准备回环流，
+    /// 就绪后以 isMagnetStream 请求重走 load
+    /// 全流程（路由/看门狗/恢复链照常）；失败
+    /// 落失败页带定性文案。代次守门：等待期
+    /// 间用户切集/退出（loadGeneration 推进
+    /// 或 didShutdown）迟到结果一律落空，
+    /// 协调器侧任务由新装载/shutdown 停掉
+    private func beginMagnetLoad(
+        _ request: PlaybackRequest, generation: Int,
+        autoplay: Bool, isSwitch: Bool
+    ) {
+        guard let magnetURL = request.url else { return }
+        // 预热/影子装载（autoplay 假）不启动 BT：
+        // 单会话串行下预热会抢走正在播的磁力
+        // 会话，推荐流滑过磁力条目也不该 churn
+        // 任务。正式激活 autoplay 装载时再 prepare
+        guard autoplay else {
+            phase = .idle
+            DiaryStore.shared.add(
+                "磁力计划：预热装载不启动 BT"
+                    + "（正式播放时再边下边播）")
+            return
+        }
+        let magnetURI = magnetURL.absoluteString
+        magnetSessionOwned = true
+        loadingMessage = "正在连接磁力节点…"
+        phase = .loading
+        DiaryStore.shared.add(
+            "磁力计划：交 BT 引擎边下边播"
+                + "（标题《\(request.title)》）")
+        magnetTask?.cancel()
+        magnetTask = Task { [weak self] in
+            do {
+                let info = try await MagnetPlaybackCoordinator
+                    .shared.prepare(
+                        magnetURI: magnetURI,
+                        startPosition: request.startPosition,
+                        expectedDuration:
+                            request.expectedDuration,
+                        progress: { text in
+                            Task { @MainActor [weak self] in
+                                guard let self,
+                                      generation
+                                          == self.loadGeneration,
+                                      !self.didShutdown
+                                else { return }
+                                self.loadingMessage = text
+                            }
+                        })
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          generation == self.loadGeneration,
+                          !self.didShutdown else { return }
+                    var routed = request
+                    routed.url = info.streamURL
+                    routed.magnetURI = magnetURI
+                    routed.isMagnetStream = true
+                    routed.backupUrls = []
+                    routed.playlistText = nil
+                    routed.headers = [:]
+                    routed.decryptionKeyHex = ""
+                    routed.isLocal = false
+                    routed.isLocalStreamAttempt = false
+                    // 变体只留回环流一条：原变体是
+                    // magnet 地址，清晰度菜单切过去
+                    // 只会重开 BT 会话；磁力画质由
+                    // 种子本身决定，无档可切
+                    var variant = PlaybackVariant()
+                    variant.quality = request.quality
+                    variant.url = info.streamURL
+                    variant.lineName = request.lineName
+                    variant.siteId = request.siteId
+                    variant.sourceId = request.sourceId
+                    routed.variants = [variant]
+                    DiaryStore.shared.add(
+                        "磁力计划：回环流就绪"
+                            + "（\(info.fileName)），"
+                            + "重装播放")
+                    self.load(
+                        routed, autoplay: autoplay,
+                        isSwitch: isSwitch)
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          generation == self.loadGeneration,
+                          !self.didShutdown else { return }
+                    if let magnetError = error
+                        as? MagnetPlaybackError,
+                       case .cancelled = magnetError {
+                        return
+                    }
+                    self.magnetSessionOwned = false
+                    self.phase = .failed
+                    self.failureText = error
+                        .localizedDescription
+                    DiaryStore.shared.add(
+                        "磁力计划失败："
+                            + error.localizedDescription)
+                }
+            }
+        }
+    }
+
     /// 播放页在场标记（2.2.13，缺陷 2）：播放页
     /// onAppear 置真、onDisappear（notePlayerPageExited）
     /// 置假；从未被播放页驱动的引擎（推荐流格子引擎
@@ -6847,6 +6980,16 @@ final class PlaybackEngine: ObservableObject {
     func shutdown() {
         guard !didShutdown else { return }
         didShutdown = true
+        // 退出播放页停磁力任务（小窗托管不调
+        // shutdown，磁力在小窗里继续边下边播；
+        // 托管释放走本口时才停）
+        magnetTask?.cancel()
+        magnetTask = nil
+        if magnetSessionOwned {
+            magnetSessionOwned = false
+            MagnetPlaybackCoordinator.shared.stop(
+                reason: "退出播放页")
+        }
         // 关停即推进代次+作废装载：迟到的播完/stall/
         // KVO/看门狗回调按旧代次一律落空，不许复活已
         // 退出页面（托管小窗路径不调 shutdown，不误杀；
@@ -6912,6 +7055,15 @@ final class PlaybackEngine: ObservableObject {
     func retireCurrentLoad(reason: String) {
         guard !loadRetired else { return }
         loadRetired = true
+        // 装载被外部释放同样停磁力：释放后没人
+        // 消费回环流，BT 任务继续下只抢带宽
+        magnetTask?.cancel()
+        magnetTask = nil
+        if magnetSessionOwned {
+            magnetSessionOwned = false
+            MagnetPlaybackCoordinator.shared.stop(
+                reason: "装载释放（\(reason)）")
+        }
         firstFrameWatchdogTask?.cancel()
         firstFrameWatchdogTask = nil
         hardwareDecodeBurstTask?.cancel()
@@ -7354,6 +7506,27 @@ final class PlaybackEngine: ObservableObject {
         currentLoadUsedProxy = false
         allVariantsEncrypted = false
         DiaryStore.shared.add("播放计划：\(Self.planSummary(request))")
+        // 磁力计划拦截（magnetagg type:"magnet"）：
+        // url 是 magnet: 链接、播放器不认，先交
+        // BT 协调器边下边播，片头就绪后以回环
+        // 流地址重走 load（isMagnetStream 标记，
+        // 不再进本分支）。拦截点放在装载状态
+        // 全部复位之后：上一集的探针/恢复/影子
+        // 已作废，phase 已落 loading，等待期间
+        // 界面有加载文案而不是旧画面假死。
+        // 非磁力新装载若本引擎此前持有磁力会话，
+        // 停任务释放带宽（切集/换源即退出磁力）
+        if request.isMagnetPlan {
+            beginMagnetLoad(
+                request, generation: generation,
+                autoplay: autoplay, isSwitch: isSwitch)
+            return
+        }
+        if !request.isMagnetStream, magnetSessionOwned {
+            magnetSessionOwned = false
+            MagnetPlaybackCoordinator.shared.stop(
+                reason: "切换非磁力内容")
+        }
         // 变体审计目标（修复轮 9）：本地文件不审计；
         // 其余计划把全部可播变体（含所选地址的隐含
         // 目标）列出来，所选地址被覆盖时格式探针不
@@ -7364,7 +7537,11 @@ final class PlaybackEngine: ObservableObject {
         // 恢复白等 0.3-2 秒，六轮叠加就是播放极卡）
         let isPlaylistURL = request.url?.pathExtension
             .lowercased() == "m3u8"
+        // 磁力回环流不审计：探针的 Range 请求会
+        // 登记成播放窗口、把 piece 优先拽去探针
+        // 偏移，且回环地址探什么都是本地形态
         let auditTargets = request.isLocal || isPlaylistURL
+            || request.isMagnetStream
             ? [] : Self.variantAuditTargets(for: request)
         auditCoversChosen = auditTargets.contains {
             $0.isSelected && $0.url != nil && $0.url == request.url
@@ -7384,7 +7561,7 @@ final class PlaybackEngine: ObservableObject {
         // 播放），结果进日记；失败定性与失败页摘要用它
         activeProbe = nil
         if let url = request.url, request.playlistText == nil, !request.isLocal,
-           !isPlaylistURL,
+           !isPlaylistURL, !request.isMagnetStream,
            url.scheme == "http" || url.scheme == "https" {
             activeProbe = MediaFormatProbe.start(
                 url: url, headers: request.headers, sourceId: request.sourceId
@@ -7549,6 +7726,18 @@ final class PlaybackEngine: ObservableObject {
     /// 一落定，内核记忆按它所属来源记）
     private func openWithRouting(_ request: PlaybackRequest, generation: Int) {
         currentRequest = request
+        // 磁力回环流强制软件内核：种子多为 MKV/
+        // AVI 等系统内核不认的容器，且回环服务
+        // 器挂起等 piece 的形态 FFmpeg 更耐受；
+        // 不记内核记忆（来源记忆是给站源流的，
+        // 磁力每次都走本分支，不污染也不依赖）
+        if request.isMagnetStream, request.url != nil {
+            DiaryStore.shared.add(
+                "路由：磁力回环流直走软件内核"
+                    + "（FFmpeg 认 MKV 等容器）")
+            startSoftwareKernel(request, generation: generation)
+            return
+        }
         // 本地流钉核优先于一切路由（日记 #555/
         // #557）：本链系统内核已静默挂死实证，恢复
         // 重载与终局询问拿回的新线都直走 FFmpeg，
@@ -8276,7 +8465,10 @@ final class PlaybackEngine: ObservableObject {
     /// 时门控直接命中。全程异步、失败静默（探针失败
     /// 只得出 unknown、不入缓存，切集时照旧实探）
     static func warmVariantGate(for request: PlaybackRequest) {
-        guard !request.isLocal else { return }
+        // 磁力计划/回环流不预热探针：magnet 地址
+        // 探不了，回环流探针会扰动 piece 窗口
+        guard !request.isLocal, !request.isMagnetStream,
+              !request.isMagnetPlan else { return }
         let targets = variantAuditTargets(for: request)
         var firstByURL: [String: VariantAuditTarget] = [:]
         for target in targets where isHTTP(target.url) {
@@ -9471,8 +9663,13 @@ final class PlaybackEngine: ObservableObject {
         if let adopted = shadowAdopted {
             routed = adopted.request
             softwareProxyToken = adopted.token
-        } else if !request.isLocal, let url = request.url,
+        } else if !request.isLocal, !request.isMagnetStream,
+           let url = request.url,
            url.scheme == "http" || url.scheme == "https" {
+            // 磁力回环流不进媒体代理：它本身已是
+            // 127.0.0.1，再经 URLSession 转发一层
+            // 只多一层超时与 Range 形态风险，内核
+            // 直连 MagnetStreamServer 即可
             if url.path.lowercased().hasSuffix(".m3u8") {
                 DiaryStore.shared.add(
                     "路由：软件内核打开播放列表地址，直连取流（回环代理只覆盖直链媒体）"
@@ -10557,6 +10754,12 @@ final class PlaybackEngine: ObservableObject {
             ? "凭据头 无"
             : "凭据头 \(request.headers.keys.sorted().joined(separator: "/"))")
         if request.isLocal { parts.append("本地文件") }
+        if request.isMagnetPlan {
+            parts.append("磁力计划")
+        }
+        if request.isMagnetStream {
+            parts.append("磁力回环流")
+        }
         parts.append(
             request.decryptionKeyHex.isEmpty ? "密钥 无" : "密钥 有"
         )

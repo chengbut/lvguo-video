@@ -796,6 +796,11 @@ struct CoverImageView: View {
     /// 加载优先级：推荐流非当前条传 .utility，封面
     /// 下载/解码让位当前条播放与影子预热
     var priority: TaskPriority = .userInitiated
+    /// build272 海报完整显示：默认 .fill 与旧版一
+    /// 致（网格/背景裁切填满）；首页大海报与详情
+    /// 竖版海报传 .fit，整张图等比放进框内不裁
+    /// 任何一边，框内余白由调用方模糊底衬托
+    var contentMode: ContentMode = .fill
 
     @Environment(\.accessibilityReduceMotion)
     private var reduceMotion
@@ -804,11 +809,13 @@ struct CoverImageView: View {
 
     init(
         url: URL?, maxPixelSize: CGFloat = 384,
-        priority: TaskPriority = .userInitiated
+        priority: TaskPriority = .userInitiated,
+        contentMode: ContentMode = .fill
     ) {
         self.url = url
         self.maxPixelSize = maxPixelSize
         self.priority = priority
+        self.contentMode = contentMode
         // 命中缓存同步上屏（build251 含磁盘层）：旧版
         // 初始 nil、等 .task 调度才赋值，滚动中每格先
         // 闪占位图标再换图，多一轮 body+布局；磁盘命
@@ -826,7 +833,7 @@ struct CoverImageView: View {
             if let image {
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
+                    .aspectRatio(contentMode: contentMode)
                     .opacity(fadedIn ? 1 : 0)
             } else {
                 Image(systemName: "photo")

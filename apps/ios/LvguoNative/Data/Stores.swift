@@ -366,10 +366,66 @@ final class SettingsStore: ObservableObject {
     /// 日记留痕）；loading 期不触发
     var onSharedHistorySourcesChange: ((Set<String>) -> Void)?
 
-    /// 本次会话是否已输对 18+ 密码（改动17）：
-    /// 只在内存，杀进程重开必须重新输，不落盘；
-    /// 站源页关开关即清回 false 立即隐藏
-    @Published var adultSessionUnlocked = false
+    /// 18+ 解锁到期时间（build272 老板定）：
+    /// 解锁一次管 7 天，落盘；过期自动隐藏，
+    /// 站源页关开关立即清掉到期时间。App 开着
+    /// 跨过到期点也要当场隐藏：adultSession-
+    /// Unlocked 是计算属性、到期本身不发
+    /// @Published 变更，旧版要等下次任意刷新/
+    /// 重启才隐藏；现每次到期时间变化都重排
+    /// 定时检查（见 scheduleAdultExpiryCheck），
+    /// 到期即清零触发发布，站源页/目录等认
+    /// adultSessionUnlocked 的界面随即隐藏
+    @Published var adultUnlockUntil: Double = 0 {
+        didSet {
+            save()
+            scheduleAdultExpiryCheck()
+        }
+    }
+    /// 18+ 到期定时检查（App 开着时到期自动
+    /// 隐藏）：单发重排，不常驻空转
+    private var adultExpiryTimer: Timer?
+
+    /// 排下一次到期检查：未解锁不排；已过期
+    /// 立即清零隐藏；未过期在到期点与 30 秒
+    /// 后取较早者检查（30 秒一查兜住系统时间
+    /// 被改/定时器被挂起漂移，到期点那一发保
+    /// 证准时隐藏）。common mode 挂主 RunLoop，
+    /// 滚动中也不延误
+    private func scheduleAdultExpiryCheck() {
+        adultExpiryTimer?.invalidate()
+        adultExpiryTimer = nil
+        guard adultUnlockUntil > 0 else { return }
+        let remaining = adultUnlockUntil
+            - Date().timeIntervalSince1970
+        guard remaining > 0 else {
+            // 已过期：清零即发 @Published 变更，
+            // 界面当场隐藏；清零触发 didSet 再进
+            // 本函数时 adultUnlockUntil=0 直接退，
+            // 不递归
+            adultUnlockUntil = 0
+            return
+        }
+        let timer = Timer(
+            timeInterval: min(remaining, 30),
+            repeats: false
+        ) { [weak self] _ in
+            // 定时器挂主 RunLoop，回调必在主线程
+            MainActor.assumeIsolated {
+                self?.scheduleAdultExpiryCheck()
+            }
+        }
+        adultExpiryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+    var adultSessionUnlocked: Bool {
+        get { adultUnlockUntil > Date().timeIntervalSince1970 }
+        set {
+            adultUnlockUntil = newValue
+                ? Date().timeIntervalSince1970 + 7 * 24 * 3600
+                : 0
+        }
+    }
 
     /// 18+ 面容/指纹解锁开关（改动19）：默认
     /// 开，站源页 18+ 区可关；开且设备支持时
@@ -540,6 +596,8 @@ final class SettingsStore: ObservableObject {
             dict["moduleSwitchSettings"] as? [String: Bool] ?? [:]
         adultPasswordRecord =
             JSON.dictString(dict["adultPasswordRecord"])
+        adultUnlockUntil =
+            (dict["adultUnlockUntil"] as? NSNumber)?.doubleValue ?? 0
         preferredSourceId =
             JSON.dictString(dict["preferredSourceId"])
         adultBiometricEnabled =
@@ -555,6 +613,11 @@ final class SettingsStore: ObservableObject {
                     .filter { !$0.isEmpty })).sorted()
         }
         loading = false
+        // 冷启动即排 18+ 到期检查：存量已过期
+        // 当场清零隐藏，未过期 App 开着到期时
+        // 定时清零隐藏（init 内 didSet 不触发，
+        // 必须显式排一次）
+        scheduleAdultExpiryCheck()
     }
 
     private func save() {
@@ -594,6 +657,7 @@ final class SettingsStore: ObservableObject {
             "homeNotInterested": homeNotInterested,
             "moduleSwitchSettings": moduleSwitchSettings,
             "adultPasswordRecord": adultPasswordRecord,
+            "adultUnlockUntil": adultUnlockUntil,
             "preferredSourceId": preferredSourceId,
             "adultBiometricEnabled": adultBiometricEnabled,
             "sharedHistorySources": sharedHistorySources,

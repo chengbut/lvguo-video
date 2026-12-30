@@ -272,9 +272,28 @@ struct ResourcesView: View {
                             .foregroundStyle(.secondary)
                     }
                 } else {
+                    // build272 共用历史/收藏的源单
+                    // 独一个块（老板定）：勾选共用
+                    // 的非 18+ 源排最前成组、带说明
+                    // 与「共用」徽标，与其他源一眼
+                    // 分开；没有勾选共用源时不渲染
+                    // 空块，其余源标题保持原样。18+
+                    // 不进共用勾选（设置页口径），
+                    // 18+ 组不变
                     installedGridSection(
-                        title: "已安装模块 · 非 18+",
-                        modules: gridModules(adult: false)
+                        title: "共用历史/收藏",
+                        subtitle: "这些源之间共用观看历史与收藏；未勾选的源互不串记录，勾选在设置里改。",
+                        modules: gridModules(
+                            adult: false, shared: true)
+                    )
+                    installedGridSection(
+                        title: gridModules(
+                            adult: false, shared: true
+                        ).isEmpty
+                            ? "已安装模块 · 非 18+"
+                            : "其他站源 · 非 18+",
+                        modules: gridModules(
+                            adult: false, shared: false)
                     )
                 }
                 adultGateSection
@@ -494,12 +513,19 @@ struct ResourcesView: View {
     /// 不再单独占整宽大卡，一并进两列块并排在
     /// 组内第一块；按 18+ 分组、其余保持原顺序。
     /// 当前源为未解锁 18+ 时仍整组隐藏（adult
-    /// 组未解锁不渲染），名字不露
+    /// 组未解锁不渲染），名字不露。build272
+    /// shared 非空时再按是否勾选共用历史/收藏
+    /// 分组（共用块/其他块），当前源仍排组内
+    /// 第一块
     private func gridModules(
-        adult: Bool
+        adult: Bool, shared: Bool? = nil
     ) -> [InstalledModule] {
+        let sharedIds = Set(settings.sharedHistorySources)
         let group = store.modules.filter {
-            ($0.manifest?.adult == true) == adult
+            guard ($0.manifest?.adult == true) == adult
+            else { return false }
+            guard let shared else { return true }
+            return sharedIds.contains($0.id) == shared
         }
         guard let currentId = visibleCurrentModule?.id,
               let index = group.firstIndex(
@@ -538,10 +564,14 @@ struct ResourcesView: View {
     /// 同步历史（账号那边已有）；空组整段不渲染
     @ViewBuilder
     private func installedGridSection(
-        title: String, modules: [InstalledModule]
+        title: String, subtitle: String? = nil,
+        modules: [InstalledModule]
     ) -> some View {
         if !modules.isEmpty {
-            Section(title) {
+            Section {
+                // 块内容见下方网格；标题/说明走
+                // header/footer，与其他 Section
+                // 同口径
                 LazyVGrid(
                     columns: [
                         GridItem(.flexible(), spacing: 10),
@@ -559,6 +589,12 @@ struct ResourcesView: View {
                 ))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
+            } header: {
+                Text(title)
+            } footer: {
+                if let subtitle {
+                    Text(subtitle)
+                }
             }
         }
     }
@@ -589,7 +625,7 @@ struct ResourcesView: View {
                     Text("显示 18+ 站源")
                     Text(
                         adultUnlocked
-                            ? "本次会话已解锁，关闭开关立即隐藏"
+                            ? "已解锁 7 天，关闭开关立即隐藏"
                             : settings.hasAdultPassword
                                 ? "开启需输入密码，默认隐藏"
                                 : "首次开启先设置密码，默认隐藏"
@@ -680,7 +716,7 @@ struct ResourcesView: View {
         } header: {
             Text("18+ 站源")
         } footer: {
-            Text("18+ 源默认不显示；没设密码不许开启，首次开启必须先设置密码，取消设置开关保持关闭。密码只以加盐哈希存在本机，不存明文。输对后本次会话显示，关闭开关或重启应用后重新隐藏。忘记密码时，可在开应用的密码页切换到首选源。")
+            Text("18+ 源默认不显示；没设密码不许开启，首次开启必须先设置密码，取消设置开关保持关闭。密码只以加盐哈希存在本机，不存明文。输对后解锁 7 天，关闭开关立即隐藏，过期重新隐藏。忘记密码时，可在开应用的密码页切换到首选源。")
         }
     }
 
@@ -776,6 +812,12 @@ struct ResourcesView: View {
             && module.enabled
         let canSetCurrent = !isCurrent && module.enabled
             && module.isUsable && !accountBusy && !installBusy
+        // build272 共用历史/收藏标记：与上方
+        // 「共用历史/收藏」块同口径（勾选集里
+        // 的非 18+ 源），徽标+蓝底描边区分
+        let isShared = module.manifest?.adult != true
+            && settings.sharedHistorySources
+                .contains(module.id)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 6) {
                 Text(module.name)
@@ -796,6 +838,20 @@ struct ResourcesView: View {
                             in: Capsule()
                         )
                         .fixedSize()
+                }
+                if isShared {
+                    Text("共用")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.blue)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Color.blue.opacity(0.14),
+                            in: Capsule()
+                        )
+                        .fixedSize()
+                        .accessibilityLabel(
+                            "共用历史与收藏")
                 }
                 Spacer(minLength: 0)
                 // 卸载进右上角菜单：点卸载只挂
@@ -916,7 +972,10 @@ struct ResourcesView: View {
         .background(
             isCurrent
                 ? Color.green.opacity(0.10)
-                : Color(.secondarySystemGroupedBackground),
+                : isShared
+                    ? Color.blue.opacity(0.08)
+                    : Color(
+                        .secondarySystemGroupedBackground),
             in: RoundedRectangle(cornerRadius: 14)
         )
         .overlay(
@@ -924,7 +983,9 @@ struct ResourcesView: View {
                 .stroke(
                     isCurrent
                         ? Color.green.opacity(0.35)
-                        : Color.primary.opacity(0.06),
+                        : isShared
+                            ? Color.blue.opacity(0.32)
+                            : Color.primary.opacity(0.06),
                     lineWidth: 1
                 )
         )
@@ -1798,7 +1859,7 @@ private struct AdultPasswordSheet: View {
                 } footer: {
                     Text(
                         mode == .unlock
-                            ? "输对后 18+ 站源在本次会话显示，关闭开关或重启应用后重新隐藏。"
+                            ? "输对后 18+ 站源解锁 7 天，关闭开关立即隐藏，过期重新隐藏。"
                             : "密码至少 4 位，只以加盐哈希存在本机，不存明文。忘记密码时可在开应用的密码页切换到首选源。"
                     )
                 }
@@ -1857,7 +1918,7 @@ private struct AdultPasswordSheet: View {
         if await AdultBiometric.authenticate() {
             settings.adultSessionUnlocked = true
             Haptics.success()
-            onDone("18+ 站源已显示（本次会话）。")
+            onDone("18+ 站源已显示（7 天）。")
             dismiss()
         } else {
             errorText =
@@ -1884,7 +1945,7 @@ private struct AdultPasswordSheet: View {
             if settings.verifyAdultPassword(currentPassword) {
                 settings.adultSessionUnlocked = true
                 Haptics.success()
-                onDone("18+ 站源已显示（本次会话）。")
+                onDone("18+ 站源已显示（7 天）。")
                 dismiss()
             } else {
                 failedAttempts += 1
@@ -1918,7 +1979,7 @@ private struct AdultPasswordSheet: View {
             Haptics.success()
             if mode == .set {
                 settings.adultSessionUnlocked = true
-                onDone("18+ 密码已设置，18+ 站源已显示（本次会话）。")
+                onDone("18+ 密码已设置，18+ 站源已显示（7 天）。")
             } else {
                 onDone("18+ 密码已修改。")
             }

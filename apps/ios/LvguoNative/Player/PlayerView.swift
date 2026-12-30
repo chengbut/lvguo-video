@@ -2059,6 +2059,7 @@ struct PlayerPage: View {
 
     var body: some View {
         ZStack {
+            Color.black.ignoresSafeArea()
             backdropLayer
             // 尺寸变化（旋转）时重显控件（修复轮 12，
             // 缺陷「切换横屏后控件消失」）：旧版没有任何
@@ -2081,6 +2082,7 @@ struct PlayerPage: View {
                         // 「转屏后控件消失」的修复保留）
                         sizeSettleWork?.cancel()
                         let work = DispatchWorkItem {
+                            rotationSurfaceEpoch += 1
                             showControls()
                             DiaryStore.shared.add(
                                 "播放页尺寸落定：\(Int(newSize.width))x\(Int(newSize.height))"
@@ -2099,6 +2101,7 @@ struct PlayerPage: View {
             // 层钉死窗口的既有布局不跟随、不受影响
             Group {
                 surfaceLayer
+                    .id(rotationSurfaceEpoch)
 
                 // 弹幕层在画面之上、手势层之下（弹幕不吃手势）；
                 // 无弹幕数据源或开关关闭时自身不渲染。
@@ -4063,29 +4066,59 @@ struct PlayerPage: View {
         }
     }
 
-    /// 清晰度选项全集：本源画质在前、共用源画质
-    /// 在后，全部标源名可自由选来源；没有共用
-    /// 结果时与旧版完全一致（不标源名不添行）
+    /// 清晰度选项全集：本源在前、共用源在后，
+    /// 按源分组展示（源名大字第一行、画质一行
+    /// 三个，见 qualityOptionGroups）。只含共用
+    /// 勾选源：注入方只查勾选集、当前源不在勾
+    /// 选集时不查其他源；没这部剧/没这一集/取
+    /// 不到流的源注入方整组不返回，这里也不生
+    /// 成空组占位。选中标记全集只标一个实际
+    /// 当前项（同址多档/跨源同址不假标）
     private func allQualityOptions(
         for request: PlaybackRequest
     ) -> [QualityDisplayOption] {
-        let base = qualityDisplayOptions(for: request)
-        guard sharedVariantsReady,
-              !sharedVariants.isEmpty else { return base }
+        let base = qualityDisplayOptions(
+            for: request, actualTier: actualQualityTier)
         let ownName = session?.sourceName ?? ""
-        let own = ownName.isEmpty ? base : base.map {
-            QualityDisplayOption(
-                variant: $0.variant,
-                title: "\(ownName) · \($0.title)",
-                isCurrent: $0.isCurrent
-                    && ($0.variant.sourceId.isEmpty
-                        || $0.variant.sourceId
+        guard sharedVariantsReady,
+              !sharedVariants.isEmpty else {
+            // 无共用结果也出源名大字行：变体没带
+            // 源名时用会话源名补齐（聚合合成档等）
+            let named = ownName.isEmpty ? base : base.map {
+                option in
+                option.sourceName.isEmpty
+                    ? QualityDisplayOption(
+                        variant: option.variant,
+                        title: "\(ownName) · \(option.shortTitle)",
+                        shortTitle: option.shortTitle,
+                        sourceName: ownName,
+                        isCurrent: option.isCurrent,
+                        id: option.id)
+                    : option
+            }
+            return qualityOptionsMarkingSingleCurrent(
+                named, requestSourceId: request.sourceId)
+        }
+        let own = base.map { option in
+            let sourceName = ownName.isEmpty
+                ? option.sourceName : ownName
+            return QualityDisplayOption(
+                variant: option.variant,
+                title: sourceName.isEmpty
+                    ? option.shortTitle
+                    : "\(sourceName) · \(option.shortTitle)",
+                shortTitle: option.shortTitle,
+                sourceName: sourceName,
+                isCurrent: option.isCurrent
+                    && (option.variant.sourceId.isEmpty
+                        || option.variant.sourceId
                             == request.sourceId),
-                id: "own#" + $0.id)
+                id: "own#" + option.id)
         }
         // 共用源按源分组（注入方已串行查好、只含
         // 有这部剧且取到流的源），组内画质降序，
-        // 线路编码源保持源给的健康序
+        // 线路编码源保持源给的健康序；聚合源的
+        // 备用线路展开成可选线路（同本源口径）
         var groups: [(id: String, name: String,
                       variants: [PlaybackVariant])] = []
         for variant in sharedVariants {
@@ -4099,13 +4132,15 @@ struct PlayerPage: View {
             }
         }
         var extra: [QualityDisplayOption] = []
-        for group in groups {
-            let lineCoded = group.variants.contains {
+        for group in groups where !group.variants.isEmpty {
+            let expanded = expandedAggregateLineVariants(
+                group.variants)
+            let lineCoded = expanded.contains {
                 !$0.siteId.isEmpty
             }
             let sorted = lineCoded
-                ? group.variants
-                : group.variants.sorted {
+                ? expanded
+                : expanded.sorted {
                     $0.quality > $1.quality
                 }
             var titleTotals: [String: Int] = [:]
@@ -4114,11 +4149,11 @@ struct PlayerPage: View {
             }
             var seen: [String: Int] = [:]
             for (index, variant) in sorted.enumerated() {
-                var title = variant.label
-                if (titleTotals[title] ?? 0) > 1 {
-                    let line = (seen[title] ?? 0) + 1
-                    seen[title] = line
-                    title = "\(title) · 线路\(line)"
+                var shortTitle = variant.label
+                if (titleTotals[shortTitle] ?? 0) > 1 {
+                    let line = (seen[shortTitle] ?? 0) + 1
+                    seen[shortTitle] = line
+                    shortTitle = "\(shortTitle) · 线路\(line)"
                 }
                 let isCurrent =
                     variant.sourceId == request.sourceId
@@ -4128,16 +4163,18 @@ struct PlayerPage: View {
                     && variant.url != nil
                 let rawKey = variant.url?.absoluteString
                     ?? variant.playlistText ?? ""
-                extra.append(QualityDisplayOption(
+                extra.append(makeQualityDisplayOption(
                     variant: variant,
-                    title: group.name.isEmpty
-                        ? title
-                        : "\(group.name) · \(title)",
+                    shortTitle: shortTitle,
+                    sourceName: group.name,
                     isCurrent: isCurrent,
+                    actualTier: actualQualityTier,
                     id: "shared#\(group.id)#\(rawKey)#\(index)"))
             }
         }
-        return own + extra
+        return qualityOptionsMarkingSingleCurrent(
+            own + extra,
+            requestSourceId: request.sourceId)
     }
 
     private func switchQuality(_ variant: PlaybackVariant) {
@@ -4145,7 +4182,15 @@ struct PlayerPage: View {
         // 判重改按变体本体（优化轮 ⑳）：同画质多线
         // 路只比 quality 会把换线路误判成「已是当
         // 前」直接跳过；url / 列表文本任一不同即真
-        // 切换
+        // 切换。本体同址同源即已是当前线，哪怕
+        // 声明档不同（聚合展开副本 quality 归 0）
+        // 也不许把同一条流重装一遍
+        let sameStream = variant.url == current.url
+            && variant.playlistText == current.playlistText
+            && (variant.sourceId.isEmpty
+                || variant.sourceId == current.sourceId)
+            && variant.url != nil
+        guard !sameStream else { return }
         guard variant.quality != current.quality
             || variant.url != current.url
             || variant.playlistText != current.playlistText
@@ -4209,6 +4254,10 @@ struct PlayerPage: View {
     /// 转屏尺寸落定计时（修复轮 25）：见 body 尺寸
     /// 观察处的去抖说明
     @State private var sizeSettleWork: DispatchWorkItem?
+    /// 转屏表面重建代次（build272）：自动转横屏
+    /// 白屏——尺寸落定后强制重建播放表面重挂
+    /// 视频层，不复用旋转中脱钩的旧表面
+    @State private var rotationSurfaceEpoch = 0
     @State private var hintWork: DispatchWorkItem?
     @State private var toastWork: DispatchWorkItem?
     /// 最后一次控件层交互时刻（修复轮 15）：隐藏的统一
@@ -5373,7 +5422,7 @@ struct PlayerPage: View {
                 // 居中：协商层比窗口宽时，居中点与窗口
                 // 中心重合，栏体正好落回屏内（修复轮 19）
                 VStack(spacing: 0) {
-                    topBar
+                    topBar(portrait: portrait)
                     Spacer()
                     if portrait {
                         portraitBottomCapsule
@@ -5387,11 +5436,21 @@ struct PlayerPage: View {
                 .padding(.trailing, padTrailing)
                 .frame(width: layoutSize.width, height: layoutSize.height)
 
+                // 竖屏小窗移到画面右侧、与左锁同高
+                // 对称（预览图定版）；横屏小窗仍在
+                // 底部工具栏最右，这里不出，横屏
+                // 控件不改。左右边距同取 lockLeading
+                // 保证对称（竖屏即安全区左+10，
+                // 右侧同值）
                 HStack {
                     lockButton(peekOnly: false)
                     Spacer()
+                    if portrait {
+                        portraitSidePipButton
+                    }
                 }
                 .padding(.leading, lockLeading)
+                .padding(.trailing, lockLeading)
                 .frame(width: layoutSize.width, height: layoutSize.height)
             }
         }
@@ -5433,7 +5492,74 @@ struct PlayerPage: View {
         return 130
     }
 
-    private var topBar: some View {
+    /// 顶栏分流：竖屏走预览图定版的一整块，
+    /// 横屏走原左右双胶囊一字不改（横屏控件
+    /// 不改坏）
+    @ViewBuilder
+    private func topBar(portrait: Bool) -> some View {
+        if portrait {
+            portraitTopBar
+        } else {
+            landscapeTopBar
+        }
+    }
+
+    /// 竖屏顶栏（预览图定版）：连成一整块胶囊
+    /// ——左返回+片名、中间网速一行、右月亮+
+    /// 设置；删时钟显示（showClock 只管横屏，
+    /// 竖屏不再出时间）。网速关/为空时中间留
+    /// 空不假显，整块形态不变
+    private var portraitTopBar: some View {
+        HStack(spacing: 2) {
+            Button {
+                saveProgressNow()
+                engine.pause()
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+            Text(displayTitle)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .shadow(color: .black.opacity(0.6), radius: 4)
+                // 长片名截断，给中间网速与右组
+                // 留位，整块不溢出
+                .frame(maxWidth: 150, alignment: .leading)
+            Spacer(minLength: 8)
+            if settings.showNetworkSpeed,
+               !engine.networkSpeedText.isEmpty {
+                Text(engine.networkSpeedText)
+                    .font(.system(size: 14).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            Spacer(minLength: 8)
+            sleepMenuView(height: 40)
+            Button {
+                showSettings = true
+                showControls()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+        }
+        .padding(.leading, 2)
+        .padding(.trailing, 2)
+        .frame(height: 40)
+        .glassEffect(.clear, in: Capsule())
+        .padding(.horizontal, 14)
+        .foregroundStyle(.white)
+        .buttonStyle(PlayerPressButtonStyle())
+    }
+
+    private var landscapeTopBar: some View {
         HStack(spacing: 6) { // 242 顶胶囊间距收6+Spacer保缝
             HStack(spacing: 2) {
                 Button {
@@ -5544,8 +5670,9 @@ struct PlayerPage: View {
     /// 部——用户 21:13 定）。233 起小窗在底部右下角、
     /// 定时停止月亮在顶栏右胶囊（两者互换，功能不变）
     private var portraitBottomCapsule: some View {
-        // 234 两层紧凑：第一层选集(左端小字)/上下集/暂停/
-        // 倍速/画质/全屏/PiP(右端)，第二层时间+细进度同行
+        // 两层紧凑：第一层上下集/暂停/分辨率/倍速/
+        // 选集/全屏(最右)匀开，第二层时间+细进度同行；
+        // 小窗已移画面右侧与左锁对称，不在底栏
         VStack(spacing: 0) {
             portraitToolbar
             sliderRow
@@ -5569,52 +5696,23 @@ struct PlayerPage: View {
         )
     }
 
+    /// 竖屏底栏（预览图定版）：上集/播放/下集、
+    /// 分辨率、倍速、选集、全屏，匀开排满整行。
+    /// 相对旧版：小窗已移画面右侧（见 chrome），
+    /// 全屏占原小窗的最右位，选集占原全屏位，
+    /// 分辨率与倍速互换且只显分辨率不带源名
+    /// （portraitQualityLabel，实际画质优先）
     private var portraitToolbar: some View {
-        HStack(spacing: 4) { // 242 竖屏底排间距2->4匀分
-            // 选集并入第一层左端（234）：集数小字可点开选集，
-            // 不再另起一行；无集数标签但可切集时出列表图标
-            if let caption = currentEpisodeCaption {
-                if session?.onSelectEpisode != nil
-                    || session?.onEpisodeWebFallback != nil {
-                    Button {
-                        showEpisodes = true
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "list.number")
-                                .font(.caption2)
-                            Text(caption)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .frame(height: 36) // 240 控制行40->36
-                        .contentShape(Rectangle())
-                    }
-                } else {
-                    Text(caption)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(1)
-                        .frame(height: 36)
-                }
-            } else if session?.onSelectEpisode != nil
-                || session?.onEpisodeWebFallback != nil {
-                Button {
-                    showEpisodes = true
-                } label: {
-                    Image(systemName: "list.number")
-                        .frame(width: 34, height: 36) // 239
-                        .contentShape(Rectangle())
-                }
-            }
-            Spacer(minLength: 4) // 242 左组与中组匀距
+        HStack(spacing: 2) {
             if let session {
                 Button {
                     Task { await switchEpisode(previous: true) }
                 } label: {
                     Image(systemName: "backward.end.fill")
-                        .frame(width: 32, height: 36) // 242 上下集/全屏32省给间距
+                        .frame(width: 32, height: 36)
                 }
                 .disabled(!session.canPrevious || switching)
+                Spacer(minLength: 2)
             }
             Button {
                 Haptics.tap()
@@ -5622,52 +5720,121 @@ struct PlayerPage: View {
                 showControls()
             } label: {
                 Image(systemName: engine.isPaused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 23)) // 240 暂停图标26->23
-                    .frame(width: 36, height: 36) // 242 暂停钮36省给间距
+                    .font(.system(size: 23))
+                    .frame(width: 36, height: 36)
             }
             if let session {
+                Spacer(minLength: 2)
                 Button {
                     Task { await switchEpisode(previous: false) }
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 32, height: 36) // 242 上下集/全屏32省给间距
+                        .frame(width: 32, height: 36)
                 }
                 .disabled(!session.canNext || switching)
             }
-            Spacer(minLength: 4)
+            if showsQualityEntry {
+                Spacer(minLength: 2)
+                Button {
+                    openSecondaryPanel(.quality)
+                } label: {
+                    Text(portraitQualityLabel)
+                        .font(.footnote.weight(.medium))
+                        .lineLimit(1)
+                        .frame(minWidth: 38, minHeight: 36)
+                        .contentShape(Rectangle())
+                }
+            }
+            Spacer(minLength: 2)
             Button {
                 openSecondaryPanel(.speed)
             } label: {
                 Text(speedLabel(currentSpeed))
                     .font(.footnote.weight(.bold))
-                    .frame(minWidth: 38, minHeight: 36) // 242 倍速/画质保38不粘字
+                    .lineLimit(1)
+                    .frame(minWidth: 38, minHeight: 36)
                     .contentShape(Rectangle())
             }
-            if showsQualityEntry {
-                Button {
-                    openSecondaryPanel(.quality)
-                } label: {
-                    Text(qualityLabel)
-                        .font(.footnote.weight(.medium))
-                        .frame(minWidth: 38, minHeight: 36) // 242 倍速/画质保38不粘字
-                        .contentShape(Rectangle())
-                }
+            // 选集占原全屏位（全屏已移最右）：
+            // 有集数标签出图标+「第 X 集」，无标签
+            // 但可切集只出图标，不可切只出小字，
+            // 都没有则整项不出、其余照样匀开
+            if currentEpisodeCaption != nil
+                || session?.onSelectEpisode != nil
+                || session?.onEpisodeWebFallback != nil {
+                Spacer(minLength: 2)
+                portraitEpisodeButton
             }
+            Spacer(minLength: 2)
             Button {
                 toggleFullscreen()
             } label: {
                 Image(systemName: fullscreenIconName)
-                    .frame(width: 32, height: 36) // 242 上下集/全屏32省给间距
+                    .frame(width: 32, height: 36)
             }
-            // PiP 并入第一层右端（234，233 起在右下）
-            pipButton(height: 36) // 239
         }
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
     }
 
-    /// 小窗按钮（233）：竖屏底部右下角 / 横屏工具栏
-    /// 最右端共用；常显常亮，点击由桥给成败 toast
+    /// 竖屏选集入口（原左端集数小字逻辑原样
+    /// 搬到原全屏位，功能不变）
+    @ViewBuilder
+    private var portraitEpisodeButton: some View {
+        if let caption = currentEpisodeCaption {
+            if session?.onSelectEpisode != nil
+                || session?.onEpisodeWebFallback != nil {
+                Button {
+                    showEpisodes = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "list.number")
+                            .font(.caption2)
+                        Text(caption)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .frame(height: 36)
+                    .contentShape(Rectangle())
+                }
+            } else {
+                Text(caption)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(1)
+                    .frame(height: 36)
+            }
+        } else if session?.onSelectEpisode != nil
+            || session?.onEpisodeWebFallback != nil {
+            Button {
+                showEpisodes = true
+            } label: {
+                Image(systemName: "list.number")
+                    .frame(width: 34, height: 36)
+                    .contentShape(Rectangle())
+            }
+        }
+    }
+
+    /// 竖屏画面右侧小窗钮：与左锁同尺寸同玻璃
+    /// 圆底、同高对称（预览图）；横屏不用它，
+    /// 横屏小窗仍走底部 pipButton
+    private var portraitSidePipButton: some View {
+        Button {
+            startPiP()
+        } label: {
+            Image(systemName: "pip.enter")
+                .font(.subheadline)
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+                .glassEffect(.clear.interactive(), in: Circle())
+        }
+        .buttonStyle(PlayerPressButtonStyle())
+    }
+
+    /// 小窗按钮（233）：横屏工具栏最右端用
+    /// （竖屏已移画面右侧 portraitSidePipButton）；
+    /// 常显常亮，点击由桥给成败 toast
     private func pipButton(height: CGFloat) -> some View {
         Button {
             startPiP()
@@ -5958,6 +6125,51 @@ struct PlayerPage: View {
         qualityRequest.currentQualityLabel
     }
 
+    /// 实际画质档（标实际不标假）：按当前内核
+    /// 已渲染的画面尺寸长边归一标准档——源声明
+    /// 1080 但实际流只有 720 时以实际为准，不
+    /// 拿声明冒充。尺寸未就绪（起播前）回 nil，
+    /// 调用方才回落源声明。长边口径：横屏
+    /// 1920x800（电影裁边）仍是 1080 档，竖屏
+    /// 720x1280 是 720 档，都按长边对表
+    private var actualQualityTier: Int? {
+        let size = engine.activeKernel == .software
+            ? engine.softwarePresentationSize
+            : engine.presentationSize
+        let longSide = max(size.width, size.height)
+        guard longSide > 0 else { return nil }
+        let table: [(side: CGFloat, tier: Int)] = [
+            (640, 360), (854, 480), (960, 540),
+            (1280, 720), (1920, 1080), (2560, 1440),
+            (3840, 2160),
+        ]
+        // 按比例就近（对数距离），854 与 960
+        // 这类相邻档不被绝对差带偏
+        return table.min {
+            abs(log(longSide / $0.side))
+                < abs(log(longSide / $1.side))
+        }?.tier
+    }
+
+    /// 竖屏底栏分辨率：只显分辨率不带源名/
+    /// 线路名（预览图定版，横屏 qualityLabel
+    /// 不变）。实际档已知就显实际档，源声明
+    /// 与实际不符时不标假；实际未知才显声明
+    /// 档，都没有显「自动」
+    private var portraitQualityLabel: String {
+        if let actual = actualQualityTier {
+            return "\(actual)P"
+        }
+        let declared = qualityRequest.currentVariant?
+            .displayQuality ?? qualityRequest.quality
+        if declared > 0 {
+            var probe = PlaybackVariant()
+            probe.quality = declared
+            return "\(probe.displayQuality)P"
+        }
+        return "自动"
+    }
+
     /// 全屏按钮图标（优化轮 ⑲）：当前横屏出「退出
     /// 全屏」、竖屏出「进入全屏」
     private var fullscreenIconName: String {
@@ -6046,10 +6258,14 @@ struct PlayerPage: View {
     }
 
     private var secondaryPanelRowsMaxHeight: CGFloat {
+        // 清晰度按源分组后一行三个，聚合 11 线
+        // 一组就占大字行+4 行胶囊；高度放宽到
+        // 竖屏 7 行/横屏 4 行，超出仍滚动，其余
+        // 面板行高不变只是可视区变高
         if windowSize.height > windowSize.width {
-            return 52 * 6
+            return 52 * 7
         }
-        return 52 * 3
+        return 52 * 4
     }
 
     private func secondaryPanelTitle(
@@ -6119,29 +6335,7 @@ struct PlayerPage: View {
                 }
             }
         case .quality:
-            ForEach(
-                allQualityOptions(for: qualityRequest)
-            ) { option in
-                secondaryRow(
-                    title: option.title,
-                    selected: option.isCurrent
-                ) {
-                    switchQuality(option.variant)
-                }
-            }
-            if sharedVariantsLoading {
-                Text("正在加载共用源画质…")
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            if allQualityOptions(for: qualityRequest).count == 1,
-               !sharedVariantsLoading {
-                Text("仅此一档")
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
+            qualityPanelRows
         case .fit:
             ForEach(VideoFitMode.allCases, id: \.self) { mode in
                 secondaryRow(
@@ -6167,6 +6361,89 @@ struct PlayerPage: View {
                 ) { applySleep(.minutes(minutes)) }
             }
         }
+    }
+
+    /// 清晰度面板（定版）：按源分组，源名大字
+    /// 第一行、画质胶囊一行三个；只出共用勾选
+    /// 源里有这部剧的组（allQualityOptions 已
+    /// 把关），没这剧的源不占位。选中只标实际
+    /// 当前项一个
+    private var qualityPanelRows: some View {
+        let options = allQualityOptions(for: qualityRequest)
+        let groups = qualityOptionGroups(options)
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(groups) { group in
+                if !group.sourceName.isEmpty {
+                    Text(group.sourceName)
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(
+                            maxWidth: .infinity,
+                            alignment: .leading)
+                        .padding(.top, 14)
+                        .padding(.bottom, 8)
+                }
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 8),
+                        GridItem(.flexible(), spacing: 8),
+                        GridItem(.flexible(), spacing: 8),
+                    ],
+                    spacing: 8
+                ) {
+                    ForEach(group.options) { option in
+                        qualityChip(option)
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+            if sharedVariantsLoading {
+                Text("正在加载共用源画质…")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            if options.count == 1, !sharedVariantsLoading {
+                Text("仅此一档")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+    }
+
+    /// 画质胶囊：短字（不带源名）+ 实际当前项
+    /// 对勾；点选立即切换并关面板（与旧行同）
+    private func qualityChip(
+        _ option: QualityDisplayOption
+    ) -> some View {
+        Button {
+            switchQuality(option.variant)
+            closeSecondaryPanel()
+        } label: {
+            HStack(spacing: 4) {
+                if option.isCurrent {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                }
+                Text(option.shortTitle)
+                    .font(.subheadline.weight(
+                        option.isCurrent
+                            ? .semibold : .regular))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(
+            option.isCurrent
+                ? .regular.tint(.white.opacity(0.35))
+                : .regular,
+            in: Capsule())
     }
 
     /// 二级面板行：52pt 高、全宽 contentShape，
@@ -6361,23 +6638,193 @@ private struct PlayerPressButtonStyle: ButtonStyle {
 /// switchQuality 的 quality 判重挡住，两个 720P
 /// 点谁都一样。这里按画质分组：单线路沿用原标
 /// 签，多线路标「720P · 线路N」区分；isCurrent 按
-/// 变体本体（url / 列表文本）判定，不只看画质
+/// 变体本体（url / 列表文本）判定，不只看画质。
+/// title 为全名（源名 · 画质，toast 用），
+/// shortTitle 为组内胶囊字（不带源名，源名由
+/// 分组大字行承担），sourceName 为分组键
 struct QualityDisplayOption: Identifiable {
     let variant: PlaybackVariant
     let title: String
+    let shortTitle: String
+    let sourceName: String
     let isCurrent: Bool
     let id: String
+
+    func markingCurrent(_ value: Bool) -> QualityDisplayOption {
+        QualityDisplayOption(
+            variant: variant, title: title,
+            shortTitle: shortTitle, sourceName: sourceName,
+            isCurrent: value, id: id)
+    }
+}
+
+/// 清晰度按源分组：源名大字第一行、画质胶囊
+/// 一行三个（二级面板与播放设置共用同一分
+/// 组，顺序保持选项原序：本源组在前、共用
+/// 源按勾选序）。空组不生成；多组时无名组
+/// 标「当前源」与共用源组对齐，单组无名不
+/// 出假源名行（调用方据 sourceName 是否空
+/// 决定出不出大字行）
+struct QualityOptionGroup: Identifiable {
+    let id: String
+    let sourceName: String
+    let options: [QualityDisplayOption]
+}
+
+func qualityOptionGroups(
+    _ options: [QualityDisplayOption]
+) -> [QualityOptionGroup] {
+    var groups: [QualityOptionGroup] = []
+    for option in options {
+        if let i = groups.firstIndex(where: {
+            $0.sourceName == option.sourceName
+        }) {
+            groups[i] = QualityOptionGroup(
+                id: groups[i].id,
+                sourceName: groups[i].sourceName,
+                options: groups[i].options + [option])
+        } else {
+            groups.append(QualityOptionGroup(
+                id: "group#\(groups.count)#\(option.sourceName)",
+                sourceName: option.sourceName,
+                options: [option]))
+        }
+    }
+    let named = groups.filter { !$0.options.isEmpty }
+    guard named.count > 1 else { return named }
+    return named.map { group in
+        group.sourceName.isEmpty
+            ? QualityOptionGroup(
+                id: group.id, sourceName: "当前源",
+                options: group.options)
+            : group
+    }
+}
+
+/// 选中标记只标实际一个：同址多档、跨源同址
+/// 时旧版会同时标多个「当前」，是假标。候选
+/// 多个时优先来源与当前请求一致的那项，其
+/// 余全部取消；没有候选就不标，不硬凑
+func qualityOptionsMarkingSingleCurrent(
+    _ options: [QualityDisplayOption],
+    requestSourceId: String
+) -> [QualityDisplayOption] {
+    let candidates = options.indices.filter {
+        options[$0].isCurrent
+    }
+    guard candidates.count > 1 else { return options }
+    let chosen = candidates.first {
+        !requestSourceId.isEmpty
+            && options[$0].variant.sourceId
+                == requestSourceId
+    } ?? candidates[0]
+    return options.enumerated().map { index, option in
+        option.markingCurrent(index == chosen)
+    }
+}
+
+/// 组装展示项并落实「实际画质不标假」：当前
+/// 项已知实际档时，胶囊字里的声明档换成实
+/// 际档（源声明 1080、实际 720 就显 720P）；
+/// 胶囊字本无档位（聚合线路名）则补实际档。
+/// 非当前项没播过无从核实，保持源声明
+func makeQualityDisplayOption(
+    variant: PlaybackVariant,
+    shortTitle: String,
+    sourceName: String,
+    isCurrent: Bool,
+    actualTier: Int?,
+    id: String
+) -> QualityDisplayOption {
+    var chip = shortTitle
+    if isCurrent, let actualTier, actualTier > 0 {
+        let declared = variant.displayQuality
+        if declared > 0, declared != actualTier,
+           chip.contains("\(declared)P") {
+            chip = chip.replacingOccurrences(
+                of: "\(declared)P", with: "\(actualTier)P")
+        } else if declared == 0
+            || !chip.contains("\(declared)P") {
+            if chip == "默认" || chip == "自动" {
+                chip = "\(actualTier)P"
+            } else if !chip.contains("\(actualTier)P") {
+                chip = "\(chip) · \(actualTier)P"
+            }
+        }
+    }
+    return QualityDisplayOption(
+        variant: variant,
+        title: sourceName.isEmpty
+            ? chip : "\(sourceName) · \(chip)",
+        shortTitle: chip,
+        sourceName: sourceName,
+        isCurrent: isCurrent,
+        id: id)
+}
+
+/// 聚合源（cmsagg）线路展开：源当前只回一条
+/// variant、其余线路全塞进 backupUrls 且不带
+/// 线路名（源侧问题，见交付说明），宿主旧版
+/// 只露一条、其余只能等失败恢复时被动切。
+/// 这里把 backupUrls 展开成可选线路全显示：
+/// 主线用源给的线路名（如意资源等），展开线
+/// 无名只能标线路N。聚合源 quality 是写死
+/// 1080 的假声明，展开副本一律归 0（未知），
+/// 胶囊只显线路名，当前线再补实际档，不标
+/// 假 1080P。源日后回 11 条带名 variant 时
+/// 本展开自动让位：backup 与已有 variant 同
+/// 址的全部去重，不重复出线。非聚合源原样
+/// 返回（同档双 CDN 备用不进菜单，旧口径）
+func expandedAggregateLineVariants(
+    _ variants: [PlaybackVariant]
+) -> [PlaybackVariant] {
+    let isAggregate = variants.contains {
+        $0.siteId == "cmsagg" || $0.sourceId == "cmsagg"
+    }
+    guard isAggregate else { return variants }
+    var knownUrls = Set(
+        variants.compactMap { $0.url?.absoluteString })
+    var result: [PlaybackVariant] = []
+    for variant in variants {
+        var main = variant
+        main.quality = 0
+        result.append(main)
+        for backup in variant.backupUrls {
+            let key = backup.absoluteString
+            guard !knownUrls.contains(key),
+                  result.count < 16 else { continue }
+            knownUrls.insert(key)
+            var line = variant
+            line.url = backup
+            line.quality = 0
+            line.lineName = "线路\(result.count + 1)"
+            line.playlistText = nil
+            // 展开线的备用 = 其余全部线路（含主
+            // 线），切过去后失败仍有线可退
+            var others: [URL] = []
+            if let mainUrl = variant.url {
+                others.append(mainUrl)
+            }
+            others.append(contentsOf: variant.backupUrls
+                .filter { $0 != backup })
+            line.backupUrls = others
+            result.append(line)
+        }
+    }
+    return result
 }
 
 /// 按请求构造清晰度展示项：画质降序（与旧列表同
-/// 序），当前变体按本体匹配标出
+/// 序），当前变体按本体匹配标出且只标一个
 func qualityDisplayOptions(
-    for request: PlaybackRequest
+    for request: PlaybackRequest,
+    actualTier: Int? = nil
 ) -> [QualityDisplayOption] {
     // variants 空但计划声明了画质（入口按
     // quality > 0 显示）：面板至少出当前档
     // 一行，不许点开是空面板。当前档按请求
-    // 本体合成，选中态为真，点按判重跳过
+    // 本体合成，选中态为真，点按判重跳过；
+    // 聚合源合成档同样展开 backupUrls 全线
     if request.variants.isEmpty, request.quality > 0 {
         var current = PlaybackVariant()
         current.quality = request.quality
@@ -6388,23 +6835,36 @@ func qualityDisplayOptions(
         current.lineName = request.lineName
         current.siteId = request.siteId
         current.decryptionKeyHex = request.decryptionKeyHex
-        return [QualityDisplayOption(
-            variant: current,
-            title: current.label,
-            isCurrent: true,
-            id: "current#\(request.quality)"
-        )]
+        current.sourceId = request.sourceId
+        let expanded = expandedAggregateLineVariants(
+            [current])
+        let options = expanded.enumerated().map {
+            index, variant in
+            makeQualityDisplayOption(
+                variant: variant,
+                shortTitle: variant.label,
+                sourceName: variant.sourceName,
+                isCurrent: variant.url == request.url
+                    && variant.playlistText
+                        == request.playlistText,
+                actualTier: actualTier,
+                id: "current#\(request.quality)#\(index)")
+        }
+        return qualityOptionsMarkingSingleCurrent(
+            options, requestSourceId: request.sourceId)
     }
+    let variants = expandedAggregateLineVariants(
+        request.variants)
     // 线路编码源（build255 网飞猫 siteId）：
     // 菜单按 variants 源序（健康排行，极速蓝光
     // /超清2/蓝光10/大陆专用/HN/IK 实际名），
     // 不按 quality 编码重排；普通源画质降序
-    let lineCoded = request.variants.contains {
+    let lineCoded = variants.contains {
         !$0.siteId.isEmpty
     }
     let sorted = lineCoded
-        ? request.variants
-        : request.variants.sorted {
+        ? variants
+        : variants.sorted {
             $0.quality > $1.quality
         }
     // build252：按归一标准档分组（网飞猫
@@ -6421,17 +6881,17 @@ func qualityDisplayOptions(
         titleTotals[variant.label, default: 0] += 1
     }
     var seen: [Int: Int] = [:]
-    return sorted.enumerated().map { index, variant in
+    let options = sorted.enumerated().map { index, variant in
         let tier = variant.displayQuality
         let line = (seen[tier] ?? 0) + 1
         seen[tier] = line
-        var title = variant.label
+        var shortTitle = variant.label
         let unnamed = variant.lineName
             .trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty
         if (totals[tier] ?? 0) > 1,
-           unnamed || (titleTotals[title] ?? 0) > 1 {
-            title = "\(variant.label) · 线路\(line)"
+           unnamed || (titleTotals[shortTitle] ?? 0) > 1 {
+            shortTitle = "\(variant.label) · 线路\(line)"
         }
         // 当前变体按本体匹配：切备用线路认领新
         // 变体后 quality 随之换，但旧请求 quality
@@ -6442,13 +6902,16 @@ func qualityDisplayOptions(
                 || variant.quality == request.quality)
         let rawKey = variant.url?.absoluteString
             ?? variant.playlistText ?? ""
-        return QualityDisplayOption(
+        return makeQualityDisplayOption(
             variant: variant,
-            title: title,
+            shortTitle: shortTitle,
+            sourceName: variant.sourceName,
             isCurrent: isCurrent,
-            id: "\(rawKey)#\(index)"
-        )
+            actualTier: actualTier,
+            id: "\(rawKey)#\(index)")
     }
+    return qualityOptionsMarkingSingleCurrent(
+        options, requestSourceId: request.sourceId)
 }
 
 // MARK: - 播放设置面板
@@ -6507,15 +6970,41 @@ struct PlaybackSettingsSheet: View {
                 // 示，多数单变体视频面板里没有清晰度区
                 if !qualityOptions.isEmpty {
                     Section("清晰度") {
-                        chipGrid {
-                            ForEach(qualityOptions) { option in
-                                chipButton(
-                                    title: option.title,
-                                    selected: option.isCurrent
+                        // 与清晰度面板同口径：按源分组、
+                        // 源名大字第一行、画质一行三个，
+                        // 胶囊只显短字不带源名
+                        ForEach(
+                            qualityOptionGroups(qualityOptions)
+                        ) { group in
+                            VStack(alignment: .leading, spacing: 8) {
+                                if !group.sourceName.isEmpty {
+                                    Text(group.sourceName)
+                                        .font(.title3.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                LazyVGrid(
+                                    columns: [
+                                        GridItem(.flexible(), spacing: 8),
+                                        GridItem(.flexible(), spacing: 8),
+                                        GridItem(.flexible(), spacing: 8),
+                                    ],
+                                    spacing: 8
                                 ) {
-                                    onQuality(option.variant)
+                                    ForEach(group.options) { option in
+                                        chipButton(
+                                            title: option.shortTitle,
+                                            selected: option.isCurrent
+                                        ) {
+                                            onQuality(option.variant)
+                                        }
+                                    }
                                 }
                             }
+                            .listRowInsets(EdgeInsets(
+                                top: 8, leading: 16,
+                                bottom: 8, trailing: 16))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                         }
                         // 单变体注明仅此一档（2.3.5）
                         if qualityOptions.count == 1 {

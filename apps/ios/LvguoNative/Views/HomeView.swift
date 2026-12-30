@@ -265,6 +265,13 @@ struct HomeView: View {
     /// 顶部改挂液态玻璃透明分类条，大图与历史
     /// 观看随滚动消失、下面只看子网格
     @State private var categoryBarPinned = false
+    /// build272 分类大类：用户点过大类/子类时记
+    /// 住当前大类上下文（在「全部」里点电影子
+    /// 类，子类行仍停在全部不突然收窄）；nil =
+    /// 按当前选中分类自动归类（冷启动/左右滑切
+    /// 类/切源后）。大类固定六个：全部/电影/
+    /// 剧集/综艺/动漫/短剧
+    @State private var selectedMajorName: String?
 
     /// 冷启动种子（推荐流首开不转圈）：init 同步读落
     /// 盘缓存作首帧状态——旧版首帧 items 空、loading
@@ -462,6 +469,7 @@ struct HomeView: View {
                     // 不顶旧源海报色与分类条
                     heroTintColor = nil
                     categoryBarPinned = false
+                    selectedMajorName = nil
                     itemsModuleId = newId
                     categories = []
                     selectedCategory = ""
@@ -847,9 +855,15 @@ struct HomeView: View {
             Text(currentSourceName)
                 .font(.headline.weight(.bold))
                 .foregroundStyle(.white)
+                // build272 顶部灰遮挡去掉后靠字
+                // 本身双层阴影保可读，不再压暗
+                // 整幅海报顶部
+                .shadow(
+                    color: .black.opacity(0.65),
+                    radius: 8, y: 1)
                 .shadow(
                     color: .black.opacity(0.45),
-                    radius: 6, y: 1)
+                    radius: 2, y: 0)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(minHeight: 40)
@@ -873,18 +887,11 @@ struct HomeView: View {
                     .fill(.ultraThinMaterial)
                     .ignoresSafeArea(
                         .container, edges: [.top])
-            } else {
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.38),
-                        Color.clear,
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .ignoresSafeArea(.container, edges: [.top])
-                .allowsHitTesting(false)
             }
+            // build272 老板定：Hero 区内不再铺
+            // 顶部灰/黑渐变遮挡大海报，源名靠
+            // 双层阴影、圆钮靠自身玻璃保可读；
+            // 滚过 Hero 后实底材质不变
         }
         .animation(GlassAnim.fade, value: solid)
     }
@@ -1299,63 +1306,267 @@ struct HomeView: View {
         }
     }
 
-    /// 吸顶分类条（build271 老板定）：小小一条
-    /// 真液态玻璃胶囊，下滑碰顶挂最上面。
-    /// 横滚 ScrollView 必须定高 44——旧版不定高，
-    /// 悬浮层里它把高度撑满整屏，玻璃跟着撑成
-    /// 大半屏白块压海报挡触摸（270 真机实证）。
-    /// 定高后只有这一条吃触摸，条外网格照常点
+    /// build272 分类大类固定一排（老板定）：
+    /// 全部/电影/剧集/综艺/动漫/短剧，点大类
+    /// 下方出该大类子类。源分类表是平的（喜剧
+    /// 片/国产剧/…），宿主只按分类名归类呈现，
+    /// 不改分类 id、不合成新分类、不打源；归不
+    /// 进五大类的（推荐/榜单/纪录/体育/成人
+    /// 分类等）只出现在「全部」子类里，不藏
+    private static let categoryMajors = [
+        "全部", "电影", "剧集", "综艺", "动漫", "短剧",
+    ]
+
+    /// 分类名归大类：顺序要紧——短剧先于剧集
+    /// （短剧带「剧」）、动漫/综艺先于电影
+    /// （动画电影归动漫、综艺电影归综艺按源
+    /// 命名习惯靠前者）。只认名字关键词，id
+    /// 仅认英文词（数字 type_id 各源口径不一，
+    /// 不猜）；归不进返回 nil（进「全部」）
+    private func categoryMajor(
+        of category: CatalogCategory
+    ) -> String? {
+        let name = category.name
+        let id = category.id.lowercased()
+        func has(_ words: [String]) -> Bool {
+            words.contains { name.contains($0) }
+        }
+        if has(["短剧", "微短", "微剧", "竖屏剧"])
+            || id.contains("short")
+            || id.contains("mini") {
+            return "短剧"
+        }
+        if has(["动漫", "动画", "番剧", "国漫",
+                "日漫", "卡通", "国创"])
+            || id.contains("anime")
+            || id.contains("cartoon") {
+            return "动漫"
+        }
+        if has(["综艺", "真人秀", "脱口秀",
+                "晚会", "选秀", "演唱会"])
+            || id.contains("variety")
+            || id.contains("show") {
+            return "综艺"
+        }
+        if has(["电影", "影片", "院线", "纪录"])
+            || name.hasSuffix("片")
+            || id.contains("movie")
+            || id.contains("film") {
+            return "电影"
+        }
+        if has(["电视剧", "剧集", "连续剧",
+                "网络剧", "网剧"])
+            || name.hasSuffix("剧")
+            || id.contains("series")
+            || id.contains("drama")
+            || id == "tv" {
+            return "剧集"
+        }
+        return nil
+    }
+
+    /// 某大类的子类：全部 = 源全部分类原序；
+    /// 其余 = 归入该大类的分类原序
+    private func subcategories(
+        of major: String
+    ) -> [CatalogCategory] {
+        if major == "全部" { return categories }
+        return categories.filter {
+            categoryMajor(of: $0) == major
+        }
+    }
+
+    /// 当前生效大类：用户点过的大类优先（该
+    /// 大类仍有子类才认，全部恒认）；没点过按
+    /// 当前选中分类归类，归不进落「全部」
+    private var effectiveMajor: String {
+        if let picked = selectedMajorName,
+           picked == "全部"
+            || !subcategories(of: picked).isEmpty {
+            return picked
+        }
+        guard let current = categories.first(
+            where: { $0.id == selectedCategory }),
+              let major = categoryMajor(of: current)
+        else { return "全部" }
+        return major
+    }
+
+    /// 点大类：记大类上下文 + 切到该大类代表
+    /// 分类（同名分类优先，如「电影」本身；
+    /// 全部优先同名/推荐类；没有同名切第一个
+    /// 子类），子类行随即只显该大类子类。空
+    /// 大类按钮已禁用，走不到这里
+    private func selectMajor(_ major: String) {
+        let subs = subcategories(of: major)
+        guard !subs.isEmpty else { return }
+        selectedMajorName = major
+        // 代表分类优先级：同名 > 全部X/X全部
+        // > 电视剧（剧集）> 推荐类（全部）
+        let representative = subs.first {
+            $0.name == major
+        } ?? subs.first {
+            $0.name == "全部" + major
+                || $0.name == major + "全部"
+                || (major == "剧集"
+                    && $0.name == "电视剧")
+        } ?? subs.first {
+            major == "全部"
+                && ["推荐", "首页", "热门推荐",
+                    "精选"].contains($0.name)
+        } ?? subs.first
+        if let representative {
+            selectCategory(representative.id)
+        }
+    }
+
+    /// 分类胶囊条（build272 大类+子类两排）：
+    /// 流内一条、下滑碰顶挂最上面悬浮（吸顶
+    /// 触发见 catTVCategorySection），两处共用
+    /// 同一组件。玻璃加深（regular + 黑色调，
+    /// 旧版 clear 透明压海报黑字看不清，271
+    /// 真机实证）、字加粗加阴影、选中白底黑
+    /// 字。两排各自定高、整条定高 86——横滚
+    /// ScrollView 不定高会把悬浮层撑满整屏、
+    /// 玻璃跟着撑成大块压海报挡触摸（270 真
+    /// 机实证），定高后只有这一条吃触摸，条
+    /// 外网格照常滑动点按（挂顶不挡触摸保持）
     private var stickyCategoryBar: some View {
-        ScrollViewReader { chipProxy in
-            ScrollView(
-                .horizontal, showsIndicators: false
-            ) {
-                LazyHStack(spacing: 6) {
-                    ForEach(categories) { category in
-                        Button {
-                            selectCategory(category.id)
-                        } label: {
-                            Text(category.name)
-                                .font(.footnote.weight(
-                                    selectedCategory
-                                        == category.id
-                                        ? .semibold
-                                        : .regular))
-                                .foregroundStyle(Color.primary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 12)
-                                .frame(height: 32)
-                                .background(
-                                    selectedCategory
-                                        == category.id
-                                        ? Color.primary
-                                            .opacity(0.18)
-                                        : Color.primary
-                                            .opacity(0.05),
-                                    in: Capsule())
-                                .frame(height: 40)
-                                .contentShape(Capsule())
+        categoryCapsuleBar(horizontalPadding: 12)
+    }
+
+    private func categoryCapsuleBar(
+        horizontalPadding: CGFloat
+    ) -> some View {
+        let major = effectiveMajor
+        let subs = subcategories(of: major)
+        return VStack(spacing: 2) {
+            // 大类一排：六个等宽，不横滚
+            HStack(spacing: 4) {
+                ForEach(
+                    Self.categoryMajors, id: \.self
+                ) { name in
+                    let empty = name != "全部"
+                        && subcategories(of: name).isEmpty
+                    Button {
+                        selectMajor(name)
+                    } label: {
+                        Text(name)
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(
+                                major == name
+                                    ? Color.black
+                                    : Color.white.opacity(
+                                        empty ? 0.38 : 0.95))
+                            .shadow(
+                                color: major == name
+                                    ? .clear
+                                    : .black.opacity(0.55),
+                                radius: 3, y: 1)
+                            .lineLimit(1)
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: 30)
+                            .background(
+                                major == name
+                                    ? Color.white
+                                    : Color.white
+                                        .opacity(0.14),
+                                in: Capsule())
+                            .frame(minHeight: 38)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(empty)
+                    .accessibilityLabel(
+                        empty
+                            ? "\(name)（暂无分类）" : name)
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 38)
+            // 子类一排：当前大类子类横滚，选中
+            // 跟随滚动居中（左右滑切类同路）
+            ScrollViewReader { chipProxy in
+                ScrollView(
+                    .horizontal, showsIndicators: false
+                ) {
+                    LazyHStack(spacing: 6) {
+                        ForEach(subs) { category in
+                            Button {
+                                // 记大类上下文：在
+                                // 全部里点子类不收
+                                // 窄子类行
+                                selectedMajorName = major
+                                selectCategory(category.id)
+                            } label: {
+                                Text(category.name)
+                                    .font(.footnote
+                                        .weight(.bold))
+                                    .foregroundStyle(
+                                        selectedCategory
+                                            == category.id
+                                            ? Color.black
+                                            : Color.white
+                                                .opacity(0.95))
+                                    .shadow(
+                                        color:
+                                            selectedCategory
+                                                == category.id
+                                                ? .clear
+                                                : .black
+                                                    .opacity(
+                                                        0.55),
+                                        radius: 3, y: 1)
+                                    .lineLimit(1)
+                                    .padding(
+                                        .horizontal, 12)
+                                    .frame(height: 32)
+                                    .background(
+                                        selectedCategory
+                                            == category.id
+                                            ? Color.white
+                                            : Color.white
+                                                .opacity(
+                                                    0.14),
+                                        in: Capsule())
+                                    .frame(height: 40)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .id(category.id)
                         }
-                        .buttonStyle(.plain)
-                        .id(category.id)
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(height: 40)
+                }
+                .frame(height: 40)
+                .onChange(of: selectedCategory) {
+                    _, newId in
+                    withAnimation(GlassAnim.select) {
+                        chipProxy.scrollTo(
+                            newId, anchor: .center)
                     }
                 }
-                .padding(.horizontal, 6)
-                .frame(height: 40)
             }
             .frame(height: 40)
-            .onChange(of: selectedCategory) { _, newId in
-                withAnimation(GlassAnim.select) {
-                    chipProxy.scrollTo(
-                        newId, anchor: .center)
-                }
-            }
         }
-        .frame(height: 44)
-        .glassEffect(.clear, in: Capsule())
+        .padding(.vertical, 3)
+        .frame(height: 86)
+        // 玻璃加深：regular 实体玻璃 + 黑色调，
+        // 压任何海报都看得清白字；描边给胶囊
+        // 轮廓，阴影与海报分层
+        .glassEffect(
+            .regular.tint(.black.opacity(0.55)),
+            in: RoundedRectangle(cornerRadius: 24))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24)
+                .stroke(
+                    Color.white.opacity(0.28),
+                    lineWidth: 1))
         .shadow(
-            color: .black.opacity(0.10), radius: 8, y: 3)
-        .padding(.horizontal, 12)
+            color: .black.opacity(0.22), radius: 10, y: 4)
+        .padding(.horizontal, horizontalPadding)
         .padding(.top, 2)
     }
 
@@ -1533,48 +1744,57 @@ struct HomeView: View {
             )
         } label: {
             ZStack(alignment: .bottomLeading) {
-                Color.clear
-                    .overlay {
-                        CoverImageView(
-                            // build265 横版高清：源给
-                            // 横版图优先横版图，没给才
-                            // 竖版封面裁切；全宽 Hero
-                            // 取 1080 档（390pt@3x≈
-                            // 1170px，旧 720 必糊），
-                            // 大布局小卡保持 540
-                            url: CoverURL.make(
-                                item.wideCoverURL),
-                            maxPixelSize: catTV || isWideHome
-                                ? 1080 : 540
-                        )
+                // build272 大海报完整显示（老板
+                // 定）：前景整张图 .fit 等比放进
+                // 卡框，竖版海报/横版图都不裁任
+                // 何一边（旧版 .fill 填满 55% 屏
+                // 高框，竖版上下、横版左右都被
+                // 裁掉）；框内余白用同图小档模糊
+                // 衬底，不留灰/白空块。取图口径
+                // 不变：横版图优先、没给回落竖版
+                // 封面，全宽 Hero 1080 档、大布局
+                // 小卡 540，模糊衬底 320 档
+                ZStack {
+                    Color.black
+                    CoverImageView(
+                        url: CoverURL.make(
+                            item.wideCoverURL),
+                        maxPixelSize: 320)
                         .frame(
-                            maxWidth: .infinity,
-                            maxHeight: .infinity
-                        )
+                            width: width, height: height)
                         .clipped()
-                    }
-                    .coverBlur(
-                        source: provider.manifest.id,
-                        explore: true
-                    )
-                // CatTV 暗角：底部加深托标题简介、
-                // 顶部轻压托悬浮页头，中段透封面；
-                // 非 CatTV 保持原底部渐变
+                        .blur(radius: 28)
+                    Color.black.opacity(0.22)
+                    CoverImageView(
+                        url: CoverURL.make(
+                            item.wideCoverURL),
+                        maxPixelSize: catTV || isWideHome
+                            ? 1080 : 540,
+                        contentMode: .fit)
+                        .frame(
+                            width: width, height: height)
+                }
+                .frame(width: width, height: height)
+                .clipped()
+                .coverBlur(
+                    source: provider.manifest.id,
+                    explore: true
+                )
+                // build272 顶部灰遮挡去掉：渐变
+                // 只在底部托标题简介，上半幅全透
+                // 明，海报顶部完整露出；源名/圆钮
+                // 靠阴影与自身玻璃保可读
                 LinearGradient(
-                    colors: catTV
-                        ? [
-                            Color.black.opacity(0.32),
-                            .clear,
-                            Color.black.opacity(0.55),
-                            Color.black.opacity(0.85),
-                        ]
-                        : [
-                            .clear,
-                            Color.black.opacity(0.72),
-                        ],
-                    startPoint: catTV ? .top : .center,
+                    colors: [
+                        .clear,
+                        .clear,
+                        Color.black.opacity(0.55),
+                        Color.black.opacity(0.85),
+                    ],
+                    startPoint: .top,
                     endPoint: .bottom
                 )
+                .allowsHitTesting(false)
                 heroText(item: item, catTV: catTV)
             }
             .frame(width: width, height: height)
@@ -1900,55 +2120,13 @@ struct HomeView: View {
             .padding(.vertical, 24)
             .padding(.horizontal, sectionPad(catTV))
         } else {
-            // CatTV 竖屏分类改 Hero 下「全部分类」
-            // 横卡区（见 catTVCategorySection），
-            // 顶部胶囊条只留横屏/大布局
+            // CatTV 竖屏分类在 Hero 下（见
+            // catTVCategorySection，下滑挂顶）；
+            // 横屏/大布局分类条在顶部流内。两处
+            // 同一 build272 大类+子类胶囊条，
+            // 横屏外层已有 16 边距，胶囊不再叠加
             if !catTV, !categories.isEmpty {
-              // 分类胶囊条（176：分类名+查看全部已
-              // 并入页头第一排，这里只留胶囊条）
-              ScrollViewReader { chipProxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    // 分类多时懒加载横排，只建可见胶囊
-                    LazyHStack(spacing: 8) {
-                        ForEach(categories) { category in
-                            Button {
-                                selectCategory(category.id)
-                            } label: {
-                                // 视觉胶囊高 34 不变，命中框
-                                // 扩到 44（玻璃收进 label 内，
-                                // 外层 frame + contentShape
-                                // 才是按钮的真实命中区）
-                                Text(category.name)
-                                    .font(.subheadline.weight(
-                                        selectedCategory == category.id ? .semibold : .regular
-                                    ))
-                                    .padding(.horizontal, 14)
-                                    .frame(minHeight: 34)
-                                    // 胶囊条实体底：分类多时
-                                    // 每枚玻璃采样是横滚热
-                                    // 路径，选中靠加深+粗体
-                                    .background(
-                                        selectedCategory == category.id
-                                            ? Color.primary.opacity(0.16)
-                                            : Color.primary.opacity(0.06),
-                                        in: Capsule()
-                                    )
-                                    .frame(minHeight: 44)
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .id(category.id)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                // 左右滑切类别后胶囊条跟随滚动到选中项
-                .onChange(of: selectedCategory) { _, newId in
-                    withAnimation(GlassAnim.select) {
-                        chipProxy.scrollTo(newId, anchor: .center)
-                    }
-                }
-              }
+                categoryCapsuleBar(horizontalPadding: 0)
             }
 
             if let errorText {
@@ -3088,6 +3266,9 @@ struct HomeView: View {
         let target = translation.width < 0 ? index + 1 : index - 1
         guard categories.indices.contains(target) else { return }
         lastCategorySwipe = Date()
+        // build272 滑切跨大类时大类跟随新分类
+        // 自动归类，子类行不留在旧大类
+        selectedMajorName = nil
         selectCategory(categories[target].id)
     }
 
