@@ -322,11 +322,10 @@ struct DramaDetailView: View {
                 if let errorText {
                     errorNotice(errorText)
                 }
-                // build270 资料同选集：演职+资料紧贴
-                // 选集上方同屏，不再沉到选集下面
+                // build271 老板定：演职在选集上方，
+                // 资料在选集下面（270 挪错了）
                 if !shortVideoDetail {
                     castRow(drama: drama)
-                    infoCard(drama: drama)
                 }
                 // message 不再内嵌在滚动区顶部：用户
                 // 在底部点继续播放被拦时提示出现在
@@ -346,11 +345,14 @@ struct DramaDetailView: View {
                     episodeList(derived)
                         .id(activeItem.id)
                 }
+                if !shortVideoDetail {
+                    infoCard(drama: drama)
+                }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
             }
-            .padding(.bottom, 16)
+            .padding(.bottom, 8)
         }
         // build270 大图顶满：滚动区出血到屏顶，
         // 大图贴顶无空白带
@@ -472,6 +474,11 @@ struct DramaDetailView: View {
         .safeAreaInset(edge: .bottom) {
             if !chapters.isEmpty {
                 bottomCapsule
+                    // build271 最下空白去掉：胶囊贴
+                    // 物理底边，home 指示条压在玻璃
+                    // 上，不再留一截白条
+                    .ignoresSafeArea(
+                        .container, edges: .bottom)
             }
         }
         .task {
@@ -699,14 +706,14 @@ struct DramaDetailView: View {
     /// 胶囊在图内底部；收藏/下载移操作行，
     /// 作用与原按钮完全一致
     private func header(drama displayDrama: DramaItem) -> some View {
-        // build265 横版高清头：源给横版图优先横版
-        // 图（resolvedCoverURL 是模块 cover 能力
-        // 给的封面地址，优先级最高），没给才竖版
-        // 封面裁切；短剧竖版封面不硬拉横版高
+        // build271 老板定：详情海报一整张竖屏，
+        // 竖版封面优先整宽贴顶（resolvedCoverURL
+        // 是模块 cover 能力给的封面地址，优先级
+        // 最高），没竖版才回落横版图
         let coverText = resolvedCoverURL
-            ?? (displayDrama.backdropURL.isEmpty
-                ? displayDrama.coverURL
-                : displayDrama.backdropURL)
+            ?? (displayDrama.coverURL.isEmpty
+                ? displayDrama.backdropURL
+                : displayDrama.coverURL)
         let paidCount = chapters.filter {
             !$0.paidBadge.isEmpty
         }.count
@@ -904,22 +911,27 @@ struct DramaDetailView: View {
                                     ?? supplementedActorPhotos[actor]
                                     ?? ""
                                 if photo.isEmpty {
-                                    Image(systemName:
-                                        "person.crop.circle.fill")
-                                        .font(.system(size: 44))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 52, height: 52)
+                                    // build271 不再灰头像
+                                    // 冒充：补不到只显名字
+                                    Text(actor)
+                                        .font(.subheadline.weight(
+                                            .semibold))
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 14)
+                                        .frame(height: 52)
+                                        .glassEffect(
+                                            .clear, in: Capsule())
                                 } else {
                                     CoverImageView(
                                         url: CoverURL.make(photo),
                                         maxPixelSize: 160)
                                         .frame(width: 52, height: 52)
                                         .clipShape(Circle())
+                                    Text(actor)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 72)
                                 }
-                                Text(actor)
-                                    .font(.caption)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: 72)
                             }
                         }
                     }
@@ -932,58 +944,166 @@ struct DramaDetailView: View {
         }
     }
 
-    /// 演员照片补源（build270）：本源没给照片时，
-    /// 只向勾选共用源同剧详情补（串行、未勾选
-    /// 不查）；补不到保持名字，不假造头像
+    /// 演员照片补源（build271 老板定，和弹幕源
+    /// 一样自动适配）：本源没给照片时，先向勾选
+    /// 共用源同剧详情补（串行、未勾选不查），
+    /// 还缺的再走外部人物图自动适配（维基百科
+    /// 精确同名+演员类描述才用，带本机缓存）；
+    /// 网飞猫/聚合/大师兄都走，补不到只显名字，
+    /// 不假造头像。18+ 源不外查
     private func supplementActorPhotos(
         drama: DramaItem
     ) async {
-        let missing = drama.actors.filter {
-            drama.actorPhotoURLs[$0] == nil
-                && supplementedActorPhotos[$0] == nil
+        func stillMissing() -> [String] {
+            drama.actors.filter {
+                drama.actorPhotoURLs[$0] == nil
+                    && supplementedActorPhotos[$0] == nil
+            }
         }
-        guard !missing.isEmpty else { return }
+        guard !stillMissing().isEmpty,
+              provider.manifest.adult != true
+        else { return }
+        // 本机缓存先行
+        let cache = UserDefaults.standard
+            .dictionary(forKey: "actorPhotoCache.v1")
+            as? [String: String] ?? [:]
+        let cached = cache.filter {
+            stillMissing().contains($0.key)
+                && $0.value.hasPrefix("http")
+        }
+        if !cached.isEmpty {
+            supplementedActorPhotos.merge(cached) {
+                _, new in new
+            }
+        }
+        if stillMissing().isEmpty { return }
+        // 共用源同剧补（当前源在勾选集里才查）
         let currentId = provider.manifest.id
         let shared = Set(settings.sharedHistorySources)
-        guard shared.contains(currentId) else { return }
         let titleKey = SharedLibrary
             .normalizeTitle(drama.title)
-        guard !titleKey.isEmpty else { return }
-        for otherId in settings.sharedHistorySources
-        where otherId != currentId
-            && shared.contains(otherId) {
-            guard let other = moduleStore
-                .provider(for: otherId),
-                  other.manifest.adult != true
-            else { continue }
-            guard let page = try? await other.search(
-                page: 1, query: drama.title, timeout: 12),
-                  let hit = page.items.first(where: {
-                      SharedLibrary.normalizeTitle($0.title)
-                          == titleKey
-                  }),
-                  let detail = try? await other.detail(
-                      sourceId: hit.sourceId)
-            else { continue }
-            var found: [String: String] = [:]
-            for (name, photo) in detail.drama
-                .actorPhotoURLs
-            where missing.contains(name) {
-                found[name] = photo
-            }
-            if !found.isEmpty {
-                supplementedActorPhotos.merge(found) {
-                    _, new in new
+        if shared.contains(currentId),
+           !titleKey.isEmpty {
+            for otherId in settings.sharedHistorySources
+            where otherId != currentId {
+                guard let other = moduleStore
+                    .provider(for: otherId),
+                      other.manifest.adult != true
+                else { continue }
+                guard let page = try? await other.search(
+                    page: 1, query: drama.title,
+                    timeout: 12),
+                      let hit = page.items.first(where: {
+                          SharedLibrary.normalizeTitle(
+                              $0.title) == titleKey
+                      }),
+                      let detail = try? await other.detail(
+                          sourceId: hit.sourceId)
+                else { continue }
+                let found = detail.drama.actorPhotoURLs
+                    .filter {
+                        stillMissing().contains($0.key)
+                    }
+                if !found.isEmpty {
+                    supplementedActorPhotos.merge(found) {
+                        _, new in new
+                    }
+                    DiaryStore.shared.add(
+                        "演员照片：\(other.manifest.name) "
+                            + "补到 \(found.count) 张")
+                    if stillMissing().isEmpty { return }
                 }
-                DiaryStore.shared.add(
-                    "演员照片：\(other.manifest.name) 补到 "
-                        + "\(found.count) 张")
-                if drama.actors.allSatisfy({
-                    drama.actorPhotoURLs[$0] != nil
-                        || supplementedActorPhotos[$0] != nil
-                }) { return }
             }
         }
+        // 外部自动适配：维基百科人物图
+        let external = await Self.fetchWikipediaActorPhotos(
+            names: Array(stillMissing().prefix(12)))
+        guard !external.isEmpty else { return }
+        supplementedActorPhotos.merge(external) {
+            _, new in new
+        }
+        var mergedCache = cache
+        for (name, url) in external {
+            mergedCache[name] = url
+        }
+        UserDefaults.standard.set(
+            mergedCache, forKey: "actorPhotoCache.v1")
+        DiaryStore.shared.add(
+            "演员照片：外部适配补到 \(external.count) 张")
+    }
+
+    /// 维基百科人物图批量查：精确同名条目、
+    /// 描述带演员/艺人/歌手/导演类词才认，
+    /// 防同名错人；失败静默回空
+    private static func fetchWikipediaActorPhotos(
+        names: [String]
+    ) async -> [String: String] {
+        guard !names.isEmpty else { return [:] }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "zh.wikipedia.org"
+        components.path = "/w/api.php"
+        components.queryItems = [
+            URLQueryItem(name: "action", value: "query"),
+            URLQueryItem(
+                name: "prop",
+                value: "pageimages|description"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "pithumbsize", value: "200"),
+            URLQueryItem(name: "redirects", value: "1"),
+            URLQueryItem(
+                name: "titles",
+                value: names.joined(separator: "|")),
+        ]
+        guard let url = components.url else { return [:] }
+        var request = URLRequest(
+            url: url, timeoutInterval: 6)
+        request.setValue(
+            "LvguoNative/1.0 (iOS; actor photo lookup)",
+            forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession
+            .shared.data(for: request),
+              (response as? HTTPURLResponse)?
+                .statusCode == 200,
+              let root = (try? JSONSerialization
+                .jsonObject(with: data))
+                as? [String: Any],
+              let query = root["query"] as? [String: Any],
+              let pages = query["pages"]
+                as? [String: Any]
+        else { return [:] }
+        // 重定向/规范化映射回原名
+        var alias: [String: String] = [:]
+        for key in ["normalized", "redirects"] {
+            for entry in query[key]
+                as? [[String: Any]] ?? [] {
+                if let from = entry["from"] as? String,
+                   let to = entry["to"] as? String {
+                    alias[to] = from
+                }
+            }
+        }
+        let marks = ["演员", "艺人", "歌手", "导演",
+                     "主持人", "actor", "actress"]
+        var found: [String: String] = [:]
+        for (_, raw) in pages {
+            guard let page = raw as? [String: Any],
+                  let title = page["title"] as? String,
+                  let thumb = page["thumbnail"]
+                    as? [String: Any],
+                  let source = thumb["source"] as? String,
+                  source.hasPrefix("http")
+            else { continue }
+            let name = alias[title] ?? title
+            guard names.contains(name) else { continue }
+            let desc = (page["description"] as? String
+                ?? "").lowercased()
+            guard desc.isEmpty
+                || marks.contains(where: desc.contains)
+            else { continue }
+            found[name] = source
+        }
+        return found
     }
 
     /// 资料卡（161 参考布局）：双列标签胶囊，
@@ -1022,10 +1142,12 @@ struct DramaDetailView: View {
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 44)
+                        // build271 资料同选集：格子与
+                        // 选集格同玻璃同圆角同高
                         .glassEffect(
                             .regular,
-                            in: RoundedRectangle(cornerRadius: 14)
+                            in: RoundedRectangle(cornerRadius: 12)
                         )
                     }
                 }
@@ -1047,8 +1169,9 @@ struct DramaDetailView: View {
                     }
                 }
             }
-            .padding(14)
-            .liquidGlassCard()
+            // build271 资料块背景和选集一样：选集
+            // 区没有白卡底、直接落在页面底上，
+            // 资料也不再套白底卡
         }
     }
 
@@ -1596,7 +1719,8 @@ struct DramaDetailView: View {
                     GlassCircleLabel(
                         systemImage: downloadMode
                             ? "checkmark" : "arrow.down.circle",
-                        tinted: downloadMode
+                        tinted: downloadMode,
+                        clearGlass: true
                     )
                 }
                 .buttonStyle(.plain)
@@ -1632,9 +1756,11 @@ struct DramaDetailView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            // build271 继续播放真液态玻璃：clear
+            // 透明玻璃带主题色，不再白底实心
             .glassEffect(
                 .clear.tint(
-                    appearance.themeColor.seed.opacity(0.45)
+                    appearance.themeColor.seed.opacity(0.55)
                 ).interactive(),
                 in: Capsule()
             )
@@ -1643,10 +1769,11 @@ struct DramaDetailView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .glassEffect(
-            .regular, in: RoundedRectangle(cornerRadius: 24)
+            .clear, in: RoundedRectangle(cornerRadius: 24)
         )
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
     }
 
     private func mainPlayTitle(resumeIndex: Int?) -> String {

@@ -90,11 +90,13 @@ struct GlassCircleLabel: View {
     let systemImage: String
     var onDark: Bool = false
     var tinted: Bool = false
+    /// build271 详情底栏同条 clear 玻璃
+    var clearGlass: Bool = false
 
     var body: some View {
         let glass: Glass = tinted
             ? .regular.tint(.white.opacity(0.35)).interactive()
-            : (onDark
+            : (onDark || clearGlass
                 ? .clear.interactive()
                 : .regular.interactive())
         return Image(systemName: systemImage)

@@ -692,7 +692,9 @@ struct HomeView: View {
                                 stationContent(
                                     provider: provider,
                                     catTV: catTV,
-                                    heroHeight: heroHeight)
+                                    heroHeight: heroHeight,
+                                    heroTopInset: geo
+                                        .safeAreaInsets.top)
                             }
                             // CatTV 竖屏滚动区全宽，区块
                             // 自带边距、Hero 全出血；其余
@@ -1297,51 +1299,51 @@ struct HomeView: View {
         }
     }
 
-    /// 吸顶分类条（build267）：液态玻璃透明条
-    /// 挂最上面，分类胶囊横滚点选切分类（与全
-    /// 部分类区同路 selectCategory），选中项自
-    /// 动滚到可见区；下滑后下面只看子网格
+    /// 吸顶分类条（build271 老板定）：小小一条
+    /// 真液态玻璃胶囊，下滑碰顶挂最上面。
+    /// 横滚 ScrollView 必须定高 44——旧版不定高，
+    /// 悬浮层里它把高度撑满整屏，玻璃跟着撑成
+    /// 大半屏白块压海报挡触摸（270 真机实证）。
+    /// 定高后只有这一条吃触摸，条外网格照常点
     private var stickyCategoryBar: some View {
         ScrollViewReader { chipProxy in
             ScrollView(
                 .horizontal, showsIndicators: false
             ) {
-                LazyHStack(spacing: 8) {
+                LazyHStack(spacing: 6) {
                     ForEach(categories) { category in
                         Button {
                             selectCategory(category.id)
                         } label: {
                             Text(category.name)
-                                .font(.subheadline.weight(
+                                .font(.footnote.weight(
                                     selectedCategory
                                         == category.id
                                         ? .semibold
                                         : .regular))
-                                .foregroundStyle(
-                                    selectedCategory
-                                        == category.id
-                                        ? Color(uiColor:
-                                            .systemBackground)
-                                        : Color.primary)
+                                .foregroundStyle(Color.primary)
                                 .lineLimit(1)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 36)
+                                .padding(.horizontal, 12)
+                                .frame(height: 32)
                                 .background(
                                     selectedCategory
                                         == category.id
                                         ? Color.primary
+                                            .opacity(0.18)
                                         : Color.primary
-                                            .opacity(0.10),
+                                            .opacity(0.05),
                                     in: Capsule())
-                                .frame(minHeight: 44)
+                                .frame(height: 40)
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                         .id(category.id)
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
+                .frame(height: 40)
             }
+            .frame(height: 40)
             .onChange(of: selectedCategory) { _, newId in
                 withAnimation(GlassAnim.select) {
                     chipProxy.scrollTo(
@@ -1349,11 +1351,10 @@ struct HomeView: View {
                 }
             }
         }
-        .padding(.vertical, 3)
-        .glassEffect(
-            .clear, in: RoundedRectangle(cornerRadius: 24))
+        .frame(height: 44)
+        .glassEffect(.clear, in: Capsule())
         .shadow(
-            color: .black.opacity(0.14), radius: 12, y: 4)
+            color: .black.opacity(0.10), radius: 8, y: 3)
         .padding(.horizontal, 12)
         .padding(.top, 2)
     }
@@ -1864,6 +1865,8 @@ struct HomeView: View {
         if !categories.isEmpty {
             stickyCategoryBar
                 .opacity(categoryBarPinned ? 0 : 1)
+                // 挂顶后流内这条隐形，不许再吃触摸
+                .allowsHitTesting(!categoryBarPinned)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.frame(in: .global).minY
                 } action: { _, minY in
@@ -1883,7 +1886,8 @@ struct HomeView: View {
     private func stationContent(
         provider: ModuleProvider?,
         catTV: Bool = false,
-        heroHeight: CGFloat = 0
+        heroHeight: CGFloat = 0,
+        heroTopInset: CGFloat = 0
     ) -> some View {
         if store.currentModule == nil {
             // 空状态统一到 ContentUnavailableView（修复轮 15，UI-2）
@@ -2013,17 +2017,19 @@ struct HomeView: View {
                 // 推荐竖卡网格；横屏/大布局原顺序
                 heroCarousel(
                     provider: provider, catTV: catTV,
-                    catTVHeight: heroHeight)
-                    // 抵消锚点 1 + 区块间距 16，Hero
-                    // 真出血到屏顶；无 Hero 时不抵消，
-                    // 顶部让位由锚点高度承担
+                    // build271 大图顶满：Hero 高补上
+                    // 顶部安全区，再负边距同量上移，
+                    // 图贴屏顶、底边位置不变；旧版只
+                    // 抵消 17，安全区那截留成灰块
+                    catTVHeight: heroHeight
+                        + (catTV ? heroTopInset : 0))
                     .padding(
                         .top,
                         catTV
                             && settings.homeHeroCarousel
                             && items.count >= 2
                             && errorText == nil
-                            ? -17 : 0)
+                            ? -(17 + heroTopInset) : 0)
                 if catTV {
                     catTVHistorySection()
                     catTVCategorySection()
