@@ -161,6 +161,9 @@ cmake -S "$WORK/src/Thirdparty/libtorrent" \
   -Ddeprecated-functions=OFF \
   -Dwebtorrent=OFF \
   -Dencryption=OFF \
+  -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \
+  -DCMAKE_DISABLE_FIND_PACKAGE_GnuTLS=ON \
+  -DCMAKE_DISABLE_FIND_PACKAGE_LibGcrypt=ON \
   -DBOOST_ROOT="$BOOST_ROOT" \
   -DCMAKE_CXX_FLAGS="-DTORRENT_HAVE_MMAP=0 -DNDEBUG" \
   -DCMAKE_XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET=15.0 \
@@ -209,7 +212,7 @@ lipo -info "$FRAMEWORK/LibTorrent" || true
 # 进框架二进制，xcframework 自包含；合并
 # 前先查符号，Xcode 若已合并则跳过，防
 # 重复成员。合并后双符号核验 fail-closed
-nm -g "$FRAMEWORK/LibTorrent" > "$WORK/nm.txt" 2>/dev/null || true
+nm -gU "$FRAMEWORK/LibTorrent" > "$WORK/nm.txt" 2>/dev/null || true
 if ! grep -q "libtorrent7session" "$WORK/nm.txt"; then
   RASTERBAR="$(find "$WORK/dd/Build/Products" \
     "$WORK/src/libtorrent-build" \
@@ -225,7 +228,7 @@ if ! grep -q "libtorrent7session" "$WORK/nm.txt"; then
   libtool -static -o "$WORK/LibTorrent-merged" \
     "$FRAMEWORK/LibTorrent" "$RASTERBAR"
   mv "$WORK/LibTorrent-merged" "$FRAMEWORK/LibTorrent"
-  nm -g "$FRAMEWORK/LibTorrent" > "$WORK/nm.txt" 2>/dev/null || true
+  nm -gU "$FRAMEWORK/LibTorrent" > "$WORK/nm.txt" 2>/dev/null || true
 fi
 for SYMBOL in "_OBJC_CLASS_\$_Session" \
               "_OBJC_CLASS_\$_TorrentHandle" \
