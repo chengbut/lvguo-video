@@ -133,12 +133,12 @@
     {
       "id": "magnetagg",
       "name": "磁力聚合",
-      "version": "1.0.0",
-      "description": "磁力聚合源 1.0.0：PanSou/荐片/Knaben/海盗湾/Nyaa/Jackett/YTS七源聚合，串行搜索、infohash去重、做种排序、403熔断、成人类目不展示，取流返回magnet由宿主BT引擎边下边播。Jackett需配置自建地址。真机未验。",
+      "version": "1.0.1",
+      "description": "磁力聚合源 1.0.1：分类改大类全部/电影/剧集/动漫，首页有海报排前、无海报补图，标题清洗；七源聚合串行容错、成人门控、magnet宿主边下边播。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "da2090821807ae0118fb4e33fc02a685d99014b254b38be239588bf0130839c8",
-      "size": 7620
+      "sha256": "7f2eb44f6ee9f00308ca049e34b98bafbd70cdd6e416a2b2e45bbeaff2b7c26e",
+      "size": 10797
     }
   ]
 }
