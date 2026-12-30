@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# build264 publish retry4 sequential
+# build266 publish
 # iOS 244: fetch successful build-ios run artifacts (ubuntu, no mac queue),
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="1a3533d8704de428fa79ce73ccef72e45f091766"; EXPECT_BUILD="264"
+REPO="${REPO:?}"; HEAD_SHA="a88aeb8f9f47561f12e2eb0533f72c70b4b47916"; EXPECT_BUILD="266"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
@@ -46,7 +46,7 @@ entry={
  "buildVersion":str(expect),
  "date":datetime.date.today().isoformat(),
  "downloadURL":"https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.0-ios-unsigned-noext.ipa",
- "localizedDescription":f"1.0.0({expect})：修首页推荐流卡顿与切集没声音（预热静音污染、弹幕重绘/解析、整集预下竞争、灵动岛节流）。真机未验",
+ "localizedDescription":f"1.0.0({expect})：CatTV界面对齐，横版图简介评分，详情一屏选集定位，设置真生效。真机未验",
  "size":size,"version":"1.0.0"}
 for fn,prefix in [('altstore-source.json',''),('altstore-source-cn.json','https://gh-proxy.com/')]:
     d=json.load(open(fn)); vs=d['apps'][0]['versions']
