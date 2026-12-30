@@ -167,8 +167,8 @@ cmake -S "$WORK/src/Thirdparty/libtorrent" \
   -DBOOST_ROOT="$BOOST_ROOT" \
   -DCMAKE_CXX_FLAGS="-DTORRENT_HAVE_MMAP=0 -DNDEBUG" \
   -DCMAKE_XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-  -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS="iphoneos iphonesimulator" \
-  -DCMAKE_XCODE_ATTRIBUTE_ARCHS="\$(ARCHS_STANDARD)"
+  -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS="iphoneos" \
+  -DCMAKE_XCODE_ATTRIBUTE_ARCHS="arm64"
 
 # 编桥框架（静态形态：链进主程序，不需嵌入
 # Frameworks，侧载重签少一处动态库签名面；
@@ -189,6 +189,7 @@ xcodebuild build \
   MACH_O_TYPE=staticlib \
   ENABLE_MODULE_VERIFIER=NO \
   IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+  ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
   2>&1 | tee "$WORK/libtorrent-build.log"
 
 FRAMEWORK="$(find "$WORK/dd/Build/Products" \
