@@ -2094,33 +2094,28 @@ fun LvguoApp(
                             warning = appState.homeWarning,
                             initialMode = appState.homeMode,
                             shortVideoMode = appState.shortVideoMode,
-                            // TV 继续观看：账号同步历史
-                            // 隔离、未看完有进度才进，最多 20；
-                            // 无历史空表首页不占位
+                            // 519/10129 历史观看行手机+TV
+                            // 同口径：账号同步历史全显（不按
+                            // 当前源隔离），18+ 源除外、未看
+                            // 完有进度才进，最多 20；无历史
+                            // 空表首页不占位。点播走共用选优/
+                            // 原源续播
                             continueItems = remember(
                                 appState.historyItems,
                                 appState.currentSourceId, isTv,
                             ) {
-                                if (!isTv) {
-                                    emptyList()
-                                } else {
-                                    // TV 历史跟随绿果账号同步：
-                                    // 账号同步来的历史全显（不按
-                                    // 当前源隔离），18+ 源除外；
-                                    // 点播走共用选优/原源续播
-                                    appState.historyItems
-                                        .filter {
-                                            appState.modules.none { m ->
-                                                m.id == it.source &&
-                                                    m.adult
-                                            } &&
-                                                !it.finished &&
-                                                (it.positionMs > 0 ||
-                                                    it.chapterIndex > 0)
-                                        }
-                                        .distinctBy { it.drama.id }
-                                        .take(20)
-                                }
+                                appState.historyItems
+                                    .filter {
+                                        appState.modules.none { m ->
+                                            m.id == it.source &&
+                                                m.adult
+                                        } &&
+                                            !it.finished &&
+                                            (it.positionMs > 0 ||
+                                                it.chapterIndex > 0)
+                                    }
+                                    .distinctBy { it.drama.id }
+                                    .take(20)
                             },
                             onContinueDrama = { item ->
                                 playHistory(item)

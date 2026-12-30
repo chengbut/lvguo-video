@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 首页：当前模块的推荐流 / 分类网格（榜单、站源纯图标在页头，搜索在底栏）。
 struct HomeView: View {
@@ -16,6 +17,7 @@ struct HomeView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass)
     private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     /// 网格列宽：首页网格封面统一 16:9 横版大卡
     /// （老板定版；短剧竖屏在网格无原有例外逻辑，
@@ -246,6 +248,22 @@ struct HomeView: View {
     /// 封面预取跟滚触发点：每 6 条一个 id→下标，
     /// items 变化时重建，格子 onAppear 只查字典
     @State private var prefetchTriggers: [String: Int] = [:]
+    /// 豆瓣热门推荐（build267）：规范化标题→豆瓣
+    /// 评分，只排序/显徽章，源内匹配才推、未匹
+    /// 配绝不展示；拉不到为空、退化源内评分排序
+    @State private var doubanRates: [String: Double] = [:]
+    /// 当前条目 id→豆瓣评分（items/豆瓣表变化时
+    /// 重算，渲染热路径只查字典不跑标题规范化）
+    @State private var matchedRates: [String: Double] = [:]
+    @State private var doubanLoading = false
+    /// Hero 海报主色（build267）：背景渐变跟随当
+    /// 前 Hero 海报，取色失败保持上一色/默认色
+    @State private var heroTintColor: Color?
+    @State private var heroTintCache: [String: Color] = [:]
+    /// 分类条吸顶（build267）：滚过全部分类区后
+    /// 顶部改挂液态玻璃透明分类条，大图与历史
+    /// 观看随滚动消失、下面只看子网格
+    @State private var categoryBarPinned = false
 
     /// 冷启动种子（推荐流首开不转圈）：init 同步读落
     /// 盘缓存作首帧状态——旧版首帧 items 空、loading
@@ -260,6 +278,11 @@ struct HomeView: View {
         seedBlockedIds: Set<String> = []
     ) {
         _stationMode = State(initialValue: seedMode)
+        // 豆瓣表种子：6 小时内缓存同步上屏首帧即
+        // 按豆瓣序排，过期/无缓存后台拉（失败静默）
+        _doubanRates = State(
+            initialValue: DoubanRecommend.freshCachedRates()
+                ?? [:])
         if !seedModuleId.isEmpty,
            let cached = HomeCatalogCache.load(moduleId: seedModuleId) {
             let cats = cached.categories.filter {
@@ -317,6 +340,8 @@ struct HomeView: View {
             .onAppear {
                 homeRootVisible = true
                 navSuspended = false
+                refreshMatchedRates()
+                Task { await loadDoubanRates() }
                 // 进首页后台 warmup（抖音 1.0.8 预热
                 // 身份+推荐首屏缓存）：不阻塞加载，
                 // 同模块 5 分钟节流在 store 内收口
@@ -375,7 +400,11 @@ struct HomeView: View {
                 Self.lastReloadAt[key] = Date()
                 await reloadFromModule()
             }
+            .onChange(of: doubanRates) { _, _ in
+                refreshMatchedRates()
+            }
             .onChange(of: items) { _, newItems in
+                refreshMatchedRates()
                 var triggers: [String: Int] = [:]
                 for (index, item) in newItems.enumerated()
                 where index % 6 == 0 {
@@ -428,6 +457,10 @@ struct HomeView: View {
                     loadMoreErrorText = nil
                     clearPrefetchedNext()
                     items = []
+                    // build267 切源清主色/吸顶态，
+                    // 不顶旧源海报色与分类条
+                    heroTintColor = nil
+                    categoryBarPinned = false
                     itemsModuleId = newId
                     categories = []
                     selectedCategory = ""
@@ -723,12 +756,30 @@ struct HomeView: View {
                             edges: catTV
                                 ? Edge.Set.top : Edge.Set())
                     }
+                    .background { homeBackground }
+                    .task(id: currentHeroItem?.wideCoverURL
+                        ?? "") {
+                        await updateHeroTint()
+                    }
                     .overlay(alignment: .top) {
                         if catTV {
-                            catTVHeader(
-                                provider: provider,
-                                solid: headerSolid
-                                    || !catTVHeroShown)
+                            // build267 下滑吸顶：滚过全
+                            // 部分类区后顶部只挂液态玻
+                            // 璃透明分类条（源胶囊页头
+                            // 让位），回滚到分类区上方
+                            // 恢复源胶囊
+                            if categoryBarPinned,
+                               !categories.isEmpty {
+                                stickyCategoryBar
+                                    .transition(.opacity
+                                        .combined(with:
+                                            .move(edge: .top)))
+                            } else {
+                                catTVHeader(
+                                    provider: provider,
+                                    solid: headerSolid
+                                        || !catTVHeroShown)
+                            }
                         }
                     }
                     // 回到最顶部（老板定版）：与底栏搜索
@@ -784,35 +835,21 @@ struct HomeView: View {
         provider: ModuleProvider?, solid: Bool
     ) -> some View {
         HStack(alignment: .center, spacing: 5) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(currentSourceName)
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(
-                        solid ? Color.primary : .white)
-                    .shadow(
-                        color: solid
-                            ? .clear : .black.opacity(0.35),
-                        radius: 6, y: 1)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if let categoryName = categories.first(where: {
-                    $0.id == selectedCategory
-                })?.name, categoryName != currentSourceName {
-                    Text(categoryName)
-                        .font(.system(size: 13))
-                        .foregroundStyle(
-                            solid
-                                ? Color.secondary
-                                : .white.opacity(0.85))
-                        .shadow(
-                            color: solid
-                                ? .clear
-                                : .black.opacity(0.35),
-                            radius: 6, y: 1)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-            }
+            // build267 顶部源胶囊替代源名大字（预
+            // 览 01）：黑胶囊白字「源名 · 首页」压
+            // Hero 图，分类名由全部分类区/吸顶条
+            // 承担不再占页头
+            Text("\(currentSourceName) · 首页")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 40)
+                .background(
+                    Color.black.opacity(0.55),
+                    in: Capsule())
+                .layoutPriority(1)
             Spacer(minLength: 8)
             stationHeaderActions(
                 floating: true, provider: provider
@@ -1047,9 +1084,18 @@ struct HomeView: View {
         // 单独占行、不下移错开。标题优先保宽，分类
         // 名次之截断，右侧按钮固定尺寸不被挤
         HStack(alignment: .center, spacing: 5) {
-            Text(currentSourceName)
-                .font(.headline)
+            // build267 源胶囊替代源名大字（与竖屏
+            // 页头同口径，横屏/大布局底色浅用实
+            // 体浅底+主色字）
+            Text("\(currentSourceName) · 首页")
+                .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 36)
+                .background(
+                    Color.primary.opacity(0.08),
+                    in: Capsule())
                 .layoutPriority(1)
             if let categoryName = categories.first(where: {
                 $0.id == selectedCategory
@@ -1075,6 +1121,241 @@ struct HomeView: View {
     }
 
 
+
+    /// 豆瓣匹配重算（build267）：只认当前源条目
+    /// 标题规范化（去空格标点季数后缀，与共用
+    /// 历史同口径 SharedLibrary.normalizeTitle）
+    /// 命中豆瓣表；18+ 源不参与豆瓣推荐（隔离
+    /// 不破，豆瓣标题绝不注入任何源）
+    private func refreshMatchedRates() {
+        guard store.currentModule?.manifest?.adult != true,
+              !doubanRates.isEmpty else {
+            if !matchedRates.isEmpty { matchedRates = [:] }
+            return
+        }
+        var next: [String: Double] = [:]
+        for item in items {
+            let key = SharedLibrary.normalizeTitle(item.title)
+            if let rate = doubanRates[key], rate > 0 {
+                next[item.id] = rate
+            }
+        }
+        if next != matchedRates { matchedRates = next }
+    }
+
+    /// 拉豆瓣热门（build267）：6 小时缓存命中不
+    /// 打网络；失败静默保留现有表（空表时排序
+    /// 退化源内 score 降序 Hero），不报错不转圈
+    @MainActor
+    private func loadDoubanRates() async {
+        guard !doubanLoading else { return }
+        if store.currentModule?.manifest?.adult == true {
+            if !doubanRates.isEmpty { doubanRates = [:] }
+            return
+        }
+        doubanLoading = true
+        defer { doubanLoading = false }
+        if let rates = await DoubanRecommend.loadRates(),
+           rates != doubanRates {
+            doubanRates = rates
+        }
+    }
+
+    /// 源内评分（豆瓣拉不到时 Hero 退化排序用）：
+    /// ratingText 里取第一个数字，无数字为 0
+    private func sourceScore(_ item: DramaItem) -> Double {
+        if let value = Double(item.ratingText) {
+            return value
+        }
+        var number = ""
+        var seenDot = false
+        for character in item.ratingText {
+            if character.isNumber {
+                number.append(character)
+            } else if character == ".", !seenDot,
+                      !number.isEmpty {
+                number.append(character)
+                seenDot = true
+            } else if !number.isEmpty {
+                break
+            }
+        }
+        return Double(number) ?? 0
+    }
+
+    /// 首页排序（build267 豆瓣推荐）：Hero 豆瓣
+    /// 匹配按评分降序优先、不足 10 补原序；子
+    /// 网格豆瓣匹配评分降序靠前、其余原序；豆
+    /// 瓣无匹配（拉不到/源内没命中）Hero 退化
+    /// 源内 score 降序、网格保持原序。只重排当
+    /// 前源已有条目，未匹配豆瓣条目绝不展示
+    private var homeOrdered: (
+        hero: [DramaItem], grid: [DramaItem]
+    ) {
+        let matched = items.enumerated()
+            .filter { matchedRates[$0.element.id] != nil }
+            .sorted { left, right in
+                let leftRate =
+                    matchedRates[left.element.id] ?? 0
+                let rightRate =
+                    matchedRates[right.element.id] ?? 0
+                if leftRate != rightRate {
+                    return leftRate > rightRate
+                }
+                return left.offset < right.offset
+            }
+            .map(\.element)
+        let matchedIds = Set(matched.map(\.id))
+        let unmatched = items.filter {
+            !matchedIds.contains($0.id)
+        }
+        guard settings.homeHeroCarousel, items.count >= 2
+        else {
+            return ([], matched.isEmpty
+                ? items : matched + unmatched)
+        }
+        let hero: [DramaItem]
+        if !matched.isEmpty {
+            hero = Array((matched + unmatched).prefix(10))
+        } else {
+            hero = Array(items.enumerated()
+                .sorted { left, right in
+                    let leftScore = sourceScore(left.element)
+                    let rightScore = sourceScore(right.element)
+                    if leftScore != rightScore {
+                        return leftScore > rightScore
+                    }
+                    return left.offset < right.offset
+                }
+                .map(\.element)
+                .prefix(10))
+        }
+        let heroIds = Set(hero.map(\.id))
+        let grid = matched.isEmpty
+            ? items.filter { !heroIds.contains($0.id) }
+            : matched.filter { !heroIds.contains($0.id) }
+                + unmatched.filter {
+                    !heroIds.contains($0.id)
+                }
+        return (hero, grid)
+    }
+
+    /// 当前 Hero 条目（背景主色跟随）：轮播当前
+    /// 页优先，未滑过取第一张
+    private var currentHeroItem: DramaItem? {
+        let hero = homeOrdered.hero
+        return hero.first { $0.id == heroPageId }
+            ?? hero.first
+    }
+
+    /// 背景主色渐变（build267）：跟随当前 Hero
+    /// 海报主色向下渐隐到系统底色；无主色（取
+    /// 色失败/无 Hero）退化中性灰渐变
+    private var homeBackground: some View {
+        let tint = heroTintColor ?? Color.secondary
+        return LinearGradient(
+            colors: [
+                tint.opacity(
+                    colorScheme == .dark ? 0.38 : 0.42),
+                tint.opacity(0.14),
+                Color(uiColor: .systemBackground),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .ignoresSafeArea()
+        .animation(GlassAnim.fade, value: heroTintColor)
+    }
+
+    /// Hero 海报取色（build267）：小图（320 桶，
+    /// 多为已缓存封面）缩 8×8 取平均色并按地址
+    /// 缓存；失败静默保持上一主色/默认色
+    @MainActor
+    private func updateHeroTint() async {
+        guard let item = currentHeroItem,
+              let url = CoverURL.make(item.wideCoverURL)
+        else { return }
+        let key = url.absoluteString
+        if let cached = heroTintCache[key] {
+            if heroTintColor != cached {
+                withAnimation(GlassAnim.fade) {
+                    heroTintColor = cached
+                }
+            }
+            return
+        }
+        guard let image = await CoverImageCache.shared.load(
+            url: url, maxPixelSize: 320,
+            priority: .utility),
+            let color = PosterTint.averageColor(image)
+        else { return }
+        heroTintCache[key] = color
+        withAnimation(GlassAnim.fade) {
+            heroTintColor = color
+        }
+    }
+
+    /// 吸顶分类条（build267）：液态玻璃透明条
+    /// 挂最上面，分类胶囊横滚点选切分类（与全
+    /// 部分类区同路 selectCategory），选中项自
+    /// 动滚到可见区；下滑后下面只看子网格
+    private var stickyCategoryBar: some View {
+        ScrollViewReader { chipProxy in
+            ScrollView(
+                .horizontal, showsIndicators: false
+            ) {
+                LazyHStack(spacing: 8) {
+                    ForEach(categories) { category in
+                        Button {
+                            selectCategory(category.id)
+                        } label: {
+                            Text(category.name)
+                                .font(.subheadline.weight(
+                                    selectedCategory
+                                        == category.id
+                                        ? .semibold
+                                        : .regular))
+                                .foregroundStyle(
+                                    selectedCategory
+                                        == category.id
+                                        ? Color(uiColor:
+                                            .systemBackground)
+                                        : Color.primary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 36)
+                                .background(
+                                    selectedCategory
+                                        == category.id
+                                        ? Color.primary
+                                        : Color.primary
+                                            .opacity(0.10),
+                                    in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .id(category.id)
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
+            .onChange(of: selectedCategory) { _, newId in
+                withAnimation(GlassAnim.select) {
+                    chipProxy.scrollTo(
+                        newId, anchor: .center)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .glassEffect(
+            .clear, in: RoundedRectangle(cornerRadius: 24))
+        .shadow(
+            color: .black.opacity(0.14), radius: 12, y: 4)
+        .padding(.horizontal, 12)
+        .padding(.top, 2)
+    }
+
     /// 海报横滚（236 横版改版，与安卓 459 统一）：
     /// 手机全宽 16:9 大海报整页横滑、轮播点压图
     /// 右下；pad/电视大布局保持 177 的横滚小卡
@@ -1088,10 +1369,11 @@ struct HomeView: View {
         catTV: Bool = false,
         catTVHeight: CGFloat = 0
     ) -> some View {
-        let heroItems = Array(items.prefix(10))
+        // build267 豆瓣序 Hero（见 homeOrdered）
+        let heroItems = homeOrdered.hero
         // 轮播大卡开关（改动11，默认开）：关时整块
         // 不出，网格改从第一条全量展示（见网格 ForEach）
-        if settings.homeHeroCarousel, heroItems.count >= 2 {
+        if heroItems.count >= 2 {
             Group {
                 if catTV {
                     // CatTV 沉浸 Hero（build253）：全宽
@@ -1338,6 +1620,18 @@ struct HomeView: View {
                 sourceName: currentSourceName,
                 onDark: true
             )
+            // build267 豆瓣徽章：源内匹配到豆瓣评
+            // 分才显，没匹配不编不占位
+            if let rate = matchedRates[item.id] {
+                Text("豆瓣 \(String(format: "%.1f", rate))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 28)
+                    .background(
+                        Color.green.opacity(0.85),
+                        in: Capsule())
+            }
             if !item.desc.isEmpty {
                 Text(item.desc)
                     .font(isWideHome
@@ -1379,18 +1673,36 @@ struct HomeView: View {
                     .foregroundStyle(.white.opacity(0.92))
                     .lineLimit(1)
             }
-            if !item.ratingText.isEmpty {
-                HStack(spacing: 4) {
-                    Image(systemName: "star.fill")
-                    Text(item.ratingText)
+            // 评分徽章有才显不编：源评分与豆瓣评
+            // 分（build267 源内匹配才有）并排，
+            // 两者皆无整行不出
+            if !item.ratingText.isEmpty
+                || matchedRates[item.id] != nil {
+                HStack(spacing: 6) {
+                    if !item.ratingText.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "star.fill")
+                            Text(item.ratingText)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 28)
+                        .background(
+                            Color.black.opacity(0.42),
+                            in: Capsule())
+                    }
+                    if let rate = matchedRates[item.id] {
+                        Text("豆瓣 "
+                            + String(
+                                format: "%.1f", rate))
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 28)
+                            .background(
+                                Color.green.opacity(0.85),
+                                in: Capsule())
+                    }
                 }
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 28)
-                .background(
-                    Color.black.opacity(0.42),
-                    in: Capsule())
             }
             if !item.desc.isEmpty {
                 Text(item.desc)
@@ -1507,6 +1819,25 @@ struct HomeView: View {
                         .padding(.bottom, 6)
                     }
                 }
+                .overlay(alignment: .bottomTrailing) {
+                    // build267 百分比压图右下（预览
+                    // 01）：与进度条同认真实位置/
+                    // 时长，缺任一不显假百分比
+                    if entry.duration > 1,
+                       entry.position > 0 {
+                        Text("\(Int(min(entry.position / entry.duration, 1) * 100))%")
+                            .font(.system(
+                                size: 13,
+                                weight: .semibold))
+                            .foregroundStyle(.white)
+                            .shadow(
+                                color: .black.opacity(0.45),
+                                radius: 4, y: 1)
+                            .padding(.trailing, 8)
+                            .padding(.bottom, 14)
+                            .allowsHitTesting(false)
+                    }
+                }
             Text(entry.title)
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.primary)
@@ -1521,11 +1852,13 @@ struct HomeView: View {
         .frame(width: 172, alignment: .leading)
     }
 
-    /// CatTV 全部分类（build253，预览合同 04）：
-    /// 分类横卡（源只给 id+name，无分类封面数
-    /// 据不假造海报卡，实体底+名称+选中描边）；
-    /// 点按切分类与原胶囊条同路 selectCategory，
-    /// 选中项自动滚到可见区
+    /// 全部分类（build267，老板预览 01）：分类
+    /// 海报拼图卡+分类名横滚，点选切分类（同路
+    /// selectCategory）；拼图只取当前源已有封面
+    /// （选中类用当前条目、其余类用页面缓存里
+    /// 预拉到的条目，不为拼图新打源、不串异源，
+    /// 18+ 隔离不破），封面不足两张退化胶囊。
+    /// 整区滚到页头下即挂吸顶玻璃分类条
     @ViewBuilder
     private func catTVCategorySection() -> some View {
         if !categories.isEmpty {
@@ -1537,49 +1870,14 @@ struct HomeView: View {
                     ScrollView(
                         .horizontal, showsIndicators: false
                     ) {
-                        LazyHStack(spacing: 12) {
+                        LazyHStack(
+                            alignment: .top, spacing: 12
+                        ) {
                             ForEach(categories) { category in
                                 Button {
                                     selectCategory(category.id)
                                 } label: {
-                                    Text(category.name)
-                                        .font(.system(
-                                            size: 16,
-                                            weight: selectedCategory
-                                                == category.id
-                                                ? .semibold
-                                                : .regular))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(
-                                            .center)
-                                        .padding(.horizontal, 10)
-                                        .frame(
-                                            width: 132,
-                                            height: 76)
-                                        .background(
-                                            selectedCategory
-                                                == category.id
-                                                ? Color.primary
-                                                    .opacity(0.16)
-                                                : Color.primary
-                                                    .opacity(0.06),
-                                            in: RoundedRectangle(
-                                                cornerRadius: 16))
-                                        .overlay {
-                                            if selectedCategory
-                                                == category.id {
-                                                RoundedRectangle(
-                                                    cornerRadius: 16)
-                                                    .stroke(
-                                                        Color.primary
-                                                            .opacity(0.35),
-                                                        lineWidth: 1)
-                                            }
-                                        }
-                                        .contentShape(
-                                            RoundedRectangle(
-                                                cornerRadius: 16))
+                                    categoryCard(category)
                                 }
                                 .buttonStyle(.plain)
                                 .id(category.id)
@@ -1595,7 +1893,154 @@ struct HomeView: View {
                     }
                 }
             }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.frame(in: .global).minY
+            } action: { _, minY in
+                // 分类区顶部滚到页头下方（约 96pt）
+                // 即吸顶：大图与历史已滚走，顶部改
+                // 挂玻璃分类条；回滚上来自动撤下
+                let pinned = minY < 96
+                if pinned != categoryBarPinned {
+                    withAnimation(GlassAnim.fade) {
+                        categoryBarPinned = pinned
+                    }
+                }
+            }
         }
+    }
+
+    /// 分类拼图封面：当前源内取图（选中类当前
+    /// 条目、其余类页面缓存），去重去空最多 3 张
+    private func categoryPosters(
+        _ category: CatalogCategory
+    ) -> [String] {
+        let sourceItems: [DramaItem]
+        if category.id == selectedCategory {
+            sourceItems = items
+        } else {
+            sourceItems = PageDataCache.list(
+                key: PageDataCache.catalogKey(
+                    moduleId: store.currentSourceId,
+                    category: category.id))?.items ?? []
+        }
+        var seen = Set<String>()
+        var posters: [String] = []
+        for item in sourceItems {
+            let cover = item.coverURL
+            guard !cover.isEmpty,
+                  seen.insert(cover).inserted
+            else { continue }
+            posters.append(cover)
+            if posters.count >= 3 { break }
+        }
+        return posters
+    }
+
+    /// 分类卡（build267）：有两张以上封面走海
+    /// 报拼图（左大右小）+分类名压图，数据不
+    /// 够退化胶囊；选中描边两态一致
+    @ViewBuilder
+    private func categoryCard(
+        _ category: CatalogCategory
+    ) -> some View {
+        let posters = categoryPosters(category)
+        let selected = selectedCategory == category.id
+        if posters.count >= 2 {
+            ZStack(alignment: .bottomLeading) {
+                HStack(spacing: 2) {
+                    mosaicImage(posters[0])
+                        .frame(width: 74, height: 100)
+                    if posters.count >= 3 {
+                        VStack(spacing: 2) {
+                            mosaicImage(posters[1])
+                                .frame(width: 74, height: 49)
+                            mosaicImage(posters[2])
+                                .frame(width: 74, height: 49)
+                        }
+                    } else {
+                        mosaicImage(posters[1])
+                            .frame(width: 74, height: 100)
+                    }
+                }
+                LinearGradient(
+                    colors: [
+                        .clear,
+                        Color.black.opacity(0.72),
+                    ],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+                Text(category.name)
+                    .font(.system(
+                        size: 16,
+                        weight: selected
+                            ? .semibold : .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+            }
+            .frame(width: 150, height: 100)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(
+                            Color.primary.opacity(0.55),
+                            lineWidth: 2)
+                }
+            }
+            .contentShape(
+                RoundedRectangle(cornerRadius: 16))
+        } else {
+            // 数据不够退化胶囊（build267）：实体
+            // 底胶囊+分类名，与拼图卡同高对齐
+            Text(category.name)
+                .font(.system(
+                    size: 16,
+                    weight: selected
+                        ? .semibold : .regular))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 16)
+                .frame(width: 150, height: 44)
+                .background(
+                    selected
+                        ? Color.primary.opacity(0.16)
+                        : Color.primary.opacity(0.06),
+                    in: Capsule())
+                .overlay {
+                    if selected {
+                        Capsule().stroke(
+                            Color.primary.opacity(0.35),
+                            lineWidth: 1)
+                    }
+                }
+                .frame(height: 100)
+                .contentShape(Capsule())
+        }
+    }
+
+    /// 拼图单格：定框裁切（颜色层定框、图层定
+    /// 界，与 CoverFrame 同口径防串格），封面模
+    /// 糊跟随当前源判定
+    private func mosaicImage(_ coverURL: String) -> some View {
+        Color.clear
+            .overlay {
+                CoverImageView(
+                    url: CoverURL.make(coverURL),
+                    maxPixelSize: 320)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity)
+                    .clipped()
+            }
+            .clipped()
+            .coverBlur(
+                source: store.currentSourceId,
+                explore: true)
     }
 
     @ViewBuilder
@@ -1773,11 +2218,10 @@ struct HomeView: View {
                     // 全表拷贝 + 每格 onAppear 写 lastVisibleIndex
                     // 状态触发整页重算，滚动越深越卡。分页判定
                     // 改认尾部 12 条 id 集合，非尾格出现零状态写
-                    ForEach(
-                        settings.homeHeroCarousel
-                            && items.count >= 2
-                            ? Array(items.dropFirst(10)) : items
-                    ) { item in
+                    // build267 子网格豆瓣序（见
+                    // homeOrdered）：豆瓣匹配靠前、
+                    // 其余原序，Hero 已占条目不重复
+                    ForEach(homeOrdered.grid) { item in
                         NavigationLink {
                             DramaDetailView(
                                 provider: provider, item: item,
@@ -1787,6 +2231,8 @@ struct HomeView: View {
                         } label: {
                             DramaCell(
                                 item: item,
+                                doubanRate:
+                                    matchedRates[item.id],
                                 moduleId: provider.manifest.id,
                                 blurMode: blurState.mode,
                                 blurButton: appearance.blurCoversButton,
@@ -2969,6 +3415,9 @@ struct HomeView: View {
 /// 无简介回落评分·年份）；大布局保持 2:3 竖卡原样
 private struct DramaCell: View, Equatable {
     let item: DramaItem
+    /// 豆瓣评分（build267）：源内匹配才有值，
+    /// 有才显豆瓣徽章、没有不编（回落源评分）
+    var doubanRate: Double? = nil
     var moduleId: String = ""
     // 模糊状态进 Equatable 比较：.equatable() 启用
     // 后眼睛开关切换靠这三项触发重算，不被跳过
@@ -3044,13 +3493,25 @@ private struct DramaCell: View, Equatable {
         }
     }
 
-    /// 评分角标（build265 CatTV）：源给评分才
-    /// 显，压封面左上；横版副标题是简介时评分
-    /// 不再被挤掉，竖卡也不只剩集数。无评分
-    /// 不占位不假造
+    /// 评分角标（build265 CatTV，build267 豆
+    /// 瓣优先）：豆瓣匹配评分绿徽章、否则源给
+    /// 评分才显，压封面左上；两者皆无不占位
+    /// 不假造
     @ViewBuilder
     private var ratingBadge: some View {
-        if !item.ratingText.isEmpty {
+        if let doubanRate {
+            Text("豆瓣 "
+                + String(format: "%.1f", doubanRate))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    Color.green.opacity(0.85),
+                    in: RoundedRectangle(cornerRadius: 6))
+                .padding(8)
+                .allowsHitTesting(false)
+        } else if !item.ratingText.isEmpty {
             HStack(spacing: 2) {
                 Image(systemName: "star.fill")
                 Text(item.ratingText)
@@ -3643,3 +4104,152 @@ enum PageDataCache {
 }
 
 // build265 cattv align retrigger
+
+/// 豆瓣热门推荐（build267）：拉豆瓣电影/剧集
+/// 热门榜（title/rate），规范化标题→评分表供
+/// 首页排序与徽章；只排序源内已有条目、未匹
+/// 配绝不展示。UserDefaults 缓存 6 小时，带
+/// 浏览器 UA、超时 5 秒、失败静默（回 nil，
+/// 调用方退化源内 score 排序）
+enum DoubanRecommend {
+    private static let ratesKey = "doubanRecommendRates.v1"
+    private static let savedAtKey =
+        "doubanRecommendRatesSavedAt.v1"
+    private static let ttl: TimeInterval = 6 * 3600
+
+    /// 6 小时内缓存（冷启动种子同步读）
+    static func freshCachedRates() -> [String: Double]? {
+        let savedAt = UserDefaults.standard.double(
+            forKey: savedAtKey)
+        guard savedAt > 0,
+              Date().timeIntervalSince1970 - savedAt < ttl
+        else { return nil }
+        return cachedRates()
+    }
+
+    private static func cachedRates() -> [String: Double]? {
+        guard let dict = UserDefaults.standard.dictionary(
+            forKey: ratesKey), !dict.isEmpty
+        else { return nil }
+        var rates: [String: Double] = [:]
+        for (key, value) in dict {
+            if let number = value as? NSNumber,
+               number.doubleValue > 0 {
+                rates[key] = number.doubleValue
+            }
+        }
+        return rates.isEmpty ? nil : rates
+    }
+
+    /// 取豆瓣表：缓存新鲜直回；过期并行拉电影+
+    /// 剧集热门各 30 条合并（同名取高分）；任一
+    /// 路成功即用并回写缓存，两路全失败回过期
+    /// 缓存兜底、无缓存回 nil 静默
+    static func loadRates() async -> [String: Double]? {
+        if let fresh = freshCachedRates() { return fresh }
+        async let movie = fetch(type: "movie")
+        async let tv = fetch(type: "tv")
+        let merged = await (movie, tv)
+        var rates: [String: Double] = [:]
+        for part in [merged.0, merged.1] {
+            for (key, rate) in part ?? [:] {
+                rates[key] = max(rates[key] ?? 0, rate)
+            }
+        }
+        guard !rates.isEmpty else { return cachedRates() }
+        UserDefaults.standard.set(rates, forKey: ratesKey)
+        UserDefaults.standard.set(
+            Date().timeIntervalSince1970,
+            forKey: savedAtKey)
+        return rates
+    }
+
+    private static func fetch(
+        type: String
+    ) async -> [String: Double]? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "movie.douban.com"
+        components.path = "/j/search_subjects"
+        components.queryItems = [
+            URLQueryItem(name: "type", value: type),
+            URLQueryItem(name: "tag", value: "热门"),
+            URLQueryItem(name: "sort", value: "recommend"),
+            URLQueryItem(name: "page_limit", value: "30"),
+        ]
+        guard let url = components.url else { return nil }
+        var request = URLRequest(
+            url: url, timeoutInterval: 5)
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 "
+                + "like Mac OS X) AppleWebKit/605.1.15 "
+                + "(KHTML, like Gecko) Version/26.0 "
+                + "Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent")
+        request.setValue(
+            "https://movie.douban.com/",
+            forHTTPHeaderField: "Referer")
+        guard let (data, response) = try? await URLSession
+            .shared.data(for: request),
+              (response as? HTTPURLResponse)?
+                .statusCode == 200,
+              let root = (try? JSONSerialization
+                .jsonObject(with: data))
+                as? [String: Any],
+              let subjects = root["subjects"]
+                as? [[String: Any]]
+        else { return nil }
+        var rates: [String: Double] = [:]
+        for subject in subjects {
+            guard let title = subject["title"] as? String,
+                  let rateText = subject["rate"] as? String,
+                  let rate = Double(rateText), rate > 0
+            else { continue }
+            let key = SharedLibrary.normalizeTitle(title)
+            guard !key.isEmpty else { continue }
+            rates[key] = max(rates[key] ?? 0, rate)
+        }
+        return rates.isEmpty ? nil : rates
+    }
+}
+
+/// 海报主色（build267）：小图缩 8×8 取平均色
+/// 作首页背景渐变主色，失败回 nil 退化默认
+enum PosterTint {
+    static func averageColor(_ image: UIImage) -> Color? {
+        guard let cgImage = image.cgImage else { return nil }
+        let side = 8
+        var pixels = [UInt8](
+            repeating: 0, count: side * side * 4)
+        guard let context = CGContext(
+            data: &pixels,
+            width: side, height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: side * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo
+                .premultipliedLast.rawValue)
+        else { return nil }
+        context.draw(
+            cgImage,
+            in: CGRect(x: 0, y: 0, width: side, height: side))
+        var red = 0.0
+        var green = 0.0
+        var blue = 0.0
+        var count = 0.0
+        for index in stride(
+            from: 0, to: pixels.count, by: 4) {
+            // 全透明像素不计（预乘后为黑，会拉暗）
+            guard pixels[index + 3] > 16 else { continue }
+            red += Double(pixels[index])
+            green += Double(pixels[index + 1])
+            blue += Double(pixels[index + 2])
+            count += 1
+        }
+        guard count > 0 else { return nil }
+        return Color(
+            red: red / count / 255,
+            green: green / count / 255,
+            blue: blue / count / 255)
+    }
+}
