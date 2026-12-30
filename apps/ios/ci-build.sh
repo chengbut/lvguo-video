@@ -49,7 +49,8 @@ fi
 # 效果同 workflow step；无缓存每次现编。编失败
 # 整包失败，不许静默出无磁力引擎的包。
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ ! -d Vendor/LibTorrent.xcframework ]; then
-  bash scripts/build-libtorrent.sh > libtorrent.log 2>&1 || { grep -E "error:|error " libtorrent.log | head -8; tail -30 libtorrent.log; cp libtorrent.log build.log; echo "error: LibTorrent build failed"; exit 1; }
+  bash scripts/build-libtorrent.sh 2>&1 | tee build.log
+  if [ "${PIPESTATUS[0]}" != "0" ]; then echo "error: LibTorrent build failed" | tee -a build.log; exit 1; fi
 fi
 # 磁力引擎注入：Vendor/LibTorrent.xcframework
 # 在场（CI 由 build-libtorrent.sh 产出）时把
@@ -61,18 +62,10 @@ fi
 # 命令行 build settings 对全部 target 生效：
 # 小组件/KSPlayer 包目标也会带上链接旗标，
 # 静态库未引用符号由 dead strip 收掉。
-# 三项都带 $(inherited) 拼接：本工程虽未设
-# 这三项，KSPlayer/FFmpegKit 包目标的
-# FRAMEWORK_SEARCH_PATHS/OTHER_LDFLAGS 是
-# SPM 集成写进各自 target 的，命令行裸覆盖
-# 会把包目标的搜索/链接旗标整片抹掉。
-# 链接旗标口径：桥工程 Frameworks 阶段链
-# 的是 libtorrent-rasterbar（已由
-# build-libtorrent.sh 合进框架二进制）+
-# SystemConfiguration/CoreFoundation/
-# libiconv，C++ 运行时 -lc++，libtorrent
-# gzip 的 zlib -lz（FFmpeg 链里多半已有，
-# 写明不靠它兜底）
+# 注意 OTHER_LDFLAGS/FRAMEWORK_SEARCH_PATHS/
+# SWIFT_ACTIVE_COMPILATION_CONDITIONS 在工程
+# 里均未设置，命令行覆盖不丢既有值；将来工程
+# 里加了这三项，须改成 $(inherited) 拼接
 MAGNET_FRAMEWORK_DIR=""
 if [ -d Vendor/LibTorrent.xcframework ]; then
   MAGNET_FRAMEWORK="$(find Vendor/LibTorrent.xcframework \
@@ -81,9 +74,9 @@ if [ -d Vendor/LibTorrent.xcframework ]; then
   if [ -n "$MAGNET_FRAMEWORK" ]; then
     MAGNET_FRAMEWORK_DIR="$(cd "$(dirname "$MAGNET_FRAMEWORK")" && pwd)"
     BUILD_ARGS+=(
-      FRAMEWORK_SEARCH_PATHS="\$(inherited) $MAGNET_FRAMEWORK_DIR"
-      OTHER_LDFLAGS="\$(inherited) -ObjC -framework LibTorrent -lc++ -liconv -lz -framework SystemConfiguration -framework CoreFoundation"
-      SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) MAGNET_PIECE_DEADLINES"
+      FRAMEWORK_SEARCH_PATHS="$MAGNET_FRAMEWORK_DIR"
+      OTHER_LDFLAGS="-ObjC -framework LibTorrent -lc++ -liconv -framework SystemConfiguration -framework CoreFoundation"
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS="MAGNET_PIECE_DEADLINES"
     )
     echo "magnet engine: LibTorrent injected from $MAGNET_FRAMEWORK_DIR"
   fi

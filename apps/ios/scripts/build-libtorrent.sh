@@ -25,22 +25,9 @@
 #    桥工程默认定义 TORRENT_USE_OPENSSL /
 #    TORRENT_USE_LIBCRYPTO，与库本体口径不
 #    一致会 ABI 错位，统一改
-#    TORRENT_DISABLE_ENCRYPTION；同时整段
-#    摘掉桥工程的 OpenSSL SPM 包依赖——
-#    上游 pbxproj 里有 3 个 OpenSSL 产品
-#    依赖、其中 2 个没有 package= 回链，
-#    Package.resolved 钉的还是 XITRIX 分叉
-#    而 pbxproj 写 krzyzanowskim，单独编
-#    LibTorrent.xcodeproj（不在 iTorrent
-#    工作区里）这套解析面不可靠、还要白下
-#    一份 OpenSSL xcframework；桥源码不 import
-#    任何 OpenSSL 头，摘掉不丢符号。将来
-#    要开加密：交叉编译 OpenSSL 静态库 +
+#    TORRENT_DISABLE_ENCRYPTION。将来要开
+#    加密：交叉编译 OpenSSL 静态库 +
 #    encryption=ON + 还原桥定义，三处同改。
-#    顺带把桥工程写死的 /opt/homebrew/
-#    include 换成本机 boost 的 include
-#    （arm64 runner 本就是 /opt/homebrew，
-#    换掉后 Intel runner 也成立）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 IOS_DIR="$PWD"
@@ -77,9 +64,8 @@ git -C "$WORK/src" checkout "$PINNED"
 git -C "$WORK/src" submodule update \
   --init --recursive --depth 1
 
-BOOST_INCLUDE="$BOOST_ROOT/include" \
 python3 - "$WORK/src" <<'PYEOF'
-import os, pathlib, re, sys
+import pathlib, sys
 src = pathlib.Path(sys.argv[1])
 
 # 补丁 1：piece deadline 薄封装
@@ -113,39 +99,13 @@ addition = """- (void)setPieceDeadline:(NSInteger)piece deadlineMs:(NSInteger)de
 text = text.replace(anchor, addition + anchor, 1)
 impl.write_text(text)
 
-# 补丁 2：加密口径对齐 encryption=OFF，
-# 摘 OpenSSL SPM 依赖，boost 头路径本机化
+# 补丁 2：加密口径对齐 encryption=OFF
 pbxproj = src / "LibTorrent.xcodeproj/project.pbxproj"
 text = pbxproj.read_text()
 assert "TORRENT_USE_OPENSSL" in text, "pbxproj 加密定义不存在，上游已变更"
 text = text.replace("TORRENT_USE_OPENSSL,", "TORRENT_DISABLE_ENCRYPTION,")
 text = text.replace("TORRENT_USE_LIBCRYPTO,\n", "")
-assert "OpenSSL" in text, "pbxproj OpenSSL 依赖不存在，上游已变更"
-# 删两个 SPM 段（远程包引用 + 产品依赖对象）
-for section in ("XCRemoteSwiftPackageReference",
-                "XCSwiftPackageProductDependency"):
-    text, n = re.subn(
-        r"/\* Begin " + section + r" section \*/.*?"
-        r"/\* End " + section + r" section \*/\n",
-        "", text, flags=re.S)
-    assert n == 1, f"pbxproj {section} 段不存在，上游已变更"
-# 删其余单行引用：PBXBuildFile 定义、Frameworks
-# 阶段条目、packageProductDependencies /
-# packageReferences 条目（均整行含 OpenSSL）
-lines = [ln for ln in text.splitlines(keepends=True)
-         if "OpenSSL" not in ln]
-text = "".join(lines)
-assert "OpenSSL" not in text, "pbxproj OpenSSL 引用未摘净"
-boost_include = os.environ["BOOST_INCLUDE"]
-assert "/opt/homebrew/include" in text, \
-    "pbxproj boost 头路径锚点不存在，上游已变更"
-text = text.replace("/opt/homebrew/include", boost_include)
 pbxproj.write_text(text)
-# Package.resolved 钉的是已摘掉的 OpenSSL 包，
-# 留着会让 Xcode 继续按它解析，一并删
-resolved = (src / "LibTorrent.xcodeproj/project.xcworkspace"
-            / "xcshareddata/swiftpm/Package.resolved")
-resolved.unlink(missing_ok=True)
 print("patches applied")
 PYEOF
 
@@ -170,10 +130,7 @@ cmake -S "$WORK/src/Thirdparty/libtorrent" \
 # 编桥框架（静态形态：链进主程序，不需嵌入
 # Frameworks，侧载重签少一处动态库签名面；
 # 同一 CI 工具链编框架与 App，swiftmodule
-# 非 resilient 也能 import）。模块验证器关：
-# 上游开着它编的是动态框架，静态形态下
-# 验证器多一处无谓失败面，头文件问题消费
-# 侧编译照样会报
+# 非 resilient 也能 import）
 xcodebuild build \
   -project "$WORK/src/LibTorrent.xcodeproj" \
   -scheme LibTorrent \
@@ -184,9 +141,8 @@ xcodebuild build \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" \
   MACH_O_TYPE=staticlib \
-  ENABLE_MODULE_VERIFIER=NO \
   IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-  2>&1 | tee "$WORK/libtorrent-build.log"
+  2>&1 | tee "$WORK/libtorrent-build.log" || { grep -E "error:|BUILD FAILED|fatal error" "$WORK/libtorrent-build.log" | head -n 30; exit 1; }
 
 FRAMEWORK="$(find "$WORK/dd/Build/Products" \
   -maxdepth 3 -name "LibTorrent.framework" \
@@ -200,42 +156,6 @@ fi
 echo "framework: $FRAMEWORK"
 file "$FRAMEWORK/LibTorrent" || true
 lipo -info "$FRAMEWORK/LibTorrent" || true
-
-# 静态框架不自动合并它链接的静态库：
-# MACH_O_TYPE=staticlib 产物只有桥层对象，
-# libtorrent-rasterbar.a 不在里面，App 只
-# -framework LibTorrent 链接会整片未定义
-# lt:: 符号。把 rasterbar 显式 libtool 合
-# 进框架二进制，xcframework 自包含；合并
-# 前先查符号，Xcode 若已合并则跳过，防
-# 重复成员。合并后双符号核验 fail-closed
-nm -g "$FRAMEWORK/LibTorrent" > "$WORK/nm.txt" 2>/dev/null || true
-if ! grep -q "libtorrent7session" "$WORK/nm.txt"; then
-  RASTERBAR="$(find "$WORK/dd/Build/Products" \
-    "$WORK/src/libtorrent-build" \
-    -name "libtorrent-rasterbar.a" -type f 2>/dev/null \
-    | sort | head -n 1)"
-  if [ -z "$RASTERBAR" ]; then
-    echo "::error::libtorrent-rasterbar.a 未找到，框架内也无 lt 符号"
-    find "$WORK/dd" "$WORK/src/libtorrent-build" \
-      -name "*.a" 2>/dev/null | head -n 20 || true
-    exit 1
-  fi
-  echo "merging rasterbar: $RASTERBAR"
-  libtool -static -o "$WORK/LibTorrent-merged" \
-    "$FRAMEWORK/LibTorrent" "$RASTERBAR"
-  mv "$WORK/LibTorrent-merged" "$FRAMEWORK/LibTorrent"
-  nm -g "$FRAMEWORK/LibTorrent" > "$WORK/nm.txt" 2>/dev/null || true
-fi
-for SYMBOL in "_OBJC_CLASS_\$_Session" \
-              "_OBJC_CLASS_\$_TorrentHandle" \
-              "libtorrent7session"; do
-  if ! grep -q "$SYMBOL" "$WORK/nm.txt"; then
-    echo "::error::框架二进制缺符号 $SYMBOL，合并/构建不完整"
-    exit 1
-  fi
-done
-echo "framework symbols verified (bridge + libtorrent)"
 
 mkdir -p "$VENDOR"
 rm -rf "$XCFRAMEWORK"
