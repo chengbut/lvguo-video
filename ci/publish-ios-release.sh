@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build275 publish 1.0.4
+# build275 publish 1.0.4 retrigger3
 # iOS 244: fetch successful build-ios run artifacts (ubuntu, no mac queue),
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
@@ -94,5 +94,3 @@ PY
 # build275 publish retrigger after build poll window
 
 # build275 publish retrigger 2
-
-# build275 publish retrigger 3
