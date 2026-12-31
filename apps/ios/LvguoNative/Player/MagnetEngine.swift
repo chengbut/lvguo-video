@@ -1,5 +1,10 @@
 import Foundation
-#if canImport(LibTorrent)
+// MAGNET_PIECE_DEADLINES 只在 CI 注入 LibTorrent 框架时由
+// ci-build.sh 设置。用它做引擎开关而非 canImport：Xcode 显式
+// 模块扫描不吃命令行 OTHER_SWIFT_FLAGS 的 -F，arm64 池上
+// canImport 静默为假、引擎被排除（#431-#433 实测）；开关为真
+// 时 import 失败会直接编译报错，不再静默出无磁力包。
+#if MAGNET_PIECE_DEADLINES
 import LibTorrent
 #endif
 
@@ -97,7 +102,7 @@ final class MagnetPlaybackCoordinator {
     private var activeMagnetURI = ""
     private var readyInfo: MagnetStreamInfo?
     private var preparingURI = ""
-    #if canImport(LibTorrent)
+    #if MAGNET_PIECE_DEADLINES
     private var session: Session?
     private var handle: TorrentHandle?
     private var byteSource: MagnetTorrentByteSource?
@@ -128,7 +133,7 @@ final class MagnetPlaybackCoordinator {
         activeMagnetURI = ""
         preparingURI = ""
         readyInfo = nil
-        #if canImport(LibTorrent)
+        #if MAGNET_PIECE_DEADLINES
         let oldServer = server
         let oldHandle = handle
         let oldSession = session
@@ -140,7 +145,7 @@ final class MagnetPlaybackCoordinator {
         monitorTask = nil
         #endif
         lock.unlock()
-        #if canImport(LibTorrent)
+        #if MAGNET_PIECE_DEADLINES
         oldSource?.markDead()
         oldServer?.stop()
         if let oldHandle, let oldSession {
@@ -169,7 +174,7 @@ final class MagnetPlaybackCoordinator {
         expectedDuration: Double,
         progress: @escaping (String) -> Void
     ) async throws -> MagnetStreamInfo {
-        #if canImport(LibTorrent)
+        #if MAGNET_PIECE_DEADLINES
         return try await prepareWithLibTorrent(
             magnetURI: magnetURI,
             startPosition: startPosition,
@@ -183,7 +188,7 @@ final class MagnetPlaybackCoordinator {
         #endif
     }
 
-    #if canImport(LibTorrent)
+    #if MAGNET_PIECE_DEADLINES
     private func prepareWithLibTorrent(
         magnetURI: String,
         startPosition: Double,
@@ -662,7 +667,7 @@ final class MagnetPlaybackCoordinator {
     #endif
 }
 
-#if canImport(LibTorrent)
+#if MAGNET_PIECE_DEADLINES
 /// 选中文件的字节源：可用性认 piece 位图
 /// （快照 pieces），读认磁盘文件。字节偏移
 /// →piece 映射是近似的（文件在种子内的起始

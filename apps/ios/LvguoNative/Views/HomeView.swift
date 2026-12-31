@@ -343,39 +343,7 @@ struct HomeView: View {
         // 扫模块表，旧版 body 里 showsFeed 分支与网格
         // 分支各取一遍、每次重算都付
         let provider = store.currentProvider()
-        return NavigationStack {
-            homeContent(provider: provider)
-            .onAppear {
-                homeRootVisible = true
-                navSuspended = false
-                refreshMatchedRates()
-                Task { await loadDoubanRates() }
-                // 进首页后台 warmup（抖音 1.0.8 预热
-                // 身份+推荐首屏缓存）：不阻塞加载，
-                // 同模块 5 分钟节流在 store 内收口
-                store.warmupCurrentModuleInBackground()
-            }
-            .onDisappear {
-                homeRootVisible = false
-            }
-            // navSuspended 兜底自愈：置位后延迟复查，
-            // 根视图仍可见说明导航没真推入（点按被
-            // simultaneous 手势吃掉、链接没触发），
-            // 复位防推荐流一直暂停；切回首页标签/
-            // 回前台时同样复查一轮
-            .onChange(of: navSuspended) { _, suspended in
-                if suspended { scheduleNavSuspendSelfHeal() }
-            }
-            .onChange(of: tabSelection.selected) { _, tab in
-                if tab == TabSelectionStore.home, navSuspended {
-                    scheduleNavSuspendSelfHeal()
-                }
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active, navSuspended {
-                    scheduleNavSuspendSelfHeal()
-                }
-            }
+        return homeStack(provider: provider)
             // 紧凑自定义头（修复轮 15，UI-1）：系统大标题栏
             // 约 120pt、内容自屏幕约 21% 处才开始；隐藏
             // 系统标题栏、自绘一行页头，内容起点上移
@@ -475,6 +443,47 @@ struct HomeView: View {
                     selectedCategory = ""
                     page = 1
                     hasMore = false
+                }
+            }
+    }
+
+    /// 首页导航栈（拆分 body 表达式：macos-15 旧 Xcode 对
+    /// 整条修饰链 type-check 超时，#432 实测；拆成两段各
+    /// 自独立推导，行为不变）
+    private func homeStack(
+        provider: ModuleProvider?
+    ) -> some View {
+        NavigationStack {
+            homeContent(provider: provider)
+            .onAppear {
+                homeRootVisible = true
+                navSuspended = false
+                refreshMatchedRates()
+                Task { await loadDoubanRates() }
+                // 进首页后台 warmup（抖音 1.0.8 预热
+                // 身份+推荐首屏缓存）：不阻塞加载，
+                // 同模块 5 分钟节流在 store 内收口
+                store.warmupCurrentModuleInBackground()
+            }
+            .onDisappear {
+                homeRootVisible = false
+            }
+            // navSuspended 兜底自愈：置位后延迟复查，
+            // 根视图仍可见说明导航没真推入（点按被
+            // simultaneous 手势吃掉、链接没触发），
+            // 复位防推荐流一直暂停；切回首页标签/
+            // 回前台时同样复查一轮
+            .onChange(of: navSuspended) { _, suspended in
+                if suspended { scheduleNavSuspendSelfHeal() }
+            }
+            .onChange(of: tabSelection.selected) { _, tab in
+                if tab == TabSelectionStore.home, navSuspended {
+                    scheduleNavSuspendSelfHeal()
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, navSuspended {
+                    scheduleNavSuspendSelfHeal()
                 }
             }
         }
