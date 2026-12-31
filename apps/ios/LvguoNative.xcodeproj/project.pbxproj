@@ -281,6 +281,25 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.lvguo.video;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Vendor/LibTorrent.xcframework/ios-arm64",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+					"-framework",
+					LibTorrent,
+					"-lc++",
+					"-liconv",
+					"-lz",
+					"-framework",
+					SystemConfiguration,
+					"-framework",
+					CoreFoundation,
+				);
+				OTHER_SWIFT_FLAGS = "-F $(SRCROOT)/Vendor/LibTorrent.xcframework/ios-arm64";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = MAGNET_PIECE_DEADLINES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -312,6 +331,25 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.lvguo.video;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Vendor/LibTorrent.xcframework/ios-arm64",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+					"-framework",
+					LibTorrent,
+					"-lc++",
+					"-liconv",
+					"-lz",
+					"-framework",
+					SystemConfiguration,
+					"-framework",
+					CoreFoundation,
+				);
+				OTHER_SWIFT_FLAGS = "-F $(SRCROOT)/Vendor/LibTorrent.xcframework/ios-arm64";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = MAGNET_PIECE_DEADLINES;
 				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
