@@ -354,7 +354,7 @@ if [ "$CMAKE_RC" != "0" ]; then
     "$WORK/cmake-configure.log" | head -n 40 | \
     while IFS= read -r line; do
       echo "::error::cmake-configure: $line"
-    done
+    done || true
   tail -n 40 "$WORK/cmake-configure.log"
   exit 1
 fi
@@ -368,7 +368,7 @@ if [ "$NINJA_RC" != "0" ]; then
   grep -E "error:|FAILED" "$WORK/ninja-build.log" | \
     head -n 20 | while IFS= read -r line; do
       echo "::error::ninja-build: $line"
-    done
+    done || true
   tail -n 40 "$WORK/ninja-build.log"
   exit 1
 fi
@@ -464,7 +464,8 @@ if ! xcodebuild -create-xcframework \
   -output "$XCFRAMEWORK" 2>&1 | tee "$WORK/xcf.log"; then
   echo "::error::create-xcframework failed, manual assembly fallback"
   grep -iE "error|failed" "$WORK/xcf.log" | head -n 10 | \
-    while IFS= read -r line; do echo "::error::xcf: $line"; done
+    while IFS= read -r line; do echo "::error::xcf: $line"; done || true
+  tail -n 20 "$WORK/xcf.log" || true
   rm -rf "$XCFRAMEWORK"
   mkdir -p "$XCFRAMEWORK/ios-arm64"
   cp -R "$FRAMEWORK" "$XCFRAMEWORK/ios-arm64/LibTorrent.framework"
