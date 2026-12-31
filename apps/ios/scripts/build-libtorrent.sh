@@ -38,40 +38,138 @@
 #    要开加密：交叉编译 OpenSSL 静态库 +
 #    encryption=ON + 还原桥定义，三处同改。
 #    顺带把桥工程写死的 /opt/homebrew/
-#    include 换成本机 boost 的 include
-#    （arm64 runner 本就是 /opt/homebrew，
-#    换掉后 Intel runner 也成立）。
+#    include 换成本脚本下载的 boost 头
+#    目录（见下，不再 brew 装 boost）。
+# 3) rasterbar 引用改直连预编 .a：上游
+#    pbxproj（钉版 3fb5883 实查）以子工程
+#    引用 libtorrent-build/libtorrent.xcodeproj，
+#    产品经 PBXReferenceProxy（BUILT_PRODUCTS_DIR/
+#    libtorrent-rasterbar.a）链入 Frameworks。
+#    本脚本改 Ninja 预编 libtorrent 本体，
+#    故摘掉子工程引用/proxy，把 Frameworks
+#    里已有的 libtorrent-rasterbar.a 文件引用
+#    改指 libtorrent-build/libtorrent-rasterbar.a
+#    （<group> 相对工程目录，Ninja 产物正落
+#    构建根目录）。
+#
+# 提速口径（macos-26-intel 4 核，45 分钟
+# 超时两次的教训）：
+# - boost 只用头文件：下官方 nodocs tarball
+#   （71MB，全量 211MB）只解 boost/ 目录，
+#   不再 brew install boost（Intel 上无瓶
+#   子要现编整套 boost 库，是超时大头）。
+#   CMake>=3.30 已移除 FindBoost、runner
+#   预装 CMake 4.4.3 只认 BoostConfig.cmake，
+#   故解压后自写最小 BoostConfig（只给
+#   Boost::headers 接口目标，libtorrent
+#   CMakeLists 只链它，Boost>=1.69 时
+#   system 也是头文件形态）。
+# - cmake/ninja 均为 macos-26 镜像预装
+#   （runner-images macos-26-Readme：CMake
+#   4.4.3 / Ninja 1.13.2），缺了才 brew
+#   装（瓶子快装，不编译）。
+# - libtorrent 本体 Ninja 并行编（-j 核数），
+#   不再经 Xcode 生成器子工程串行调度；
+#   MinSizeRel（-Os）且不再在 CXX_FLAGS 里
+#   写 -O0——旧写法 -O0 在前、Release 的
+#   -O3 在后，实际按 -O3 编，是超时另一头。
+# - 每阶段 ::notice:: 时间戳，ci-build 流
+#   式 tee，超时取消也能从 annotations
+#   看出卡在哪一阶段。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 IOS_DIR="$PWD"
 VENDOR="$IOS_DIR/Vendor"
 XCFRAMEWORK="$VENDOR/LibTorrent.xcframework"
 PINNED="3fb5883196f02108d3ae4bc712cc8b1dba620504"
+# boost 头文件钉版：libtorrent 2.1.3（子模块
+# 87b77c0）CMake 只要求 Boost::headers、
+# >=1.69 不再链 system 库；1.90.0 是首个
+# 有官方 nodocs 包的版本（71MB vs 全量
+# 211MB），且早于该 libtorrent 版本近一年、
+# 与 Xcode 26 clang 同期，兼容面最稳。
+# URL 已 curl HEAD 实测 200，sha256 为
+# 本地下载实算钉入，升级时三处同改
+BOOST_VERSION="1.90.0"
+BOOST_URL="https://archives.boost.io/release/1.90.0/source-nodocs/boost_1_90_0.tar.gz"
+BOOST_SHA256="b572b87209b12f11c7fe999edbf768d691f8e151ef564f6507343299a830bcbd"
+JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+stage() { echo "::notice::stage $(date +%H:%M:%S) $*"; }
 
+stage "libtorrent-start arch=$(uname -m) jobs=$JOBS"
 if [ -d "$XCFRAMEWORK" ]; then
   echo "LibTorrent.xcframework 已存在（缓存），跳过构建"
   ls -lh "$XCFRAMEWORK"
   exit 0
 fi
 
-# 依赖：cmake + boost 头文件（libtorrent 只用
-# boost 头文件，桥工程 HEADER_SEARCH_PATHS
-# 已含 /opt/homebrew/include）
-echo "::notice::stage $(date +%H:%M:%S) if"
+WORK="$(mktemp -d)"
+echo "workdir: $WORK"
+
+# 依赖：cmake + ninja（macos-26 镜像预装
+# CMake 4.4.3 / Ninja 1.13.2，缺了才 brew
+# 瓶子快装）；boost 不 brew（Intel 现编
+# 整套库是 45 分钟超时的主因），下官方
+# nodocs tarball 只解 boost/ 头目录
+stage "deps-check"
 if ! command -v cmake >/dev/null 2>&1; then
   brew install cmake
 fi
-if ! brew list boost >/dev/null 2>&1; then
-  brew install boost
+if ! command -v ninja >/dev/null 2>&1; then
+  brew install ninja
 fi
-BOOST_ROOT="$(brew --prefix boost)"
-echo "boost: $BOOST_ROOT"
 cmake --version | head -n 1
+ninja --version
 xcodebuild -version
 
-WORK="$(mktemp -d)"
-echo "workdir: $WORK"
-echo "::notice::stage $(date +%H:%M:%S) git"
+stage "boost-download $BOOST_VERSION"
+BOOST_ROOT="$WORK/boost"
+mkdir -p "$BOOST_ROOT/include" \
+  "$BOOST_ROOT/lib/cmake/Boost-$BOOST_VERSION"
+curl -fsSL --retry 3 -o "$WORK/boost.tar.gz" "$BOOST_URL"
+echo "$BOOST_SHA256  $WORK/boost.tar.gz" | shasum -a 256 -c -
+tar -xzf "$WORK/boost.tar.gz" -C "$BOOST_ROOT/include" \
+  --strip-components=1 "boost_${BOOST_VERSION//./_}/boost"
+rm -f "$WORK/boost.tar.gz"
+test -f "$BOOST_ROOT/include/boost/version.hpp"
+grep -m1 'BOOST_LIB_VERSION "' \
+  "$BOOST_ROOT/include/boost/version.hpp"
+# CMake>=3.30 移除 FindBoost 只认
+# BoostConfig.cmake（runner CMake 4.4.3），
+# 头文件包没有它，自写最小 config：只给
+# libtorrent 要的 Boost::headers 接口目标
+# 与版本变量（其 CMakeLists 以
+# Boost_MINOR_VERSION<69 决定是否链
+# system，变量缺失会误判）
+cat > "$BOOST_ROOT/lib/cmake/Boost-$BOOST_VERSION/BoostConfig.cmake" <<'EOF'
+get_filename_component(_boost_root
+  "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+if(NOT TARGET Boost::headers)
+  add_library(Boost::headers INTERFACE IMPORTED)
+  set_target_properties(Boost::headers PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_boost_root}/include")
+endif()
+set(Boost_FOUND TRUE)
+set(Boost_VERSION "1.90.0")
+set(Boost_MAJOR_VERSION 1)
+set(Boost_MINOR_VERSION 90)
+set(Boost_SUBMINOR_VERSION 0)
+set(Boost_INCLUDE_DIRS "${_boost_root}/include")
+EOF
+cat > "$BOOST_ROOT/lib/cmake/Boost-$BOOST_VERSION/BoostConfigVersion.cmake" <<'EOF'
+set(PACKAGE_VERSION "1.90.0")
+if(PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION)
+  set(PACKAGE_VERSION_COMPATIBLE FALSE)
+else()
+  set(PACKAGE_VERSION_COMPATIBLE TRUE)
+  if(PACKAGE_VERSION VERSION_EQUAL PACKAGE_FIND_VERSION)
+    set(PACKAGE_VERSION_EXACT TRUE)
+  endif()
+endif()
+EOF
+echo "boost: $BOOST_ROOT (headers only)"
+
+stage "clone-pinned $PINNED"
 git clone --filter=blob:none \
   https://github.com/XITRIX/LibTorrent-Swift.git \
   "$WORK/src"
@@ -79,6 +177,7 @@ git -C "$WORK/src" checkout "$PINNED"
 git -C "$WORK/src" submodule update \
   --init --recursive --depth 1
 
+stage "apply-patches"
 BOOST_INCLUDE="$BOOST_ROOT/include" \
 python3 - "$WORK/src" <<'PYEOF'
 import os, pathlib, re, sys
@@ -142,6 +241,62 @@ boost_include = os.environ["BOOST_INCLUDE"]
 assert "/opt/homebrew/include" in text, \
     "pbxproj boost 头路径锚点不存在，上游已变更"
 text = text.replace("/opt/homebrew/include", boost_include)
+
+# 补丁 3：rasterbar 改直连 Ninja 预编 .a。
+# 钉版 pbxproj 实查结构：子工程引用
+# libtorrent-build/libtorrent.xcodeproj
+# （D15147962），产品 proxy D151479E2
+# （BUILT_PRODUCTS_DIR/libtorrent-rasterbar.a，
+# 经 PBXContainerItemProxy D151479D2 指
+# 向子工程 torrent-rasterbar 目标）链入
+# Frameworks；Frameworks 组里另有同名
+# 文件引用 D15147872（未被构建阶段引用）。
+# 摘子工程/proxy/其 Products 组，构建
+# 文件改指 D15147872 并把其路径改到
+# Ninja 产物位置 libtorrent-build/
+# libtorrent-rasterbar.a（<group> 相对
+# 工程目录，父组 Frameworks/主组均无
+# path）；LIBRARY_SEARCH_PATHS 里写死的
+# libtorrent-build/Debug 一并改根目录
+for section in ("PBXContainerItemProxy",
+                "PBXReferenceProxy"):
+    text, n = re.subn(
+        r"/\* Begin " + section + r" section \*/.*?"
+        r"/\* End " + section + r" section \*/\n",
+        "", text, flags=re.S)
+    assert n == 1, f"pbxproj {section} 段不存在，上游已变更"
+text, n = re.subn(
+    r"\t\t\tprojectReferences = \(.*?\);\n",
+    "", text, flags=re.S)
+assert n == 1, "pbxproj projectReferences 不存在，上游已变更"
+text, n = re.subn(
+    r"\t\tD15147972AE7BE56000407AE /\* Products \*/ = \{.*?\n\t\t\};\n",
+    "", text, flags=re.S)
+assert n == 1, "pbxproj 子工程 Products 组不存在，上游已变更"
+# 删子工程文件引用定义与其在主组的条目
+lines = [ln for ln in text.splitlines(keepends=True)
+         if "D15147962AE7BE56000407AE" not in ln]
+text = "".join(lines)
+assert "libtorrent.xcodeproj" not in text, \
+    "pbxproj 子工程引用未摘净"
+assert "D151479E2AE7BE56000407AE" in text
+text = text.replace(
+    "fileRef = D151479E2AE7BE56000407AE",
+    "fileRef = D15147872AE6C297000407AE")
+assert "D151479E2AE7BE56000407AE" not in text, \
+    "pbxproj proxy 引用未摘净"
+old_ref = ('D15147872AE6C297000407AE /* libtorrent-rasterbar.a */'
+           ' = {isa = PBXFileReference; explicitFileType = archive.ar;'
+           ' path = "libtorrent-rasterbar.a";'
+           ' sourceTree = BUILT_PRODUCTS_DIR; };')
+new_ref = ('D15147872AE6C297000407AE /* libtorrent-rasterbar.a */'
+           ' = {isa = PBXFileReference; explicitFileType = archive.ar;'
+           ' path = "libtorrent-build/libtorrent-rasterbar.a";'
+           ' sourceTree = "<group>"; };')
+assert old_ref in text, "pbxproj rasterbar 文件引用锚点不存在，上游已变更"
+text = text.replace(old_ref, new_ref, 1)
+text = text.replace("$(PROJECT_DIR)/libtorrent-build/Debug",
+                    "$(PROJECT_DIR)/libtorrent-build")
 pbxproj.write_text(text)
 # Package.resolved 钉的是已摘掉的 OpenSSL 包，
 # 留着会让 Xcode 继续按它解析，一并删
@@ -151,14 +306,25 @@ resolved.unlink(missing_ok=True)
 print("patches applied")
 PYEOF
 
-# 生成 libtorrent 的 Xcode 工程到桥工程预期的
-# libtorrent-build/（桥 pbxproj 以相对路径引用
-# libtorrent-build/libtorrent.xcodeproj）
-echo "::notice::stage $(date +%H:%M:%S) cmake"
+# libtorrent 本体 Ninja 并行预编到
+# libtorrent-build/（补丁 3 已把桥 pbxproj
+# 的 rasterbar 引用改指此目录根的
+# libtorrent-rasterbar.a，Ninja 单配置
+# 产物正落构建根）。交叉口径：iOS 系统
+# + iphoneos sysroot + arm64 + 部署目标
+# 15.0 与桥框架一致。MinSizeRel=-Os；
+# CXX_FLAGS 不写优化级——旧 Release+-O0
+# 写法实际被配置级 -O3 覆盖（后写胜），
+# 是超时一头；-g0 去调试信息减体积/耗时
+stage "cmake-configure ninja"
 cmake -S "$WORK/src/Thirdparty/libtorrent" \
   -B "$WORK/src/libtorrent-build" \
-  -G Xcode \
+  -G Ninja \
   -DCMAKE_BUILD_TYPE=MinSizeRel \
+  -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT=iphoneos \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
   -DCMAKE_CXX_STANDARD=17 \
   -DBUILD_SHARED_LIBS=OFF \
   -Ddeprecated-functions=OFF \
@@ -167,11 +333,22 @@ cmake -S "$WORK/src/Thirdparty/libtorrent" \
   -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \
   -DCMAKE_DISABLE_FIND_PACKAGE_GnuTLS=ON \
   -DCMAKE_DISABLE_FIND_PACKAGE_LibGcrypt=ON \
-  -DBOOST_ROOT="$BOOST_ROOT" \
-  -DCMAKE_CXX_FLAGS="-DTORRENT_HAVE_MMAP=0 -DNDEBUG" \
-  -DCMAKE_XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-  -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS="iphoneos iphonesimulator" \
-  -DCMAKE_XCODE_ATTRIBUTE_ARCHS="\$(ARCHS_STANDARD)"
+  -DCMAKE_PREFIX_PATH="$BOOST_ROOT" \
+  -DBoost_ROOT="$BOOST_ROOT" \
+  -DCMAKE_CXX_FLAGS="-DTORRENT_HAVE_MMAP=0 -DNDEBUG -g0"
+
+stage "ninja-build libtorrent jobs=$JOBS"
+cmake --build "$WORK/src/libtorrent-build" \
+  --target torrent-rasterbar -j "$JOBS"
+RASTERBAR_PREBUILT="$WORK/src/libtorrent-build/libtorrent-rasterbar.a"
+if [ ! -f "$RASTERBAR_PREBUILT" ]; then
+  echo "::error::Ninja 产物不在预期位置 $RASTERBAR_PREBUILT"
+  find "$WORK/src/libtorrent-build" -name "*.a" | head -n 20
+  exit 1
+fi
+ls -lh "$RASTERBAR_PREBUILT"
+lipo -info "$RASTERBAR_PREBUILT" || true
+stage "ninja-build-done"
 
 # 编桥框架（静态形态：链进主程序，不需嵌入
 # Frameworks，侧载重签少一处动态库签名面；
@@ -180,8 +357,8 @@ cmake -S "$WORK/src/Thirdparty/libtorrent" \
 # 上游开着它编的是动态框架，静态形态下
 # 验证器多一处无谓失败面，头文件问题消费
 # 侧编译照样会报
-echo "::notice::stage $(date +%H:%M:%S) xcodebuild"
-xcodebuild build -parallelizeTargets \
+stage "bridge-xcodebuild jobs=$JOBS"
+xcodebuild build -parallelizeTargets -jobs "$JOBS" \
   -project "$WORK/src/LibTorrent.xcodeproj" \
   -scheme LibTorrent \
   -configuration Release \
@@ -196,7 +373,7 @@ xcodebuild build -parallelizeTargets \
   ONLY_ACTIVE_ARCH=YES \
   ARCHS=arm64 \
   COMPILER_INDEX_STORE_ENABLE=NO \
-  GCC_OPTIMIZATION_LEVEL=s \
+  GCC_OPTIMIZATION_LEVEL=0 SWIFT_OPTIMIZATION_LEVEL=-Onone \
   2>&1 | tee "$WORK/libtorrent-build.log"
 
 FRAMEWORK="$(find "$WORK/dd/Build/Products" \
@@ -220,12 +397,11 @@ lipo -info "$FRAMEWORK/LibTorrent" || true
 # 进框架二进制，xcframework 自包含；合并
 # 前先查符号，Xcode 若已合并则跳过，防
 # 重复成员。合并后双符号核验 fail-closed
+stage "merge-rasterbar"
 nm -gU "$FRAMEWORK/LibTorrent" > "$WORK/nm.txt" 2>/dev/null || true
 if ! grep -q "libtorrent7session" "$WORK/nm.txt"; then
-  RASTERBAR="$(find "$WORK/dd/Build/Products" \
-    "$WORK/src/libtorrent-build" \
-    -name "libtorrent-rasterbar.a" -type f 2>/dev/null \
-    | sort | head -n 1)"
+  RASTERBAR="$RASTERBAR_PREBUILT"
+  [ -f "$RASTERBAR" ] || RASTERBAR=""
   if [ -z "$RASTERBAR" ]; then
     echo "::error::libtorrent-rasterbar.a 未找到，框架内也无 lt 符号"
     find "$WORK/dd" "$WORK/src/libtorrent-build" \
@@ -248,6 +424,7 @@ for SYMBOL in "_OBJC_CLASS_\$_Session" \
 done
 echo "framework symbols verified (bridge + libtorrent)"
 
+stage "create-xcframework"
 mkdir -p "$VENDOR"
 rm -rf "$XCFRAMEWORK"
 xcodebuild -create-xcframework \
@@ -255,4 +432,5 @@ xcodebuild -create-xcframework \
   -output "$XCFRAMEWORK"
 ls -lh "$XCFRAMEWORK"
 find "$XCFRAMEWORK" -maxdepth 3 | head -n 20
+stage "libtorrent-done"
 echo "LibTorrent.xcframework 构建完成"

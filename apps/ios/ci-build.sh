@@ -5,8 +5,18 @@
 # iterated through the contents API — workflow files cannot.
 set -o pipefail
 cd "$(dirname "$0")"
+# 阶段标记走 ::notice:: 进 GitHub annotations：
+# 步骤超时被取消、日志拉不到时，annotations
+# 是唯一能看出卡在哪一阶段的证据，故每阶段
+# 都打时间戳，且子脚本输出必须流式 tee、
+# 不许重定向吞掉（notice 被吞正是上次无诊
+# 断的主因）
+stage() { echo "::notice::stage $(date +%H:%M:%S) $*"; }
+stage "ci-start"
 # Binary assets (AppIcon PNGs) travel as .b64 text in git; decode first.
+stage "decode-assets"
 python3 scripts/decode_assets.py
+stage "resolve-packages"
 # 先单独做一次依赖解析（与 Xcode GUI 的流程一致）：KSPlayer 的
 # Package.swift 按同级目录是否存在 FFmpegKit checkout 决定用
 # 本地路径还是 URL 依赖，先解析把 checkouts 铺满再构建。
@@ -49,7 +59,21 @@ fi
 # 效果同 workflow step；无缓存每次现编。编失败
 # 整包失败，不许静默出无磁力引擎的包。
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ ! -d Vendor/LibTorrent.xcframework ]; then
-  bash scripts/build-libtorrent.sh > libtorrent.log 2>&1 || { grep -E "error:|error " libtorrent.log | head -8; tail -30 libtorrent.log; cp libtorrent.log build.log; echo "error: LibTorrent build failed"; exit 1; }
+  stage "libtorrent-build"
+  # 流式 tee：子脚本的 ::notice:: 阶段标记与
+  # 编译进度实时进步骤日志/annotations，超
+  # 时取消后也能定位卡点；同时落 libtorrent.log
+  # 供失败时摘 error 行
+  bash scripts/build-libtorrent.sh 2>&1 | tee libtorrent.log
+  LT_RC=${PIPESTATUS[0]}
+  if [ "$LT_RC" != "0" ]; then
+    grep -E "error:|error " libtorrent.log | head -8 || true
+    tail -30 libtorrent.log
+    cp libtorrent.log build.log
+    echo "::error::LibTorrent build failed (rc=$LT_RC)"
+    exit 1
+  fi
+  stage "libtorrent-done"
 fi
 # 磁力引擎注入：Vendor/LibTorrent.xcframework
 # 在场（CI 由 build-libtorrent.sh 产出）时把
@@ -91,8 +115,12 @@ fi
 if [ -z "$MAGNET_FRAMEWORK_DIR" ]; then
   echo "magnet engine: LibTorrent.xcframework absent, building without magnet engine"
 fi
-xcodebuild build "${BUILD_ARGS[@]}" 2>&1 | tee build.log
+stage "app-xcodebuild"
+xcodebuild build "${BUILD_ARGS[@]}" -parallelizeTargets \
+  -jobs "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)" \
+  2>&1 | tee build.log
 BUILD_RC=${PIPESTATUS[0]}
+stage "app-xcodebuild-done rc=$BUILD_RC"
 if [ "$BUILD_RC" != "0" ] && grep -q "Build input files cannot be found" build.log; then
   # 已知形态（run 45966946541 诊断 + 45968109032 复证）：
   # -sdk 构建下 SPM 包目标的全部产物落在带 -iphoneos 后缀
@@ -112,7 +140,10 @@ if [ "$BUILD_RC" != "0" ] && grep -q "Build input files cannot be found" build.l
       fi
     done
     echo "error: DIAG bridged: products=$(readlink "$DD/Products/Release" 2>/dev/null) ksplayer=$(readlink "$DD/Intermediates.noindex/KSPlayer.build/Release" 2>/dev/null) ffmpegkit=$(readlink "$DD/Intermediates.noindex/FFmpegKit.build/Release" 2>/dev/null)" | tee -a build.log
-    xcodebuild build "${BUILD_ARGS[@]}" 2>&1 | tee -a build.log
+    stage "app-xcodebuild-retry"
+    xcodebuild build "${BUILD_ARGS[@]}" -parallelizeTargets \
+      -jobs "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)" \
+      2>&1 | tee -a build.log
     BUILD_RC=${PIPESTATUS[0]}
   fi
 fi
