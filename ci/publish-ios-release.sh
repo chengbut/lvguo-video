@@ -65,3 +65,4 @@ else
   done
 fi
 echo "publish105 done"
+# retrigger 278 full
