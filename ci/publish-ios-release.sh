@@ -4,7 +4,7 @@
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="9332f1de126da264169081e4bc10595df59d1d57"; EXPECT_BUILD="275"
+REPO="${REPO:?}"; HEAD_SHA="fd3ec5954a1d89b0dae2b12127ac0ece37b8dd09"; EXPECT_BUILD="275"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
@@ -96,3 +96,5 @@ PY
 # build275 publish retrigger 2
 
 # build275 publish retrigger 5
+
+# build275 publish for retriggered build
