@@ -239,3 +239,4 @@ exit $BUILD_RC
 
 # 1.0.3 build274 retrigger runner capacity
 # 1.0.4 build275 magnet peer discovery
+# 1.0.4 build275 retrigger runner capacity
