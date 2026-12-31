@@ -4,9 +4,7 @@ import Foundation
 // 模块扫描不吃命令行 OTHER_SWIFT_FLAGS 的 -F，arm64 池上
 // canImport 静默为假、引擎被排除（#431-#433 实测）；开关为真
 // 时 import 失败会直接编译报错，不再静默出无磁力包。
-#if MAGNET_PIECE_DEADLINES
 import LibTorrent
-#endif
 
 /// 磁力边下边播失败定性：文案直接上失败页，
 /// 不让用户对着内核笼统错误猜。每一类都对应
@@ -103,13 +101,11 @@ final class MagnetPlaybackCoordinator {
     private var activeMagnetURI = ""
     private var readyInfo: MagnetStreamInfo?
     private var preparingURI = ""
-    #if MAGNET_PIECE_DEADLINES
     private var session: Session?
     private var handle: TorrentHandle?
     private var byteSource: MagnetTorrentByteSource?
     private var server: MagnetStreamServer?
     private var monitorTask: Task<Void, Never>?
-    #endif
 
     private init() {}
 
@@ -134,7 +130,6 @@ final class MagnetPlaybackCoordinator {
         activeMagnetURI = ""
         preparingURI = ""
         readyInfo = nil
-        #if MAGNET_PIECE_DEADLINES
         let oldServer = server
         let oldHandle = handle
         let oldSession = session
@@ -144,9 +139,7 @@ final class MagnetPlaybackCoordinator {
         byteSource = nil
         monitorTask?.cancel()
         monitorTask = nil
-        #endif
         lock.unlock()
-        #if MAGNET_PIECE_DEADLINES
         oldSource?.markDead()
         oldServer?.stop()
         if let oldHandle, let oldSession {
@@ -154,7 +147,6 @@ final class MagnetPlaybackCoordinator {
             oldSession.removeTorrent(
                 oldHandle, deleteFiles: true)
         }
-        #endif
         if had {
             DiaryStore.shared.add(
                 "磁力引擎：任务已停（\(reason)）")
@@ -176,21 +168,13 @@ final class MagnetPlaybackCoordinator {
         progress: @escaping (String) -> Void
     ) async throws -> MagnetStreamInfo {
         DiaryStore.shared.add("磁力引擎：prepare \(Self.engineMarker)")
-        #if MAGNET_PIECE_DEADLINES
         return try await prepareWithLibTorrent(
             magnetURI: magnetURI,
             startPosition: startPosition,
             expectedDuration: expectedDuration,
             progress: progress)
-        #else
-        DiaryStore.shared.add(
-            "磁力引擎：本包未编入 LibTorrent，"
-                + "磁力计划无法播放")
-        throw MagnetPlaybackError.engineUnavailable
-        #endif
     }
 
-    #if MAGNET_PIECE_DEADLINES
     private func prepareWithLibTorrent(
         magnetURI: String,
         startPosition: Double,
@@ -564,7 +548,6 @@ final class MagnetPlaybackCoordinator {
         source: MagnetTorrentByteSource,
         handle: TorrentHandle
     ) {
-        #if MAGNET_PIECE_DEADLINES
         let pieces = source.windowPieces(
             windowBytes: 16 * 1048576)
         guard !pieces.isEmpty else { return }
@@ -573,7 +556,6 @@ final class MagnetPlaybackCoordinator {
             handle.setPieceDeadline(
                 piece, deadlineMs: 500 + order * 250)
         }
-        #endif
     }
 
     private static let headInterestID = UUID(
@@ -666,10 +648,8 @@ final class MagnetPlaybackCoordinator {
         }
         return value
     }
-    #endif
 }
 
-#if MAGNET_PIECE_DEADLINES
 /// 选中文件的字节源：可用性认 piece 位图
 /// （快照 pieces），读认磁盘文件。字节偏移
 /// →piece 映射是近似的（文件在种子内的起始
@@ -874,4 +854,3 @@ final class MagnetTorrentByteSource: MagnetByteSource {
         return result
     }
 }
-#endif

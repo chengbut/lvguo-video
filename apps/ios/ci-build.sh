@@ -16,15 +16,6 @@ stage "ci-start"
 # Binary assets (AppIcon PNGs) travel as .b64 text in git; decode first.
 stage "decode-assets"
 python3 scripts/decode_assets.py
-stage "resolve-packages"
-# 先单独做一次依赖解析（与 Xcode GUI 的流程一致）：KSPlayer 的
-# Package.swift 按同级目录是否存在 FFmpegKit checkout 决定用
-# 本地路径还是 URL 依赖，先解析把 checkouts 铺满再构建。
-xcodebuild -resolvePackageDependencies \
-  -project LvguoNative.xcodeproj \
-  -scheme LvguoNative \
-  -derivedDataPath build/DerivedData \
-  -scmProvider system
 # No -destination: generic/platform=iOS 在本 runner 上找不到
 # destination（exit 70，run 45966325409 实测）；-sdk iphoneos
 # 是此前 20 次成功构建的原配。
@@ -66,7 +57,7 @@ fi
 # LibTorrent.xcframework 这步放 ci-build 里跑，
 # 效果同 workflow step；无缓存每次现编。编失败
 # 整包失败，不许静默出无磁力引擎的包。
-if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ ! -d Vendor/LibTorrent.xcframework ]; then
+if [ ! -d Vendor/LibTorrent.xcframework ]; then
   stage "libtorrent-build"
   # 流式 tee：子脚本的 ::notice:: 阶段标记与
   # 编译进度实时进步骤日志/annotations，超
@@ -83,49 +74,12 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ ! -d Vendor/LibTorrent.xcframework ];
   fi
   stage "libtorrent-done"
 fi
-# 磁力引擎注入：Vendor/LibTorrent.xcframework
-# 在场（CI 由 build-libtorrent.sh 产出）时把
-# iphoneos 切片的框架目录加进搜索路径并静态
-# 链接；MAGNET_PIECE_DEADLINES 开关告诉 Swift
-# 侧补丁 API 在场。工程文件不引用该框架：
-# 本地无框架构建照常编（canImport 为假，磁力
-# 点播明确报未启用），有框架才启用引擎。
-# 命令行 build settings 对全部 target 生效：
-# 小组件/KSPlayer 包目标也会带上链接旗标，
-# 静态库未引用符号由 dead strip 收掉。
-# 三项都带 $(inherited) 拼接：本工程虽未设
-# 这三项，KSPlayer/FFmpegKit 包目标的
-# FRAMEWORK_SEARCH_PATHS/OTHER_LDFLAGS 是
-# SPM 集成写进各自 target 的，命令行裸覆盖
-# 会把包目标的搜索/链接旗标整片抹掉。
-# 链接旗标口径：桥工程 Frameworks 阶段链
-# 的是 libtorrent-rasterbar（已由
-# build-libtorrent.sh 合进框架二进制）+
-# SystemConfiguration/CoreFoundation/
-# libiconv，C++ 运行时 -lc++，libtorrent
-# gzip 的 zlib -lz（FFmpeg 链里多半已有，
-# 写明不靠它兜底）
-MAGNET_FRAMEWORK_DIR=""
-if [ -d Vendor/LibTorrent.xcframework ]; then
-  MAGNET_FRAMEWORK="$(find Vendor/LibTorrent.xcframework \
-    -maxdepth 2 -name LibTorrent.framework -type d \
-    | head -n 1)"
-  if [ -n "$MAGNET_FRAMEWORK" ]; then
-    MAGNET_FRAMEWORK_DIR="$(cd "$(dirname "$MAGNET_FRAMEWORK")" && pwd)"
-    echo "magnet framework contents:"
-    find "$MAGNET_FRAMEWORK" -maxdepth 3 | head -n 40
-    if [ ! -d "$MAGNET_FRAMEWORK/Modules/LibTorrent.swiftmodule" ] && [ ! -f "$MAGNET_FRAMEWORK/Modules/module.modulemap" ]; then
-      echo "::error::DIAG LibTorrent framework has no swiftmodule/modulemap under Modules"
-      ls -la "$MAGNET_FRAMEWORK" "$MAGNET_FRAMEWORK/Modules" 2>&1 | head -n 40
-    fi
-    echo "magnet engine: LibTorrent injected from $MAGNET_FRAMEWORK_DIR"
-  fi
-fi
-if [ -z "$MAGNET_FRAMEWORK_DIR" ]; then
-  echo "magnet engine: LibTorrent.xcframework absent, building without magnet engine"
-fi
-stage "magnet-settings-diag"
-xcodebuild -showBuildSettings -project LvguoNative.xcodeproj -scheme LvguoNative -configuration Release -sdk iphoneos 2>/dev/null | grep -E "SWIFT_ACTIVE_COMPILATION_CONDITIONS|OTHER_SWIFT_FLAGS|FRAMEWORK_SEARCH_PATHS|OTHER_LDFLAGS" | head -20 || true
+stage "resolve-packages"
+xcodebuild -resolvePackageDependencies \
+  -project LvguoNative.xcodeproj \
+  -scheme LvguoNative \
+  -derivedDataPath build/DerivedData \
+  -scmProvider system
 stage "app-xcodebuild"
 xcodebuild build "${BUILD_ARGS[@]}" -parallelizeTargets \
   -jobs "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)" \
@@ -172,7 +126,7 @@ if [ "$BUILD_RC" = "0" ]; then
   # 搜索路径错）时整包判失败，不静默出无磁力
   # 的包。认 Caches 子目录名字面量 lvguo-magnet
   # （MagnetEngine 独有字符串，strip 前查）
-  if [ -n "$MAGNET_FRAMEWORK_DIR" ]; then
+  if true; then
     APP_BIN="build/DerivedData/Build/Products/Release-iphoneos/LvguoNative.app/LvguoNative"
     if [ -f "$APP_BIN" ] && grep -a -q "lvguo-magnet" "$APP_BIN"; then
       echo "magnet engine: verified in app binary"
