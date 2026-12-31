@@ -124,6 +124,14 @@ final class MagnetPlaybackCoordinator {
         return Date().timeIntervalSince(prepareStartedAt)
     }
 
+    /// 是否正在等元数据/片头（1.0.4 合并）：
+    /// 播放页看门狗让行判据，覆盖片头阶段
+    var isPreparing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !preparingURI.isEmpty
+    }
+
     private init() {}
 
     /// 当前是否有磁力会话在跑/已就绪（引擎
@@ -309,6 +317,7 @@ final class MagnetPlaybackCoordinator {
         // 本来就慢，提前判死会误杀慢热种子
         var snapshot: TorrentHandle.Snapshot?
         var lastPeers = 0
+        var lastAnnounceBucket = 0
         let metadataDeadline = Date()
             .addingTimeInterval(120)
         while Date() < metadataDeadline {
@@ -334,7 +343,9 @@ final class MagnetPlaybackCoordinator {
                 Date().timeIntervalSince(
                     metadataDeadline
                         .addingTimeInterval(-120)))
-            if waited > 0, waited % 15 == 0 {
+            if waited >= 15,
+               waited / 15 > lastAnnounceBucket {
+                lastAnnounceBucket = waited / 15
                 if lastPeers == 0 {
                     handle.forceReannounce()
                 }

@@ -6870,14 +6870,15 @@ final class PlaybackEngine: ObservableObject {
     private var magnetSessionOwned = false
     private var magnetTask: Task<Void, Never>?
 
-    /// 磁力 prepare 已等待秒数（1.0.4）：
-    /// 播放页加载看门狗据此与元数据 120 秒
-    /// 上限对齐，不在本引擎持有磁力会话或
-    /// 已就绪时回 nil
-    var magnetPrepareElapsed: TimeInterval? {
-        guard magnetSessionOwned else { return nil }
-        return MagnetPlaybackCoordinator.shared
-            .prepareElapsed
+    /// 磁力 prepare 在途（等元数据/片头，
+    /// 1.0.4）：播放页 30 秒加载看门狗据此
+    /// 让行——prepare 自带元数据 120 秒+
+    /// 片头 240 秒上限并落定性失败，页级
+    /// 通用看门狗 30 秒抢先落失败页会让
+    /// 120 秒元数据上限永远等不到（#828）
+    var magnetLoadInProgress: Bool {
+        magnetTask != nil
+            && MagnetPlaybackCoordinator.shared.isPreparing
     }
 
     /// 磁力计划装载：交协调器准备回环流，
@@ -6954,6 +6955,7 @@ final class PlaybackEngine: ObservableObject {
                     variant.siteId = request.siteId
                     variant.sourceId = request.sourceId
                     routed.variants = [variant]
+                    self.magnetTask = nil
                     DiaryStore.shared.add(
                         "磁力计划：回环流就绪"
                             + "（\(info.fileName)），"
@@ -6972,6 +6974,7 @@ final class PlaybackEngine: ObservableObject {
                        case .cancelled = magnetError {
                         return
                     }
+                    self.magnetTask = nil
                     self.magnetSessionOwned = false
                     self.phase = .failed
                     self.failureText = error
@@ -11283,6 +11286,26 @@ final class PlaybackEngine: ObservableObject {
                         ? "swap_no_start" : "open_exception",
                     raw: trickle,
                     generation: generation
+                )
+                return
+            }
+            // 磁力回环流顺延（1.0.4，与首帧看门狗
+            // 磁力延长同口径）：回环流不走资源代理，
+            // 上面字节存活认不出它，磁力仍在下载
+            // （速度>0）就顺延，上限放宽到 12 次
+            // （约 126 秒）；无速度照旧落锤
+            if deferrals < 12,
+               self.currentRequest?.isMagnetStream == true,
+               MagnetPlaybackCoordinator.shared
+                   .downloadRate > 0 {
+                DiaryStore.shared.add(
+                    "加载看门狗：磁力仍在下载"
+                        + "（\(MagnetPlaybackCoordinator.shared.downloadRate / 1024) KB/s），"
+                        + "顺延（第 \(deferrals + 1) 次）"
+                )
+                self.scheduleLoadTimeout(
+                    generation: generation,
+                    deferrals: deferrals + 1
                 )
                 return
             }

@@ -2986,7 +2986,9 @@ struct PlayerPage: View {
     /// 现在落锤前先判链状态：链仍在预算内活跃就重
     /// 新武装续等，链自己的结论（成功落定撤狗 / 耗
     /// 尽自落失败页）优先；取址阶段链未启动，照旧
-    private func armLoadingWatchdog() {
+    private func armLoadingWatchdog(
+        magnetWaits: Int = 0
+    ) {
         loadingWatchdog?.cancel()
         // 1.0.2 磁力等待：记下武装时的加载文案，
         // 30 秒到点时文案已推进（片头百分比上涨/
@@ -3011,28 +3013,22 @@ struct PlayerPage: View {
                 armLoadingWatchdog()
                 return
             }
-            // 磁力找节点与元数据 120 秒上限对齐
-            // （1.0.4，日记 #827）：prepare 阶段
-            // 0 节点文案不推进、恢复链未启动，
-            // 旧版 30 秒通用看门狗在 120 秒期限
-            // 一半就落失败页，慢热种子/DHT 冷
-            // 启动被误杀。prepare 未满 130 秒
-            // （120 元数据 + 余量）续等，期限到
-            // 由协调器自己的元数据超时定性落页；
-            // 片头阶段文案带百分比推进判定，
-            // 不受本条影响
+            // 磁力 prepare 让行（1.0.4，#828）：
+            // 等元数据（上限 120 秒）/等片头
+            // （上限 240 秒）期间节点数不涨也
+            // 不许 30 秒落失败页，prepare 自己
+            // 到上限落定性失败；续等封顶 14 轮
+            // （约 420 秒 > 120+240）防永不收口
             if !initialResolving,
-               let magnetElapsed =
-                   engine.magnetPrepareElapsed,
-               magnetElapsed < 130,
-               engine.loadingMessage
-                   .contains("磁力节点") {
+               engine.magnetLoadInProgress,
+               magnetWaits < 14 {
                 DiaryStore.shared.add(
-                    "播放页加载看门狗：磁力找节点中"
-                        + "（已等 \(Int(magnetElapsed)) 秒，"
-                        + "元数据上限 120 秒），续等"
+                    "播放页加载看门狗：磁力准备中"
+                        + "（「\(engine.loadingMessage)」），"
+                        + "续等（第 \(magnetWaits + 1) 轮）"
                 )
-                armLoadingWatchdog()
+                armLoadingWatchdog(
+                    magnetWaits: magnetWaits + 1)
                 return
             }
             if !initialResolving,
