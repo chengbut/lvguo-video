@@ -217,7 +217,7 @@ class AppState(context: Context) {
     // 引擎 20s 口径收口，9-20s 慢源正常返回不取消；手机
     // 保持 9s 不回归。缓存先显/失败保留旧内容口径不变。
     private val homeCallTimeoutMs: Long
-        get() = 25_000L // 523 聚合串行换线需>9s,手机同TV放宽让引擎20s收口,不取消误报
+        get() = 25_000L // 524 预算对齐:cmsagg1.0.4分类5s/列表12s源内收口,引擎20s,外层25s不先取消
     private val moduleStore = ModuleStore(appContext)
     private val historyStore = HistoryStore(appContext)
     /** 507 共用源健康记账（起播选优一期）。 */
