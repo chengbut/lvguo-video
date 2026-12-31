@@ -489,7 +489,7 @@ final class MagnetPlaybackCoordinator {
             "0.0.0.0:6881,[::]:6881"
         settings.outgoingInterfaces = ""
         let created = Session(
-            with: root.appendingPathComponent("download"),
+            root.appendingPathComponent("download"),
             torrentsPath: root
                 .appendingPathComponent("torrents"),
             fastResumePath: root
