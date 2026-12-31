@@ -133,12 +133,12 @@
     {
       "id": "magnetagg",
       "name": "磁力聚合",
-      "version": "1.0.5",
-      "description": "磁力聚合源 1.0.5：审计修复——成人漏放过滤(SSIS/FC2/Hentai/里番默认搜索不露、章节/取流透传adult)、补图回写sid封面进详情不丢、Remux预留补图预算、DEADLINE复位、字幕/音轨/DD规格补全、大体积流量警告与60GB不自动选、稀疏搜索软截止、suggestions轻量、错图门槛收紧、补图失败不缓存7天、private种子不加公共tracker。含1.0.4元数据适配。真机未验。",
+      "version": "1.0.6",
+      "description": "磁力聚合源 1.0.6：#833 catalogPage预算17秒、补图限5张、Wikipedia熔断防-1001刷屏。含1.0.5审计修复。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "9c418e576a097a20ca8b27d95abc2331991b3f5c66bcd477bda4aacafa889cb9",
-      "size": 17005
+      "sha256": "8fa094e84038bd8f36408860f11d246200b25411f5172e7edc36bfd0c1df86dd",
+      "size": 16884
     }
   ]
 }
