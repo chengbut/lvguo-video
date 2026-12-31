@@ -66,14 +66,18 @@ gh release view v1.0.0.0 --repo "$REPO" --json assets --jq '.assets[] | "\(.name
 # ci/magnetagg-1.0.3/ and pushes module-config/magnetagg.zip.
 # Non-fatal: iOS publish above must not be blocked by this.
 {
+  test -s ci/magnetagg-1.0.3/main.js && test -s ci/magnetagg-1.0.3/manifest.json
   python3 - <<'PY'
-import zipfile
+import zipfile, json, os, sys
+man = json.load(open("ci/magnetagg-1.0.3/manifest.json"))
+assert man.get("version") == "1.0.5", man.get("version")
 with zipfile.ZipFile("module-config/magnetagg.zip", "w", zipfile.ZIP_DEFLATED) as z:
     for name in ("main.js", "manifest.json"):
         info = zipfile.ZipInfo(f"magnetagg/{name}", date_time=(2026, 12, 31, 0, 0, 0))
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o644 << 16
         z.writestr(info, open(f"ci/magnetagg-1.0.3/{name}", "rb").read())
+assert os.path.getsize("module-config/magnetagg.zip") > 1000
 print("magnetagg.zip built")
 PY
   git config user.name 'github-actions[bot]'
@@ -82,7 +86,7 @@ PY
   if git diff --cached --quiet; then
     echo "magnetagg.zip unchanged"
   else
-    git commit -m 'magnetagg 1.0.3 home budget 45s http trackers [skip ci]'
+    git commit -m 'magnetagg 1.0.5 restore zip from ci source [skip ci]'
     for i in 1 2 3; do
       if git push origin HEAD:native-rewrite; then break; fi
       git fetch origin native-rewrite
@@ -98,3 +102,5 @@ PY
 # build275 publish retrigger 5
 
 # build275 publish for retriggered build
+
+# magnetagg zip restore
