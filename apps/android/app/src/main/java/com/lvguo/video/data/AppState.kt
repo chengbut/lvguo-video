@@ -217,7 +217,7 @@ class AppState(context: Context) {
     // 引擎 20s 口径收口，9-20s 慢源正常返回不取消；手机
     // 保持 9s 不回归。缓存先显/失败保留旧内容口径不变。
     private val homeCallTimeoutMs: Long
-        get() = if (tvDevice) 25_000L else 9_000L
+        get() = 25_000L // 523 聚合串行换线需>9s,手机同TV放宽让引擎20s收口,不取消误报
     private val moduleStore = ModuleStore(appContext)
     private val historyStore = HistoryStore(appContext)
     /** 507 共用源健康记账（起播选优一期）。 */
@@ -5111,7 +5111,11 @@ class AppState(context: Context) {
             throw e
         } catch (e: Exception) {
             if (generation != homeGeneration) return
-            if (noteSourceCooldown(e, moduleId)) {
+            if (e.message?.contains("模块调用已取消") == true) {
+                // 523 取消不误报不清空:保留已上屏/缓存内容
+                DiaryStore.add("首页第一页模块调用已取消，保留已上屏内容 类别=$categoryId")
+                if (homeItems.isEmpty()) homeWarning = "加载被取消，请重试"
+            } else if (noteSourceCooldown(e, moduleId)) {
                 // 364 冷却：保留已上屏内容+倒计时，不清空
                 homeWarning = cooldownWarningText(
                     sourceCooldownRemainingMs(moduleId),

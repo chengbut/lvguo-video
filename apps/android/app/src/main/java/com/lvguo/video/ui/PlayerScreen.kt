@@ -1947,9 +1947,9 @@ fun PlayerScreen(
                 attempts++
                 val elapsedSec =
                     (System.currentTimeMillis() - chainStartedAt) / 1000
-                if (attempts > 6 || elapsedSec > 75) {
+                if (attempts > 12 || elapsedSec > 120) { // 523 聚合11线逐条串行容错
                     if (elapsedSec > 75) {
-                        DiaryStore.add("恢复链已达总时限 75 秒，停止重试")
+                        DiaryStore.add("恢复链已达总时限 120 秒，停止重试")
                     }
                     terminalFailure(lastReason, currentRaw, current403)
                     break
@@ -2044,7 +2044,7 @@ fun PlayerScreen(
                 DiaryStore.add(
                     "[Play] 自动恢复 原因=$lastReason " +
                         "处理=${if (attempts <= 3) "refresh" else "alternative"} " +
-                        "线路=$attempts/6"
+                        "线路=$attempts/12"
                 )
                 recoveryText = if (refreshes >= 3 && attempts > 3) {
                     "正在切换备用线路"
@@ -2176,7 +2176,7 @@ fun PlayerScreen(
                     break
                 }
                 // 死路等待再重装同计划（封顶剩余预算）
-                val remainingSec = (75 - elapsedSec).coerceAtLeast(0)
+                val remainingSec = (120 - elapsedSec).coerceAtLeast(0)
                 val waitSec = if (resolved.size <= 1) {
                     listOf(10L, 15L, 20L, 25L)[(attempts - 1).coerceIn(0, 3)]
                 } else {
