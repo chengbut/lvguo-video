@@ -1371,7 +1371,7 @@ private fun HeroCarousel(
         HorizontalPager(
             state = pager,
             modifier = Modifier.fillMaxWidth()
-                .aspectRatio(16f / 10f),
+                .height((LocalConfiguration.current.screenHeightDp / 2).dp),
         ) { page ->
             val drama = heroes[page]
             Box(
@@ -2469,7 +2469,7 @@ fun HomeScreen(
                         focusable = focusable,
                         inGlassBar = true,
                     )
-                    Spacer(Modifier.height(6.dp))
+                    return@Column
                 }
                 HomeChips(
                     state = state, inGlassBar = true,

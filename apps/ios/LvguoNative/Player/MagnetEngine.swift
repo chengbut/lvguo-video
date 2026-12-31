@@ -118,6 +118,18 @@ final class MagnetPlaybackCoordinator {
             || !preparingURI.isEmpty
     }
 
+    /// 当前下载速度（字节/秒）：首帧看门狗
+    /// 判断磁力回环流是否仍在进数据用；
+    /// 无会话/无任务回 0
+    var downloadRate: UInt64 {
+        lock.lock()
+        let current = handle
+        lock.unlock()
+        guard let current else { return 0 }
+        current.updateSnapshot()
+        return current.snapshot.downloadRate
+    }
+
     /// 停当前磁力任务（退出播放页/切非磁力
     /// 内容/换磁力前调用）：停服务器、移除
     /// torrent 并删已下文件。幂等，无会话时
@@ -370,12 +382,16 @@ final class MagnetPlaybackCoordinator {
         refreshDeadlines(source: source, handle: handle)
 
         // 等片头 + 尾部索引到齐：片头取
-        // max(8MB, 4 个 piece) 与文件大小的
-        // 小者，尾部取最后 2 个 piece。上限
-        // 240 秒；期间报速度/节点/片头进度
+        // max(4MB, 2 个 piece) 与文件大小的
+        // 小者（1.0.2 提前边下边播：旧 8MB/
+        // 4 piece 在 793KB/s 下光片头就要等
+        // 10 秒以上；回环流缺片会等 piece 到
+        // 齐再发，4MB 足够 FFmpeg 探容器起播），
+        // 尾部取最后 2 个 piece。上限 240 秒；
+        // 期间报速度/节点/片头进度
         let headTarget = min(
             Int64(chosen.size),
-            max(8 * 1048576, pieceLength * 4))
+            max(4 * 1048576, pieceLength * 2))
         let headDeadline = Date()
             .addingTimeInterval(240)
         var lastRate: UInt64 = 0

@@ -2810,6 +2810,20 @@ class AppState(context: Context) {
     // "dramaId#chapter" -> (变体, 取址时刻)；新鲜度 600 秒（对齐 iOS episodeCache）
     private val variantCache =
         BoundedLruCache<String, Pair<List<UiVariant>, Long>>(240)
+    // 525 共用画质缓存：key=剧#集#集号#勾选集 ->
+    // (分组, 时刻)。命中秒回不重查共用源；空结果
+    // 只记 60 秒负缓存防面板连开反复打源。in-flight
+    // 去重走 AppState scope，面板关掉/切集取消调用方
+    // 也不中断后台补齐，补完进缓存下次秒开。
+    private val sharedQualityCache =
+        BoundedLruCache<String, Pair<List<SharedQualityGroup>, Long>>(120)
+    private val sharedQualityInFlight =
+        ConcurrentHashMap<String, Deferred<List<SharedQualityGroup>>>()
+    // 525 共用源同名剧映射缓存：源#规范化标题 -> 该源
+    // 剧目，免每集重开面板都 search 一遍（详情/变体
+    // 各有自己的缓存，集数更新靠详情刷新）。
+    private val sharedCandidateCache =
+        BoundedLruCache<String, UiDrama>(240)
     private val inFlight =
         ConcurrentHashMap<String, Deferred<List<UiVariant>>>()
     // 285 峰时暴增调度（用户口径：首开最大并行竞速、快滑/
@@ -6851,13 +6865,19 @@ class AppState(context: Context) {
     }
 
     /**
-     * 521 共用画质（手机播放页开画质面板才调）：
-     * 当前源不在勾选共用集直接回空（不查任何源）；
-     * 在集内串行查勾选的非 18+ 已装启用源——本源
-     * 用当前剧目直达，其余源 search 同名规范化精确
-     * 命中 -> 详情对集（集号标签对位）->
-     * resolveVariants 过滤可播变体。缺剧/缺集/无流
-     * 整组不返回，单源失败静默跳过不拖垮整表。
+     * 521 共用画质（525 改后台异步补）：当前源不在
+     * 勾选共用集直接回空（不查任何源）；在集内各
+     * 勾选的非 18+ 已装启用源并行查（旧版串行逐源
+     * search+详情+取流，整表等最慢源之和，面板迟迟
+     * 不齐）——本源用当前剧目直达，其余源 search
+     * 同名规范化精确命中（映射缓存，免每集重搜）->
+     * 详情对集（集号标签对位）-> resolveVariants
+     * 过滤可播变体。单源 15 秒超时/失败静默跳过不
+     * 拖垮整表。结果按剧+集缓存 10 分钟（空结果
+     * 60 秒负缓存），同 key 并发共用一个后台请求，
+     * 调用方取消不中断补齐。播放页开面板先秒显
+     * 当前源、本表后台补齐后合并（见 PlayerScreen），
+     * 首帧后还会后台预取本表，开面板多半已命中。
      * 异源变体 id 赋 "shared:<sourceId>:<原id>" 作
      * 来源标识（UiVariant 无来源字段），本源变体
      * id 原样，播放页选中按源+URL 判定。
@@ -6874,6 +6894,43 @@ class AppState(context: Context) {
         if (source !in shared) return emptyList()
         val key = SharedLibrary.normalizeTitle(drama.title)
         if (key.isEmpty()) return emptyList()
+        val cacheKey = drama.id + "#" + chapterIndex + "#" +
+            episodeLabel.trim() + "#" +
+            shared.sorted().joinToString(",")
+        sharedQualityCache[cacheKey]?.let { (cached, at) ->
+            val ttl = if (cached.isEmpty()) 60_000L else 600_000L
+            if (System.currentTimeMillis() - at < ttl) {
+                return cached
+            }
+        }
+        val deferred = sharedQualityInFlight
+            .computeIfAbsent(cacheKey) {
+                scope.async {
+                    val groups = loadSharedQualityGroups(
+                        drama, source, shared, key,
+                        chapterIndex, episodeLabel,
+                    )
+                    sharedQualityCache[cacheKey] =
+                        groups to System.currentTimeMillis()
+                    groups
+                }.also { d ->
+                    d.invokeOnCompletion {
+                        sharedQualityInFlight.remove(cacheKey, d)
+                    }
+                }
+            }
+        return deferred.await()
+    }
+
+    /** 525 共用画质实际查询（并行各源，口径见上）。 */
+    private suspend fun loadSharedQualityGroups(
+        drama: UiDrama,
+        source: String,
+        shared: Set<String>,
+        key: String,
+        chapterIndex: Int,
+        episodeLabel: String,
+    ): List<SharedQualityGroup> {
         // 对集基准：调用方集号标签优先，空时认本源
         // 已缓存选集同下标标签，再空认下标+1
         val wantLabel = episodeLabel.trim().ifEmpty {
@@ -6913,28 +6970,40 @@ class AppState(context: Context) {
                 -1
             }
         }
-        // 本源在前，其余按勾选序串行
+        // 本源在前，其余按勾选序；525 各源并行查、
+        // 单源 15 秒封顶，整表耗时约等于最慢一源而
+        // 不是逐源相加；返回序仍按 order 不跳位
         val order = listOf(source) +
             shared.filter { it != source }
-        val groups = ArrayList<SharedQualityGroup>()
-        for (other in order) {
+        val jobs = order.map { other ->
+            scope.async {
             val module = moduleStore.modules
-                .firstOrNull { it.id == other } ?: continue
+                .firstOrNull { it.id == other }
+                ?: return@async null
             if (!module.enabled || !module.isUsable ||
                 module.manifest?.adult == true
             ) {
-                continue
+                return@async null
             }
             val engine = moduleStore.engineFor(other)
-                ?: continue
-            val group = run {
+                ?: return@async null
+            withTimeoutOrNull(15_000L) {
               try {
                 val candidate: UiDrama
                 val matchedIndex: Int
+                val cachedCandidate =
+                    sharedCandidateCache[other + "#" + key]
                 if (other == source) {
                     candidate = drama
                     val chapters = chaptersRaw[drama.id]
                         ?: fetchDetailShared(drama).second
+                    matchedIndex = matchChapter(chapters)
+                } else if (cachedCandidate != null) {
+                    // 525 同名映射命中免 search 直达详情
+                    candidate = cachedCandidate
+                    val chapters = fetchDetailShared(
+                        candidate,
+                    ).second
                     matchedIndex = matchChapter(chapters)
                 } else {
                     val page = withContext(Dispatchers.IO) {
@@ -6946,7 +7015,7 @@ class AppState(context: Context) {
                         ) == key
                     }
                     if (hits.isEmpty()) {
-                        return@run null
+                        return@withTimeoutOrNull null
                     }
                     // 同名多条：集数与本源已知集数一致
                     // 者优先，否则认第一条
@@ -6961,20 +7030,22 @@ class AppState(context: Context) {
                                 .ifEmpty { other },
                         ),
                     )
+                    sharedCandidateCache[other + "#" + key] =
+                        candidate
                     val chapters = fetchDetailShared(
                         candidate,
                     ).second
                     matchedIndex = matchChapter(chapters)
                 }
                 if (matchedIndex < 0) {
-                    return@run null
+                    return@withTimeoutOrNull null
                 }
                 val variants = resolveVariants(
                     candidate, matchedIndex,
                     probe = false, priority = 1,
                 ).filter { it.isPlayable }
                 if (variants.isEmpty()) {
-                    return@run null
+                    return@withTimeoutOrNull null
                 }
                 SharedQualityGroup(
                     sourceId = other,
@@ -6996,9 +7067,9 @@ class AppState(context: Context) {
                 null
               }
             }
-            if (group != null) groups.add(group)
+            }
         }
-        return groups
+        return jobs.mapNotNull { it.await() }
     }
 
     // MARK: - 311 抖音锁集静默顶同集（零弹窗预找映射）
@@ -8018,7 +8089,10 @@ class AppState(context: Context) {
                 val ordered = runCatching {
                     VariantGate.order(variants, drama.source.ifEmpty { null })
                 }.getOrNull() ?: return@launch
-                variantCache[key] = ordered to System.currentTimeMillis()
+                // 525 探针结论进缓存时同样重标默认最优，
+                // 不把低档可达线顶成默认
+                variantCache[key] = optimalSmoothDefault(ordered) to
+                    System.currentTimeMillis()
                 DiaryStore.add(
                     "异步探针耗时：《${drama.title}》" +
                         "${System.currentTimeMillis() - startedAt}ms（只更新缓存）",
@@ -8028,6 +8102,63 @@ class AppState(context: Context) {
                 asyncProbing.remove(key)
             }
         }
+    }
+
+    /** 525 画质档归一：quality-v 编码（1079 等线路
+     *  优先级）归到标准档，同档多线才可比稳定性。 */
+    private fun qualityTierOf(quality: Int): Int =
+        listOf(360, 480, 540, 720, 1080, 1440, 2160)
+            .firstOrNull {
+                kotlin.math.abs(it - quality) <= 10
+            } ?: quality
+
+    /**
+     * 525 默认最优且流畅优先（老板定：不管哪个源
+     * 打开都默认最优画质流畅播）：取流 funnel 出口
+     * 统一重标默认——已知画质里最高档优先（探针已
+     * 判不可达的线不进候选，有可达/未探线时不选
+     * 死线），同档内按稳定性排序：探针可达 > 源
+     * 默认线（模块线路优先级）> 明文（系统核直
+     * 播）> 容器已知，同分保持源给顺序。未知画质
+     * 全表/网页外部单变体保持源默认不假造。选定
+     * 项标 isDefault 并排首，其余保序作恢复顺位；
+     * 播放中卡顿由播放页自动降一档（PlayerScreen）。
+     */
+    private fun optimalSmoothDefault(
+        list: List<UiVariant>,
+    ): List<UiVariant> {
+        if (list.size <= 1 ||
+            list.any { it.isExternalOrWeb }
+        ) {
+            return list
+        }
+        val known = list.filter {
+            it.isPlayable && it.url.isNotBlank() &&
+                qualityTierOf(it.quality) > 0
+        }
+        if (known.isEmpty()) return list
+        val pool = known.filter {
+            it.probeReachable != false
+        }.ifEmpty { known }
+        val topTier = pool.maxOf { qualityTierOf(it.quality) }
+        val best = pool.filter {
+            qualityTierOf(it.quality) == topTier
+        }.sortedWith(
+            compareBy<UiVariant>(
+                { if (it.probeReachable == true) 0 else 1 },
+                { if (it.isDefault) 0 else 1 },
+                { if (it.decryptionKeyHex.isBlank()) 0 else 1 },
+                { if (it.probeContainer.isNotBlank()) 0 else 1 },
+            ),
+        ).first()
+        return listOf(best.copy(isDefault = true)) +
+            list.filter { it !== best }.map {
+                if (it.isDefault) {
+                    it.copy(isDefault = false)
+                } else {
+                    it
+                }
+            }
     }
 
     /** 后台线程调用：章节由调用方经 detail 合并表备好。 */
@@ -8298,6 +8429,11 @@ class AppState(context: Context) {
                     }.getOrDefault(list)
                 }
             }
+        }.let { list ->
+            // 525 出口统一默认最优流畅（见上），探针/
+            // 门控结论只作同档稳定性排序依据，不再把
+            // 默认压到低档线
+            optimalSmoothDefault(list)
         }
     }
 

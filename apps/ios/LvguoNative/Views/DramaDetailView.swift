@@ -56,6 +56,28 @@ private enum DetailLoadGate {
     }
 }
 
+/// 共用源画质详情缓存（1.0.2）：同源同剧
+/// 的搜索命中+详情集表缓存 10 分钟，切集
+/// 只剩 resolveMedia 一步，面板后台补齐
+/// 不再每集串行重查搜索+详情
+private final class SharedQualityDetailCache {
+    static let shared = SharedQualityDetailCache()
+    private let lock = NSLock()
+    private var entries: [String: (Date, DramaItem, [ChapterItem])] = [:]
+    func get(_ key: String) -> (DramaItem, [ChapterItem])? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries[key],
+              Date().timeIntervalSince(entry.0) <= 600
+        else { return nil }
+        return (entry.1, entry.2)
+    }
+    func set(_ key: String, _ drama: DramaItem,
+             _ chapters: [ChapterItem]) {
+        lock.lock(); defer { lock.unlock() }
+        entries[key] = (Date(), drama, chapters)
+    }
+}
+
 struct DramaDetailView: View {
     let provider: ModuleProvider
     let item: DramaItem
@@ -370,6 +392,11 @@ struct DramaDetailView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
             }
+            // 1.0.2 详情整体宽度约束屏幕内：
+            // 任一子行（海报/演职/选集）都不许
+            // 把滚动内容撑宽于屏，标题按钮不溢出
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
             // build272 底部胶囊改悬浮 overlay
             // （见下），滚动内容底部留出胶囊高
             // 度，最后一块资料不被胶囊盖住；无
@@ -761,7 +788,19 @@ struct DramaDetailView: View {
             && !displayDrama.backdropURL.isEmpty
         let posterRatio: CGFloat = wideOnly
             ? 16.0 / 9.0 : 2.0 / 3.0
-        return ZStack(alignment: .bottomLeading) {
+        // 1.0.2 定框防溢出：Color.clear 按比例
+        // 定死头框，内容 overlay 进框——旧版
+        // ZStack 直接 aspectRatio，磁力源宽幅
+        // 海报图按自身尺寸把 ZStack 撑出屏宽，
+        // 标题左侧被切、内容整体左偏溢出
+        // （老板真机图）；与 CoverFrame 同口径
+        return Color.clear
+            .aspectRatio(posterRatio, contentMode: .fit)
+            .frame(
+                maxWidth: appearance.prefersLargeLayout
+                    ? 560 : .infinity)
+            .overlay {
+        ZStack(alignment: .bottomLeading) {
             if coverText.isEmpty {
                 ZStack {
                     Rectangle().fill(.quaternary)
@@ -876,16 +915,11 @@ struct DramaDetailView: View {
                 maxWidth: .infinity,
                 alignment: .leading)
         }
-        // 头框比例定形（见上 posterRatio）：
-        // 手机整宽 2:3 一整张竖版海报；大布局
-        // 封顶 560 宽居中。简介展开变长时框随
-        // 文字长高，海报仍 .fit 完整居中
-        .frame(
-            maxWidth: appearance.prefersLargeLayout
-                ? 560 : .infinity)
-        .aspectRatio(posterRatio, contentMode: .fit)
-        .frame(maxWidth: .infinity, alignment: .center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+            .clipped()
     }
 
     /// 操作行（161 参考布局）：收藏/下载
@@ -1173,7 +1207,7 @@ struct DramaDetailView: View {
                       other.manifest.adult != true,
                       let page = try? await other.search(
                         page: 1, query: drama.title,
-                        timeout: 12)
+                        timeout: 6)
                 else { continue }
                 // 同名命中逐条试（至多 3 条，防同
                 // 名不同剧把头像查错人：标题归一
@@ -2755,23 +2789,35 @@ struct DramaDetailView: View {
                           other.manifest.adult != true
                     else { continue }
                     do {
-                        let page = try await other.search(
-                            page: 1,
-                            query: sessionDrama.title,
-                            timeout: 12)
-                        guard let hit = page.items.first(
-                            where: {
-                                SharedLibrary
-                                    .normalizeTitle($0.title)
-                                    == titleKey
-                            }) else {
-                            DiaryStore.shared.add(
-                                "共用源画质：\(other.manifest.name)"
-                                    + " 没有《\(sessionDrama.title)》，不显示")
-                            continue
+                        let cacheKey = otherId + "|"
+                            + titleKey
+                        let detail: (drama: DramaItem,
+                                     chapters: [ChapterItem])
+                        if let cached = SharedQualityDetailCache
+                            .shared.get(cacheKey) {
+                            detail = cached
+                        } else {
+                            let page = try await other.search(
+                                page: 1,
+                                query: sessionDrama.title,
+                                timeout: 6)
+                            guard let hit = page.items.first(
+                                where: {
+                                    SharedLibrary
+                                        .normalizeTitle($0.title)
+                                        == titleKey
+                                }) else {
+                                DiaryStore.shared.add(
+                                    "共用源画质：\(other.manifest.name)"
+                                        + " 没有《\(sessionDrama.title)》，不显示")
+                                continue
+                            }
+                            detail = try await other
+                                .detail(sourceId: hit.sourceId)
+                            SharedQualityDetailCache.shared.set(
+                                cacheKey, detail.drama,
+                                detail.chapters)
                         }
-                        let detail = try await other
-                            .detail(sourceId: hit.sourceId)
                         let chapters = detail.chapters
                         let targetIndex: Int?
                         if let targetNumber {

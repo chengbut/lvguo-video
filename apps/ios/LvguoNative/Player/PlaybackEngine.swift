@@ -6437,6 +6437,11 @@ final class PlaybackEngine: ObservableObject {
     /// 经回环代理取流且代理还在进字节时，每到点延长
     /// 一轮 8 秒，最多 3 次；每次打开由 arm 归零
     private var firstFrameWatchdogExtensions = 0
+    /// 卡顿降档记账（1.0.2 老板定默认最优且
+    /// 流畅优先）：60 秒内 stall 满 3 次自动降
+    /// 一档画质重开（同源下一档），降过清零
+    /// 重新记账；无更低档不降
+    private var stallTimestamps: [Date] = []
     /// 无解码表面悬停已记账（2.3.3，问题 1）：每装载
     /// 每轮悬停只落一行，防影子久置离屏时 8 秒一行
     /// 刷日记；load() 复位，表面挂上时复位
@@ -11528,6 +11533,30 @@ final class PlaybackEngine: ObservableObject {
                         continue
                     }
                 }
+                // 磁力回环流首帧延长（1.0.2）：回环
+                // 流直连 127.0.0.1 不走代理，上面两
+                // 条字节存活延长都认不出它，旧版 8
+                // 秒硬切进恢复链、同流重装三轮落失
+                // 败（日记 #820）。磁力仍在下载
+                // （速度>0）就延长一轮，共用延长计
+                // 数但上限放宽到 7 次（约 64 秒）；
+                // 无速度不延长，照旧落锤
+                if self.currentRequest?.isMagnetStream
+                    == true,
+                   self.firstFrameWatchdogExtensions < 7,
+                   MagnetPlaybackCoordinator.shared
+                       .downloadRate > 0 {
+                    self.firstFrameWatchdogExtensions += 1
+                    DiaryStore.shared.add(
+                        "起播首帧看门狗：磁力仍在下载"
+                            + "（\(MagnetPlaybackCoordinator.shared.downloadRate / 1024) KB/s），"
+                            + "延长等待（第 \(self.firstFrameWatchdogExtensions) 次）"
+                    )
+                    waitStart = Date()
+                    stormSampleBytes = -1
+                    stormSampleStart = nil
+                    continue
+                }
                 // 本地流系统内核字节存活延长（日记
                 // #555/#557）：旧版延长只给了软件内核，
                 // AVPlayer 这边 8 秒硬切——字节明明在
@@ -14626,13 +14655,65 @@ final class PlaybackEngine: ObservableObject {
     /// stall 通知本体（187 从观察者闭包抽出单独
     /// type-check，逻辑逐字不变）：加深前向缓冲，
     /// 1 秒后抢恢复
+    /// 卡顿自动降一档（1.0.2）：当前档以下最
+    /// 高一档的可播变体（同源优先，源序即健康
+    /// 排行），同位置重开；磁力/本地流/无更低
+    /// 档不降回 false。手动选过的档同样降——
+    /// 流畅优先是老板定口径
+    private func downgradeQualityForStall() -> Bool {
+        guard let request = currentRequest,
+              !request.isMagnetStream,
+              !request.isLocal,
+              request.variants.count > 1
+        else { return false }
+        let currentTier = request.currentVariant?
+            .displayQuality
+            ?? request.quality
+        let lower = request.variants
+            .filter {
+                $0.isPlayable
+                    && $0.displayQuality < currentTier
+                    && $0.displayQuality > 0
+            }
+            .sorted {
+                $0.displayQuality > $1.displayQuality
+            }
+        guard let target = lower.first else {
+            return false
+        }
+        DiaryStore.shared.add(
+            "卡顿自动降档：60 秒内多次卡顿，"
+                + "\(currentTier)P → "
+                + "\(target.displayQuality)P 同位置重开"
+        )
+        var reopen = request.withVariant(target)
+        if currentTime > 1 {
+            reopen.startPosition = currentTime
+        }
+        load(reopen, autoplay: true, isSwitch: true)
+        return true
+    }
+
     private func handlePlaybackStalled(
         item: AVPlayerItem, generation: Int
     ) {
         guard intentToPlay, !didShutdown, !loadRetired,
               generation == loadGeneration,
               player.currentItem === item else { return }
-        // 卡顿自适应不降画质：加深前向缓冲兜抖动
+        // 卡顿记账（1.0.2）：60 秒内满 3 次降一
+        // 档（见 downgradeQualityForStall），先记
+        // 账再走既有加深缓冲自愈；降档成功则不
+        // 再抢恢复旧条目
+        let now = Date()
+        stallTimestamps = stallTimestamps.filter {
+            now.timeIntervalSince($0) <= 60
+        } + [now]
+        if stallTimestamps.count >= 3,
+           downgradeQualityForStall() {
+            stallTimestamps = []
+            return
+        }
+        // 卡顿自适应：加深前向缓冲兜抖动
         let deepened: TimeInterval = min(
             30, item.preferredForwardBufferDuration + 5)
         item.preferredForwardBufferDuration = deepened

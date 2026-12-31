@@ -673,8 +673,7 @@ struct HomeView: View {
             // Hero 高：屏高约 55%（预览合同 04 顶部
             // 沉浸区占比），保底 380 不挤标题简介、
             // 封顶 560 防大屏手机 Hero 占满首屏
-            let heroHeight = min(
-                max(geo.size.height * 0.55, 380), 560)
+            let heroHeight = geo.size.height * 0.5
             // Hero 是否真上屏（开关+条目数+无错误
             // 横幅顶在上方）：决定页头白字压图还是
             // 实底、内容顶部是否给悬浮页头让位
@@ -790,10 +789,7 @@ struct HomeView: View {
                             // 恢复源胶囊
                             if categoryBarPinned,
                                !categories.isEmpty {
-                                stickyCategoryBar
-                                    .transition(.opacity
-                                        .combined(with:
-                                            .move(edge: .top)))
+stickyCategoryBar
                             } else {
                                 catTVHeader(
                                     provider: provider,
@@ -891,12 +887,6 @@ struct HomeView: View {
         .padding(.top, 2)
         .padding(.bottom, 8)
         .background {
-            if solid {
-                Rectangle()
-                    .fill(.ultraThinMaterial)
-                    .ignoresSafeArea(
-                        .container, edges: [.top])
-            }
             // build272 老板定：Hero 区内不再铺
             // 顶部灰/黑渐变遮挡大海报，源名靠
             // 双层阴影、圆钮靠自身玻璃保可读；
@@ -1448,7 +1438,6 @@ struct HomeView: View {
         horizontalPadding: CGFloat
     ) -> some View {
         let major = effectiveMajor
-        let subs = subcategories(of: major)
         return VStack(spacing: 2) {
             // 大类一排：六个等宽，不横滚
             HStack(spacing: 4) {
@@ -1494,74 +1483,9 @@ struct HomeView: View {
             }
             .padding(.horizontal, 6)
             .frame(height: 38)
-            // 子类一排：当前大类子类横滚，选中
-            // 跟随滚动居中（左右滑切类同路）
-            ScrollViewReader { chipProxy in
-                ScrollView(
-                    .horizontal, showsIndicators: false
-                ) {
-                    LazyHStack(spacing: 6) {
-                        ForEach(subs) { category in
-                            Button {
-                                // 记大类上下文：在
-                                // 全部里点子类不收
-                                // 窄子类行
-                                selectedMajorName = major
-                                selectCategory(category.id)
-                            } label: {
-                                Text(category.name)
-                                    .font(.footnote
-                                        .weight(.bold))
-                                    .foregroundStyle(
-                                        selectedCategory
-                                            == category.id
-                                            ? Color.black
-                                            : Color.white
-                                                .opacity(0.95))
-                                    .shadow(
-                                        color:
-                                            selectedCategory
-                                                == category.id
-                                                ? .clear
-                                                : .black
-                                                    .opacity(
-                                                        0.55),
-                                        radius: 3, y: 1)
-                                    .lineLimit(1)
-                                    .padding(
-                                        .horizontal, 12)
-                                    .frame(height: 32)
-                                    .background(
-                                        selectedCategory
-                                            == category.id
-                                            ? Color.white
-                                            : Color.white
-                                                .opacity(
-                                                    0.14),
-                                        in: Capsule())
-                                    .frame(height: 40)
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .id(category.id)
-                        }
-                    }
-                    .padding(.horizontal, 6)
-                    .frame(height: 40)
-                }
-                .frame(height: 40)
-                .onChange(of: selectedCategory) {
-                    _, newId in
-                    withAnimation(GlassAnim.select) {
-                        chipProxy.scrollTo(
-                            newId, anchor: .center)
-                    }
-                }
-            }
-            .frame(height: 40)
         }
         .padding(.vertical, 3)
-        .frame(height: 86)
+        .frame(height: 46)
         // 玻璃加深：regular 实体玻璃 + 黑色调，
         // 压任何海报都看得清白字；描边给胶囊
         // 轮廓，阴影与海报分层
@@ -2101,7 +2025,7 @@ struct HomeView: View {
                 } action: { _, minY in
                     // 碰顶触发：条顶滚到页头下方即挂
                     // 最上面；回滚上来自动撤下
-                    let pinned = minY < 64
+                    let pinned = minY <= 58
                     if pinned != categoryBarPinned {
                         withAnimation(GlassAnim.fade) {
                             categoryBarPinned = pinned

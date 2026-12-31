@@ -2988,11 +2988,29 @@ struct PlayerPage: View {
     /// 尽自落失败页）优先；取址阶段链未启动，照旧
     private func armLoadingWatchdog() {
         loadingWatchdog?.cancel()
+        // 1.0.2 磁力等待：记下武装时的加载文案，
+        // 30 秒到点时文案已推进（片头百分比上涨/
+        // 阶段变化）说明有进度，续等不落失败页；
+        // 只有文案 30 秒纹丝不动（无进度）才落锤。
+        // 日记 #818：片头 50%·14 节点·793KB/s
+        // 正在下，被通用 30 秒看门狗杀掉
+        let armedMessage = engine.loadingMessage
         loadingWatchdog = Task {
             try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard !Task.isCancelled else { return }
             guard initialResolving || engine.phase == .loading
             else { return }
+            if !initialResolving,
+               Self.loadingProgressAdvanced(
+                   from: armedMessage,
+                   to: engine.loadingMessage) {
+                DiaryStore.shared.add(
+                    "播放页加载看门狗：加载有进度"
+                        + "（「\(engine.loadingMessage)」），续等"
+                )
+                armLoadingWatchdog()
+                return
+            }
             if !initialResolving,
                engine.recoveryChainActiveWithinBudget {
                 DiaryStore.shared.add(
@@ -3028,6 +3046,27 @@ struct PlayerPage: View {
     private func cancelLoadingWatchdog() {
         loadingWatchdog?.cancel()
         loadingWatchdog = nil
+    }
+
+    /// 加载进度是否推进：磁力文案比片头百分比
+    /// （百分比涨才算推进，速度抖动不算，防永
+    /// 不超时）；其余文案变化即阶段推进
+    private static func loadingProgressAdvanced(
+        from old: String, to new: String
+    ) -> Bool {
+        if old == new { return false }
+        func headPercent(_ text: String) -> Int? {
+            guard let range = text.range(of: "片头 "),
+                  let end = text[range.upperBound...]
+                      .firstIndex(of: "%")
+            else { return nil }
+            return Int(text[range.upperBound..<end])
+        }
+        if let oldPercent = headPercent(old),
+           let newPercent = headPercent(new) {
+            return newPercent > oldPercent
+        }
+        return true
     }
 
     /// 取址结果（修复轮 31）：超时与取址失败分开报错
@@ -4143,18 +4182,11 @@ struct PlayerPage: View {
                 : expanded.sorted {
                     $0.quality > $1.quality
                 }
-            var titleTotals: [String: Int] = [:]
-            for variant in sorted {
-                titleTotals[variant.label, default: 0] += 1
-            }
-            var seen: [String: Int] = [:]
             for (index, variant) in sorted.enumerated() {
-                var shortTitle = variant.label
-                if (titleTotals[shortTitle] ?? 0) > 1 {
-                    let line = (seen[shortTitle] ?? 0) + 1
-                    seen[shortTitle] = line
-                    shortTitle = "\(shortTitle) · 线路\(line)"
-                }
+                // 1.0.2 老板定：选项默认只显示画质
+                // （如 1080P），不显示线路名/线路N
+                let shortTitle = variant.quality > 0
+                    ? "\(variant.displayQuality)P" : "默认"
                 let isCurrent =
                     variant.sourceId == request.sourceId
                     && variant.url == request.url
@@ -6842,7 +6874,8 @@ func qualityDisplayOptions(
             index, variant in
             makeQualityDisplayOption(
                 variant: variant,
-                shortTitle: variant.label,
+                shortTitle: variant.quality > 0
+                    ? "\(variant.displayQuality)P" : "默认",
                 sourceName: variant.sourceName,
                 isCurrent: variant.url == request.url
                     && variant.playlistText
@@ -6874,25 +6907,12 @@ func qualityDisplayOptions(
     // 靠名字区分（超清2 · 1080P），无名才标
     // 线路N（N 为该档内序号）；标题仍重名
     // （同名同档两条）同样补线路N 消歧
-    var totals: [Int: Int] = [:]
-    var titleTotals: [String: Int] = [:]
-    for variant in sorted {
-        totals[variant.displayQuality, default: 0] += 1
-        titleTotals[variant.label, default: 0] += 1
-    }
-    var seen: [Int: Int] = [:]
     let options = sorted.enumerated().map { index, variant in
-        let tier = variant.displayQuality
-        let line = (seen[tier] ?? 0) + 1
-        seen[tier] = line
-        var shortTitle = variant.label
-        let unnamed = variant.lineName
-            .trimmingCharacters(
-                in: .whitespacesAndNewlines).isEmpty
-        if (totals[tier] ?? 0) > 1,
-           unnamed || (titleTotals[shortTitle] ?? 0) > 1 {
-            shortTitle = "\(variant.label) · 线路\(line)"
-        }
+        // 1.0.2 老板定：选项默认只显示画质
+        // （如 1080P），不显示线路名/线路N；
+        // 同档多线胶囊同字，选中对勾区分当前
+        let shortTitle = variant.quality > 0
+            ? "\(variant.displayQuality)P" : "默认"
         // 当前变体按本体匹配：切备用线路认领新
         // 变体后 quality 随之换，但旧请求 quality
         // 可能还停在旧档，地址本体才是真值

@@ -217,6 +217,165 @@ private val VIDEO_FIT_KEYS = listOf(
     "auto", "stretch", "crop", "fitWidth", "fitHeight", "original", "4:3", "16:9",
 )
 
+/** 525 画质档归一：quality-v 编码（1079 等线路
+ *  优先级）归标准档，同档多线才可比稳定性。 */
+private fun qualityTierOf(quality: Int): Int =
+    listOf(360, 480, 540, 720, 1080, 1440, 2160)
+        .firstOrNull { abs(it - quality) <= 10 } ?: quality
+
+/**
+ * 525 选项只显画质（老板定）：1080P 式标签，
+ * 不带线路名（超清2/极速蓝光等只留内部 lineName
+ * 作坏线记账，不进选项）。未知档显「自动」，
+ * 网页/外部官方播放入口保留其原标签（非线路名）。
+ */
+private fun qualityOnlyLabelOf(v: UiVariant): String {
+    val tier = qualityTierOf(v.quality)
+    if (tier > 0) return tier.toString() + "P"
+    val raw = v.label.trim()
+    Regex("(?i)(\\d{3,4})\\s*P").find(raw)?.let {
+        return qualityTierOf(
+            it.groupValues[1].toInt(),
+        ).toString() + "P"
+    }
+    Regex("(?i)\\b(8K|4K|2K)\\b").find(raw)?.let {
+        return it.groupValues[1].uppercase()
+    }
+    return if (v.isExternalOrWeb) {
+        raw.ifEmpty { "自动" }
+    } else {
+        "自动"
+    }
+}
+
+private fun hostOfUrl(url: String): String =
+    runCatching { java.net.URI(url).host ?: "" }
+        .getOrDefault("")
+
+private fun siteKeyOfVariant(v: UiVariant): String =
+    v.siteId.trim().ifEmpty { v.lineName.trim() }
+
+/**
+ * 525 同档稳定性排序（速度/稳定性优先）：探针可达
+ * > 非本会话坏线 > 非死主机 > 源默认线（模块线路
+ * 优先级）> 明文（系统核直播）> 容器已知；同分
+ * 保持源给顺序（sortedWith 稳定排序）。
+ */
+private fun smoothSortedVariants(
+    variants: List<UiVariant>,
+    excludedUrls: Set<String> = emptySet(),
+    deadHosts: Set<String> = emptySet(),
+    failedSiteKeys: Set<String> = emptySet(),
+): List<UiVariant> = variants.sortedWith(
+    compareBy<UiVariant>(
+        { if (it.probeReachable == true) 0 else 1 },
+        {
+            val key = siteKeyOfVariant(it)
+            if (key.isEmpty() || key !in failedSiteKeys) {
+                0
+            } else {
+                1
+            }
+        },
+        { if (hostOfUrl(it.url) in deadHosts) 1 else 0 },
+        { if (it.isDefault) 0 else 1 },
+        { if (it.decryptionKeyHex.isBlank()) 0 else 1 },
+        { if (it.probeContainer.isNotBlank()) 0 else 1 },
+    ),
+).filter { it.url !in excludedUrls }
+
+/**
+ * 525 默认最优且流畅优先：已知画质最高档（capTier
+ * 为卡顿降档后的会话上限，>0 时不超它；全表高于
+ * 上限时取最低档），同档按稳定性排序取首。探针
+ * 已判不可达的线有替代时不选。未知画质全表保持
+ * 源默认（不假造档位），网页/外部认源默认。
+ */
+private fun optimalVariant(
+    variants: List<UiVariant>,
+    capTier: Int = 0,
+    excludedUrls: Set<String> = emptySet(),
+    deadHosts: Set<String> = emptySet(),
+    failedSiteKeys: Set<String> = emptySet(),
+): UiVariant? {
+    val playable = variants.filter {
+        it.isPlayable && it.url.isNotBlank() &&
+            it.url !in excludedUrls
+    }
+    if (playable.isEmpty()) return null
+    if (playable.any { it.isExternalOrWeb }) {
+        return playable.firstOrNull { it.isDefault }
+            ?: playable.first()
+    }
+    val known = playable.filter {
+        qualityTierOf(it.quality) > 0
+    }
+    if (known.isEmpty()) {
+        return playable.firstOrNull { it.isDefault }
+            ?: playable.first()
+    }
+    val pool = known.filter {
+        it.probeReachable != false
+    }.ifEmpty { known }
+    val tiers = pool.map { qualityTierOf(it.quality) }
+        .distinct().sorted()
+    val targetTier = if (capTier > 0) {
+        tiers.lastOrNull { it <= capTier } ?: tiers.first()
+    } else {
+        tiers.last()
+    }
+    return smoothSortedVariants(
+        pool.filter {
+            qualityTierOf(it.quality) == targetTier
+        },
+        excludedUrls, deadHosts, failedSiteKeys,
+    ).firstOrNull()
+}
+
+/** 525 卡顿降一档：当前档下一档里最稳的线，无下档回空。 */
+private fun downgradeVariant(
+    variants: List<UiVariant>,
+    currentTier: Int,
+    excludedUrls: Set<String> = emptySet(),
+    deadHosts: Set<String> = emptySet(),
+    failedSiteKeys: Set<String> = emptySet(),
+): UiVariant? {
+    val lower = variants.filter {
+        it.isPlayable && it.url.isNotBlank() &&
+            it.url !in excludedUrls &&
+            it.probeReachable != false &&
+            qualityTierOf(it.quality) in 1 until currentTier
+    }
+    if (lower.isEmpty()) return null
+    val targetTier = lower.maxOf {
+        qualityTierOf(it.quality)
+    }
+    return smoothSortedVariants(
+        lower.filter {
+            qualityTierOf(it.quality) == targetTier
+        },
+        excludedUrls, deadHosts, failedSiteKeys,
+    ).firstOrNull()
+}
+
+/**
+ * 525 面板同画质多线折叠成一颗（选项只显画质，
+ * 同档多颗同名芯片无意义）：每档留最稳代表线，
+ * 当前播线在该档时留当前线保选中态；按档位
+ * 从高到低排，未知「自动」垫底。
+ */
+private fun collapseQualityVariants(
+    variants: List<UiVariant>,
+    currentUrl: String?,
+): List<UiVariant> =
+    variants.filter { it.isPlayable }
+        .groupBy { qualityOnlyLabelOf(it) }
+        .values.map { items ->
+            items.firstOrNull { it.url == currentUrl }
+                ?: smoothSortedVariants(items).first()
+        }
+        .sortedByDescending { qualityTierOf(it.quality) }
+
 /**
  * 播放页（Media3 ExoPlayer）：播放/暂停、进度、±10秒、倍速、画质常显与切换、
  * 选集、8 档画面比例、定时停止、锁定、手势
@@ -286,8 +445,27 @@ fun PlayerScreen(
 ) {
     val context = LocalContext.current
     var chapterIndex by remember(request.drama.id) { mutableIntStateOf(request.chapterIndex) }
+    // 525 手动选档标记 + 卡顿降档会话上限：手动选过
+    // 的档切集延续且不被自动降档改；未手动时默认
+    // 最优流畅（optimalVariant），卡顿降一档后上限
+    // 记到本剧会话，后续集不再从过高档起播反复卡
+    var userPickedQuality by remember(request.drama.id) {
+        mutableStateOf(false)
+    }
+    var autoQualityCap by remember(request.drama.id) {
+        mutableIntStateOf(0)
+    }
     var variantIndex by remember(request.variants) {
-        mutableIntStateOf(request.variants.indexOfFirst { it.isDefault && it.isPlayable }.let { if (it >= 0) it else request.variants.indexOfFirst { v -> v.isPlayable }.coerceAtLeast(0) })
+        // 525 打开默认最优画质流畅线（不管哪个源），
+        // 不再只认源默认线（源默认常是低档/慢线）
+        mutableIntStateOf(
+            optimalVariant(request.variants, autoQualityCap)
+                ?.let { request.variants.indexOf(it) }
+                ?.takeIf { it >= 0 }
+                ?: request.variants.indexOfFirst {
+                    it.isPlayable
+                }.coerceAtLeast(0),
+        )
     }
     var playing by remember { mutableStateOf(false) }
     // 播放意图（用户/自动播放要播）：缓冲中 playing=false
@@ -358,9 +536,10 @@ fun PlayerScreen(
     var showSettings by remember { mutableStateOf(false) }
     // 305 点画质只弹画质、点倍速只弹倍速（不再开整设置面板/轮换）
     var showQualityPanel by remember { mutableStateOf(false) }
-    // 521 共用画质分组（手机专用）：开画质面板才加载，
-    // 按集缓存单份，切集作废（见下方 LaunchedEffect），
-    // TV 永不加载、面板保持原折叠逻辑
+    // 525 共用画质分组（手机专用）：当前源秒显、
+    // 共用源后台异步补（首帧后预取+开面板触发），
+    // 按集缓存整表（切集回来秒显不重查），TV 永不
+    // 加载、面板保持原折叠逻辑
     var sharedQualityGroups by remember {
         mutableStateOf<List<SharedQualityGroup>>(emptyList())
     }
@@ -369,6 +548,14 @@ fun PlayerScreen(
     }
     var sharedQualityLoading by remember {
         mutableStateOf(false)
+    }
+    var sharedQualityCache by remember(request.drama.id) {
+        mutableStateOf<Map<Int, List<SharedQualityGroup>>>(
+            emptyMap(),
+        )
+    }
+    val sharedQualityInFlight = remember(request.drama.id) {
+        mutableSetOf<Int>()
     }
     var showSpeedPanel by remember { mutableStateOf(false) }
     // 461 定时顶栏直达面板（对齐 iOS 顶栏定时胶囊）
@@ -501,37 +688,28 @@ fun PlayerScreen(
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
     }
-    // 521 当前播变体实际画质：轨道宽高算实际档，
-    // correctedQualityLabel 纠正名义标签（名义 720
-    // 实际 1080 显 1080）；拿不到实际档保留名义，
-    // 未知标签回填真实高（439 口径）。只许用于当前
-    // 播变体（底栏钮/面板选中线/TV 角标），非当前线
-    // 用 nominalQualityLabelOf 显名义不假造。
+    // 525 当前播变体实际画质只显画质：轨道宽高算
+    // 实际档（名义 720 实际 1080 显 1080P），拿不
+    // 到实际档显名义档，未知回填真实高（439 口径）。
+    // 只许用于当前播变体（底栏钮/面板选中/TV 角
+    // 标），非当前线用 nominalQualityLabelOf。
     fun qualityLabelOf(v: UiVariant): String {
         val tier = actualQualityTier(
             videoWidthPx, videoHeightPx,
         )
-        if (tier > 0) {
-            return correctedQualityLabel(
-                v.label, v.quality, tier,
-            )
+        if (tier > 0) return tier.toString() + "P"
+        if (qualityTierOf(v.quality) <= 0 &&
+            videoHeightPx > 0 && !v.isExternalOrWeb
+        ) {
+            return qualityTierOf(videoHeightPx)
+                .toString() + "P"
         }
-        val raw = v.label.trim()
-        val unknown = raw.isEmpty() || "未知" in raw ||
-            raw.equals("unknown", true) || v.quality <= 0 &&
-            raw.none { it.isDigit() }
-        return if (unknown && videoHeightPx > 0) {
-            "${videoHeightPx}P"
-        } else {
-            raw.ifEmpty { "自动" }
-        }
+        return qualityOnlyLabelOf(v)
     }
 
-    /** 521 非当前线名义标签：源给什么显什么，不纠正。 */
+    /** 525 非当前线名义画质：只显画质不显线路名。 */
     fun nominalQualityLabelOf(v: UiVariant): String =
-        v.label.trim().ifEmpty {
-            if (v.quality > 0) "${v.quality}P" else "自动"
-        }
+        qualityOnlyLabelOf(v)
     var overrideVariant by remember { mutableStateOf<UiVariant?>(null) }
     var overrideChapter by remember { mutableIntStateOf(-1) }
     var loadTick by remember { mutableIntStateOf(0) }
@@ -712,26 +890,23 @@ fun PlayerScreen(
                 .getOrDefault(emptyList())
             // 窥探期间已切集/已释放/已有更新的预开：本轮作废
             if (gen != shadow.generation) return@launch
-            // 影子按延续画质挑档（同档优先、无同档取不
-            // 高于它的最高档），免接管后又因画质不符重装
+            // 525 影子挑档与正播同口径：手动档延续
+            // （同档最稳线、无同档取不高于它的最高
+            // 档），未手动默认最优流畅（受卡顿降档
+            // 上限约束），免接管后画质不符重装
             val playable = variants.filter {
                 it.url.isNotBlank() && it.isPlayable
             }
-            val v = if (preferredQuality > 0) {
-                playable.firstOrNull {
-                    it.quality == preferredQuality
-                } ?: playable.filter {
-                    it.quality in 1..preferredQuality
-                }.maxByOrNull { it.quality }
-                    ?: playable.filter { it.quality > 0 }
-                        .minByOrNull { it.quality }
-                    ?: playable.firstOrNull()
+            val v = if (userPickedQuality &&
+                preferredQuality > 0
+            ) {
+                optimalVariant(
+                    playable,
+                    capTier = qualityTierOf(preferredQuality),
+                )
             } else {
-                null
-            } ?: variants.firstOrNull {
-                it.isDefault && it.url.isNotBlank()
-            } ?: variants.firstOrNull { it.url.isNotBlank() }
-                ?: return@launch
+                optimalVariant(playable, autoQualityCap)
+            } ?: return@launch
             if (shadow.player != null && shadow.chapter == chapter &&
                 shadow.url == v.url
             ) {
@@ -1279,32 +1454,40 @@ fun PlayerScreen(
         videoWidthPx = 0
         videoHeightPx = 0
     }
-    // 切集画质恢复：新集变体到达后挑延续档（同档优先、
-    // 无同档取不高于它的最高档、再无取最低已知档），
-    // 只在切集待恢复时执行一次，不干扰同集手动选档/恢复链
+    // 525 切集画质恢复：手动档延续（同档最稳线、
+    // 无同档取不高于它的最高档），未手动每集默认
+    // 最优流畅（受卡顿降档上限约束）。只在切集待
+    // 恢复时执行一次，不干扰同集手动选档/恢复链；
+    // 影子已接管本集时影子即同口径挑的线，不再改
     LaunchedEffect(
         request.variants, request.variantsChapterIndex,
         chapterIndex, pendingQualityRestore,
     ) {
-        if (!pendingQualityRestore || preferredQuality <= 0 ||
+        if (!pendingQualityRestore ||
             request.variantsChapterIndex != chapterIndex ||
             request.variants.isEmpty() ||
             overrideVariant != null
         ) {
             return@LaunchedEffect
         }
-        val indexed = request.variants.withIndex()
-            .filter { it.value.isPlayable }
-        val pick = indexed.firstOrNull {
-            it.value.quality == preferredQuality
-        } ?: indexed.filter {
-            it.value.quality in 1..preferredQuality
-        }.maxByOrNull { it.value.quality }
-            ?: indexed.filter { it.value.quality > 0 }
-                .minByOrNull { it.value.quality }
+        if (shadow.adoptedChapter == chapterIndex) {
+            pendingQualityRestore = false
+            return@LaunchedEffect
+        }
+        val cap = if (userPickedQuality &&
+            preferredQuality > 0
+        ) {
+            qualityTierOf(preferredQuality)
+        } else {
+            autoQualityCap
+        }
+        val chosen = optimalVariant(request.variants, cap)
         pendingQualityRestore = false
-        if (pick != null && pick.index != variantIndex) {
-            variantIndex = pick.index
+        if (chosen != null) {
+            val index = request.variants.indexOf(chosen)
+            if (index >= 0 && index != variantIndex) {
+                variantIndex = index
+            }
         }
     }
     // 截流变体真出首帧登记成功：防横跳不锁成功重进
@@ -1352,12 +1535,15 @@ fun PlayerScreen(
         } else {
             variant?.quality ?: 0
         }
-        // 已有延续档（用户选过）不被恢复链降档后的
-        // 当前档覆盖；没有才以当前档为延续档
-        if (preferredQuality <= 0 && curQuality > 0) {
+        // 525 手动档才延续（不被恢复/降档后的当前
+        // 档覆盖）；未手动不把自动档钉成延续档，新
+        // 集照默认最优流畅挑（卡顿上限仍约束）
+        if (userPickedQuality &&
+            preferredQuality <= 0 && curQuality > 0
+        ) {
             preferredQuality = curQuality
         }
-        pendingQualityRestore = preferredQuality > 0
+        pendingQualityRestore = true
         intentPlaying = wasIntentPlaying
         // 切集作废未提交 scrub，防旧集目标落到新集/预览卡死
         tvClearScrub()
@@ -1505,10 +1691,58 @@ fun PlayerScreen(
         loadTick++
     }
 
-    // 521 共用画质加载：手机开画质面板（快捷弹窗或
-    // 设置面板）才查，本地下载不查；按集缓存，切集
-    // 作废重查（effect 键含 chapterIndex，旧集加载
-    // 随切集取消不回写）。TV 不加载。
+    // 525 共用画质后台补齐：开面板/首帧后预取都走
+    // 这里。缓存命中直接回填秒显；未命中后台查
+    // （AppState 内各源并行+缓存+去重），面板不
+    // 等它——当前源组先秒显，共用组到了再合并补
+    // 上。切集后旧集结果只进缓存不串显新集。
+    suspend fun loadSharedQuality(chapter: Int) {
+        if (isTv || request.chapterVariants.isNotEmpty()) {
+            return
+        }
+        sharedQualityCache[chapter]?.let { cached ->
+            if (chapter == chapterIndex) {
+                sharedQualityGroups = cached
+                sharedQualityChapter = chapter
+                sharedQualityLoading = false
+            }
+            return
+        }
+        if (!sharedQualityInFlight.add(chapter)) return
+        if (chapter == chapterIndex) {
+            sharedQualityLoading = true
+        }
+        try {
+            val label = request.chapters
+                .getOrNull(chapter)?.episodeLabel ?: ""
+            val groups = onLoadSharedQuality(chapter, label)
+            // 空结果不进 UI 缓存：开面板可重试（AppState
+            // 60 秒负缓存防打源），不把失败钉死整集
+            if (groups.isNotEmpty()) {
+                sharedQualityCache =
+                    sharedQualityCache + (chapter to groups)
+            }
+            if (chapter == chapterIndex) {
+                sharedQualityGroups = groups
+                sharedQualityChapter = chapter
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 共用查失败静默：面板只显当前源组，不缓存
+            // 失败（AppState 侧有 60 秒负缓存防打源）
+            if (chapter == chapterIndex) {
+                sharedQualityGroups = emptyList()
+                sharedQualityChapter = chapter
+            }
+        } finally {
+            sharedQualityInFlight.remove(chapter)
+            if (chapter == chapterIndex) {
+                sharedQualityLoading = false
+            }
+        }
+    }
+    // 开面板触发补齐（缓存命中即秒齐，未命中后台补）
     LaunchedEffect(
         showQualityPanel, showSettings, chapterIndex, isTv,
     ) {
@@ -1516,85 +1750,84 @@ fun PlayerScreen(
         if (!showQualityPanel && !showSettings) {
             return@LaunchedEffect
         }
+        loadSharedQuality(chapterIndex)
+    }
+    // 525 首帧后后台预取共用画质：延后 2.5 秒不抢
+    // 起播带宽/实例池，用户开面板时多半已补齐；
+    // 切集/重装取消本轮（AppState 后台请求不中断，
+    // 结果进其缓存），同集只查一轮靠缓存+在途集
+    LaunchedEffect(chapterIndex, firstFrameSeen, isTv) {
+        if (isTv || !firstFrameSeen) return@LaunchedEffect
         if (request.chapterVariants.isNotEmpty()) {
             return@LaunchedEffect
         }
-        if (sharedQualityChapter == chapterIndex) {
+        if (sharedQualityCache.containsKey(chapterIndex)) {
             return@LaunchedEffect
         }
-        sharedQualityGroups = emptyList()
-        sharedQualityLoading = true
-        try {
-            val label = request.chapters
-                .getOrNull(chapterIndex)
-                ?.episodeLabel ?: ""
-            val groups = onLoadSharedQuality(
-                chapterIndex, label,
-            )
-            sharedQualityGroups = groups
-            sharedQualityChapter = chapterIndex
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // 共用查失败静默：面板回落本源分组
-            sharedQualityGroups = emptyList()
-            sharedQualityChapter = chapterIndex
-        } finally {
-            sharedQualityLoading = false
-        }
-    }
-    // 切集作废共用缓存（面板开着切集也先清，防旧集
-    // 分组串显新集；新集开面板再查）
-    LaunchedEffect(chapterIndex) {
-        if (sharedQualityChapter != -1 &&
-            sharedQualityChapter != chapterIndex
-        ) {
-            sharedQualityGroups = emptyList()
-            sharedQualityChapter = -1
-        }
+        delay(2_500L)
+        loadSharedQuality(chapterIndex)
     }
 
     /**
-     * 521 手机画质分组（快捷弹窗+设置面板共用）：
-     * 源名大字第一行、画质一行三颗等宽、每条变体
-     * 一颗不折叠（聚合多线全显）；重名补线路名/序号；
-     * 选中按源+URL 判，当前播线标签用实际档纠正、
-     * 非当前线显名义。点线走 overrideVariant+
-     * reloadWith，保留进度与暂停意图（不强制播放）。
-     * 共用未加载/未勾选时回落本源单组同格式。
+     * 525 手机画质分组（快捷弹窗+设置面板共用）：
+     * 当前源组恒第一组秒显（不等待共用源），共用
+     * 源组后台补齐后合并追加、不整表替换跳位；
+     * 每组同画质多线折叠成一颗最稳代表线，选项
+     * 只显画质（1080P）不显线路名，档位高到低排。
+     * 选中按源+URL 判，当前播线标签用实际档。
+     * 点选记手动档（切集延续、不被自动降档改），
+     * 走 overrideVariant+reloadWith 保留进度与
+     * 暂停意图（不强制播放）。
      */
     @Composable
     fun SharedQualityGroups(closeAfterPick: Boolean) {
         val current = variant
-        val groups = if (
-            sharedQualityChapter == chapterIndex &&
-            sharedQualityGroups.isNotEmpty()
-        ) {
-            sharedQualityGroups
+        // 当前源变体：本集 variants 全表优先，表未到
+        // 至少当前播线一颗，面板打开即有可点选项
+        val ownVariants = when {
+            request.chapterVariants.isEmpty() &&
+                request.variantsChapterIndex ==
+                chapterIndex ->
+                request.variants.filter { it.isPlayable }
+            current != null && current.isPlayable ->
+                listOf(current)
+            else -> emptyList()
+        }
+        val ownGroup = if (ownVariants.isEmpty()) {
+            null
         } else {
-            val own = when {
-                request.chapterVariants.isEmpty() &&
-                    request.variantsChapterIndex ==
-                    chapterIndex ->
-                    request.variants.filter { it.isPlayable }
-                current != null && current.isPlayable ->
-                    listOf(current)
-                else -> emptyList()
-            }
-            if (own.isEmpty()) {
-                emptyList()
+            SharedQualityGroup(
+                sourceId = request.drama.source,
+                sourceName = sourceName.ifBlank {
+                    request.drama.source.ifBlank { "当前源" }
+                },
+                variants = ownVariants,
+            )
+        }
+        // 共用组：缓存优先（切回已查集秒显），其次
+        // 本集已补齐结果；旧集结果不串显
+        val sharedGroups = sharedQualityCache[chapterIndex]
+            ?: if (sharedQualityChapter == chapterIndex) {
+                sharedQualityGroups
             } else {
-                listOf(
-                    SharedQualityGroup(
-                        sourceId = request.drama.source,
-                        sourceName = sourceName.ifBlank {
-                            request.drama.source
-                                .ifBlank { "当前源" }
-                        },
-                        variants = own,
-                    ),
-                )
+                emptyList()
             }
+        val sharedOwn = sharedGroups.firstOrNull {
+            it.sourceId == request.drama.source
+        }
+        // 本源全表在手时共用表里的本源组不重复显
+        // （合并追加不替换）；本源只有当前线一颗而
+        // 共用表有本源全表时用共用表补全
+        val groups = when {
+            ownGroup != null &&
+                (sharedOwn == null ||
+                    ownVariants.size > 1) ->
+                listOf(ownGroup) + sharedGroups.filter {
+                    it.sourceId != request.drama.source
+                }
+            sharedGroups.isNotEmpty() -> sharedGroups
+            ownGroup != null -> listOf(ownGroup)
+            else -> emptyList()
         }
         // 当前播变体属哪源：异源变体 id 带
         // "shared:<sourceId>:" 前缀（AppState 赋值），
@@ -1606,16 +1839,6 @@ fun PlayerScreen(
             ?.takeIf { it.isNotBlank() }
             ?: request.drama.source
         Column(Modifier.fillMaxWidth()) {
-            if (sharedQualityLoading &&
-                sharedQualityChapter != chapterIndex
-            ) {
-                Text(
-                    "正在查共用源画质…",
-                    fontSize = 12.sp,
-                    color = Color.White.copy(alpha = 0.65f),
-                )
-                Spacer(Modifier.height(8.dp))
-            }
             groups.forEachIndexed { groupIndex, group ->
                 if (groupIndex > 0) {
                     Spacer(Modifier.height(12.dp))
@@ -1629,51 +1852,15 @@ fun PlayerScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(6.dp))
-                // 重名判定按名义标签（纠正后当前线标签
-                // 可能与他线重名，补名口径仍按源名义）
-                val nominalLabels = group.variants.map {
-                    nominalQualityLabelOf(it)
-                }
-                val labelCounts = nominalLabels
-                    .groupingBy { it.uppercase() }
-                    .eachCount()
-                val dupSeen = HashMap<String, Int>()
-                val displayLabels = group.variants
-                    .mapIndexed { index, item ->
-                        val selected = current != null &&
-                            group.sourceId ==
-                            playingSourceId &&
-                            item.url == current.url
-                        val base = if (selected) {
-                            qualityLabelOf(item)
-                        } else {
-                            nominalLabels[index]
-                        }
-                        if ((labelCounts[
-                                nominalLabels[index]
-                                    .uppercase()
-                            ] ?: 0) <= 1
-                        ) {
-                            base
-                        } else {
-                            val seen = (dupSeen[
-                                nominalLabels[index]
-                                    .uppercase()
-                            ] ?: 0) + 1
-                            dupSeen[
-                                nominalLabels[index]
-                                    .uppercase()
-                            ] = seen
-                            val line = item.lineName.trim()
-                            when {
-                                line.isNotBlank() &&
-                                    !base.contains(line) ->
-                                    "$base · $line"
-                                else -> "$base · 线路$seen"
-                            }
-                        }
-                    }
-                group.variants.chunked(3)
+                val collapsed = collapseQualityVariants(
+                    group.variants,
+                    if (group.sourceId == playingSourceId) {
+                        current?.url
+                    } else {
+                        null
+                    },
+                )
+                collapsed.chunked(3)
                     .forEachIndexed { rowIndex, row ->
                         if (rowIndex > 0) {
                             Spacer(Modifier.height(6.dp))
@@ -1683,28 +1870,32 @@ fun PlayerScreen(
                             horizontalArrangement =
                                 Arrangement.spacedBy(6.dp),
                         ) {
-                            row.forEachIndexed { colIndex, item ->
-                                val index = rowIndex * 3 +
-                                    colIndex
+                            row.forEach { item ->
                                 val selected = current != null &&
                                     group.sourceId ==
                                     playingSourceId &&
                                     item.url == current.url
                                 PlayerSettingsChip(
-                                    displayLabels[index],
+                                    if (selected) {
+                                        qualityLabelOf(item)
+                                    } else {
+                                        nominalQualityLabelOf(item)
+                                    },
                                     selected = selected,
                                     ellipsis = true,
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     if (!selected) {
+                                        // 手动选档：切集
+                                        // 延续、不自动降
+                                        userPickedQuality = true
+                                        autoQualityCap = 0
                                         if (item.quality > 0) {
                                             preferredQuality =
                                                 item.quality
                                         }
                                         // 保留进度+暂停：
-                                        // 不翻 intentPlaying，
-                                        // reloadWith 内
-                                        // overrideVariant 直达
+                                        // 不翻 intentPlaying
                                         reloadWith(
                                             item, curPosMs(),
                                         )
@@ -1719,6 +1910,19 @@ fun PlayerScreen(
                             }
                         }
                     }
+            }
+            // 共用源还在后台补：只在底部小字提示，
+            // 当前源选项已可点，不阻塞不遮挡
+            if (sharedQualityLoading &&
+                sharedGroups.isEmpty() &&
+                request.chapterVariants.isEmpty()
+            ) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "共用源画质加载中…",
+                    fontSize = 12.sp,
+                    color = Color.White.copy(alpha = 0.65f),
+                )
             }
         }
     }
@@ -1752,6 +1956,72 @@ fun PlayerScreen(
         } ?: usable.firstOrNull { hostOf(it.url) != currentHost }
             ?: usable.firstOrNull { freshLine(it) }
             ?: usable.firstOrNull()
+    }
+
+    // 525 卡顿自动降一档（流畅优先）：首帧后持续
+    // 缓冲 5 秒仍不恢复、且非手动选档时，降到下
+    // 一档最稳线保流畅，不等 10 秒停滞看门狗进
+    // 恢复链换同档线。降档上限记本剧会话，后续
+    // 集默认最优不超上限；再卡再降，直到最低档
+    // 无下档则交回原恢复链。手动选档不自动改，
+    // 本地/网页外部/音频模式不降，恢复链进行中
+    // 不叠加。seek 后缓冲同理（网络跟不上当前档）
+    LaunchedEffect(buffering, variant?.url, chapterIndex) {
+        if (!buffering) return@LaunchedEffect
+        delay(5_000L)
+        val cur = variantState.value
+            ?: return@LaunchedEffect
+        if (!buffering || !intentPlaying ||
+            !firstFrameSeen || recovering ||
+            recoveryInFlight || scrubbing ||
+            failureText.isNotBlank() ||
+            userPickedQuality || isLocalSource ||
+            audioOnlyRef.v || cur.isExternalOrWeb
+        ) {
+            return@LaunchedEffect
+        }
+        val curTier = qualityTierOf(cur.quality)
+        if (curTier <= 0) return@LaunchedEffect
+        // 降档池认当前播线所属源：共用源线在共用
+        // 组里找下档，本源线在本集 variants 里找，
+        // 不跨源乱跳
+        val pool = if (cur.id.startsWith("shared:")) {
+            val sid = cur.id.removePrefix("shared:")
+                .substringBefore(':')
+            (sharedQualityCache[chapterIndex]
+                ?: if (sharedQualityChapter ==
+                    chapterIndex
+                ) {
+                    sharedQualityGroups
+                } else {
+                    emptyList()
+                })
+                .firstOrNull { it.sourceId == sid }
+                ?.variants ?: emptyList()
+        } else if (
+            request.variantsChapterIndex == chapterIndex
+        ) {
+            request.variants
+        } else {
+            emptyList()
+        }
+        val lower = downgradeVariant(
+            pool, curTier,
+            excludedUrls = excludedUrls + cur.url,
+            deadHosts = deadHosts,
+            failedSiteKeys = failedSiteKeys,
+        ) ?: return@LaunchedEffect
+        autoQualityCap = qualityTierOf(lower.quality)
+        DiaryStore.add(
+            "卡顿自动降一档：" + curTier + "P -> " +
+                autoQualityCap + "P（持续缓冲5秒，流畅优先）",
+        )
+        noticeText =
+            "已自动切换到 " + autoQualityCap + "P 流畅播放"
+        reloadWith(
+            lower,
+            maxOf(curPosMs(), positionMs),
+        )
     }
 
     fun startRecovery(reason: String, raw: String, error: PlaybackException?) {
@@ -5397,8 +5667,8 @@ fun PlayerScreen(
                     color = Color.White,
                 )
                 Spacer(Modifier.height(10.dp))
-                // 521 手机画质按源分组全显不折叠；
-                // TV/倍速走原 FlowRow 折叠逻辑
+                // 525 手机画质当前源秒显+共用后台补，
+                // 只显画质；TV/倍速走 FlowRow 同口径
                 if (!isTv && showQualityPanel &&
                     variant != null
                 ) {
@@ -5433,34 +5703,35 @@ fun PlayerScreen(
                             request.variants.size > 1 &&
                             request.variantsChapterIndex == chapterIndex
                         ) {
-                            val groups = request.variants.withIndex()
+                            // 525 TV 选项同样只显画质：
+                            // 同档多线折叠一颗，点选轮换
+                            // 线不显线路名，档位高到低
+                            val groups = request.variants
+                                .withIndex()
                                 .groupBy {
-                                    it.value.label
-                                        .ifBlank { "线路${it.index + 1}" }
-                                        .uppercase()
+                                    qualityOnlyLabelOf(it.value)
                                 }
-                            groups.values.forEach { group ->
-                                val label = group.first().value.label
-                                    .ifBlank {
-                                        "线路${group.first().index + 1}"
-                                    }
+                                .entries
+                                .sortedByDescending {
+                                    qualityTierOf(
+                                        it.value.first()
+                                            .value.quality,
+                                    )
+                                }
+                            groups.forEach { (label, group) ->
+                                val selectedLabel =
+                                    qualityOnlyLabelOf(variant)
                                 PlayerSettingsChip(
-                                    if (group.size > 1) {
-                                        "$label ×${group.size}"
-                                    } else {
-                                        label
-                                    },
-                                    selected = label.equals(
-                                        variant.label, ignoreCase = true,
-                                    ),
-                                    modifier = if (label.equals(
-                                            variant.label, ignoreCase = true,
-                                        ) || (group === groups.values.first() &&
-                                            groups.values.none {
-                                                it.first().value.label.equals(
-                                                    variant.label,
-                                                    ignoreCase = true,
-                                                )
+                                    label,
+                                    selected =
+                                        label == selectedLabel,
+                                    modifier = if (
+                                        label == selectedLabel ||
+                                        (group ===
+                                            groups.first().value &&
+                                            groups.none {
+                                                it.key ==
+                                                    selectedLabel
                                             })
                                     ) {
                                         Modifier.tvInitialFocus(
@@ -5481,6 +5752,8 @@ fun PlayerScreen(
                                     pendingStartMs = curPosMs()
                                     overrideVariant = null
                                     overrideChapter = -1
+                                    userPickedQuality = true
+                                    autoQualityCap = 0
                                     if (pick.value.quality > 0) {
                                         preferredQuality =
                                             pick.value.quality
@@ -5618,8 +5891,8 @@ fun PlayerScreen(
                 }
             }
         }
-        // 画质（常显；TV 同档多线路只留一档 276 去重，
-        // 521 手机按源分组全显不折叠同快捷弹窗）
+        // 画质（常显；525 只显画质，同档多线折叠
+        // 一颗，手机当前源秒显+共用后台补）
         if (variant != null) {
           if (!isTv) {
             Column(
@@ -5652,27 +5925,25 @@ fun PlayerScreen(
                         request.variants.size > 1 &&
                         request.variantsChapterIndex == chapterIndex
                     ) {
-                        // 同标签（如多个 720P 线路）只显示第一条，
-                        // 选中态按当前档标签判定
-                        // 278 同档多线路不丢：芯片显 ×N，
-                        // 已选该档再点轮换下一条线路
-                        val groups = request.variants.withIndex()
+                        // 525 只显画质：同档多线折叠
+                        // 一颗，已选该档再点轮换下一条
+                        // 线（不显线路名），档位高到低
+                        val groups = request.variants
+                            .withIndex()
                             .groupBy {
-                                it.value.label.ifBlank { "线路${it.index + 1}" }
-                                    .uppercase()
+                                qualityOnlyLabelOf(it.value)
                             }
-                        groups.values.forEach { group ->
-                            val label = group.first().value.label
-                                .ifBlank { "线路${group.first().index + 1}" }
+                            .entries
+                            .sortedByDescending {
+                                qualityTierOf(
+                                    it.value.first().value.quality,
+                                )
+                            }
+                        groups.forEach { (label, group) ->
                             PlayerSettingsChip(
-                                if (group.size > 1) {
-                                    "$label ×${group.size}"
-                                } else {
-                                    label
-                                },
-                                selected = label.equals(
-                                    variant.label, ignoreCase = true,
-                                ),
+                                label,
+                                selected = label ==
+                                    qualityOnlyLabelOf(variant),
                             ) {
                                 val cur = group.indexOfFirst {
                                     it.index == variantIndex
@@ -5684,6 +5955,8 @@ fun PlayerScreen(
                                 }
                                 pendingStartMs = curPosMs()
                                 overrideVariant = null; overrideChapter = -1
+                                userPickedQuality = true
+                                autoQualityCap = 0
                                 if (pick.value.quality > 0) {
                                     preferredQuality =
                                         pick.value.quality
