@@ -219,7 +219,8 @@ impl.write_text(text)
 pbxproj = src / "LibTorrent.xcodeproj/project.pbxproj"
 text = pbxproj.read_text()
 assert "TORRENT_USE_OPENSSL" in text, "pbxproj 加密定义不存在，上游已变更"
-text = text.replace("TORRENT_USE_OPENSSL,", "TORRENT_DISABLE_ENCRYPTION,")
+text = text.replace("TORRENT_USE_OPENSSL,",
+    'TORRENT_DISABLE_ENCRYPTION,\n\t\t\t\t\t"TORRENT_USE_RTC=0",')
 text = text.replace("TORRENT_USE_LIBCRYPTO,\n", "")
 assert "OpenSSL" in text, "pbxproj OpenSSL 依赖不存在，上游已变更"
 # 删两个 SPM 段（远程包引用 + 产品依赖对象）
