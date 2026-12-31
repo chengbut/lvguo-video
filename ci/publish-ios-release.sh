@@ -4,7 +4,7 @@
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="6887c37c2b60bef86b8f4011f02cd377a682e0af"; EXPECT_BUILD="275"
+REPO="${REPO:?}"; HEAD_SHA="9332f1de126da264169081e4bc10595df59d1d57"; EXPECT_BUILD="275"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
@@ -59,3 +59,34 @@ for fn,prefix in [('altstore-source.json',''),('altstore-source-cn.json','https:
 PY
 gh release upload v1.0.0.0 --repo "$REPO" --clobber "$WORK/out/lvguo-1.0.4-ios-unsigned.ipa" "$WORK/out/lvguo-1.0.4-ios-unsigned-noext.ipa"
 gh release view v1.0.0.0 --repo "$REPO" --json assets --jq '.assets[] | "\(.name) \(.size) \(.digest)"'
+
+# magnetagg 1.0.3 module zip (1.0.4 round): binary zip cannot go
+# through the contents API (base64 text corruption, verified
+# 2026-12-16), so CI zips the text source committed under
+# ci/magnetagg-1.0.3/ and pushes module-config/magnetagg.zip.
+# Non-fatal: iOS publish above must not be blocked by this.
+{
+  python3 - <<'PY'
+import zipfile
+with zipfile.ZipFile("module-config/magnetagg.zip", "w", zipfile.ZIP_DEFLATED) as z:
+    for name in ("main.js", "manifest.json"):
+        info = zipfile.ZipInfo(f"magnetagg/{name}", date_time=(2026, 12, 31, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o644 << 16
+        z.writestr(info, open(f"ci/magnetagg-1.0.3/{name}", "rb").read())
+print("magnetagg.zip built")
+PY
+  git config user.name 'github-actions[bot]'
+  git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+  git add module-config/magnetagg.zip
+  if git diff --cached --quiet; then
+    echo "magnetagg.zip unchanged"
+  else
+    git commit -m 'magnetagg 1.0.3 home budget 45s http trackers [skip ci]'
+    for i in 1 2 3; do
+      if git push origin HEAD:native-rewrite; then break; fi
+      git fetch origin native-rewrite
+      git rebase origin/native-rewrite || { git rebase --abort; break; }
+    done
+  fi
+} || echo "magnetagg zip step failed (non-fatal)"
