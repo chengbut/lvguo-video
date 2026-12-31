@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "273",
+          "date": "2026-12-31",
+          "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.2-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.2(273)：磁力边下边播+成人解锁7天+横屏白屏+分类大类+详情完整竖版去白块+演员补图+共用源单独块+竖屏控件+画质分组。真机未验",
+          "size": 17807215,
+          "version": "1.0.2"
+        },
+        {
           "buildVersion": "272",
           "date": "2026-12-31",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.1-ios-unsigned-noext.ipa",
