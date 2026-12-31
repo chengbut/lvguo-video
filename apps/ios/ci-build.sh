@@ -124,6 +124,8 @@ fi
 if [ -z "$MAGNET_FRAMEWORK_DIR" ]; then
   echo "magnet engine: LibTorrent.xcframework absent, building without magnet engine"
 fi
+stage "magnet-settings-diag"
+xcodebuild -showBuildSettings -project LvguoNative.xcodeproj -scheme LvguoNative -configuration Release -sdk iphoneos 2>/dev/null | grep -E "SWIFT_ACTIVE_COMPILATION_CONDITIONS|OTHER_SWIFT_FLAGS|FRAMEWORK_SEARCH_PATHS|OTHER_LDFLAGS" | head -20 || true
 stage "app-xcodebuild"
 xcodebuild build "${BUILD_ARGS[@]}" -parallelizeTargets \
   -jobs "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)" \

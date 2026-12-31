@@ -93,6 +93,7 @@ struct MagnetStreamInfo {
 /// （系统可清、退出删文件、启动清扫残留），
 /// 不进用户下载目录冒充已下载文件。
 final class MagnetPlaybackCoordinator {
+    static let engineMarker = "lvguo-magnet"
     static let shared = MagnetPlaybackCoordinator()
 
     private let lock = NSLock()
@@ -174,6 +175,7 @@ final class MagnetPlaybackCoordinator {
         expectedDuration: Double,
         progress: @escaping (String) -> Void
     ) async throws -> MagnetStreamInfo {
+        DiaryStore.shared.add("磁力引擎：prepare \(Self.engineMarker)")
         #if MAGNET_PIECE_DEADLINES
         return try await prepareWithLibTorrent(
             magnetURI: magnetURI,

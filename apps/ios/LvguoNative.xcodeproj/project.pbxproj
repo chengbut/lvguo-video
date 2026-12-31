@@ -298,7 +298,7 @@
 					"-framework",
 					CoreFoundation,
 				);
-				OTHER_SWIFT_FLAGS = "-F $(SRCROOT)/Vendor/LibTorrent.xcframework/ios-arm64";
+				OTHER_SWIFT_FLAGS = "-D MAGNET_PIECE_DEADLINES -F $(SRCROOT)/Vendor/LibTorrent.xcframework/ios-arm64";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = MAGNET_PIECE_DEADLINES;
 				SWIFT_ENABLE_EXPLICIT_MODULES = NO;
 				SWIFT_VERSION = 5.0;
@@ -349,7 +349,7 @@
 					"-framework",
 					CoreFoundation,
 				);
-				OTHER_SWIFT_FLAGS = "-F $(SRCROOT)/Vendor/LibTorrent.xcframework/ios-arm64";
+				OTHER_SWIFT_FLAGS = "-D MAGNET_PIECE_DEADLINES -F $(SRCROOT)/Vendor/LibTorrent.xcframework/ios-arm64";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = MAGNET_PIECE_DEADLINES;
 				SWIFT_ENABLE_EXPLICIT_MODULES = NO;
 				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
