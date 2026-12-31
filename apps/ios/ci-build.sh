@@ -80,12 +80,24 @@ xcodebuild -resolvePackageDependencies \
   -scheme LvguoNative \
   -derivedDataPath build/DerivedData \
   -scmProvider system
+# SPM 产物路径桥预置：-sdk 构建产物落 Release-iphoneos，
+# 工程按 Release 找 KSPlayer.o 等，先建目录+符号链接，
+# 不等首轮失败再桥（#441 首轮缺 .o、重试链接失败）
+mkdir -p build/DerivedData/Build/Products/Release-iphoneos
+ln -sfn Release-iphoneos build/DerivedData/Build/Products/Release
+for B in KSPlayer FFmpegKit; do
+  mkdir -p "build/DerivedData/Build/Intermediates.noindex/$B.build/Release-iphoneos"
+  ln -sfn Release-iphoneos "build/DerivedData/Build/Intermediates.noindex/$B.build/Release"
+done
 stage "app-xcodebuild"
 xcodebuild build "${BUILD_ARGS[@]}" -parallelizeTargets \
   -jobs "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)" \
   2>&1 | tee build.log
 BUILD_RC=${PIPESTATUS[0]}
 stage "app-xcodebuild-done rc=$BUILD_RC"
+if [ "$BUILD_RC" != "0" ]; then
+  grep -E "Undefined symbols|undefined symbol|ld: |clang: error|error:" build.log | head -n 12 | while IFS= read -r line; do echo "::error::link-diag: $line"; done || true
+fi
 if [ "$BUILD_RC" != "0" ] && grep -q "Build input files cannot be found" build.log; then
   # 已知形态（run 45966946541 诊断 + 45968109032 复证）：
   # -sdk 构建下 SPM 包目标的全部产物落在带 -iphoneos 后缀
