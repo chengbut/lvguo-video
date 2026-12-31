@@ -133,12 +133,12 @@
     {
       "id": "magnetagg",
       "name": "磁力聚合",
-      "version": "1.0.2",
+      "version": "1.0.4",
       "description": "磁力聚合源 1.0.1：分类改大类全部/电影/剧集/动漫，首页有海报排前、无海报补图，标题清洗；七源聚合串行容错、成人门控、magnet宿主边下边播。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "89e37e37db19672500a21183be88332180042cc42981d7aec4240c2c75108b2c",
-      "size": 12218
+      "sha256": "cf2edcc7f493548e8c6ed087bd3a7786808f38e2af910de2d1d9609950cd8d0b",
+      "size": 14537
     }
   ]
 }
