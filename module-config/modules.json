@@ -123,12 +123,12 @@
     {
       "id": "cmsagg",
       "name": "聚合资源",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "description": "聚合资源源 1.0.1：飞流内置苹果CMS资源站11条线路聚合（量子/光速/极速/优酷资源/电影天堂/无尽/如意/暴风/非凡/新狼/360），串行容错、403熔断该线、聚合搜索去重、m3u8直链优先、缓存分级18/15/30、成人分类不展示。1.0.1：取流回全部线路variants（不标假画质）、大类聚合全部子类、分类合并3线。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/cmsagg.zip",
-      "sha256": "7cdb5af082c321ce164090dfc8c15c7d144ff678e9f2f7f6f0a8f8c6fec78953",
-      "size": 10468
+      "sha256": "4815f382a18c07521da088bf14697e6f75eff96b72e6e7b4d216dbfa04616df3",
+      "size": 10434
     },
     {
       "id": "magnetagg",
