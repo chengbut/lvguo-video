@@ -133,12 +133,12 @@
     {
       "id": "magnetagg",
       "name": "磁力聚合",
-      "version": "1.0.6",
+      "version": "1.0.7",
       "description": "磁力聚合源 1.0.6：#833 catalogPage预算17秒、补图限5张、Wikipedia熔断防-1001刷屏。含1.0.5审计修复。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "8fa094e84038bd8f36408860f11d246200b25411f5172e7edc36bfd0c1df86dd",
-      "size": 16884
+      "sha256": "c95fc49b4da5da94ad3ef06d1a6fd6f6b21ff9bb208a00dbe33cebc3175e44b2",
+      "size": 16845
     }
   ]
 }
