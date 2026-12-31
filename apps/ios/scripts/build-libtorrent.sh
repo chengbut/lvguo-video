@@ -95,6 +95,7 @@ BOOST_URL="https://archives.boost.io/release/1.90.0/source-nodocs/boost_1_90_0.t
 BOOST_SHA256="b572b87209b12f11c7fe999edbf768d691f8e151ef564f6507343299a830bcbd"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 stage() { echo "::notice::stage $(date +%H:%M:%S) $*"; }
+trap 'echo "::error::libtorrent-script failed rc=$? line=$LINENO cmd=$BASH_COMMAND"' ERR
 
 stage "libtorrent-start arch=$(uname -m) jobs=$JOBS"
 if [ -d "$XCFRAMEWORK" ]; then
@@ -458,9 +459,43 @@ echo "framework symbols verified (bridge + libtorrent)"
 stage "create-xcframework"
 mkdir -p "$VENDOR"
 rm -rf "$XCFRAMEWORK"
-xcodebuild -create-xcframework \
+if ! xcodebuild -create-xcframework \
   -framework "$FRAMEWORK" \
-  -output "$XCFRAMEWORK"
+  -output "$XCFRAMEWORK" 2>&1 | tee "$WORK/xcf.log"; then
+  echo "::error::create-xcframework failed, manual assembly fallback"
+  grep -iE "error|failed" "$WORK/xcf.log" | head -n 10 | \
+    while IFS= read -r line; do echo "::error::xcf: $line"; done
+  rm -rf "$XCFRAMEWORK"
+  mkdir -p "$XCFRAMEWORK/ios-arm64"
+  cp -R "$FRAMEWORK" "$XCFRAMEWORK/ios-arm64/LibTorrent.framework"
+  cat > "$XCFRAMEWORK/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AvailableLibraries</key>
+	<array>
+		<dict>
+			<key>LibraryIdentifier</key>
+			<string>ios-arm64</string>
+			<key>LibraryPath</key>
+			<string>LibTorrent.framework</string>
+			<key>SupportedArchitectures</key>
+			<array>
+				<string>arm64</string>
+			</array>
+			<key>SupportedPlatform</key>
+			<string>ios</string>
+		</dict>
+	</array>
+	<key>CFBundlePackageType</key>
+	<string>XFWK</string>
+	<key>XCFrameworkFormatVersion</key>
+	<string>1.0</string>
+</dict>
+</plist>
+PLIST
+fi
 ls -lh "$XCFRAMEWORK"
 find "$XCFRAMEWORK" -maxdepth 3 | head -n 20
 stage "libtorrent-done"
