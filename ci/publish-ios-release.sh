@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# build272 publish 1.0.1
+# build273 publish 1.0.2
 # iOS 244: fetch successful build-ios run artifacts (ubuntu, no mac queue),
 # verify build from Info.plist, upload dual IPA to v1.0.0.0 Release,
 # update AltStore sources size/build and commit back.
 set -euo pipefail
-REPO="${REPO:?}"; HEAD_SHA="4c840e3f9301723d13dc87fd66400233173224df"; EXPECT_BUILD="272"
+REPO="${REPO:?}"; HEAD_SHA="a3857ce02a6839272efa1f5e9c658a85316efe9c"; EXPECT_BUILD="273"
 WORK="$(mktemp -d)"; mkdir -p "$WORK/out"
 # build249: auto-discover build run by head sha, poll for artifact
 IDS=""
@@ -22,8 +22,8 @@ ID=$(echo "$IDS" | head -1)
 gh api "repos/$REPO/actions/artifacts/$ID/zip" > "$WORK/ios.zip"
 unzip -o -q "$WORK/ios.zip" -d "$WORK/ios"
 find "$WORK/ios" -type f | sort
-cp "$WORK/ios/lvguo-native-unsigned.ipa" "$WORK/out/lvguo-1.0.1-ios-unsigned.ipa"
-cp "$WORK/ios/lvguo-native-unsigned-noext.ipa" "$WORK/out/lvguo-1.0.1-ios-unsigned-noext.ipa"
+cp "$WORK/ios/lvguo-native-unsigned.ipa" "$WORK/out/lvguo-1.0.2-ios-unsigned.ipa"
+cp "$WORK/ios/lvguo-native-unsigned-noext.ipa" "$WORK/out/lvguo-1.0.2-ios-unsigned-noext.ipa"
 python3 - "$WORK/out" "$EXPECT_BUILD" <<'PY'
 import hashlib, json, os, plistlib, sys, zipfile, datetime
 out, expect = sys.argv[1], int(sys.argv[2])
@@ -32,12 +32,12 @@ def info_of(p):
         names=z.namelist()
         plist=[n for n in names if n.startswith('Payload/') and n.endswith('.app/Info.plist')][0]
         return plistlib.loads(z.read(plist)), names
-full=os.path.join(out,'lvguo-1.0.1-ios-unsigned.ipa')
-noext=os.path.join(out,'lvguo-1.0.1-ios-unsigned-noext.ipa')
+full=os.path.join(out,'lvguo-1.0.2-ios-unsigned.ipa')
+noext=os.path.join(out,'lvguo-1.0.2-ios-unsigned-noext.ipa')
 info,names=info_of(full); info2,names2=info_of(noext)
 print('full',info['CFBundleShortVersionString'],info['CFBundleVersion'],'appex',any('.appex/' in n for n in names))
 print('noext',info2['CFBundleShortVersionString'],info2['CFBundleVersion'],'appex',any('.appex/' in n for n in names2))
-assert info['CFBundleShortVersionString']=='1.0.1' and info2['CFBundleShortVersionString']=='1.0.1'
+assert info['CFBundleShortVersionString']=='1.0.2' and info2['CFBundleShortVersionString']=='1.0.2'
 assert int(info['CFBundleVersion'])==expect and int(info2['CFBundleVersion'])==expect
 assert any('.appex/' in n for n in names) and not any('.appex/' in n for n in names2)
 for p in (full,noext):
@@ -46,9 +46,9 @@ size=os.path.getsize(noext)
 entry={
  "buildVersion":str(expect),
  "date":datetime.date.today().isoformat(),
- "downloadURL":"https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.1-ios-unsigned-noext.ipa",
- "localizedDescription":f"1.0.1({expect})：磁力边下边播+成人解锁7天+横屏白屏+分类大类+详情完整竖版去白块+演员补图+共用源单独块+竖屏控件+画质分组。真机未验",
- "size":size,"version":"1.0.1"}
+ "downloadURL":"https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.2-ios-unsigned-noext.ipa",
+ "localizedDescription":f"1.0.2({expect})：磁力边下边播+成人解锁7天+横屏白屏+分类大类+详情完整竖版去白块+演员补图+共用源单独块+竖屏控件+画质分组。真机未验",
+ "size":size,"version":"1.0.2"}
 for fn,prefix in [('altstore-source.json',''),('altstore-source-cn.json','https://gh-proxy.com/')]:
     d=json.load(open(fn)); vs=d['apps'][0]['versions']
     e=dict(entry); e['downloadURL']=prefix+entry['downloadURL']
@@ -57,5 +57,5 @@ for fn,prefix in [('altstore-source.json',''),('altstore-source-cn.json','https:
     json.dump(d,open(fn,'w'),ensure_ascii=False,indent=2); open(fn,'a').write('\n')
     print(fn,'updated size',size)
 PY
-gh release upload v1.0.0.0 --repo "$REPO" --clobber "$WORK/out/lvguo-1.0.1-ios-unsigned.ipa" "$WORK/out/lvguo-1.0.1-ios-unsigned-noext.ipa"
+gh release upload v1.0.0.0 --repo "$REPO" --clobber "$WORK/out/lvguo-1.0.2-ios-unsigned.ipa" "$WORK/out/lvguo-1.0.2-ios-unsigned-noext.ipa"
 gh release view v1.0.0.0 --repo "$REPO" --json assets --jq '.assets[] | "\(.name) \(.size) \(.digest)"'
