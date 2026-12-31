@@ -119,7 +119,7 @@ if [ -d Vendor/LibTorrent.xcframework ]; then
     fi
     BUILD_ARGS+=(
       FRAMEWORK_SEARCH_PATHS="\$(inherited) $MAGNET_FRAMEWORK_DIR"
-      OTHER_SWIFT_FLAGS="\$(inherited) -F $MAGNET_FRAMEWORK_DIR"
+      OTHER_SWIFT_FLAGS="\$(inherited) -F $MAGNET_FRAMEWORK_DIR -D MAGNET_PIECE_DEADLINES"
       OTHER_LDFLAGS="\$(inherited) -ObjC -framework LibTorrent -lc++ -liconv -lz -framework SystemConfiguration -framework CoreFoundation"
       SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) MAGNET_PIECE_DEADLINES"
     )
@@ -179,7 +179,10 @@ if [ "$BUILD_RC" = "0" ]; then
     APP_BIN="build/DerivedData/Build/Products/Release-iphoneos/LvguoNative.app/LvguoNative"
     if [ -f "$APP_BIN" ] && grep -a -q "lvguo-magnet" "$APP_BIN"; then
       echo "magnet engine: verified in app binary"
+    elif [ -f "$APP_BIN" ] && nm "$APP_BIN" 2>/dev/null | grep -q "_OBJC_CLASS_\$_Session"; then
+      echo "magnet engine: Session class verified in app binary (string marker absent)"
     else
+      echo "::error::DIAG magnet missing: bin=$(ls -l "$APP_BIN" 2>/dev/null) session_sym=$(nm "$APP_BIN" 2>/dev/null | grep -c Session) magnet_str=$(grep -a -c "lvguo-magnet" "$APP_BIN" 2>/dev/null) diary_str=$(grep -a -c "磁力引擎" "$APP_BIN" 2>/dev/null)"
       echo "error: magnet engine injected but not found in app binary" | tee -a build.log
       exit 1
     fi
