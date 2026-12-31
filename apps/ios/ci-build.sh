@@ -47,6 +47,7 @@ BUILD_ARGS=(
   # macos-26 实测；Intel 宿主 active arch 只有 arm64 故正常）。
   # 钉 arm64 与框架一致，侧载包本就只出 arm64。
   ARCHS=arm64
+  SWIFT_ENABLE_EXPLICIT_MODULES=NO
   ONLY_ACTIVE_ARCH=YES
 )
 # 日记令牌内置（预备）：workflow 把仓库 secret 映射
@@ -117,12 +118,6 @@ if [ -d Vendor/LibTorrent.xcframework ]; then
       echo "::error::DIAG LibTorrent framework has no swiftmodule/modulemap under Modules"
       ls -la "$MAGNET_FRAMEWORK" "$MAGNET_FRAMEWORK/Modules" 2>&1 | head -n 40
     fi
-    BUILD_ARGS+=(
-      FRAMEWORK_SEARCH_PATHS="\$(inherited) $MAGNET_FRAMEWORK_DIR"
-      OTHER_SWIFT_FLAGS="\$(inherited) -F $MAGNET_FRAMEWORK_DIR -D MAGNET_PIECE_DEADLINES"
-      OTHER_LDFLAGS="\$(inherited) -ObjC -framework LibTorrent -lc++ -liconv -lz -framework SystemConfiguration -framework CoreFoundation"
-      SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) MAGNET_PIECE_DEADLINES"
-    )
     echo "magnet engine: LibTorrent injected from $MAGNET_FRAMEWORK_DIR"
   fi
 fi
