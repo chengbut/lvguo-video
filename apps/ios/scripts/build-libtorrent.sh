@@ -317,12 +317,21 @@ PYEOF
 # 写法实际被配置级 -O3 覆盖（后写胜），
 # 是超时一头；-g0 去调试信息减体积/耗时
 stage "cmake-configure ninja"
+# Ninja 交叉 iOS：sysroot 给 xcrun 实路径
+# （裸 iphoneos 名只有 Xcode 生成器认）；
+# try_compile 只编静态库不链可执行文件
+# （iOS arm64 链接探针无签名必挂）；
+# Boost_DIR 直指自写 config 目录
+SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+echo "sdk: $SDK_PATH"
 cmake -S "$WORK/src/Thirdparty/libtorrent" \
   -B "$WORK/src/libtorrent-build" \
   -G Ninja \
   -DCMAKE_BUILD_TYPE=MinSizeRel \
   -DCMAKE_SYSTEM_NAME=iOS \
-  -DCMAKE_OSX_SYSROOT=iphoneos \
+  -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
+  -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+  -DBoost_DIR="$BOOST_ROOT/lib/cmake/Boost-$BOOST_VERSION" \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
   -DCMAKE_CXX_STANDARD=17 \
@@ -335,11 +344,32 @@ cmake -S "$WORK/src/Thirdparty/libtorrent" \
   -DCMAKE_DISABLE_FIND_PACKAGE_LibGcrypt=ON \
   -DCMAKE_PREFIX_PATH="$BOOST_ROOT" \
   -DBoost_ROOT="$BOOST_ROOT" \
-  -DCMAKE_CXX_FLAGS="-DTORRENT_HAVE_MMAP=0 -DNDEBUG -g0"
+  -DCMAKE_CXX_FLAGS="-DTORRENT_HAVE_MMAP=0 -DNDEBUG -g0" \
+  2>&1 | tee "$WORK/cmake-configure.log"
+CMAKE_RC=${PIPESTATUS[0]}
+if [ "$CMAKE_RC" != "0" ]; then
+  grep -E "CMake Error|error:|FAILED" -A 4 \
+    "$WORK/cmake-configure.log" | head -n 40 | \
+    while IFS= read -r line; do
+      echo "::error::cmake-configure: $line"
+    done
+  tail -n 40 "$WORK/cmake-configure.log"
+  exit 1
+fi
 
 stage "ninja-build libtorrent jobs=$JOBS"
 cmake --build "$WORK/src/libtorrent-build" \
-  --target torrent-rasterbar -j "$JOBS"
+  --target torrent-rasterbar -j "$JOBS" \
+  2>&1 | tee "$WORK/ninja-build.log"
+NINJA_RC=${PIPESTATUS[0]}
+if [ "$NINJA_RC" != "0" ]; then
+  grep -E "error:|FAILED" "$WORK/ninja-build.log" | \
+    head -n 20 | while IFS= read -r line; do
+      echo "::error::ninja-build: $line"
+    done
+  tail -n 40 "$WORK/ninja-build.log"
+  exit 1
+fi
 RASTERBAR_PREBUILT="$WORK/src/libtorrent-build/libtorrent-rasterbar.a"
 if [ ! -f "$RASTERBAR_PREBUILT" ]; then
   echo "::error::Ninja 产物不在预期位置 $RASTERBAR_PREBUILT"
