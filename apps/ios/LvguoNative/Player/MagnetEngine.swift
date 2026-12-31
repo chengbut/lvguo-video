@@ -244,7 +244,13 @@ final class MagnetPlaybackCoordinator {
             lock.unlock()
         }
 
-        guard let magnetURL = URL(string: magnetURI),
+        // 1.0.3 找节点：源下发的 magnet 可能只有
+        // infohash、tracker 不全，0 节点时 DHT 冷
+        // 启动又慢。统一补齐公共 UDP tracker
+        // （库为 encryption=OFF，只用 UDP），
+        // 已有 tracker 不重复添加
+        let enrichedURI = Self.enrichTrackers(magnetURI)
+        guard let magnetURL = URL(string: enrichedURI),
               magnetURL.scheme?.lowercased() == "magnet",
               let magnet = MagnetURI(with: magnetURL)
         else {
@@ -294,6 +300,19 @@ final class MagnetPlaybackCoordinator {
             }
             progress(
                 "正在找磁力节点…（已连 \(lastPeers) 个）")
+            // 0 节点时每 15 秒 resume 一次催
+            // tracker/DHT 重新 announce，并记日记
+            // 留实锤（1.0.3）
+            let waited = Int(
+                Date().timeIntervalSince(
+                    metadataDeadline
+                        .addingTimeInterval(-120)))
+            if waited > 0, waited % 15 == 0 {
+                handle.resume()
+                DiaryStore.shared.add(
+                    "磁力引擎：等元数据 \(waited) 秒，"
+                        + "节点 \(lastPeers)")
+            }
             try await Task.sleep(
                 nanoseconds: 500_000_000)
         }
@@ -458,6 +477,35 @@ final class MagnetPlaybackCoordinator {
         }
     }
 
+    /// 补齐公共 UDP tracker（1.0.3）
+    private static func enrichTrackers(
+        _ uri: String
+    ) -> String {
+        let trackers = [
+            "udp://tracker.opentrackr.org:1337/announce",
+            "udp://open.stealth.si:80/announce",
+            "udp://tracker.torrent.eu.org:451/announce",
+            "udp://tracker.bittor.pw:1337/announce",
+            "udp://public.popcorn-tracker.org:6969/announce",
+            "udp://tracker.dler.org:6969/announce",
+            "udp://tracker.openbittorrent.com:6969/announce",
+            "udp://exodus.desync.com:6969/announce",
+            "udp://tracker.moeking.me:6969/announce",
+            "udp://explodie.org:6969/announce",
+        ]
+        var out = uri
+        for tracker in trackers
+        where !out.contains(tracker) {
+            let encoded = tracker.addingPercentEncoding(
+                withAllowedCharacters:
+                    .alphanumerics
+                    .union(CharacterSet(
+                        charactersIn: "-._~"))) ?? tracker
+            out += "&tr=" + encoded
+        }
+        return out
+    }
+
     /// 建/复用唯一 Session：设置必须逐项写满
     /// ——上游 SessionSettings 默认全关/全 0
     /// （DHT/LSD/uTP/UPnP/NAT 全关、active
@@ -474,7 +522,7 @@ final class MagnetPlaybackCoordinator {
         Self.sweepStaleCache()
         let root = Self.magnetRoot()
         let settings = Session.Settings()
-        settings.agentName = "Lvguo/1.0.0 libtorrent"
+        settings.agentName = "Lvguo/1.0.3 libtorrent"
         settings.peerFingerprint = "-LV1000-"
         settings.preallocateStorage = false
         settings.maxActiveTorrents = 2
@@ -492,8 +540,10 @@ final class MagnetPlaybackCoordinator {
         // tracker），策略同步关，不假装能加密
         settings.encryptionPolicy = .disabled
         settings.validateHttpsTrackers = false
+        // 1.0.3：固定 6881 易被运营商/路由器
+        // 拦截或占用，改随机端口（0=系统分配）
         settings.listenInterfaces =
-            "0.0.0.0:6881,[::]:6881"
+            "0.0.0.0:0,[::]:0"
         settings.outgoingInterfaces = ""
         let created = Session(
             root.appendingPathComponent("download"),

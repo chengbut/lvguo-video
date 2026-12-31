@@ -26,6 +26,8 @@
 	</dict>
 	<key>LvguoDiaryUploadToken</key>
 	<string>$(LVGUO_DIARY_UPLOAD_TOKEN)</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于磁力播放时发现局域网节点并连接下载节点。</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>用于验证身份后显示 18+ 站源，验证失败可改用密码。</string>
 	<key>UIBackgroundModes</key>

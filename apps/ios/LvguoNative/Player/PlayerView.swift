@@ -3066,6 +3066,25 @@ struct PlayerPage: View {
            let newPercent = headPercent(new) {
             return newPercent > oldPercent
         }
+        // 1.0.3：找节点阶段 0 节点不算进度，
+        // 文案从「正在连接」变「已连 0 个」
+        // 只是阶段变化，日记 #824 误判有进度
+        // 续等。节点数上涨才算推进
+        func peerCount(_ text: String) -> Int? {
+            guard let range = text.range(of: "已连 "),
+                  let end = text[range.upperBound...]
+                      .firstIndex(of: " ")
+            else { return nil }
+            return Int(text[range.upperBound..<end])
+        }
+        if let newPeers = peerCount(new) {
+            let oldPeers = peerCount(old) ?? 0
+            return newPeers > oldPeers
+        }
+        if new.contains("正在找磁力节点")
+            || new.contains("正在连接磁力节点") {
+            return false
+        }
         return true
     }
 
