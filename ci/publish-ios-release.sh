@@ -24,13 +24,13 @@ info = plistlib.loads(z.read(plist))
 print('version', info['CFBundleShortVersionString'], 'build', info['CFBundleVersion'],
       'appex', any('.appex/' in n for n in names))
 assert info['CFBundleShortVersionString'] == '1.0.7'
-assert int(info['CFBundleVersion']) == 277
+assert int(info['CFBundleVersion']) == 278
 assert not any('.appex/' in n for n in names)
 entry = {
     "buildVersion": "278",
     "date": "2027-01-01",
     "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.7-ios-unsigned-noext.ipa",
-    "localizedDescription": "1.0.7(277)：详情页显示修(海报定宽定高标题/规格/简介不再左切+底部胶囊safeAreaInset不再盖选集+演职/胶囊行定宽)。Mac本地编。真机未验",
+    "localizedDescription": "1.0.7(278)：磁力+详情白块+大海报半屏铺满+短剧分类+120帧卡顿。Mac本地编。真机未验",
     "size": size, "version": "1.0.7"}
 for fn, prefix in [('altstore-source.json', ''), ('altstore-source-cn.json', 'https://gh-proxy.com/')]:
     d = json.load(open(fn)); vs = d['apps'][0]['versions']
@@ -38,7 +38,7 @@ for fn, prefix in [('altstore-source.json', ''), ('altstore-source-cn.json', 'ht
     vs = [v for v in vs if v.get('buildVersion') != '278']
     d['apps'][0]['versions'] = [e] + vs
     json.dump(d, open(fn, 'w'), ensure_ascii=False, indent=2); open(fn, 'a').write('\n')
-    print(fn, 'updated 1.0.7/277 size', size)
+    print(fn, 'updated 1.0.7/278 size', size)
 PY
 gh release upload v1.0.0.0 --repo "$REPO" --clobber "$WORK/lvguo-1.0.7-ios-unsigned-noext.ipa"
 gh release view v1.0.0.0 --repo "$REPO" --json assets --jq '.assets[] | select(.name=="lvguo-1.0.7-ios-unsigned-noext.ipa") | "\(.name) \(.size) \(.digest)"'
@@ -48,7 +48,7 @@ git add altstore-source.json altstore-source-cn.json
 if git diff --cached --quiet; then
   echo "nothing to commit"
 else
-  git commit -m 'ios 1.0.7/277 altstore dual sources [skip ci]'
+  git commit -m 'ios 1.0.7/278 altstore dual sources [skip ci]'
   for i in 1 2 3; do
     if git push origin HEAD:native-rewrite; then break; fi
     git fetch origin native-rewrite
