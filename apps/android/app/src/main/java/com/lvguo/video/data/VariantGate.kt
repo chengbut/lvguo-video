@@ -36,7 +36,6 @@ object VariantGate {
     // 不可达结论只短缓存：403/超时可能是瞬时风控，长缓存会把
     // 已恢复的源一直判死（恢复链也不许选它）
     private const val UNREACHABLE_CACHE_TTL_MS = 30 * 1_000L
-    private const val MAX_PARALLEL = 6
     private const val MAX_REDIRECTS = 5
     private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 
@@ -239,33 +238,35 @@ object VariantGate {
         }
     }
 
-    /** 并行探测全部变体，总时长封顶 [TOTAL_CAP_MS]，超时者记未知。 */
+    /**
+     * 串行探测全部变体（522：聚合源 11 线并行探会同时打
+     * 11 个站、慢且易触发风控，对齐 iOS 串行口径），
+     * 总时长封顶 [TOTAL_CAP_MS]，超时者记未知。
+     * 单线程池逐个提交逐个等：前一条没探完不发下一条；
+     * 单条卡住由剩余预算超时取消，后续直接记未知不排队空等。
+     */
     private fun probeAll(
         variants: List<UiVariant>,
         sourceId: String?,
     ): List<ProbeResult> {
-        val pool = Executors.newFixedThreadPool(
-            minOf(variants.size, MAX_PARALLEL),
-        ) { runnable ->
+        val pool = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "variant-gate").apply { isDaemon = true }
         }
         try {
-            val futures = variants.map { variant ->
-                pool.submit(Callable { probe(variant, sourceId) })
-            }
             val deadline = System.nanoTime() +
                 TimeUnit.MILLISECONDS.toNanos(TOTAL_CAP_MS)
-            return futures.mapIndexed { i, future ->
+            return variants.map { variant ->
                 val remainingMs = TimeUnit.NANOSECONDS.toMillis(
                     deadline - System.nanoTime(),
                 )
+                if (remainingMs <= 0) return@map unknownOf(variant)
+                val future = pool.submit(Callable { probe(variant, sourceId) })
                 try {
-                    if (remainingMs <= 0) throw TimeoutException()
                     future.get(remainingMs, TimeUnit.MILLISECONDS)
                 } catch (e: Exception) {
                     // 超时/中断/探测内部异常：记未知，绝不阻断播放
                     future.cancel(true)
-                    unknownOf(variants[i])
+                    unknownOf(variant)
                 }
             }
         } finally {
