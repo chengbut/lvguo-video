@@ -106,6 +106,23 @@ final class MagnetPlaybackCoordinator {
     private var byteSource: MagnetTorrentByteSource?
     private var server: MagnetStreamServer?
     private var monitorTask: Task<Void, Never>?
+    /// 本轮 prepare 起点（1.0.4）：播放页加载
+    /// 看门狗据此与元数据 120 秒上限对齐——
+    /// 找节点阶段 0 节点文案不推进，旧版 30 秒
+    /// 通用看门狗在元数据期限一半就落失败页
+    /// （日记 #827：19:24:40 加任务，19:25:37
+    /// 落页，120 秒期限只走了一半）
+    private var prepareStartedAt: Date?
+
+    /// 距本轮磁力 prepare 开始的秒数；不在
+    /// prepare（未开始/已就绪/已停）回 nil
+    var prepareElapsed: TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !preparingURI.isEmpty,
+              let prepareStartedAt else { return nil }
+        return Date().timeIntervalSince(prepareStartedAt)
+    }
 
     private init() {}
 
@@ -141,6 +158,7 @@ final class MagnetPlaybackCoordinator {
             || !preparingURI.isEmpty
         activeMagnetURI = ""
         preparingURI = ""
+        prepareStartedAt = nil
         readyInfo = nil
         let oldServer = server
         let oldHandle = handle
@@ -235,6 +253,7 @@ final class MagnetPlaybackCoordinator {
         generation += 1
         let gen = generation
         preparingURI = magnetURI
+        prepareStartedAt = Date()
         lock.unlock()
         defer {
             lock.lock()
@@ -277,9 +296,12 @@ final class MagnetPlaybackCoordinator {
         handle.setSequentialDownload(true)
         handle.setFirstLastPriorityDownload(true)
         handle.resume()
+        handle.forceReannounce()
+        let trackerCount = enrichedURI
+            .components(separatedBy: "&tr=").count - 1
         DiaryStore.shared.add(
-            "磁力引擎：任务已加（顺序+头尾优先），"
-                + "等元数据")
+            "磁力引擎：任务已加（顺序+头尾优先，"
+                + "tracker \(trackerCount) 个），等元数据")
 
         // 等元数据（文件清单）：上限 120 秒，
         // 每 0.5 秒刷快照报节点数；无节点长
@@ -300,18 +322,28 @@ final class MagnetPlaybackCoordinator {
             }
             progress(
                 "正在找磁力节点…（已连 \(lastPeers) 个）")
-            // 0 节点时每 15 秒 resume 一次催
-            // tracker/DHT 重新 announce，并记日记
-            // 留实锤（1.0.3）
+            // 每 15 秒 forceReannounce 真催
+            // tracker 重新 announce（1.0.3 只
+            // resume，resume 不触发 announce，
+            // 催了个寂寞）；日记带 tracker 状态
+            // 分布与已知节点总数，区分「tracker
+            // 全不可达（UDP 被拦）/ tracker 通但
+            // 无做种 / 已知节点连不上」三类根因，
+            // 不再只有恒 0 一个数（1.0.4）
             let waited = Int(
                 Date().timeIntervalSince(
                     metadataDeadline
                         .addingTimeInterval(-120)))
             if waited > 0, waited % 15 == 0 {
-                handle.resume()
+                if lastPeers == 0 {
+                    handle.forceReannounce()
+                }
                 DiaryStore.shared.add(
                     "磁力引擎：等元数据 \(waited) 秒，"
-                        + "节点 \(lastPeers)")
+                        + "节点 \(lastPeers)"
+                        + "（已知 \(snap.numberOfTotalPeers)，"
+                        + "暂停 \(snap.isPaused ? "是" : "否")，"
+                        + "tracker \(Self.trackerSummary(snap))）")
             }
             try await Task.sleep(
                 nanoseconds: 500_000_000)
@@ -477,11 +509,24 @@ final class MagnetPlaybackCoordinator {
         }
     }
 
-    /// 补齐公共 UDP tracker（1.0.3）
+    /// 补齐公共 tracker（1.0.4）：UDP 一组 +
+    /// HTTP(TCP) 一组。UDP tracker 与 DHT 在
+    /// Loon TUN/运营商网络下可能整条被拦
+    /// （日记 #827 节点恒 0），HTTP announce
+    /// 走 TCP 与普通网页同路，是 UDP 全灭时
+    /// 唯一的找节点通道（库 encryption=OFF
+    /// 只不支持 HTTPS，HTTP 照常）。HTTP 三个
+    /// 均已实测 announce 返回 200。去重同时
+    /// 认原文与百分号编码形态——源下发的
+    /// magnet 已带编码版 tracker，旧版只认
+    /// 原文、每条重复补一遍
     private static func enrichTrackers(
         _ uri: String
     ) -> String {
         let trackers = [
+            "http://tracker.opentrackr.org:1337/announce",
+            "http://tracker.bittor.pw:1337/announce",
+            "http://tracker.dler.org:6969/announce",
             "udp://tracker.opentrackr.org:1337/announce",
             "udp://open.stealth.si:80/announce",
             "udp://tracker.torrent.eu.org:451/announce",
@@ -494,16 +539,45 @@ final class MagnetPlaybackCoordinator {
             "udp://explodie.org:6969/announce",
         ]
         var out = uri
-        for tracker in trackers
-        where !out.contains(tracker) {
+        for tracker in trackers {
             let encoded = tracker.addingPercentEncoding(
                 withAllowedCharacters:
                     .alphanumerics
                     .union(CharacterSet(
                         charactersIn: "-._~"))) ?? tracker
+            if out.contains(tracker)
+                || out.contains(encoded) { continue }
             out += "&tr=" + encoded
         }
         return out
+    }
+
+    /// tracker 状态分布一行（日记定性用）：
+    /// 工作/更新中/未联系/不可达/报错各几个。
+    /// 全不可达=UDP/网络被拦；有工作但节点
+    /// 0=种子真没人做种；全未联系=announce
+    /// 没发出去（session 层问题）
+    private static func trackerSummary(
+        _ snap: TorrentHandle.Snapshot
+    ) -> String {
+        var counts: [String: Int] = [:]
+        for tracker in snap.trackers {
+            let key: String
+            switch tracker.state {
+            case .working: key = "工作"
+            case .updating: key = "更新中"
+            case .notContacted: key = "未联系"
+            case .notWorking: key = "不工作"
+            case .trackerError: key = "报错"
+            case .unreachable: key = "不可达"
+            @unknown default: key = "未知"
+            }
+            counts[key, default: 0] += 1
+        }
+        if counts.isEmpty { return "无" }
+        return counts.sorted { $0.value > $1.value }
+            .map { "\($0.key)\($0.value)" }
+            .joined(separator: "/")
     }
 
     /// 建/复用唯一 Session：设置必须逐项写满
@@ -522,7 +596,7 @@ final class MagnetPlaybackCoordinator {
         Self.sweepStaleCache()
         let root = Self.magnetRoot()
         let settings = Session.Settings()
-        settings.agentName = "Lvguo/1.0.3 libtorrent"
+        settings.agentName = "Lvguo/1.0.4 libtorrent"
         settings.peerFingerprint = "-LV1000-"
         settings.preallocateStorage = false
         settings.maxActiveTorrents = 2
@@ -544,6 +618,13 @@ final class MagnetPlaybackCoordinator {
         // 拦截或占用，改随机端口（0=系统分配）
         settings.listenInterfaces =
             "0.0.0.0:0,[::]:0"
+        // 桥把 portBindRetries 直写
+        // max_retry_port_bind，不设即 0：
+        // listen 绑定首试失败就不再重试、
+        // 无监听 socket 则 DHT/UDP tracker
+        // 全灭（listen socket 同时是 outgoing
+        // UDP 与 DHT 的出口）。给满重试（1.0.4）
+        settings.portBindRetries = 10
         settings.outgoingInterfaces = ""
         let created = Session(
             root.appendingPathComponent("download"),

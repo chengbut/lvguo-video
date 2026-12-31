@@ -9,7 +9,7 @@
 # 锚点。产物放 apps/ios/Vendor/（gitignore，
 # 不进仓库；workflow 用 actions/cache 缓存）。
 #
-# 两处本地补丁（只打在 CI 克隆的副本上）：
+# 本地补丁（只打在 CI 克隆的副本上）：
 # 1) piece deadline API：上游公开层没有
 #    piece 级优先接口，当前窗口优先靠给
 #    TorrentHandle 补 setPieceDeadline /
@@ -305,6 +305,44 @@ pbxproj.write_text(text)
 resolved = (src / "LibTorrent.xcodeproj/project.xcworkspace"
             / "xcshareddata/swiftpm/Package.resolved")
 resolved.unlink(missing_ok=True)
+# 补丁 4：找节点口径（1.0.4，日记 #827
+# 节点恒 0）。桥 settingsPack 只写了它暴露
+# 的字段，其余 libtorrent 默认里有三处对
+# 磁力找节点是致命的：
+# - announce_to_all_trackers/tiers 默认
+#   false：magnet 里 20+ tracker 各占一
+#   tier 时只 announce 第一 tier 一个，
+#   它被拦/超时（UDP tracker 超时以分钟
+#   计）其余 tracker 根本不试，等于没补
+# - dht_bootstrap_nodes 默认只有一个
+#   dht.libtorrent.org:25401，该域名/
+#   UDP 被拦 DHT 永不 bootstrap
+# - tracker 超时默认偏长，死 tracker
+#   拖住 tier 轮换
+# 在 settingsPack return 前注入：全
+# tracker 全 tier 并行 announce、DHT
+# bootstrap 扩到多个公共节点、tracker
+# 完成/接收超时收紧、连接上限抬高
+settings_mm = src / "LibTorrent/Core/SessionSettings/SessionSettings.mm"
+text = settings_mm.read_text()
+anchor = "    return settings;\n}"
+assert anchor in text, "SessionSettings.mm return 锚点不存在，上游已变更"
+injection = """    // Lvguo 1.0.4 peer discovery (diary #827: peers stuck at 0)
+    settings.set_bool(lt::settings_pack::announce_to_all_trackers, true);
+    settings.set_bool(lt::settings_pack::announce_to_all_tiers, true);
+    settings.set_bool(lt::settings_pack::prefer_udp_trackers, false);
+    settings.set_str(lt::settings_pack::dht_bootstrap_nodes,
+        "dht.libtorrent.org:25401,router.bittorrent.com:6881,"
+        "router.utorrent.com:6881,dht.transmissionbt.com:6881,"
+        "router.bitcomet.com:6881,dht.aelitis.com:6881");
+    settings.set_int(lt::settings_pack::tracker_completion_timeout, 15);
+    settings.set_int(lt::settings_pack::tracker_receive_timeout, 10);
+    settings.set_int(lt::settings_pack::connections_limit, 400);
+    settings.set_int(lt::settings_pack::peer_connect_timeout, 10);
+
+"""
+text = text.replace(anchor, injection + anchor, 1)
+settings_mm.write_text(text)
 print("patches applied")
 PYEOF
 

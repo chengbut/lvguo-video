@@ -238,3 +238,4 @@ exit $BUILD_RC
 # ios build264 retrigger sequential after android 516 (mac runner not assigned)
 
 # 1.0.3 build274 retrigger runner capacity
+# 1.0.4 build275 magnet peer discovery

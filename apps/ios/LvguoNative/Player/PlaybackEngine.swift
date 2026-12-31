@@ -6870,6 +6870,16 @@ final class PlaybackEngine: ObservableObject {
     private var magnetSessionOwned = false
     private var magnetTask: Task<Void, Never>?
 
+    /// 磁力 prepare 已等待秒数（1.0.4）：
+    /// 播放页加载看门狗据此与元数据 120 秒
+    /// 上限对齐，不在本引擎持有磁力会话或
+    /// 已就绪时回 nil
+    var magnetPrepareElapsed: TimeInterval? {
+        guard magnetSessionOwned else { return nil }
+        return MagnetPlaybackCoordinator.shared
+            .prepareElapsed
+    }
+
     /// 磁力计划装载：交协调器准备回环流，
     /// 就绪后以 isMagnetStream 请求重走 load
     /// 全流程（路由/看门狗/恢复链照常）；失败

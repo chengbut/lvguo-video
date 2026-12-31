@@ -3011,6 +3011,30 @@ struct PlayerPage: View {
                 armLoadingWatchdog()
                 return
             }
+            // 磁力找节点与元数据 120 秒上限对齐
+            // （1.0.4，日记 #827）：prepare 阶段
+            // 0 节点文案不推进、恢复链未启动，
+            // 旧版 30 秒通用看门狗在 120 秒期限
+            // 一半就落失败页，慢热种子/DHT 冷
+            // 启动被误杀。prepare 未满 130 秒
+            // （120 元数据 + 余量）续等，期限到
+            // 由协调器自己的元数据超时定性落页；
+            // 片头阶段文案带百分比推进判定，
+            // 不受本条影响
+            if !initialResolving,
+               let magnetElapsed =
+                   engine.magnetPrepareElapsed,
+               magnetElapsed < 130,
+               engine.loadingMessage
+                   .contains("磁力节点") {
+                DiaryStore.shared.add(
+                    "播放页加载看门狗：磁力找节点中"
+                        + "（已等 \(Int(magnetElapsed)) 秒，"
+                        + "元数据上限 120 秒），续等"
+                )
+                armLoadingWatchdog()
+                return
+            }
             if !initialResolving,
                engine.recoveryChainActiveWithinBudget {
                 DiaryStore.shared.add(
