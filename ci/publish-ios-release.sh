@@ -44,16 +44,7 @@ gh release upload v1.0.0.0 --repo "$REPO" --clobber "$WORK/lvguo-1.0.7-ios-unsig
 gh release view v1.0.0.0 --repo "$REPO" --json assets --jq '.assets[] | select(.name=="lvguo-1.0.7-ios-unsigned-noext.ipa") | "\(.name) \(.size) \(.digest)"'
 git config user.name 'github-actions[bot]'
 git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-mkdir -p module-config && rm -f module-config/magnetagg.zip && (cd ci && zip -qry ../module-config/magnetagg.zip magnetagg-1.0.7 && cd .. && python3 -c "import zipfile;z=zipfile.ZipFile('module-config/magnetagg.zip');print(z.namelist())")
-# rename inner folder to magnetagg/
-python3 - <<'PY2'
-import zipfile,os
-z=zipfile.ZipFile('module-config/magnetagg.zip'); items=[(n.replace('magnetagg-1.0.7/','magnetagg/',1),z.read(n)) for n in z.namelist() if not n.endswith('/')]; z.close()
-with zipfile.ZipFile('module-config/magnetagg.zip','w',zipfile.ZIP_DEFLATED) as o:
- for n,d in items: o.writestr(n,d)
-print('magnetagg zip',os.path.getsize('module-config/magnetagg.zip'))
-PY2
-git add altstore-source.json altstore-source-cn.json module-config/magnetagg.zip 
+git add altstore-source.json altstore-source-cn.json 
 if git diff --cached --quiet; then
   echo "nothing to commit"
 else
