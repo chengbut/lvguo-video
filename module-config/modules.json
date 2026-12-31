@@ -134,10 +134,10 @@
       "id": "magnetagg",
       "name": "磁力聚合",
       "version": "1.0.5",
-      "description": "磁力聚合源 1.0.1：分类改大类全部/电影/剧集/动漫，首页有海报排前、无海报补图，标题清洗；七源聚合串行容错、成人门控、magnet宿主边下边播。真机未验。",
+      "description": "磁力聚合源 1.0.5：审计修复——成人漏放过滤(SSIS/FC2/Hentai/里番默认搜索不露、章节/取流透传adult)、补图回写sid封面进详情不丢、Remux预留补图预算、DEADLINE复位、字幕/音轨/DD规格补全、大体积流量警告与60GB不自动选、稀疏搜索软截止、suggestions轻量、错图门槛收紧、补图失败不缓存7天、private种子不加公共tracker。含1.0.4元数据适配。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "c8fbbae440fbc1f2ec819b61ba5e4a3c8d27b1f2d448707bd3372e9bfb52bdd2",
+      "sha256": "9c418e576a097a20ca8b27d95abc2331991b3f5c66bcd477bda4aacafa889cb9",
       "size": 17005
     }
   ]
