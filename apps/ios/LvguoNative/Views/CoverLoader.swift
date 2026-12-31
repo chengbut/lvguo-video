@@ -202,32 +202,19 @@ final class CoverImageCache {
         image(for: url, maxPixelSize: 384)
     }
 
-    /// 同步秒显（build251）：内存命中直出；磁盘命中
-    /// 当场降采样解码并回填内存，格子首帧即有图——
-    /// 旧版磁盘命中也要等 .task 调度+后台任务，
-    /// 重开 App/内存被清后整页先灰格再逐张冒图，
-    /// 名称封面一起显得慢。只对网格级尺寸（≤540）
-    /// 同步解，大图背景仍走异步不堵主线程；磁盘
-    /// 文件超 1MB 不同步读（异常大图走异步管线）
+    /// 同步秒显：只认内存命中直出（1.0.7 起
+    /// 磁盘命中改走 load() 后台解码，见下）
     func syncImage(
         for url: URL, maxPixelSize: CGFloat
     ) -> UIImage? {
-        if let hit = image(for: url, maxPixelSize: maxPixelSize) {
-            return hit
-        }
-        guard maxPixelSize <= 540 else { return nil }
-        let file = Self.diskFileURL(for: url)
-        let size = (try? file.resourceValues(
-            forKeys: [.fileSizeKey]
-        ))?.fileSize ?? 0
-        guard size > 0, size <= 1 << 20,
-              let data = try? Data(contentsOf: file),
-              let decoded = Self.downsampledImage(
-                  data: data, maxPixelSize: maxPixelSize)
-        else { return nil }
-        store(decoded, for: url,
-              bucket: Self.bucket(for: maxPixelSize))
-        return decoded
+        // 1.0.7 只认内存命中: 旧版磁盘命中在
+        // CoverImageView.init 里主线程同步读盘
+        // +ImageIO 解码, 滚动中每格创建都可能
+        // 在主线程卡数毫秒, 是画面衔接不顺/
+        // 掉帧主因。磁盘命中改走 load() 后台
+        // 解码(.task 立即调度, 占位只闪一帧),
+        // 预取窗口会提前把内存层喂热
+        return image(for: url, maxPixelSize: maxPixelSize)
     }
 
     private func store(
@@ -867,12 +854,9 @@ struct CoverImageView: View {
         )
         guard !Task.isCancelled, let loaded else { return }
         image = loaded
-        if reduceMotion {
-            fadedIn = true
-        } else {
-            withAnimation(.easeOut(duration: 0.12)) {
-                fadedIn = true
-            }
-        }
+        // 1.0.7 不再逐格淡入动画: 快滑时数十格
+        // 同时跑 0.12s 透明度动画占合成帧,
+        // 画面衔接发黏; 直接上屏跟手优先
+        fadedIn = true
     }
 }

@@ -667,13 +667,25 @@ struct HomeView: View {
     private func gridHome(
         provider: ModuleProvider?
     ) -> some View {
-        GeometryReader { geo in
+        // 1.0.7 排序只算一遍往下传: 旧版
+        // heroCarousel/currentHeroItem/网格各算
+        // 一遍 homeOrdered(过滤+排序+评分解析),
+        // body 每重算付三遍, 滚动状态写即卡
+        let ordered = homeOrdered
+        let currentHero = ordered.hero.first {
+            $0.id == heroPageId
+        } ?? ordered.hero.first
+        return GeometryReader { geo in
             let portrait = geo.size.height >= geo.size.width
             let catTV = isWideHome && portrait
             // Hero 高：屏高约 55%（预览合同 04 顶部
             // 沉浸区占比），保底 380 不挤标题简介、
             // 封顶 560 防大屏手机 Hero 占满首屏
-            let heroHeight = geo.size.height * 0.5
+            // 1.0.7 半屏自适应: geo 高不含上下安全
+            // 区, 补齐后取半才是真占屏幕一半
+            let heroHeight = (geo.size.height
+                + geo.safeAreaInsets.top
+                + geo.safeAreaInsets.bottom) * 0.5
             // Hero 是否真上屏（开关+条目数+无错误
             // 横幅顶在上方）：决定页头白字压图还是
             // 实底、内容顶部是否给悬浮页头让位
@@ -707,6 +719,7 @@ struct HomeView: View {
                                     .id("homeTop")
                                 stationContent(
                                     provider: provider,
+                                    ordered: ordered,
                                     catTV: catTV,
                                     heroHeight: heroHeight,
                                     heroTopInset: geo
@@ -776,9 +789,10 @@ struct HomeView: View {
                                 ? Edge.Set.top : Edge.Set())
                     }
                     .background { homeBackground }
-                    .task(id: currentHeroItem?.wideCoverURL
+                    .task(id: currentHero?.wideCoverURL
                         ?? "") {
-                        await updateHeroTint()
+                        await updateHeroTint(
+                            item: currentHero)
                     }
                     .overlay(alignment: .top) {
                         if catTV {
@@ -1228,10 +1242,14 @@ stickyCategoryBar
         if !matched.isEmpty {
             hero = Array((matched + unmatched).prefix(10))
         } else {
+            // 1.0.7 评分先算一遍查表: 旧版比较器
+            // 内每比一次解析一遍 ratingText,
+            // O(n log n) 次字符串扫描
+            let scores = items.map(sourceScore)
             hero = Array(items.enumerated()
                 .sorted { left, right in
-                    let leftScore = sourceScore(left.element)
-                    let rightScore = sourceScore(right.element)
+                    let leftScore = scores[left.offset]
+                    let rightScore = scores[right.offset]
                     if leftScore != rightScore {
                         return leftScore > rightScore
                     }
@@ -1248,14 +1266,6 @@ stickyCategoryBar
                     !heroIds.contains($0.id)
                 }
         return (hero, grid)
-    }
-
-    /// 当前 Hero 条目（背景主色跟随）：轮播当前
-    /// 页优先，未滑过取第一张
-    private var currentHeroItem: DramaItem? {
-        let hero = homeOrdered.hero
-        return hero.first { $0.id == heroPageId }
-            ?? hero.first
     }
 
     /// 背景主色渐变（build267）：跟随当前 Hero
@@ -1281,8 +1291,10 @@ stickyCategoryBar
     /// 多为已缓存封面）缩 8×8 取平均色并按地址
     /// 缓存；失败静默保持上一主色/默认色
     @MainActor
-    private func updateHeroTint() async {
-        guard let item = currentHeroItem,
+    private func updateHeroTint(
+        item: DramaItem?
+    ) async {
+        guard let item,
               let url = CoverURL.make(item.wideCoverURL)
         else { return }
         let key = url.absoluteString
@@ -1434,55 +1446,141 @@ stickyCategoryBar
         categoryCapsuleBar(horizontalPadding: 12)
     }
 
+    /// 1.0.7 短剧分类模式(老板定): 分类栏跟
+    /// 类型走——短剧源/短剧类型显示短剧分类,
+    /// 不摆电影/剧集/综艺/动漫那套大类。判定
+    /// 不硬编码源 id: ①源分类全归不进非短剧
+    /// 大类且(有短剧类/条目过半源标短剧/分类
+    /// 全是题材名归不进大类)=纯短剧源, 显源
+    /// 自身全部分类; ②混合源当前在大类「短
+    /// 剧」里, 显短剧子类+一个「全部」回退胶
+    /// 囊(不回退就困在短剧里出不去)。返回 nil
+    /// 走原大类一排
+    private var shortDramaCategoryBar:
+        (categories: [CatalogCategory],
+         showsBack: Bool)? {
+        guard !categories.isEmpty else { return nil }
+        let majors = categories.map {
+            categoryMajor(of: $0)
+        }
+        let hasOtherMajor = majors.contains {
+            $0 != nil && $0 != "短剧"
+        }
+        if !hasOtherMajor {
+            let hasShort = majors.contains("短剧")
+            let allUnclassified = majors.allSatisfy {
+                $0 == nil
+            }
+            if hasShort || allUnclassified
+                || shortDramaGrid {
+                return (categories, false)
+            }
+            return nil
+        }
+        if effectiveMajor == "短剧" {
+            let subs = subcategories(of: "短剧")
+            if !subs.isEmpty {
+                return (subs, true)
+            }
+        }
+        return nil
+    }
+
     private func categoryCapsuleBar(
         horizontalPadding: CGFloat
     ) -> some View {
+        // 1.0.7 大类有无一遍算清: 旧版每颗胶囊
+        // 各 filter 一遍全分类表判空, 两条分类
+        // 栏(流内+吸顶)每帧 body 付 12 遍扫描
+        let presentMajors = Set(
+            categories.compactMap {
+                categoryMajor(of: $0)
+            })
         let major = effectiveMajor
+        let shortBar = shortDramaCategoryBar
         return VStack(spacing: 2) {
-            // 大类一排：六个等宽，不横滚
-            HStack(spacing: 4) {
-                ForEach(
-                    Self.categoryMajors, id: \.self
-                ) { name in
-                    let empty = name != "全部"
-                        && subcategories(of: name).isEmpty
-                    Button {
-                        selectMajor(name)
-                    } label: {
-                        Text(name)
-                            .font(.footnote.weight(.bold))
-                            .foregroundStyle(
-                                major == name
-                                    ? Color.black
-                                    : Color.white.opacity(
-                                        empty ? 0.38 : 0.95))
-                            .shadow(
-                                color: major == name
-                                    ? .clear
-                                    : .black.opacity(0.55),
-                                radius: 3, y: 1)
-                            .lineLimit(1)
-                            .frame(
-                                maxWidth: .infinity,
-                                minHeight: 30)
-                            .background(
-                                major == name
-                                    ? Color.white
-                                    : Color.white
-                                        .opacity(0.14),
-                                in: Capsule())
-                            .frame(minHeight: 38)
-                            .contentShape(Capsule())
+            if let shortBar {
+                // 短剧分类横滚一排: 源给什么分类
+                // 显什么(推荐/都市/言情/逆袭…),
+                // 选中白底黑字与大类同口径; 定高
+                // 38 与大类排同高, 整条不跳版
+                ScrollView(
+                    .horizontal, showsIndicators: false
+                ) {
+                    HStack(spacing: 4) {
+                        if shortBar.showsBack {
+                            categoryCapsule(
+                                title: "全部",
+                                selected: false
+                            ) {
+                                selectMajor("全部")
+                            }
+                        }
+                        ForEach(shortBar.categories) {
+                            category in
+                            categoryCapsule(
+                                title: category.name,
+                                selected: category.id
+                                    == selectedCategory
+                            ) {
+                                selectedMajorName =
+                                    shortBar.showsBack
+                                    ? "短剧" : nil
+                                selectCategory(
+                                    category.id)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(empty)
-                    .accessibilityLabel(
-                        empty
-                            ? "\(name)（暂无分类）" : name)
+                    .padding(.horizontal, 6)
                 }
+                .frame(height: 38)
+            } else {
+                // 大类一排：六个等宽，不横滚
+                HStack(spacing: 4) {
+                    ForEach(
+                        Self.categoryMajors, id: \.self
+                    ) { name in
+                        let empty = name != "全部"
+                            && !presentMajors
+                                .contains(name)
+                        Button {
+                            selectMajor(name)
+                        } label: {
+                            Text(name)
+                                .font(.footnote.weight(.bold))
+                                .foregroundStyle(
+                                    major == name
+                                        ? Color.black
+                                        : Color.white.opacity(
+                                            empty ? 0.38 : 0.95))
+                                .shadow(
+                                    color: major == name
+                                        ? .clear
+                                        : .black.opacity(0.55),
+                                    radius: 3, y: 1)
+                                .lineLimit(1)
+                                .frame(
+                                    maxWidth: .infinity,
+                                    minHeight: 30)
+                                .background(
+                                    major == name
+                                        ? Color.white
+                                        : Color.white
+                                            .opacity(0.14),
+                                    in: Capsule())
+                                .frame(minHeight: 38)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(empty)
+                        .accessibilityLabel(
+                            empty
+                                ? "\(name)（暂无分类）" : name)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 38)
             }
-            .padding(.horizontal, 6)
-            .frame(height: 38)
         }
         .padding(.vertical, 3)
         .frame(height: 46)
@@ -1503,6 +1601,39 @@ stickyCategoryBar
         .padding(.top, 2)
     }
 
+    /// 短剧分类胶囊: 与大类胶囊同字重/同选中
+    /// 态, 宽随字走(题材名长短不一不截断)
+    private func categoryCapsule(
+        title: String, selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(
+                    selected
+                        ? Color.black
+                        : Color.white.opacity(0.95))
+                .shadow(
+                    color: selected
+                        ? .clear
+                        : .black.opacity(0.55),
+                    radius: 3, y: 1)
+                .lineLimit(1)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 30)
+                .background(
+                    selected
+                        ? Color.white
+                        : Color.white.opacity(0.14),
+                    in: Capsule())
+                .frame(minHeight: 38)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
     /// 海报横滚（236 横版改版，与安卓 459 统一）：
     /// 手机全宽 16:9 大海报整页横滑、轮播点压图
     /// 右下；pad/电视大布局保持 177 的横滚小卡
@@ -1513,11 +1644,10 @@ stickyCategoryBar
     @ViewBuilder
     private func heroCarousel(
         provider: ModuleProvider,
+        heroItems: [DramaItem],
         catTV: Bool = false,
         catTVHeight: CGFloat = 0
     ) -> some View {
-        // build267 豆瓣序 Hero（见 homeOrdered）
-        let heroItems = homeOrdered.hero
         // 轮播大卡开关（改动11，默认开）：关时整块
         // 不出，网格改从第一条全量展示（见网格 ForEach）
         if heroItems.count >= 2 {
@@ -1687,25 +1817,23 @@ stickyCategoryBar
                 // 不变：横版图优先、没给回落竖版
                 // 封面，全宽 Hero 1080 档、大布局
                 // 小卡 540，模糊衬底 320 档
+                // 1.0.7 大海报半屏铺满(老板定):
+                // 前景 .fill 等比放大裁切填满整框,
+                // 竖版短剧海报不再居中留两侧灰黑边;
+                // 模糊衬底一并去掉——铺满后无余白
+                // 可衬, 每卡一张 blur28 全卡模糊在
+                // 横滑/纵滚时逐帧重算也是卡顿源
                 ZStack {
                     Color.black
                     CoverImageView(
                         url: CoverURL.make(
                             item.wideCoverURL),
-                        maxPixelSize: 320)
+                        maxPixelSize: catTV || isWideHome
+                            ? 1080 : 540,
+                        contentMode: .fill)
                         .frame(
                             width: width, height: height)
                         .clipped()
-                        .blur(radius: 28)
-                    Color.black.opacity(0.22)
-                    CoverImageView(
-                        url: CoverURL.make(
-                            item.wideCoverURL),
-                        maxPixelSize: catTV || isWideHome
-                            ? 1080 : 540,
-                        contentMode: .fit)
-                        .frame(
-                            width: width, height: height)
                 }
                 .frame(width: width, height: height)
                 .clipped()
@@ -2038,6 +2166,7 @@ stickyCategoryBar
     @ViewBuilder
     private func stationContent(
         provider: ModuleProvider?,
+        ordered: (hero: [DramaItem], grid: [DramaItem]),
         catTV: Bool = false,
         heroHeight: CGFloat = 0,
         heroTopInset: CGFloat = 0
@@ -2127,7 +2256,8 @@ stickyCategoryBar
                 // Hero → 历史观看横卡 → 全部分类 →
                 // 推荐竖卡网格；横屏/大布局原顺序
                 heroCarousel(
-                    provider: provider, catTV: catTV,
+                    provider: provider,
+                    heroItems: ordered.hero, catTV: catTV,
                     // build271 大图顶满：Hero 高补上
                     // 顶部安全区，再负边距同量上移，
                     // 图贴屏顶、底边位置不变；旧版只
@@ -2174,7 +2304,7 @@ stickyCategoryBar
                     // build267 子网格豆瓣序（见
                     // homeOrdered）：豆瓣匹配靠前、
                     // 其余原序，Hero 已占条目不重复
-                    ForEach(homeOrdered.grid) { item in
+                    ForEach(ordered.grid) { item in
                         NavigationLink {
                             DramaDetailView(
                                 provider: provider, item: item,

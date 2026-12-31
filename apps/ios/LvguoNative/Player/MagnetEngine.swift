@@ -989,10 +989,13 @@ final class MagnetPlaybackCoordinator {
                     return
                 }
                 for peer in peers.prefix(100) {
-                    #if MAGNET_PIECE_DEADLINES
+                    // 无条件注入：MAGNET_PIECE_DEADLINES
+                    // 全树无定义（ci-build/pbxproj 均未设），
+                    // 原守卫使 connectPeer 成死代码、拿到
+                    // 节点也注入不进去。同桥 setPieceDeadline
+                    // 本就无条件调用，connectPeer 照此。
                     handle.connectPeer(
                         peer.host, port: peer.port)
-                    #endif
                 }
                 DiaryStore.shared.add(
                     "磁力引擎：系统announce拿到"

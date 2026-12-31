@@ -401,7 +401,11 @@ struct DramaDetailView: View {
             // （见下），滚动内容底部留出胶囊高
             // 度，最后一块资料不被胶囊盖住；无
             // 胶囊时只留常规边距
-            .padding(.bottom, 16)
+            // 1.0.7 胶囊改悬浮 overlay(见下):
+            // 内容底部留出胶囊高+边距, 最后一块
+            // 资料能完整滚到胶囊上方不被盖住
+            .padding(
+                .bottom, chapters.isEmpty ? 16 : 96)
         }
         // build270 大图顶满：滚动区出血到屏顶，
         // 大图贴顶无空白带
@@ -425,8 +429,14 @@ struct DramaDetailView: View {
                     .frame(
                         maxWidth: .infinity,
                         maxHeight: .infinity)
-                    .clipped()
+                    // 1.0.7 最下方白块根因之一:
+                    // blur 边缘采样到图外透明, 屏底
+                    // 一条带透出白色系统底成白块;
+                    // 先放大 1.3 倍再模糊, 模糊边缘
+                    // 落在屏外, 底边只剩封面染色
+                    .scaleEffect(1.3)
                     .blur(radius: 28)
+                    .clipped()
                     .coverBlur(
                         source: provider.manifest.id,
                         explore: false)
@@ -538,12 +548,19 @@ struct DramaDetailView: View {
         // 出胶囊高度，选集能完整滚到胶囊上方；
         // scrollEdgeEffectHidden 去掉 iOS26 在
         // inset 区铺的奶白滚动边缘带（272 白块）
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        // 1.0.7 最下方白块根因之二(老板
+        // 2027-01-01 仍报): safeAreaInset 区
+        // 在 iOS 26 滚动边缘效应下于胶囊后铺
+        // 一整条奶白带, scrollEdgeEffectHidden
+        // 压不住; 回悬浮 overlay, 胶囊外透出
+        // 封面染色背景, 底部不再有白块。选集
+        // 被盖问题靠内容底部 96 留白解决(见
+        // 上), 不再靠 inset 让位
+        .overlay(alignment: .bottom) {
             if !chapters.isEmpty {
                 bottomCapsule
             }
         }
-        .scrollEdgeEffectHidden(true, for: .bottom)
         .task {
             // 236 身份预热提前到进详情：旧版只在
             // 进首页触发，从历史/搜索直达详情点集
@@ -827,23 +844,19 @@ struct DramaDetailView: View {
                     .foregroundStyle(.secondary)
                 }
             } else {
+                // 1.0.7 大海报铺满(老板定): 前景
+                // .fill 填满整框, 竖版短剧海报不
+                // 再居中留两侧灰黑边; 模糊衬底去
+                // 掉(铺满无余白可衬, 全框 blur28
+                // 滚动逐帧重算也是卡顿源)
                 ZStack {
                     Color.black
-                    CoverImageView(
-                        url: CoverURL.make(coverText),
-                        maxPixelSize: 320)
-                        .frame(
-                            width: geo.size.width,
-                            height: geo.size.height)
-                        .clipped()
-                        .blur(radius: 28)
-                    Color.black.opacity(0.18)
                     CoverImageView(
                         url: CoverURL.make(coverText),
                         // 全宽头图 1080 档，旧 720
                         // 在 390pt@3x 必糊
                         maxPixelSize: 1080,
-                        contentMode: .fit)
+                        contentMode: .fill)
                         .frame(
                             width: geo.size.width,
                             height: geo.size.height)
@@ -1597,12 +1610,13 @@ struct DramaDetailView: View {
                         }
                         .padding(.horizontal, 12)
                         .frame(minHeight: 44)
-                        // build271 资料同选集：格子与
-                        // 选集格同玻璃同圆角同高
-                        .glassEffect(
-                            .regular,
-                            in: RoundedRectangle(cornerRadius: 12)
-                        )
+                        // build271 资料同选集同圆角同
+                        // 高; 1.0.7 同选集改实体底,
+                        // 不逐格玻璃采样
+                        .background(
+                            Color.primary.opacity(0.07),
+                            in: RoundedRectangle(
+                                cornerRadius: 12))
                     }
                 }
                 if !drama.tags.isEmpty {
@@ -2385,6 +2399,13 @@ struct DramaDetailView: View {
             let visible = episodeReversed
                 ? Array(forward[start..<end].reversed())
                 : Array(forward[start..<end])
+            // 1.0.7 续播下标/历史只算一遍往下传:
+            // 旧版每格闭包里各算 resumeIndex(扫
+            // 集表匹配)+historyEntry(扫历史表),
+            // 全部选集数百格 body 每重算付数百遍
+            let resume = resumeIndex
+            let history = historyEntry
+            let hasHistory = history != nil
             LazyVGrid(
                 columns: [GridItem(
                     .adaptive(
@@ -2409,9 +2430,9 @@ struct DramaDetailView: View {
                             if resolvingIndex == index {
                                 ProgressView()
                                     .controlSize(.small)
-                            } else if index == resumeIndex,
-                                      historyEntry != nil,
-                                      historyEntry?.finished
+                            } else if index == resume,
+                                      hasHistory,
+                                      history?.finished
                                         != true {
                                 // 续播定位标：上次看到
                                 // 这集一眼认出
@@ -2424,8 +2445,8 @@ struct DramaDetailView: View {
                             }
                             Text(chapter.episodeLabel)
                                 .font(.footnote.weight(
-                                    index == resumeIndex
-                                        && historyEntry != nil
+                                    index == resume
+                                        && hasHistory
                                         ? .bold : .regular))
                                 .lineLimit(1)
                         }
@@ -2434,17 +2455,23 @@ struct DramaDetailView: View {
                             RoundedRectangle(cornerRadius: 12))
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(
-                        index == resumeIndex
-                            && historyEntry != nil
-                            ? .regular.tint(
-                                appearance.themeColor.seed
-                                    .opacity(0.35))
-                            : .regular,
-                        in: RoundedRectangle(cornerRadius: 12))
+                    // 1.0.7 选集格改实体底: 每格一
+                    // 块液态玻璃滚动时逐格重采样背
+                    // 景, 30~数百格是详情滚动卡顿
+                    // 主因; 实体半透底视觉同档, 玻
+                    // 璃只留浮层控件(同 MetaChip
+                    // 口径)
+                    .background(
+                        index == resume
+                            && hasHistory
+                            ? appearance.themeColor.seed
+                                .opacity(0.35)
+                            : Color.primary.opacity(0.07),
+                        in: RoundedRectangle(
+                            cornerRadius: 12))
                     .accessibilityLabel(
-                        index == resumeIndex
-                            && historyEntry != nil
+                        index == resume
+                            && hasHistory
                             ? "第 \(chapter.episodeLabel) 集，上次看到这里"
                             : "第 \(chapter.episodeLabel) 集")
                     .referenceScrollTransition()
@@ -2456,10 +2483,10 @@ struct DramaDetailView: View {
                                 .font(.caption2.weight(.bold))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
-                                .glassEffect(
-                                    .regular.tint(.orange.opacity(0.45)),
-                                    in: Capsule()
-                                )
+                                .background(
+                                    Color.orange
+                                        .opacity(0.45),
+                                    in: Capsule())
                                 .padding(4)
                                 .allowsHitTesting(false)
                         }
