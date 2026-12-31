@@ -90,3 +90,5 @@ PY
     done
   fi
 } || echo "magnetagg zip step failed (non-fatal)"
+
+# build275 publish retrigger after build poll window
