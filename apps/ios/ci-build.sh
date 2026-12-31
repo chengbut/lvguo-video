@@ -41,6 +41,13 @@ BUILD_ARGS=(
   # IPA 文本符号已剥离、CI 又不留 dSYM，偏移无从
   # 符号化；dSYM 随 CI artifact 上传留存
   DEBUG_INFORMATION_FORMAT=dwarf-with-dsym
+  # arm64 宿主上不钉 ARCHS 时 App 可能按 arm64e 编，
+  # 与 LibTorrent 框架的 arm64 swiftmodule 三元组对不上，
+  # canImport(LibTorrent) 静默为假、引擎被排除（#431/#432
+  # macos-26 实测；Intel 宿主 active arch 只有 arm64 故正常）。
+  # 钉 arm64 与框架一致，侧载包本就只出 arm64。
+  ARCHS=arm64
+  ONLY_ACTIVE_ARCH=YES
 )
 # 日记令牌内置（预备）：workflow 把仓库 secret 映射
 # 到同名环境变量时，经构建设置注入 Info.plist 的
