@@ -191,10 +191,15 @@ anchor = "- (void)setFirstLastPriorityDownload:(BOOL)enabled;"
 assert anchor in text, "TorrentHandle.h 锚点不存在，上游已变更"
 text = text.replace(anchor, anchor + """
 - (void)setPieceDeadline:(NSInteger)piece deadlineMs:(NSInteger)deadlineMs;
-- (void)clearPieceDeadlines;""", 1)
+- (void)clearPieceDeadlines;
+- (void)connectPeer:(NSString *)host port:(NSInteger)port;""", 1)
 header.write_text(text)
 
 impl = src / "LibTorrent/Core/TorrentHandle/TorrentHandle.mm"
+_impl_text = impl.read_text()
+if "boost/asio/ip/address.hpp" not in _impl_text:
+    _impl_text = "#import <boost/asio/ip/address.hpp>\n#import <libtorrent/socket.hpp>\n" + _impl_text
+    impl.write_text(_impl_text)
 text = impl.read_text()
 anchor = "- (void)setFilePriority:(FilePriority)priority at:(NSInteger)fileIndex {"
 assert anchor in text, "TorrentHandle.mm 锚点不存在，上游已变更"
@@ -208,6 +213,19 @@ addition = """- (void)setPieceDeadline:(NSInteger)piece deadlineMs:(NSInteger)de
 - (void)clearPieceDeadlines {
     [self performOperation:@"clearPieceDeadlines" action:^(lt::torrent_handle const &handle) {
         handle.clear_piece_deadlines();
+    }];
+}
+
+- (void)connectPeer:(NSString *)host port:(NSInteger)port {
+    // Lvguo #838: peers learned via system-network
+    // tracker announce are injected here when
+    // libtorrent's own tracker sockets are blocked.
+    std::string hostStr = host.UTF8String ? host.UTF8String : "";
+    [self performOperation:@"connectPeer" action:^(lt::torrent_handle const &handle) {
+        boost::system::error_code ec;
+        auto addr = boost::asio::ip::make_address(hostStr, ec);
+        if (ec) { return; }
+        handle.connect_peer(lt::tcp::endpoint(addr, static_cast<unsigned short>(port)));
     }];
 }
 
@@ -337,7 +355,19 @@ injection = """    // Lvguo 1.0.4 peer discovery (diary #827: peers stuck at 0)
         "router.bitcomet.com:6881,dht.aelitis.com:6881");
     settings.set_int(lt::settings_pack::tracker_completion_timeout, 15);
     settings.set_int(lt::settings_pack::tracker_receive_timeout, 10);
-    settings.set_int(lt::settings_pack::connections_limit, 400);
+    // Lvguo 1.0.5 connection audit: 400 was
+    // aggressive for a phone (NAT table, heat,
+    // handshake churn) and past ~150 peers a
+    // single streaming torrent gains nothing.
+    // 200 keeps full speed headroom. Upload is
+    // capped at 2 MB/s: unlimited upload
+    // saturates the uplink (bufferbloat hurts
+    // download ACKs) and burns cellular data,
+    // while 2 MB/s is plenty for tit-for-tat.
+    settings.set_int(lt::settings_pack::connections_limit, 200);
+    settings.set_int(lt::settings_pack::max_peerlist_size, 1000);
+    settings.set_int(lt::settings_pack::connection_speed, 50);
+    settings.set_int(lt::settings_pack::upload_rate_limit, 2 * 1024 * 1024);
     settings.set_int(lt::settings_pack::peer_connect_timeout, 10);
 
 """

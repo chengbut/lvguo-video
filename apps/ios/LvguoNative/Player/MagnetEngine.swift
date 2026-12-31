@@ -1,4 +1,6 @@
 import Foundation
+import Network
+import UIKit
 // MAGNET_PIECE_DEADLINES 只在 CI 注入 LibTorrent 框架时由
 // ci-build.sh 设置。用它做引擎开关而非 canImport：Xcode 显式
 // 模块扫描不吃命令行 OTHER_SWIFT_FLAGS 的 -F，arm64 池上
@@ -20,6 +22,7 @@ enum MagnetPlaybackError: LocalizedError {
     case noVideoFile
     case headTimeout(peers: Int, rate: UInt64)
     case cancelled
+    case insufficientDisk(freeMB: Int64, fileMB: Int64)
     case sessionFailed(String)
 
     var errorDescription: String? {
@@ -46,6 +49,11 @@ enum MagnetPlaybackError: LocalizedError {
                 + "或换一条做种更多的磁力线路。"
         case .cancelled:
             return "磁力播放已取消。"
+        case .insufficientDisk(let freeMB, let fileMB):
+            return "手机剩余空间不足，磁力边下边播"
+                + "需要先落盘（剩余约 \(freeMB) MB，"
+                + "本集约 \(fileMB) MB）。请清理空间"
+                + "后重试，或换其他源。"
         case .sessionFailed(let detail):
             return "磁力引擎启动失败：\(detail)。"
                 + "可重试或换其他源。"
@@ -60,6 +68,15 @@ struct MagnetStreamInfo {
     var magnetURI: String
     var fileName: String
     var fileSize: Int64
+    /// 1.0.5：种子内全部正片文件名（整季包
+    /// 可见性/选集定性用，排序后下发）
+    var videoFileNames: [String] = []
+    /// 1.0.5：同种子外挂字幕文件（已随正片
+    /// 一并下载，不再 dontDownload 丢弃；
+    /// 落盘路径供软件内核挂载，文件可能在
+    /// 交播放器后才下完，监视任务下完记日记）
+    var subtitleFileNames: [String] = []
+    var subtitleFileURLs: [URL] = []
 }
 
 /// iOS 宿主 BT 边下边播协调器（单会话串行）：
@@ -106,6 +123,36 @@ final class MagnetPlaybackCoordinator {
     private var byteSource: MagnetTorrentByteSource?
     private var server: MagnetStreamServer?
     private var monitorTask: Task<Void, Never>?
+    /// 1.0.5：ensureSession 专用锁。旧版查-放
+    /// 锁-建-赋值四步无串行，两条 prepare 并发
+    /// 可双建 Session（一份泄漏、告警线程/DHT
+    /// 双跑，清扫还可能删掉在跑会话的目录）
+    private let sessionLock = NSLock()
+    /// 1.0.5：最近一次 stop 的磁力与时刻。
+    /// removeTorrent 是异步的，刚停就同磁力
+    /// 重加会拿到正在删除文件的旧 handle
+    private var lastStoppedURI = ""
+    private var lastStoppedAt = Date.distantPast
+    /// 1.0.5：后台墙钟扣除（prepare 期限只算
+    /// 前台时间；切后台 BT 被系统挂起、墙钟照
+    /// 走，旧版回前台即误判元数据/片头超时）
+    private var backgroundSince: Date?
+    private var accumulatedBackground: TimeInterval = 0
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    /// 1.0.5：暂停/播完/过热时由协调器暂停
+    /// torrent 的标记，恢复只认自己暂停的
+    private var pausedByCoordinator = false
+    /// 用户暂停意图（热恢复/磁盘恢复不许
+    /// 顶掉用户暂停把 torrent 续起来）
+    private var userPaused = false
+    private var pauseGraceTask: Task<Void, Never>?
+    private var thermalPaused = false
+    private var lowPowerNoted = false
+    private var diskFullNoted = false
+    private var pathMonitor: NWPathMonitor?
+    private var onCellular = false
+    private var pendingSubtitles:
+        [(name: String, url: URL, size: Int64)] = []
     /// 本轮 prepare 起点（1.0.4）：播放页加载
     /// 看门狗据此与元数据 120 秒上限对齐——
     /// 找节点阶段 0 节点文案不推进，旧版 30 秒
@@ -113,15 +160,24 @@ final class MagnetPlaybackCoordinator {
     /// （日记 #827：19:24:40 加任务，19:25:37
     /// 落页，120 秒期限只走了一半）
     private var prepareStartedAt: Date?
+    private var prepareBackgroundBaseline:
+        TimeInterval = 0
 
     /// 距本轮磁力 prepare 开始的秒数；不在
     /// prepare（未开始/已就绪/已停）回 nil
     var prepareElapsed: TimeInterval? {
         lock.lock()
-        defer { lock.unlock() }
         guard !preparingURI.isEmpty,
-              let prepareStartedAt else { return nil }
-        return Date().timeIntervalSince(prepareStartedAt)
+              let prepareStartedAt else {
+            lock.unlock()
+            return nil
+        }
+        let baseline = prepareBackgroundBaseline
+        lock.unlock()
+        // 1.0.5：与 prepare 期限同口径，只算
+        // 前台时间，后台回来不误报已超时
+        return foregroundElapsed(
+            since: prepareStartedAt, baseline: baseline)
     }
 
     /// 是否正在等元数据/片头（1.0.4 合并）：
@@ -132,7 +188,160 @@ final class MagnetPlaybackCoordinator {
         return !preparingURI.isEmpty
     }
 
-    private init() {}
+    private init() {
+        // 1.0.5：后台区间记账，prepare 期限
+        // 按前台时间算（见 backgroundSince 注）
+        let center = NotificationCenter.default
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication
+                .didEnterBackgroundNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            if self.backgroundSince == nil {
+                self.backgroundSince = Date()
+            }
+            self.lock.unlock()
+        })
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication
+                .willEnterForegroundNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            if let since = self.backgroundSince {
+                self.accumulatedBackground +=
+                    Date().timeIntervalSince(since)
+                self.backgroundSince = nil
+            }
+            self.lock.unlock()
+        })
+    }
+
+    /// 后台累计基线（期限起点时取，之后
+    /// 新增的后台区间才从期限里扣）
+    private func backgroundBaseline() -> TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return accumulatedBackground
+    }
+
+    /// 自 start 起的前台秒数（扣 start 之后
+    /// 的后台区间；当前在后台时后台段实时
+    /// 扣除，期限冻结）
+    private func foregroundElapsed(
+        since start: Date, baseline: TimeInterval
+    ) -> TimeInterval {
+        lock.lock()
+        let accumulated = accumulatedBackground
+        let since = backgroundSince
+        lock.unlock()
+        var elapsed = Date().timeIntervalSince(start)
+            - (accumulated - baseline)
+        if let since {
+            elapsed -= Date().timeIntervalSince(since)
+        }
+        return max(0, elapsed)
+    }
+
+    /// 恢复链判据（1.0.5）：该磁力的回环流
+    /// 是否仍由在跑会话供数。会话已被停
+    /// （退出/清缓存/换磁力）时旧 streamURL
+    /// 是死地址，恢复链必须重新 prepare，
+    /// 不许对着死回环重开
+    func hasReadySession(magnetURI: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !magnetURI.isEmpty
+            && activeMagnetURI == magnetURI
+            && readyInfo != nil
+            && server != nil
+    }
+
+    /// 清缓存前停任务（1.0.5）：设置页清
+    /// Caches 会整目录删 lvguo-magnet，正在
+    /// 播时必须先停 torrent/服务器再删，
+    /// 否则删的是正在写的文件、回环流当场死
+    func stopForCacheClear() {
+        if hasActiveSession {
+            stop(reason: "清理缓存")
+        }
+    }
+
+    /// 用户暂停（1.0.5）：宽限 45 秒再暂停
+    /// torrent——短暂停顿不打断下载势头
+    /// （老板保速度口径），长暂停停下省电/
+    /// 省流量/停上传做种；低电量模式不等宽限
+    func notePlaybackPaused() {
+        lock.lock()
+        userPaused = true
+        let active = handle != nil
+        lock.unlock()
+        guard active else { return }
+        pauseGraceTask?.cancel()
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            pauseTorrent(reason: "暂停且低电量模式")
+            return
+        }
+        pauseGraceTask = Task { [weak self] in
+            try? await Task.sleep(
+                nanoseconds: 45_000_000_000)
+            guard !Task.isCancelled, let self
+            else { return }
+            self.pauseTorrent(reason: "暂停超过 45 秒")
+        }
+    }
+
+    /// 恢复播放：撤宽限；协调器暂停过的
+    /// torrent 立即恢复并重新 announce
+    func notePlaybackResumed() {
+        pauseGraceTask?.cancel()
+        pauseGraceTask = nil
+        lock.lock()
+        userPaused = false
+        // 过热暂停不被点播顶掉：监视任务在
+        // 温度恢复后自动续下（见 startMonitor）
+        if thermalPaused {
+            lock.unlock()
+            DiaryStore.shared.add(
+                "磁力引擎：机身过热暂停中，"
+                    + "温度恢复后自动续下")
+            return
+        }
+        let wasPaused = pausedByCoordinator
+        let current = handle
+        if wasPaused { pausedByCoordinator = false }
+        lock.unlock()
+        if wasPaused, let current {
+            current.resume()
+            current.forceReannounce()
+            DiaryStore.shared.add(
+                "磁力引擎：恢复播放，BT 任务已恢复")
+        }
+    }
+
+    /// 播完（1.0.5）：立即暂停 torrent，
+    /// 不再全速下载/上传做种；自动连播切
+    /// 集会走新装载停旧任务或复用会话恢复
+    func notePlaybackEnded() {
+        pauseGraceTask?.cancel()
+        pauseGraceTask = nil
+        pauseTorrent(reason: "本集播完")
+    }
+
+    private func pauseTorrent(reason: String) {
+        lock.lock()
+        let current = handle
+        let already = pausedByCoordinator
+        if current != nil { pausedByCoordinator = true }
+        lock.unlock()
+        guard let current, !already else { return }
+        current.pause()
+        DiaryStore.shared.add(
+            "磁力引擎：BT 任务已暂停（\(reason)）")
+    }
 
     /// 当前是否有磁力会话在跑/已就绪（引擎
     /// 判断退出时要不要停任务用）
@@ -164,6 +373,23 @@ final class MagnetPlaybackCoordinator {
         generation += 1
         let had = !activeMagnetURI.isEmpty
             || !preparingURI.isEmpty
+        // 1.0.5：记下刚停的磁力，同磁力立刻
+        // 重加时等 removeTorrent 落地（异步删
+        // 文件期间 addTorrent 会回旧 handle）
+        let stoppedURI = !activeMagnetURI.isEmpty
+            ? activeMagnetURI : preparingURI
+        if !stoppedURI.isEmpty {
+            lastStoppedURI = stoppedURI
+            lastStoppedAt = Date()
+        }
+        pausedByCoordinator = false
+        userPaused = false
+        thermalPaused = false
+        lowPowerNoted = false
+        diskFullNoted = false
+        pendingSubtitles = []
+        pauseGraceTask?.cancel()
+        pauseGraceTask = nil
         activeMagnetURI = ""
         preparingURI = ""
         prepareStartedAt = nil
@@ -178,17 +404,37 @@ final class MagnetPlaybackCoordinator {
         monitorTask?.cancel()
         monitorTask = nil
         lock.unlock()
-        oldSource?.markDead()
-        oldServer?.stop()
-        if let oldHandle, let oldSession {
-            oldHandle.pause()
-            oldSession.removeTorrent(
-                oldHandle, deleteFiles: true)
+        // #833: 退出播放同步停服务器+删文件
+        // 卡主线程>5秒被watchdog杀(0x8BADF00D)。
+        // 重活丢后台串行队列，stop立即返回
+        DispatchQueue.global(qos: .utility).async {
+            oldSource?.markDead()
+            oldServer?.stop()
+            if let oldHandle, let oldSession {
+                oldHandle.pause()
+                oldSession.removeTorrent(
+                    oldHandle, deleteFiles: false) // #833删文件交sweep
+            }
         }
         if had {
             DiaryStore.shared.add(
                 "磁力引擎：任务已停（\(reason)）")
         }
+    }
+
+    /// 只停自己这一代的会话（1.0.5）：旧
+    /// prepare 的超时收尾不许停掉已经接替
+    /// 它的新会话（旧版无条件 stop()，慢一
+    /// 拍的超时能把新磁力一起杀掉）
+    @discardableResult
+    private func stopIfGeneration(
+        _ gen: Int, reason: String
+    ) -> Bool {
+        lock.lock()
+        let current = generation == gen
+        lock.unlock()
+        if current { stop(reason: reason) }
+        return current
     }
 
     /// 准备一条磁力流：加任务→等元数据→只选
@@ -203,6 +449,7 @@ final class MagnetPlaybackCoordinator {
         magnetURI: String,
         startPosition: Double,
         expectedDuration: Double,
+        episodeHint: String = "",
         progress: @escaping (String) -> Void
     ) async throws -> MagnetStreamInfo {
         DiaryStore.shared.add("磁力引擎：prepare \(Self.engineMarker)")
@@ -210,6 +457,7 @@ final class MagnetPlaybackCoordinator {
             magnetURI: magnetURI,
             startPosition: startPosition,
             expectedDuration: expectedDuration,
+            episodeHint: episodeHint,
             progress: progress)
     }
 
@@ -217,6 +465,7 @@ final class MagnetPlaybackCoordinator {
         magnetURI: String,
         startPosition: Double,
         expectedDuration: Double,
+        episodeHint: String,
         progress: @escaping (String) -> Void
     ) async throws -> MagnetStreamInfo {
         // 同磁力复用：恢复链重取址/手动重试拿到
@@ -224,12 +473,23 @@ final class MagnetPlaybackCoordinator {
         // 还在，直接交回同一流地址
         lock.lock()
         if activeMagnetURI == magnetURI,
-           let readyInfo {
+           let readyInfo,
+           Self.episodeMatches(
+               fileName: readyInfo.fileName,
+               hint: episodeHint) {
             lock.unlock()
             DiaryStore.shared.add(
                 "磁力引擎：复用在跑会话（同磁力）")
+            // 播完/长暂停后同磁力复用：被协调
+            // 器暂停的 torrent 先恢复再交流
+            notePlaybackResumed()
             return readyInfo
         }
+        // 1.0.5：同磁力但集数提示对不上在播
+        // 文件（整季包切集）不复用旧流，走下
+        // 面停旧开新按集选文件；同 torrent 内
+        // 换文件免重下元数据/节点属后续优化，
+        // 先保证不播错集
         let reusePreparing = preparingURI == magnetURI
         lock.unlock()
         if reusePreparing {
@@ -262,10 +522,15 @@ final class MagnetPlaybackCoordinator {
         let gen = generation
         preparingURI = magnetURI
         prepareStartedAt = Date()
+        prepareBackgroundBaseline = accumulatedBackground
         lock.unlock()
         defer {
             lock.lock()
-            if preparingURI == magnetURI {
+            // 1.0.5：只清自己这一代的标记；
+            // 同 URI 新一轮 prepare 已接替时
+            // 旧 defer 不许把新标记清掉
+            if generation == gen,
+               preparingURI == magnetURI {
                 preparingURI = ""
             }
             lock.unlock()
@@ -285,18 +550,47 @@ final class MagnetPlaybackCoordinator {
         }
 
         let session = try ensureSession()
+        // 1.0.5：同磁力刚被停（退出重进/切集
+        // 回来），removeTorrent 异步删文件未
+        // 落地时 addTorrent 会返回正在删除的
+        // 旧 handle。等满 3 秒窗口再加
+        lock.lock()
+        let removalWait = lastStoppedURI == magnetURI
+            ? 3.0 - Date().timeIntervalSince(
+                lastStoppedAt) : 0
+        lock.unlock()
+        if removalWait > 0 {
+            try await Task.sleep(nanoseconds:
+                UInt64(removalWait * 1_000_000_000))
+            try checkGeneration(gen)
+        }
         progress("正在连接磁力节点…")
+        // #838: addTorrent 前再认代次，退出/
+        // 切集已停的 prepare 不许把任务加回去
+        try checkGeneration(gen)
         guard let handle = session.addTorrent(magnet)
         else {
             throw MagnetPlaybackError.sessionFailed(
                 "addTorrent 返回空")
         }
         lock.lock()
-        if gen == generation {
+        let stillCurrent = gen == generation
+        if stillCurrent {
             self.handle = handle
             activeMagnetURI = magnetURI
         }
         lock.unlock()
+        // 1.0.5 孤儿 torrent 竞态：addTorrent
+        // 期间 stop() 已推进代次时，旧版只跳
+        // 过赋值、torrent 却留在 session 里无
+        // 人移除，永久后台下载+做种。过期即
+        // 当场暂停并移除自己刚加的任务
+        guard stillCurrent else {
+            handle.pause()
+            session.removeTorrent(
+                handle, deleteFiles: true)
+            throw MagnetPlaybackError.cancelled
+        }
         // 顺序下载 + 头尾优先在元数据到达前就
         // 置位：上游在 metadata_received 时会按
         // firstLast 标记重算 piece 优先，片头与
@@ -310,6 +604,9 @@ final class MagnetPlaybackCoordinator {
         DiaryStore.shared.add(
             "磁力引擎：任务已加（顺序+头尾优先，"
                 + "tracker \(trackerCount) 个），等元数据")
+        // #838 系统网络 announce 兜底
+        announceViaSystemNetwork(
+            magnetURI: magnetURI, handle: handle, gen: gen)
 
         // 等元数据（文件清单）：上限 120 秒，
         // 每 0.5 秒刷快照报节点数；无节点长
@@ -318,9 +615,13 @@ final class MagnetPlaybackCoordinator {
         var snapshot: TorrentHandle.Snapshot?
         var lastPeers = 0
         var lastAnnounceBucket = 0
-        let metadataDeadline = Date()
-            .addingTimeInterval(120)
-        while Date() < metadataDeadline {
+        // 1.0.5：120 秒只算前台时间，切后台
+        // 回来不误杀（墙钟旧版回前台即超时）
+        let metadataStartedAt = Date()
+        let metadataBaseline = backgroundBaseline()
+        while foregroundElapsed(
+            since: metadataStartedAt,
+            baseline: metadataBaseline) < 120 {
             try checkGeneration(gen)
             handle.updateSnapshot()
             let snap = handle.snapshot
@@ -339,15 +640,28 @@ final class MagnetPlaybackCoordinator {
             // 全不可达（UDP 被拦）/ tracker 通但
             // 无做种 / 已知节点连不上」三类根因，
             // 不再只有恒 0 一个数（1.0.4）
-            let waited = Int(
-                Date().timeIntervalSince(
-                    metadataDeadline
-                        .addingTimeInterval(-120)))
+            let waited = Int(foregroundElapsed(
+                since: metadataStartedAt,
+                baseline: metadataBaseline))
             if waited >= 15,
                waited / 15 > lastAnnounceBucket {
                 lastAnnounceBucket = waited / 15
-                if lastPeers == 0 {
+                // #833: tracker 更新中23个时每15秒
+                // forceReannounce 会重置 announce，
+                // 永不完成、已知恒0。只在45/90秒
+                // 且无更新中 tracker 时才催
+                let updating = snap.trackers.contains {
+                    $0.state == .updating
+                }
+                if lastPeers == 0, !updating,
+                   waited == 45 || waited == 90 {
                     handle.forceReannounce()
+                }
+                if lastPeers == 0,
+                   waited == 45 || waited == 90 {
+                    announceViaSystemNetwork(
+                        magnetURI: magnetURI,
+                        handle: handle, gen: gen)
                 }
                 DiaryStore.shared.add(
                     "磁力引擎：等元数据 \(waited) 秒，"
@@ -360,7 +674,12 @@ final class MagnetPlaybackCoordinator {
                 nanoseconds: 500_000_000)
         }
         guard let metaSnapshot = snapshot else {
-            stop(reason: "元数据超时")
+            // 1.0.5：只停自己这一代，不误杀
+            // 已接替的新会话
+            if !stopIfGeneration(
+                gen, reason: "元数据超时") {
+                throw MagnetPlaybackError.cancelled
+            }
             throw MagnetPlaybackError.metadataTimeout(
                 peers: lastPeers)
         }
@@ -370,10 +689,33 @@ final class MagnetPlaybackCoordinator {
         // 带宽全给正片）；样本片（sample/trailer
         // 且明显小于最大文件）不参与竞选
         let files = metaSnapshot.files
-        guard let chosen = Self.chooseVideoFile(files)
+        guard let chosen = Self.chooseVideoFile(
+            files, episodeHint: episodeHint)
         else {
-            stop(reason: "无视频文件")
+            stopIfGeneration(gen, reason: "无视频文件")
             throw MagnetPlaybackError.noVideoFile
+        }
+        // 1.0.5 磁盘空间检查：旧版不查，空间
+        // 不够时 libtorrent 中途因写盘失败暂
+        // 停任务、界面只剩转圈。剩余 <1GB 必
+        // 死提前定性；不够整集先记日记警告，
+        // 监视任务在剩余 <256MB 时暂停任务
+        // 保系统（见 startMonitor）
+        let freeBytes = Self.freeDiskBytes()
+        if freeBytes > 0, freeBytes < 1073741824 {
+            stopIfGeneration(
+                gen, reason: "磁盘空间不足")
+            throw MagnetPlaybackError.insufficientDisk(
+                freeMB: freeBytes / 1048576,
+                fileMB: Int64(chosen.size) / 1048576)
+        }
+        if freeBytes > 0,
+           freeBytes < Int64(chosen.size) + 536870912 {
+            DiaryStore.shared.add(
+                "磁力引擎：剩余空间约 "
+                    + "\(freeBytes / 1048576) MB，"
+                    + "本集约 \(chosen.size / 1048576) MB，"
+                    + "可能下不完整集")
         }
         handle.setAllFilesPriority(.dontDownload)
         // FileEntry.index 是 ObjC int（Swift Int32），
@@ -381,6 +723,36 @@ final class MagnetPlaybackCoordinator {
         // 不显式转换编译不过
         handle.setFilePriority(
             .topPriority, at: Int(chosen.index))
+        // 1.0.5 外挂字幕不丢弃：同种子字幕
+        // 文件（优先中文）一并下载，体积小
+        // 给 topPriority 尽快到齐，路径随
+        // MagnetStreamInfo 交播放侧挂载
+        let subtitleEntries = Self.chooseSubtitleFiles(
+            files, videoName: chosen.name)
+        for entry in subtitleEntries {
+            handle.setFilePriority(
+                .topPriority, at: Int(entry.index))
+        }
+        if !subtitleEntries.isEmpty {
+            DiaryStore.shared.add(
+                "磁力引擎：外挂字幕一并下载 "
+                    + subtitleEntries.map(\.name)
+                        .joined(separator: "、"))
+        }
+        // 1.0.5 DV/HDR/Atmos 定性：文件名带
+        // DV/Atmos 标记先记日记，失败时能区
+        // 分是内核不支持还是网络问题（选文件
+        // 已优先避开 DV 版，见 chooseVideoFile）
+        let chosenLower = chosen.name.lowercased()
+        if chosenLower.contains("dovi")
+            || chosenLower.contains("dolby.vision")
+            || chosenLower.contains(".dv.")
+            || chosenLower.contains("atmos") {
+            DiaryStore.shared.add(
+                "磁力引擎：选中文件带 DV/Atmos 标记"
+                    + "（\(chosen.name)），内核不支持时"
+                    + "画面/声音可能异常，可换 SDR 版种子")
+        }
         // 文件优先变更会按 firstLast 标记重算
         // piece 优先（上游 applyPriority 配置），
         // 再置一次顺序/头尾保证标记不被覆盖
@@ -408,16 +780,26 @@ final class MagnetPlaybackCoordinator {
             pieceLength: pieceLength)
         let server = MagnetStreamServer(source: source)
         guard let streamURL = server.start() else {
-            stop(reason: "本地流服务器启动失败")
+            stopIfGeneration(
+                gen, reason: "本地流服务器启动失败")
             throw MagnetPlaybackError.sessionFailed(
                 "回环流服务器起不来")
         }
         lock.lock()
-        if gen == generation {
+        let serverCurrent = gen == generation
+        if serverCurrent {
             byteSource = source
             self.server = server
         }
         lock.unlock()
+        // 1.0.5：起服务器期间被 stop 推进代
+        // 次时，旧版服务器无人持有也无人停，
+        // 监听端口与连接循环泄漏。过期即自停
+        guard serverCurrent else {
+            source.markDead()
+            server.stop()
+            throw MagnetPlaybackError.cancelled
+        }
         DiaryStore.shared.add(
             "磁力引擎：选中《\(chosen.name)》"
                 + "（\(chosen.size / 1048576) MB，"
@@ -454,11 +836,14 @@ final class MagnetPlaybackCoordinator {
         let headTarget = min(
             Int64(chosen.size),
             max(4 * 1048576, pieceLength * 2))
-        let headDeadline = Date()
-            .addingTimeInterval(240)
+        // 1.0.5：240 秒只算前台时间（同元数据）
+        let headStartedAt = Date()
+        let headBaseline = backgroundBaseline()
         var lastRate: UInt64 = 0
         var lastPeersNow = 0
-        while Date() < headDeadline {
+        while foregroundElapsed(
+            since: headStartedAt,
+            baseline: headBaseline) < 240 {
             try checkGeneration(gen)
             handle.updateSnapshot()
             let snap = handle.snapshot
@@ -482,19 +867,43 @@ final class MagnetPlaybackCoordinator {
                 source: source, handle: handle)
             try await Task.sleep(
                 nanoseconds: 500_000_000)
-            if Date() >= headDeadline {
-                stop(reason: "片头超时")
+            if foregroundElapsed(
+                since: headStartedAt,
+                baseline: headBaseline) >= 240 {
+                // 1.0.5：先认代次，旧 prepare 的
+                // 超时不许停新会话
+                if !stopIfGeneration(
+                    gen, reason: "片头超时") {
+                    throw MagnetPlaybackError.cancelled
+                }
                 throw MagnetPlaybackError.headTimeout(
                     peers: lastPeersNow, rate: lastRate)
             }
         }
         try checkGeneration(gen)
 
+        let subtitleURLs = subtitleEntries.map {
+            downloadRoot.appendingPathComponent($0.path)
+        }
+        lock.lock()
+        if gen == generation {
+            pendingSubtitles = zip(
+                subtitleEntries, subtitleURLs
+            ).map { entry, url in
+                (name: entry.name, url: url,
+                 size: Int64(entry.size))
+            }
+        }
+        lock.unlock()
         let info = MagnetStreamInfo(
             streamURL: streamURL,
             magnetURI: magnetURI,
             fileName: chosen.name,
-            fileSize: Int64(chosen.size))
+            fileSize: Int64(chosen.size),
+            videoFileNames: Self.videoFileNames(files),
+            subtitleFileNames:
+                subtitleEntries.map(\.name),
+            subtitleFileURLs: subtitleURLs)
         lock.lock()
         if gen == generation {
             readyInfo = info
@@ -520,6 +929,210 @@ final class MagnetPlaybackCoordinator {
         }
     }
 
+    /// 系统网络 tracker announce（#838）：
+    /// URLSession 向 443/80 口 tracker 要
+    /// compact 节点表，逐个 connectPeer
+    /// 注入 libtorrent。libtorrent 自有
+    /// tracker socket 被 TUN/运营商拦时，
+    /// 这是唯一与网页同路的找节点通道；
+    /// 节点连接本身仍走 BT 直连保速度
+    private func announceViaSystemNetwork(
+        magnetURI: String,
+        handle: TorrentHandle, gen: Int
+    ) {
+        guard let infoHash = Self.infoHashBytes(magnetURI)
+        else { return }
+        let trackers = [
+            "https://tracker.opentrackr.org:443/announce",
+            "http://tracker.opentrackr.org:80/announce",
+            "http://tracker.dler.org:80/announce",
+        ]
+        let peerID = "-LT2000-" + String(
+            (0..<12).map { _ in
+                Character(String(Int.random(in: 0...9)))
+            })
+        for tracker in trackers {
+            var comps = URLComponents(string: tracker)
+            comps?.percentEncodedQuery =
+                "info_hash=" + Self.percentEncode(infoHash)
+                + "&peer_id=" + peerID
+                + "&port=6881&uploaded=0&downloaded=0"
+                + "&left=100000000&compact=1"
+                + "&event=started&numwant=100"
+            guard let url = comps?.url else { continue }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 12
+            request.setValue(
+                "libtorrent/2.0",
+                forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: request) {
+                [weak self] data, _, error in
+                guard let self else { return }
+                self.lock.lock()
+                let current = self.generation == gen
+                self.lock.unlock()
+                guard current else { return }
+                if let error {
+                    DiaryStore.shared.add(
+                        "磁力引擎：系统announce失败 "
+                            + "\(tracker) "
+                            + "错误码\((error as NSError).code)")
+                    return
+                }
+                guard let data,
+                      let peers = Self.parseCompactPeers(data),
+                      !peers.isEmpty
+                else {
+                    DiaryStore.shared.add(
+                        "磁力引擎：系统announce无节点 "
+                            + "\(tracker)")
+                    return
+                }
+                for peer in peers.prefix(100) {
+                    #if MAGNET_PIECE_DEADLINES
+                    handle.connectPeer(
+                        peer.host, port: peer.port)
+                    #endif
+                }
+                DiaryStore.shared.add(
+                    "磁力引擎：系统announce拿到"
+                        + "\(peers.count)个节点已注入 "
+                        + "\(tracker)")
+            }.resume()
+        }
+    }
+
+    /// magnet xt=urn:btih: 解析 20 字节
+    /// infohash（hex40 / base32-32 两形）
+    private static func infoHashBytes(
+        _ uri: String
+    ) -> [UInt8]? {
+        guard let range = uri.range(
+            of: "urn:btih:", options: .caseInsensitive)
+        else { return nil }
+        let tail = uri[range.upperBound...]
+        let token = tail.prefix {
+            $0.isLetter || $0.isNumber
+        }
+        if token.count == 40 {
+            var bytes: [UInt8] = []
+            var idx = token.startIndex
+            while idx < token.endIndex {
+                let next = token.index(idx, offsetBy: 2)
+                guard let byte = UInt8(
+                    token[idx..<next], radix: 16)
+                else { return nil }
+                bytes.append(byte)
+                idx = next
+            }
+            return bytes.count == 20 ? bytes : nil
+        }
+        if token.count == 32 {
+            let alphabet = Array(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+            var bits = 0
+            var value = 0
+            var bytes: [UInt8] = []
+            for ch in token.uppercased() {
+                guard let digit = alphabet.firstIndex(
+                    of: ch) else { return nil }
+                value = (value << 5) | digit
+                bits += 5
+                if bits >= 8 {
+                    bits -= 8
+                    bytes.append(UInt8(
+                        (value >> bits) & 0xFF))
+                }
+            }
+            return bytes.count == 20 ? bytes : nil
+        }
+        return nil
+    }
+
+    private static func percentEncode(
+        _ bytes: [UInt8]
+    ) -> String {
+        bytes.map { byte in
+            let scalar = UnicodeScalar(byte)
+            if CharacterSet.alphanumerics.contains(scalar)
+                || "-._~".unicodeScalars.contains(scalar) {
+                return String(scalar)
+            }
+            return String(format: "%%%02X", byte)
+        }.joined()
+    }
+
+    /// bencode tracker 响应里抽 compact
+    /// peers（每 6 字节 IPv4+端口大端）；
+    /// peers6（每 18 字节）一并认
+    private static func parseCompactPeers(
+        _ data: Data
+    ) -> [(host: String, port: Int)]? {
+        let bytes = [UInt8](data)
+        func extract(
+            _ key: String, stride: Int, v6: Bool
+        ) -> [(host: String, port: Int)] {
+            let needle = [UInt8](
+                "\(key.count):\(key)".utf8)
+            guard bytes.count > needle.count else {
+                return []
+            }
+            for start in 0...(bytes.count - needle.count)
+            where Array(bytes[start..<start + needle.count])
+                == needle {
+                var idx = start + needle.count
+                var length = 0
+                var sawDigit = false
+                while idx < bytes.count,
+                      bytes[idx] >= 48, bytes[idx] <= 57 {
+                    length = length * 10
+                        + Int(bytes[idx] - 48)
+                    sawDigit = true
+                    idx += 1
+                }
+                guard sawDigit, idx < bytes.count,
+                      bytes[idx] == 58,
+                      idx + 1 + length <= bytes.count
+                else { return [] }
+                let blob = Array(
+                    bytes[idx + 1..<idx + 1 + length])
+                var peers: [(host: String, port: Int)] = []
+                var offset = 0
+                while offset + stride <= blob.count {
+                    let port = Int(blob[offset + stride - 2])
+                        << 8 | Int(blob[offset + stride - 1])
+                    if port > 0 {
+                        if v6 {
+                            let groups = (0..<8).map { g in
+                                String(
+                                    format: "%x",
+                                    Int(blob[offset + g * 2]) << 8
+                                        | Int(blob[offset + g * 2 + 1]))
+                            }
+                            peers.append((
+                                groups.joined(separator: ":"),
+                                port))
+                        } else {
+                            let host = (0..<4).map {
+                                String(blob[offset + $0])
+                            }.joined(separator: ".")
+                            if host != "0.0.0.0" {
+                                peers.append((host, port))
+                            }
+                        }
+                    }
+                    offset += stride
+                }
+                return peers
+            }
+            return []
+        }
+        let v4 = extract("peers", stride: 6, v6: false)
+        let v6 = extract("peers6", stride: 18, v6: true)
+        let all = v4 + v6
+        return all.isEmpty ? nil : all
+    }
+
     /// 补齐公共 tracker（1.0.4）：UDP 一组 +
     /// HTTP(TCP) 一组。UDP tracker 与 DHT 在
     /// Loon TUN/运营商网络下可能整条被拦
@@ -535,6 +1148,13 @@ final class MagnetPlaybackCoordinator {
         _ uri: String
     ) -> String {
         let trackers = [
+            // #838: 1.0.5 真机 tracker 更新中24/
+            // 已知0，非标准端口(1337/6969)TCP+
+            // UDP 在 Loon TUN/运营商下全被拦。
+            // 80 口 HTTP 与普通网页同路，实测
+            // announce 返回 200+节点，放最前
+            "http://tracker.opentrackr.org:80/announce",
+            "http://tracker.dler.org:80/announce",
             "http://tracker.opentrackr.org:1337/announce",
             "http://tracker.bittor.pw:1337/announce",
             "http://tracker.dler.org:6969/announce",
@@ -598,6 +1218,13 @@ final class MagnetPlaybackCoordinator {
     /// iTorrent 靠偏好设置逐项下发，这里按
     /// 单任务边播写死最优口径
     private func ensureSession() throws -> Session {
+        // 1.0.5：整段建会话串行化。旧版查完
+        // 放锁再建，两条 prepare 并发双建
+        // Session，后赋值者覆盖先者、先者泄漏
+        // （告警线程/DHT 双跑，清扫目录还可
+        // 能删在跑会话的文件）
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
         lock.lock()
         if let session {
             lock.unlock()
@@ -607,8 +1234,11 @@ final class MagnetPlaybackCoordinator {
         Self.sweepStaleCache()
         let root = Self.magnetRoot()
         let settings = Session.Settings()
-        settings.agentName = "Lvguo/1.0.4 libtorrent"
-        settings.peerFingerprint = "-LV1000-"
+        // 1.0.5 隐私：agentName/peer 指纹旧版
+        // 把 App 名与版本报给每个 peer 与
+        // tracker，改 libtorrent 通用标识
+        settings.agentName = "libtorrent/2.0"
+        settings.peerFingerprint = "-LT2000-"
         settings.preallocateStorage = false
         settings.maxActiveTorrents = 2
         settings.maxDownloadingTorrents = 1
@@ -616,7 +1246,12 @@ final class MagnetPlaybackCoordinator {
         settings.maxDownloadSpeed = 0
         settings.maxUploadSpeed = 0
         settings.isDhtEnabled = true
-        settings.isLsdEnabled = true
+        // 1.0.5 隐私：LSD 向局域网广播正在下
+        // 的 infohash，公网种子用不上，关。
+        // UPnP/NAT-PMP 保留（老板拍板直连保
+        // 速度：入站连接对找节点/速度有实
+        // 益），代价是路由器上留端口映射
+        settings.isLsdEnabled = false
         settings.isUtpEnabled = true
         settings.isUpnpEnabled = true
         settings.isNatEnabled = true
@@ -648,10 +1283,57 @@ final class MagnetPlaybackCoordinator {
         lock.lock()
         session = created
         lock.unlock()
+        startPathMonitorIfNeeded()
         DiaryStore.shared.add(
             "磁力引擎：Session 已建"
-                + "（DHT/LSD/uTP/UPnP/NAT 全开）")
+                + "（DHT/uTP/UPnP/NAT 开，LSD 关）")
         return created
+    }
+
+    /// 蜂窝感知（1.0.5）：只记日记不定速——
+    /// 老板拍板直连保速度，蜂窝下不降下载
+    /// 速度；上传上限由桥注入统一封顶（见
+    /// build-libtorrent.sh 补丁 4），防蜂窝
+    /// 上传流量失控
+    private func startPathMonitorIfNeeded() {
+        lock.lock()
+        let exists = pathMonitor != nil
+        lock.unlock()
+        guard !exists else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let cellular = path.status == .satisfied
+                && path.usesInterfaceType(.cellular)
+            self.lock.lock()
+            let changed = cellular != self.onCellular
+            self.onCellular = cellular
+            self.lock.unlock()
+            if changed, cellular,
+               self.hasActiveSession {
+                DiaryStore.shared.add(
+                    "磁力引擎：当前蜂窝网络，"
+                        + "下载不限速（保速度口径），"
+                        + "上传已封顶")
+            }
+        }
+        monitor.start(queue: DispatchQueue(
+            label: "lvguo.magnet.path"))
+        lock.lock()
+        pathMonitor = monitor
+        lock.unlock()
+    }
+
+    /// 磁力目录所在卷剩余空间（字节）；
+    /// 读不到回 0（不据此误杀）
+    static func freeDiskBytes() -> Int64 {
+        let root = magnetRoot()
+        let values = try? root.resourceValues(
+            forKeys: [
+                .volumeAvailableCapacityForImportantUsageKey
+            ])
+        return values?
+            .volumeAvailableCapacityForImportantUsage ?? 0
     }
 
     /// 播放期监视：每 2 秒刷 piece 位图给
@@ -683,6 +1365,109 @@ final class MagnetPlaybackCoordinator {
                 self.refreshDeadlines(
                     source: source, handle: handle)
                 tick += 1
+                // 1.0.5 热降级：机身过热（serious/
+                // critical）暂停 torrent 降温，恢
+                // 复到 fair/nominal 自动续下；只认
+                // 自己因过热暂停的，不顶用户暂停
+                let thermal = ProcessInfo.processInfo
+                    .thermalState
+                self.lock.lock()
+                let wasThermalPaused = self.thermalPaused
+                self.lock.unlock()
+                if thermal == .serious
+                    || thermal == .critical {
+                    if !wasThermalPaused {
+                        self.lock.lock()
+                        self.thermalPaused = true
+                        self.lock.unlock()
+                        self.pauseTorrent(
+                            reason: "机身过热降级")
+                    }
+                } else if wasThermalPaused {
+                    self.lock.lock()
+                    self.thermalPaused = false
+                    // 用户还暂停着就不续 torrent，
+                    // 等用户点播走 notePlaybackResumed
+                    let coordinatorPaused =
+                        self.pausedByCoordinator
+                        && !self.userPaused
+                    if coordinatorPaused {
+                        self.pausedByCoordinator = false
+                    }
+                    self.lock.unlock()
+                    if coordinatorPaused {
+                        handle.resume()
+                        handle.forceReannounce()
+                        DiaryStore.shared.add(
+                            "磁力引擎：温度恢复，"
+                                + "BT 任务已恢复")
+                    }
+                }
+                // 1.0.5 低电量：每会话记一行定性；
+                // 暂停时已走不等宽限立即停（见
+                // notePlaybackPaused），播放中不
+                // 强停（保速度/保播放）
+                if ProcessInfo.processInfo
+                    .isLowPowerModeEnabled {
+                    self.lock.lock()
+                    let noted = self.lowPowerNoted
+                    self.lowPowerNoted = true
+                    self.lock.unlock()
+                    if !noted {
+                        DiaryStore.shared.add(
+                            "磁力引擎：低电量模式，"
+                                + "暂停时 BT 立即停，"
+                                + "播放中不限速")
+                    }
+                }
+                if tick % 8 == 0 {
+                    // 1.0.5 磁盘保底：剩余 <256MB
+                    // 暂停任务，防写满系统卷拖垮
+                    // 其他 App；用户清理后点播恢复
+                    let free = Self.freeDiskBytes()
+                    if free > 0, free < 268435456 {
+                        self.lock.lock()
+                        let noted = self.diskFullNoted
+                        self.diskFullNoted = true
+                        self.lock.unlock()
+                        if !noted {
+                            self.pauseTorrent(
+                                reason: "剩余空间不足"
+                                    + " \(free / 1048576) MB")
+                        }
+                    }
+                    // 1.0.5 外挂字幕下完记日记，
+                    // 播放侧据此可挂载
+                    self.lock.lock()
+                    let pending = self.pendingSubtitles
+                    self.lock.unlock()
+                    if !pending.isEmpty {
+                        var remaining:
+                            [(name: String, url: URL,
+                              size: Int64)] = []
+                        for sub in pending {
+                            let attrs = try? FileManager
+                                .default
+                                .attributesOfItem(
+                                    atPath: sub.url.path)
+                            let size = (attrs?[
+                                .size] as? NSNumber)?
+                                .int64Value ?? 0
+                            if sub.size > 0,
+                               size >= sub.size {
+                                DiaryStore.shared.add(
+                                    "磁力引擎：外挂字幕"
+                                        + "已下载《"
+                                        + sub.name + "》")
+                            } else {
+                                remaining.append(sub)
+                            }
+                        }
+                        self.lock.lock()
+                        self.pendingSubtitles = remaining
+                        self.lock.unlock()
+                    }
+                }
                 if tick % 8 == 0 {
                     DiaryStore.shared.add(
                         "磁力引擎：进度 "
@@ -745,20 +1530,133 @@ final class MagnetPlaybackCoordinator {
         }
     }
 
-    /// 最大视频文件竞选：视频扩展名内取最大；
-    /// 样本/预告片在有正片候选时排除；没有
-    /// 视频扩展名时退而取最大文件（>10MB 才
-    /// 算数，防把说明文件当正片交播放器）
-    static func chooseVideoFile(
+    /// 集数标记解析（1.0.5）：S01E05 / E05 /
+    /// 第5集 / EP05 统一成集号；解析不到回 nil
+    static func episodeNumber(
+        in text: String
+    ) -> Int? {
+        let lower = text.lowercased()
+        // 第N集（中文数字只认阿拉伯数字形态，
+        // 源标题与种子名绝大多数如此）
+        if let range = lower.range(
+            of: "第\\s*([0-9]{1,3})\\s*集",
+            options: .regularExpression) {
+            let digits = lower[range].filter(
+                \.isNumber)
+            if let value = Int(digits) { return value }
+        }
+        for pattern in [
+            "s[0-9]{1,2}e([0-9]{1,3})",
+            "(?:^|[^a-z])ep?\\.?([0-9]{1,3})(?:[^0-9]|$)",
+        ] {
+            if let regex = try? NSRegularExpression(
+                pattern: pattern),
+               let match = regex.firstMatch(
+                in: lower,
+                range: NSRange(
+                    lower.startIndex..., in: lower)),
+               match.numberOfRanges > 1,
+               let range = Range(
+                match.range(at: 1), in: lower),
+               let value = Int(lower[range]) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// 文件名集数是否与提示一致（1.0.5）：
+    /// 提示无集号或文件名无集号都不拦截
+    /// （单集种子/电影不误伤）
+    static func episodeMatches(
+        fileName: String, hint: String
+    ) -> Bool {
+        guard let wanted = episodeNumber(in: hint),
+              let actual = episodeNumber(in: fileName)
+        else { return true }
+        return wanted == actual
+    }
+
+    private static func isDolbyVisionName(
+        _ name: String
+    ) -> Bool {
+        let lower = name.lowercased()
+        return lower.contains("dovi")
+            || lower.contains("dolby.vision")
+            || lower.contains(".dv.")
+            || lower.contains(" dv ")
+    }
+
+    /// 全部正片文件名（1.0.5，整季包可见性）
+    static func videoFileNames(
         _ files: [FileEntry]
-    ) -> FileEntry? {
-        let videoExts: Set<String> = [
-            "mkv", "mp4", "avi", "mov", "webm",
-            "ts", "m2ts", "wmv", "flv", "rmvb",
-            "mpg", "mpeg", "m4v", "3gp",
+    ) -> [String] {
+        files.filter {
+            Self.videoExtensions.contains(
+                ($0.name as NSString).pathExtension
+                    .lowercased()) && $0.size > 0
+        }.map(\.name).sorted()
+    }
+
+    private static let videoExtensions: Set<String> = [
+        "mkv", "mp4", "avi", "mov", "webm",
+        "ts", "m2ts", "wmv", "flv", "rmvb",
+        "mpg", "mpeg", "m4v", "3gp",
+    ]
+
+    /// 外挂字幕竞选（1.0.5）：字幕扩展名内
+    /// 优先中文（chs/cht/简/繁/zh/chi），
+    /// 最多 3 个，防整季字幕包全下
+    static func chooseSubtitleFiles(
+        _ files: [FileEntry], videoName: String
+    ) -> [FileEntry] {
+        let subtitleExts: Set<String> = [
+            "srt", "ass", "ssa", "vtt", "sub", "smi",
         ]
+        let subs = files.filter {
+            subtitleExts.contains(
+                ($0.name as NSString).pathExtension
+                    .lowercased()) && $0.size > 0
+                && $0.size < 16 * 1048576
+        }
+        func score(_ file: FileEntry) -> Int {
+            let name = file.name.lowercased()
+            var value = 0
+            if name.contains("chs")
+                || name.contains("简")
+                || name.contains("zh")
+                || name.contains("chi")
+                || name.contains("cht")
+                || name.contains("繁") {
+                value += 10
+            }
+            // 与正片同集的字幕优先（整季包）
+            if episodeMatches(
+                fileName: file.name, hint: videoName),
+               episodeNumber(in: videoName) != nil {
+                value += 5
+            }
+            return value
+        }
+        return Array(subs.sorted {
+            score($0) > score($1)
+        }.prefix(3))
+    }
+
+    /// 视频文件竞选（1.0.5 升级）：先按集数
+    /// 提示过滤（整季包旧版只取最大文件，
+    /// 常播错集/播到最大那集），同集多版本
+    /// 优先非 DV 版（MKV DV P7 软件内核多
+    /// 数出绿紫/回退基础层，HDR10/SDR 版
+    /// 更稳），再取最大；样本/预告片在有
+    /// 正片候选时排除；没有视频扩展名时退
+    /// 而取最大文件（>10MB 才算数）
+    static func chooseVideoFile(
+        _ files: [FileEntry],
+        episodeHint: String = ""
+    ) -> FileEntry? {
         let videos = files.filter {
-            videoExts.contains(
+            Self.videoExtensions.contains(
                 ($0.name as NSString).pathExtension
                     .lowercased()) && $0.size > 0
         }
@@ -772,7 +1670,24 @@ final class MagnetPlaybackCoordinator {
                 return !isSample
                     || file.size * 20 >= largest.size
             }
-            return nonSample.max(by: { $0.size < $1.size })
+            var pool = nonSample.isEmpty
+                ? videos : nonSample
+            // 集数过滤：有同集候选才收窄，
+            // 没有（提示解析错/命名怪）不误杀
+            if let wanted = episodeNumber(
+                in: episodeHint) {
+                let matched = pool.filter {
+                    episodeNumber(in: $0.name)
+                        == wanted
+                }
+                if !matched.isEmpty { pool = matched }
+            }
+            // DV 避让：有非 DV 候选时不用 DV 版
+            let nonDV = pool.filter {
+                !isDolbyVisionName($0.name)
+            }
+            if !nonDV.isEmpty { pool = nonDV }
+            return pool.max(by: { $0.size < $1.size })
                 ?? largest
         }
         guard let largest = files.max(by: {
