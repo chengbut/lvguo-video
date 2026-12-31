@@ -401,8 +401,7 @@ struct DramaDetailView: View {
             // （见下），滚动内容底部留出胶囊高
             // 度，最后一块资料不被胶囊盖住；无
             // 胶囊时只留常规边距
-            .padding(
-                .bottom, chapters.isEmpty ? 8 : 104)
+            .padding(.bottom, 16)
         }
         // build270 大图顶满：滚动区出血到屏顶，
         // 大图贴顶无空白带
@@ -533,11 +532,18 @@ struct DramaDetailView: View {
         // 胶囊浮在封面染色背景上，胶囊外区域
         // 透出背景、滚动内容照常从胶囊后滑过，
         // 底部不再有白块。内容底部留白见上
-        .overlay(alignment: .bottom) {
+        // 1.0.6 底部胶囊改 safeAreaInset：旧悬浮
+        // overlay 恒盖住滚到屏底的选集/资料行
+        // （老板真机图），inset 让滚动区自动让
+        // 出胶囊高度，选集能完整滚到胶囊上方；
+        // scrollEdgeEffectHidden 去掉 iOS26 在
+        // inset 区铺的奶白滚动边缘带（272 白块）
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if !chapters.isEmpty {
                 bottomCapsule
             }
         }
+        .scrollEdgeEffectHidden(true, for: .bottom)
         .task {
             // 236 身份预热提前到进详情：旧版只在
             // 进首页触发，从历史/搜索直达详情点集
@@ -794,12 +800,22 @@ struct DramaDetailView: View {
         // 海报图按自身尺寸把 ZStack 撑出屏宽，
         // 标题左侧被切、内容整体左偏溢出
         // （老板真机图）；与 CoverFrame 同口径
+        // 1.0.6 定宽定高：旧版 overlay 里 .fill
+        // 模糊海报 aspectRatio(fill) 布局尺寸
+        // 超出头框、把 ZStack 撑宽于屏，frame
+        // 默认居中 oversized 子视图，标题/规格/
+        // 简介左侧被切（老板真机图：Harry 左切、
+        // 无常录标题贴边）。现 GeometryReader
+        // 拿头框实宽实高，海报与文字栈全部按
+        // 实宽定框+clipped，任何图比例/长规格
+        // 行都不许撑宽头部
         return Color.clear
             .aspectRatio(posterRatio, contentMode: .fit)
             .frame(
                 maxWidth: appearance.prefersLargeLayout
                     ? 560 : .infinity)
             .overlay {
+        GeometryReader { geo in
         ZStack(alignment: .bottomLeading) {
             if coverText.isEmpty {
                 ZStack {
@@ -817,8 +833,8 @@ struct DramaDetailView: View {
                         url: CoverURL.make(coverText),
                         maxPixelSize: 320)
                         .frame(
-                            maxWidth: .infinity,
-                            maxHeight: .infinity)
+                            width: geo.size.width,
+                            height: geo.size.height)
                         .clipped()
                         .blur(radius: 28)
                     Color.black.opacity(0.18)
@@ -829,8 +845,9 @@ struct DramaDetailView: View {
                         maxPixelSize: 1080,
                         contentMode: .fit)
                         .frame(
-                            maxWidth: .infinity,
-                            maxHeight: .infinity)
+                            width: geo.size.width,
+                            height: geo.size.height)
+                        .clipped()
                 }
                 .coverBlur(
                     source: provider.manifest.id,
@@ -854,6 +871,10 @@ struct DramaDetailView: View {
                     .font(.title2.weight(.bold))
                     .foregroundStyle(.white)
                     .lineLimit(2)
+                    .truncationMode(.tail)
+                    .frame(
+                        maxWidth: .infinity,
+                        alignment: .leading)
                 DramaMetaChips(
                     item: displayDrama,
                     sourceName: provider.manifest.name,
@@ -882,7 +903,14 @@ struct DramaDetailView: View {
                             .font(.caption)
                             .foregroundStyle(
                                 .white.opacity(0.9))
-                            .lineLimit(descExpanded ? nil : 2)
+                            .lineLimit(descExpanded ? nil : 3)
+                            .truncationMode(.tail)
+                            .fixedSize(
+                                horizontal: false,
+                                vertical: true)
+                            .frame(
+                                maxWidth: .infinity,
+                                alignment: .leading)
                         Button {
                             Haptics.selection()
                             withAnimation(GlassAnim.fade) {
@@ -909,14 +937,19 @@ struct DramaDetailView: View {
                 // 恒在、动作同 playMain），省出的
                 // 高度给选集进首屏
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
             .padding(.top, 56)
             .frame(
-                maxWidth: .infinity,
+                width: geo.size.width,
                 alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(
+            width: geo.size.width,
+            height: geo.size.height,
+            alignment: .bottomLeading)
         .clipped()
+        }
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .clipped()
@@ -1071,9 +1104,12 @@ struct DramaDetailView: View {
                                         .font(.subheadline
                                             .weight(.semibold))
                                         .lineLimit(1)
+                                        .truncationMode(.tail)
                                         .padding(
                                             .horizontal, 14)
-                                        .frame(height: 52)
+                                        .frame(
+                                            maxWidth: 140,
+                                            minHeight: 44)
                                         .glassEffect(
                                             .clear,
                                             in: Capsule())
@@ -1089,14 +1125,19 @@ struct DramaDetailView: View {
                                     Text(actor)
                                         .font(.caption)
                                         .lineLimit(1)
-                                        .frame(maxWidth: 72)
+                                        .truncationMode(.tail)
+                                        .frame(
+                                            width: 72,
+                                            alignment: .center)
                                 }
                             }
                         }
                     }
                     .padding(.vertical, 2)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             // build272 补图任务认演员表本身：旧
             // 版只认 drama.id，列表条目先带演员
             // 上屏跑一轮、detail 晚到演员表变长
@@ -2328,6 +2369,7 @@ struct DramaDetailView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             // build265 不串集：先按正序切当前组、
             // 再组内倒序——旧版全表倒序后切组，

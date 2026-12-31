@@ -80,6 +80,9 @@ struct DramaMetaChips: View {
                 }
                 .padding(.vertical, 2)
             }
+            // 1.0.6 横滚胶囊行定宽：不许以内容
+            // 理想宽撑宽详情头部/选集父栈
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
