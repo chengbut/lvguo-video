@@ -104,8 +104,15 @@ if [ -d Vendor/LibTorrent.xcframework ]; then
     | head -n 1)"
   if [ -n "$MAGNET_FRAMEWORK" ]; then
     MAGNET_FRAMEWORK_DIR="$(cd "$(dirname "$MAGNET_FRAMEWORK")" && pwd)"
+    echo "magnet framework contents:"
+    find "$MAGNET_FRAMEWORK" -maxdepth 3 | head -n 40
+    if [ ! -d "$MAGNET_FRAMEWORK/Modules/LibTorrent.swiftmodule" ] && [ ! -f "$MAGNET_FRAMEWORK/Modules/module.modulemap" ]; then
+      echo "::error::DIAG LibTorrent framework has no swiftmodule/modulemap under Modules"
+      ls -la "$MAGNET_FRAMEWORK" "$MAGNET_FRAMEWORK/Modules" 2>&1 | head -n 40
+    fi
     BUILD_ARGS+=(
       FRAMEWORK_SEARCH_PATHS="\$(inherited) $MAGNET_FRAMEWORK_DIR"
+      OTHER_SWIFT_FLAGS="\$(inherited) -F $MAGNET_FRAMEWORK_DIR"
       OTHER_LDFLAGS="\$(inherited) -ObjC -framework LibTorrent -lc++ -liconv -lz -framework SystemConfiguration -framework CoreFoundation"
       SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) MAGNET_PIECE_DEADLINES"
     )
