@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "281",
+          "date": "2027-01-02",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.10-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.10(281)：修磁力节点发现 串行系统announce 80/443tracker优先。Mac本地编直传。真机未验",
+          "size": 17920604,
+          "version": "1.0.10"
+        },
+        {
           "buildVersion": "280",
           "date": "2027-01-01",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.9-ios-unsigned-noext.ipa",
