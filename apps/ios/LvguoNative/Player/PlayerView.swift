@@ -703,8 +703,7 @@ final class PlaybackKeepAlive {
         else { return }
         engine.onProgress?(engine.currentTime, engine.duration)
         DiaryStore.shared.add(
-            "首页播放：自动退小窗并保存进度《"
-                + "\(engine.currentRequest?.title ?? "未知内容")》"
+            "首页播放：自动退小窗并保存进度"
                 + " \(safeSecondsInt(engine.currentTime))/\(safeSecondsInt(engine.duration)) 秒"
                 + (software ? "（软件内核）" : "")
         )
@@ -2254,7 +2253,8 @@ struct PlayerPage: View {
             // 出现之前（与 start() 的「播放页打开」成对）
             if !didLogPageCreated {
                 didLogPageCreated = true
-                DiaryStore.shared.add("播放页已创建：《\(activeRequest.title)》")
+                DiaryStore.shared.add(
+                    "播放页已创建：源=\(activeRequest.sourceId)")
             }
             // EQ 滑杆与引擎存值对齐：引擎跨播放页保留
             // EQ 并在装载/切内核时重应用，本页 @State
@@ -2513,7 +2513,7 @@ struct PlayerPage: View {
                   PlaybackActivityManager.claimIslandReturn()
             else { return }
             DiaryStore.shared.add(
-                "点岛回播：回到播放页《\(activeRequest.title)》"
+                "点岛回播：回到播放页源=\(activeRequest.sourceId)"
                     + "（引擎 \(engine.phase) · 位置 \(safeSecondsInt(engine.currentTime)) 秒）"
             )
             scheduleDeferredResumeCheck()
@@ -2782,7 +2782,8 @@ struct PlayerPage: View {
         didStart = true
         // 打开留痕（修复轮 32）：与详情页「点播放」一
         // 条成对——有前者没后者 = 冻在页面打开之前
-        DiaryStore.shared.add("播放页打开：《\(request.title)》")
+        DiaryStore.shared.add(
+            "播放页打开：源=\(request.sourceId)")
         PlaybackEngine.configureAudioSession()
         // 自动小窗标志以本 App 设置为准同步到两个桥
         // （修复轮 12）：系统内核靠它走标准自动链路；

@@ -4,6 +4,23 @@ import UIKit
 
 /// 首页：当前模块的推荐流 / 分类网格（榜单、站源纯图标在页头，搜索在底栏）。
 struct HomeView: View {
+    /// 日记脱敏 (1.0.8): 模块警告可能嵌剧名/
+    /// 地址, 日记只留字数定位, 界面提示照旧
+    private static func diaryWarningNote(
+        _ warning: String
+    ) -> String {
+        "警告\(warning.count)字（内容已脱敏）"
+    }
+
+    /// 日记脱敏 (1.0.8): 错误只留域+错误码,
+    /// 不记可能嵌地址的完整描述
+    private static func diaryErrorNote(
+        _ error: Error
+    ) -> String {
+        let nsError = error as NSError
+        return "\(nsError.domain) \(nsError.code)"
+    }
+
     @EnvironmentObject private var store: ModuleStore
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var appearance: AppearanceStore
@@ -1753,7 +1770,7 @@ stickyCategoryBar
         if heroPageId == item.id { heroPageId = nil }
         Haptics.selection()
         DiaryStore.shared.add(
-            "首页不感兴趣：已过滤《\(item.title)》"
+            "首页不感兴趣：已过滤一条"
                 + "（\(store.currentSourceId)）")
     }
 
@@ -2551,7 +2568,7 @@ stickyCategoryBar
                 errorText = error.localizedDescription
             } else {
                 DiaryStore.shared.add(
-                    "首页后台刷新失败，保留缓存内容：\(error.localizedDescription)"
+                    "首页后台刷新失败，保留缓存内容：\(Self.diaryErrorNote(error))"
                 )
             }
         }
@@ -2592,7 +2609,7 @@ stickyCategoryBar
                 )
             } else {
                 DiaryStore.shared.add(
-                    "首页分类刷新失败，保留缓存分类：\(error.localizedDescription)"
+                    "首页分类刷新失败，保留缓存分类：\(Self.diaryErrorNote(error))"
                 )
             }
         }
@@ -2772,7 +2789,7 @@ stickyCategoryBar
                         "首页分类刷新回空保留缓存："
                             + "\(provider.manifest.id)/"
                             + "\(category) "
-                            + result.warning)
+                            + Self.diaryWarningNote(result.warning))
                 } else if let stale = PageDataCache
                     .staleList(key: PageDataCache
                         .catalogKey(
@@ -2788,7 +2805,7 @@ stickyCategoryBar
                         "首页分类刷新回空显落盘旧榜："
                             + "\(provider.manifest.id)/"
                             + "\(category) "
-                            + result.warning)
+                            + Self.diaryWarningNote(result.warning))
                 } else {
                     items = []
                     hasMore = false
@@ -2796,7 +2813,7 @@ stickyCategoryBar
                         "首页分类刷新回空无缓存兜底："
                             + "\(provider.manifest.id)/"
                             + "\(category) "
-                            + result.warning)
+                            + Self.diaryWarningNote(result.warning))
                 }
                 return
             }
@@ -2874,7 +2891,7 @@ stickyCategoryBar
                 DiaryStore.shared.add(
                     "首页分类警告："
                         + "\(provider.manifest.id)/"
-                        + "\(category) " + result.warning)
+                        + "\(category) " + Self.diaryWarningNote(result.warning))
             }
         } catch {
             guard generation == firstPageGeneration,
@@ -2895,7 +2912,7 @@ stickyCategoryBar
                     "首页第一页刷新失败，保留缓存内容："
                         + "\(provider.manifest.id)/"
                         + "\(category) "
-                        + error.localizedDescription)
+                        + Self.diaryErrorNote(error))
                 // 缓存条目不满屏时试续拉填满（失败即
                 // 停，页脚留「加载更多」手动重试，
                 // 不因刷新失败就整屏只有几格+转圈）
@@ -2917,7 +2934,7 @@ stickyCategoryBar
                     "首页第一页刷新失败显落盘旧榜："
                         + "\(provider.manifest.id)/"
                         + "\(category) "
-                        + error.localizedDescription)
+                        + Self.diaryErrorNote(error))
             } else {
                 errorText = error.localizedDescription
                 items = []
@@ -2926,7 +2943,7 @@ stickyCategoryBar
                     "首页第一页刷新失败无缓存兜底："
                         + "\(provider.manifest.id)/"
                         + "\(category) "
-                        + error.localizedDescription)
+                        + Self.diaryErrorNote(error))
             }
         }
     }
@@ -3099,7 +3116,7 @@ stickyCategoryBar
                 // 页脚就地显错误+重试，不只记日记
                 loadMoreErrorText = error.localizedDescription
                 DiaryStore.shared.add(
-                    "首页加载更多失败，保留现有内容：\(error.localizedDescription)"
+                    "首页加载更多失败，保留现有内容：\(Self.diaryErrorNote(error))"
                 )
             }
             return false
@@ -3405,7 +3422,7 @@ stickyCategoryBar
                         DiaryStore.shared.add(
                             "首页相邻分类预拉警告："
                                 + "\(moduleId)/\(neighbor) "
-                                + result.warning)
+                                + Self.diaryWarningNote(result.warning))
                     }
                     PageDataCache.storeList(
                         key: PageDataCache.catalogKey(

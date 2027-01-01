@@ -51,9 +51,11 @@ enum MagnetPlaybackError: LocalizedError {
             return "磁力播放已取消。"
         case .insufficientDisk(let freeMB, let fileMB):
             return "手机剩余空间不足，磁力边下边播"
-                + "需要先落盘（剩余约 \(freeMB) MB，"
-                + "本集约 \(fileMB) MB）。请清理空间"
-                + "后重试，或换其他源。"
+                + "需要先落盘（剩余约 "
+                + "\(MagnetPlaybackCoordinator.sizeText(freeMB * 1048576))，"
+                + "本集约 "
+                + "\(MagnetPlaybackCoordinator.sizeText(fileMB * 1048576))）。"
+                + "请清理空间后重试，或换其他源。"
         case .sessionFailed(let detail):
             return "磁力引擎启动失败：\(detail)。"
                 + "可重试或换其他源。"
@@ -108,6 +110,17 @@ struct MagnetStreamInfo {
 /// （系统可清、退出删文件、启动清扫残留），
 /// 不进用户下载目录冒充已下载文件。
 final class MagnetPlaybackCoordinator {
+    /// 大小文案 (1.0.8): GB/MB 一眼看清,
+    /// 大文件不再报五位数 MB 让用户猜
+    static func sizeText(_ bytes: Int64) -> String {
+        if bytes >= 1073741824 {
+            return String(
+                format: "%.1f GB",
+                Double(bytes) / 1073741824)
+        }
+        return "\(max(1, bytes / 1048576)) MB"
+    }
+
     static let engineMarker = "lvguo-magnet"
     static let shared = MagnetPlaybackCoordinator()
 
@@ -701,6 +714,12 @@ final class MagnetPlaybackCoordinator {
         // 死提前定性；不够整集先记日记警告，
         // 监视任务在剩余 <256MB 时暂停任务
         // 保系统（见 startMonitor）
+        // 1.0.8 大小提示说清: 选定即报本集约
+        // 多大 (超大文件用户当场能决定退不退),
+        // 片头进度行持续带大小不被刷掉
+        progress(
+            "磁力文件约 \(Self.sizeText(Int64(chosen.size)))，"
+                + "正在准备边下边播…")
         let freeBytes = Self.freeDiskBytes()
         if freeBytes > 0, freeBytes < 1073741824 {
             stopIfGeneration(
@@ -734,10 +753,10 @@ final class MagnetPlaybackCoordinator {
                 .topPriority, at: Int(entry.index))
         }
         if !subtitleEntries.isEmpty {
+            // 日记脱敏: 字幕文件名不入日记, 只记个数
             DiaryStore.shared.add(
                 "磁力引擎：外挂字幕一并下载 "
-                    + subtitleEntries.map(\.name)
-                        .joined(separator: "、"))
+                    + "\(subtitleEntries.count) 个")
         }
         // 1.0.5 DV/HDR/Atmos 定性：文件名带
         // DV/Atmos 标记先记日记，失败时能区
@@ -750,8 +769,9 @@ final class MagnetPlaybackCoordinator {
             || chosenLower.contains("atmos") {
             DiaryStore.shared.add(
                 "磁力引擎：选中文件带 DV/Atmos 标记"
-                    + "（\(chosen.name)），内核不支持时"
-                    + "画面/声音可能异常，可换 SDR 版种子")
+                    + "（约 \(Self.sizeText(Int64(chosen.size)))），"
+                    + "内核不支持时画面/声音可能异常，"
+                    + "可换 SDR 版种子")
         }
         // 文件优先变更会按 firstLast 标记重算
         // piece 优先（上游 applyPriority 配置），
@@ -800,9 +820,12 @@ final class MagnetPlaybackCoordinator {
             server.stop()
             throw MagnetPlaybackError.cancelled
         }
+        // 日记脱敏: 磁力文件名不入日记, 只留
+        // 大小/扩展名/piece/文件序号定位
         DiaryStore.shared.add(
-            "磁力引擎：选中《\(chosen.name)》"
-                + "（\(chosen.size / 1048576) MB，"
+            "磁力引擎：已选文件"
+                + "（约 \(Self.sizeText(Int64(chosen.size)))，"
+                + "扩展名 \((chosen.name as NSString).pathExtension.lowercased())，"
                 + "piece \(pieceLength / 1024) KB，"
                 + "文件 \(chosen.index + 1)/\(files.count)），"
                 + "回环流已起")
@@ -860,7 +883,9 @@ final class MagnetPlaybackCoordinator {
             let percent = headTarget > 0
                 ? Int(headHave * 100 / headTarget) : 0
             progress(
-                "磁力下载中…片头 \(percent)% · "
+                "磁力下载中…本集约 "
+                    + "\(Self.sizeText(Int64(chosen.size))) · "
+                    + "片头 \(percent)% · "
                     + "\(lastPeersNow) 节点 · "
                     + "\(lastRate / 1024) KB/s")
             refreshDeadlines(
@@ -975,7 +1000,7 @@ final class MagnetPlaybackCoordinator {
                 if let error {
                     DiaryStore.shared.add(
                         "磁力引擎：系统announce失败 "
-                            + "\(tracker) "
+                            + "\(URL(string: tracker)?.host ?? "tracker") "
                             + "错误码\((error as NSError).code)")
                     return
                 }
@@ -985,13 +1010,13 @@ final class MagnetPlaybackCoordinator {
                 else {
                     DiaryStore.shared.add(
                         "磁力引擎：系统announce无节点 "
-                            + "\(tracker)")
+                            + "\(URL(string: tracker)?.host ?? "tracker")")
                     return
                 }
                 DiaryStore.shared.add(
                     "磁力引擎：系统announce拿到"
                         + "\(peers.count)个节点，开始注入 "
-                        + "\(tracker)")
+                        + "\(URL(string: tracker)?.host ?? "tracker")")
                 // 1.0.8: 去重封顶 20, 逐个查代次,
                 // 退出/stop 后立即停注入, 不与
                 // removeTorrent 竞态 (1.0.7 闪退嫌疑)
@@ -1015,7 +1040,7 @@ final class MagnetPlaybackCoordinator {
                 }
                 DiaryStore.shared.add(
                     "磁力引擎：系统announce节点注入完成 "
-                        + "\(tracker)")
+                        + "\(URL(string: tracker)?.host ?? "tracker")")
             }.resume()
         }
     }
@@ -1480,8 +1505,8 @@ final class MagnetPlaybackCoordinator {
                                size >= sub.size {
                                 DiaryStore.shared.add(
                                     "磁力引擎：外挂字幕"
-                                        + "已下载《"
-                                        + sub.name + "》")
+                                        + "已下载一个（约 "
+                                        + "\(Self.sizeText(sub.size))）")
                             } else {
                                 remaining.append(sub)
                             }
@@ -1710,12 +1735,30 @@ final class MagnetPlaybackCoordinator {
                 !isDolbyVisionName($0.name)
             }
             if !nonDV.isEmpty { pool = nonDV }
+            // 1.0.8 超大文件不自动选: 同集有
+            // <60GiB 候选时, >=60GiB 的 Remux
+            // 不参与自动竞选 (旧版同集取最大,
+            // 超大 Remux 必然被选中边下边播);
+            // 只有超大版时照选, 大小提示说清
+            let underCap = pool.filter {
+                $0.size < 64_424_509_440
+            }
+            if !underCap.isEmpty { pool = underCap }
             return pool.max(by: { $0.size < $1.size })
                 ?? largest
         }
-        guard let largest = files.max(by: {
+        // 无视频扩展名兜底同口径: 有 <60GiB
+        // 的够格文件时不自动选超大文件
+        let eligible = files.filter {
+            $0.size > 10 * 1048576
+        }
+        let underCap = eligible.filter {
+            $0.size < 64_424_509_440
+        }
+        guard let largest = (underCap.isEmpty
+            ? eligible : underCap).max(by: {
             $0.size < $1.size
-        }), largest.size > 10 * 1048576 else {
+        }) else {
             return nil
         }
         return largest

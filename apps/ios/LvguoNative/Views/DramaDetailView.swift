@@ -147,6 +147,15 @@ struct DramaDetailView: View {
     /// 外部适配查已查无果的人
     @State private var actorPhotoAttempted:
         Set<String> = []
+    /// 1.0.8 本源没给演职姓名时, 同剧已选源
+    /// 补来的姓名 (只补姓名+头像, 不合并历史/
+    /// 收藏); 补不到整行不出现, 不造假
+    @State private var supplementedActorNames:
+        [String] = []
+    /// 1.0.8 已向已选源查过姓名的剧 (条目 id|
+    /// 归一标题): 查无果不重复打源
+    @State private var castNameSupplementAttempted:
+        Set<String> = []
     @State private var selectedGroup = 0
     @State private var errorExpanded = false
     /// 多季合并（修复轮 30）：在详情页内切季时替换的
@@ -1089,11 +1098,20 @@ struct DramaDetailView: View {
         // 去重（归一化键）：源给重复演员时
         // ForEach 同 id 身份错乱、头像串人
         var seen = Set<String>()
-        let actors = drama.actors.filter {
-            seen.insert(Self.actorNameKey($0)).inserted
+        let actors = (drama.actors
+            + supplementedActorNames).filter {
+            !Self.actorNameKey($0).isEmpty
+                && seen.insert(
+                    Self.actorNameKey($0)).inserted
         }
-        if !actors.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
+        // 1.0.8 本源没给姓名也挂补源任务 (旧版
+        // 整行不出现、任务不跑, 已选源同剧的
+        // 姓名/头像永远补不进来); 空态零高占位,
+        // 补到姓名原位增量出现, 不阻塞详情首屏
+        VStack(alignment: .leading, spacing: 8) {
+            if actors.isEmpty {
+                Color.clear.frame(height: 0)
+            } else {
                 Text("演职人员")
                     .font(.subheadline.weight(.semibold))
                 ScrollView(
@@ -1150,23 +1168,25 @@ struct DramaDetailView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // build272 补图任务认演员表本身：旧
-            // 版只认 drama.id，列表条目先带演员
-            // 上屏跑一轮、detail 晚到演员表变长
-            // 时任务不重跑，新演员永远没人补；
-            // 现演员表/自带头像变化即重跑（已查
-            // 过的人靠 actorPhotoAttempted 跳过，
-            // 不重复打源）
-            .task(
-                id: drama.id + "|"
-                    + actors.joined(separator: ",")
-                    + "|"
-                    + drama.actorPhotoURLs.keys
-                        .sorted().joined(separator: ",")
-            ) {
-                await supplementActorPhotos(drama: drama)
-            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // build272 补图任务认演员表本身：旧
+        // 版只认 drama.id，列表条目先带演员
+        // 上屏跑一轮、detail 晚到演员表变长
+        // 时任务不重跑，新演员永远没人补；
+        // 现演员表/自带头像变化即重跑（已查
+        // 过的人靠 actorPhotoAttempted 跳过，
+        // 不重复打源）。1.0.8 任务 id 只认本源
+        // 演员表, 不认补来的姓名: 补名增量上屏
+        // 不许把正在跑的补图任务取消重开
+        .task(
+            id: drama.id + "|"
+                + drama.actors.joined(separator: ",")
+                + "|"
+                + drama.actorPhotoURLs.keys
+                    .sorted().joined(separator: ",")
+        ) {
+            await supplementActorPhotos(drama: drama)
         }
     }
 
@@ -1205,8 +1225,26 @@ struct DramaDetailView: View {
     private func supplementActorPhotos(
         drama: DramaItem
     ) async {
+        // 1.0.8 审计补齐: 本源没给姓名时向已选
+        // 源同剧补姓名+头像 (旧版只补已有姓名的
+        // 头像); 全程后台串行、总限时 30 秒超时
+        // 跳过剩余路, 增量合并上屏, 不阻塞详情
+        // 首屏/选集/播放。18+ 整路不外查 (含补
+        // 姓名), 本源自带姓名/头像照显
+        guard provider.manifest.adult != true
+        else { return }
+        let deadline = Date().addingTimeInterval(30)
+        func knownNames() -> [String] {
+            var seen = Set<String>()
+            return (drama.actors
+                + supplementedActorNames).filter {
+                let key = Self.actorNameKey($0)
+                return !key.isEmpty
+                    && seen.insert(key).inserted
+            }
+        }
         func stillMissing() -> [String] {
-            drama.actors.filter {
+            knownNames().filter {
                 Self.actorPhoto(
                     $0, in: drama.actorPhotoURLs) == nil
                     && Self.actorPhoto(
@@ -1216,17 +1254,29 @@ struct DramaDetailView: View {
                         Self.actorNameKey($0))
             }
         }
-        guard provider.manifest.adult != true,
-              !stillMissing().isEmpty
+        let titleKey = SharedLibrary
+            .normalizeTitle(drama.title)
+        let nameAttemptKey = drama.id + "|" + titleKey
+        let shouldSeekNames = drama.actors.isEmpty
+            && supplementedActorNames.isEmpty
+            && !titleKey.isEmpty
+            && !castNameSupplementAttempted
+                .contains(nameAttemptKey)
+        guard shouldSeekNames
+            || !stillMissing().isEmpty
         else { return }
-        let attemptedNow = stillMissing()
+        var attemptedNames = stillMissing()
         defer {
             // 完整跑完一轮才记已查：任务中途被
             // 演员表变化取消时不记，新一轮重查
             if !Task.isCancelled {
-                for name in attemptedNow {
+                for name in attemptedNames {
                     actorPhotoAttempted.insert(
                         Self.actorNameKey(name))
+                }
+                if shouldSeekNames {
+                    castNameSupplementAttempted
+                        .insert(nameAttemptKey)
                 }
             }
         }
@@ -1247,15 +1297,20 @@ struct DramaDetailView: View {
             }
         }
         // 共用源同剧补：只查勾选源（未勾选不
-        // 查、18+ 不查、当前源不重复查自己）
+        // 查、18+ 不查、当前源不重复查自己），
+        // 串行逐源逐条, 过总限时即停
         let currentId = provider.manifest.id
-        let titleKey = SharedLibrary
-            .normalizeTitle(drama.title)
-        if !titleKey.isEmpty, !stillMissing().isEmpty {
+        if !titleKey.isEmpty,
+           shouldSeekNames || !stillMissing().isEmpty {
             for otherId in settings.sharedHistorySources
             where otherId != currentId {
-                if stillMissing().isEmpty
-                    || Task.isCancelled { break }
+                if Task.isCancelled
+                    || Date() >= deadline { break }
+                if !shouldSeekNames,
+                   stillMissing().isEmpty { break }
+                if shouldSeekNames,
+                   !supplementedActorNames.isEmpty,
+                   stillMissing().isEmpty { break }
                 guard let other = moduleStore
                     .provider(for: otherId),
                       other.manifest.adult != true,
@@ -1271,10 +1326,24 @@ struct DramaDetailView: View {
                         $0.title) == titleKey
                 }.prefix(3)
                 var foundCountHere = 0
+                var namesCountHere = 0
                 for hit in hits {
                     var foundHere: [String: String] = [:]
-                    if stillMissing().isEmpty
-                        || Task.isCancelled { break }
+                    if Task.isCancelled
+                        || Date() >= deadline { break }
+                    // 本源没姓名: 命中条目自带姓名
+                    // 先收 (封顶 20 人防整表灌入),
+                    // 增量上屏, 后续路只补其头像
+                    if shouldSeekNames,
+                       supplementedActorNames.isEmpty {
+                        let names = Self
+                            .dedupActorNames(hit.actors)
+                        if !names.isEmpty {
+                            supplementedActorNames = names
+                            attemptedNames += names
+                            namesCountHere += names.count
+                        }
+                    }
                     // 命中条目本身带的头像先收
                     for name in stillMissing() {
                         if let photo = Self.actorPhoto(
@@ -1284,9 +1353,27 @@ struct DramaDetailView: View {
                         }
                     }
                     // detail 拉不到不丢已从命中条
-                    // 目收到的头像，照常合并（下）
-                    if let detail = try? await other
+                    // 目收到的姓名/头像，照常合并
+                    if Date() < deadline,
+                       !stillMissing().isEmpty
+                        || (shouldSeekNames
+                            && supplementedActorNames
+                                .isEmpty),
+                       let detail = try? await other
                         .detail(sourceId: hit.sourceId) {
+                        if shouldSeekNames,
+                           supplementedActorNames.isEmpty {
+                            let names = Self
+                                .dedupActorNames(
+                                    detail.drama.actors)
+                            if !names.isEmpty {
+                                supplementedActorNames
+                                    = names
+                                attemptedNames += names
+                                namesCountHere
+                                    += names.count
+                            }
+                        }
                         for name in stillMissing()
                         where foundHere[name] == nil {
                             if let photo = Self.actorPhoto(
@@ -1311,19 +1398,23 @@ struct DramaDetailView: View {
                         foundCountHere += foundHere.count
                     }
                 }
-                if foundCountHere > 0 {
+                if foundCountHere > 0
+                    || namesCountHere > 0 {
                     DiaryStore.shared.add(
                         "演员照片：\(other.manifest.name) "
-                            + "补到 \(foundCountHere) 张")
+                            + "补到姓名 \(namesCountHere) 人、"
+                            + "头像 \(foundCountHere) 张")
                 }
             }
         }
-        // 外部自动适配：维基百科人物图（全员）
+        // 外部自动适配：维基百科人物图（全员，
+        // 只补头像不补姓名; 过总限时不新开查）
         if !stillMissing().isEmpty,
-           !Task.isCancelled {
+           !Task.isCancelled, Date() < deadline {
             let external = await Self
                 .fetchWikipediaActorPhotos(
-                    names: stillMissing())
+                    names: stillMissing(),
+                    deadline: deadline)
             if !external.isEmpty {
                 supplementedActorPhotos.merge(external) {
                     _, new in new
@@ -1337,15 +1428,25 @@ struct DramaDetailView: View {
             }
         }
         // 本轮新补到的全进本机缓存（旧版只缓存
-        // 外部适配的，共用源补的每次进详情重查）
+        // 外部适配的，共用源补的每次进详情重查）;
+        // 缓存封顶 500 条, 超了先丢旧条目不丢本轮
         if !newlyFound.isEmpty {
             for (name, photo) in newlyFound {
                 cache[name] = photo
             }
+            if cache.count > 500 {
+                for key in Array(cache.keys)
+                where newlyFound[key] == nil {
+                    if cache.count <= 500 { break }
+                    cache.removeValue(forKey: key)
+                }
+            }
             UserDefaults.standard.set(
                 cache, forKey: "actorPhotoCache.v1")
         }
-        let remaining = drama.actors.filter {
+        // 日记脱敏 (1.0.8): 只留源/人数定位,
+        // 不记剧名与演员姓名
+        let remaining = knownNames().filter {
             Self.actorPhoto(
                 $0, in: drama.actorPhotoURLs) == nil
                 && Self.actorPhoto(
@@ -1353,12 +1454,22 @@ struct DramaDetailView: View {
                     in: supplementedActorPhotos) == nil
         }
         DiaryStore.shared.add(
-            "演员照片：《\(drama.title)》共 "
-                + "\(drama.actors.count) 人，"
-                + "仍缺 \(remaining.count) 人"
-                + (remaining.isEmpty
-                    ? ""
-                    : "（\(remaining.joined(separator: "、"))）"))
+            "演员照片：源=\(provider.manifest.id) 共 "
+                + "\(knownNames().count) 人，"
+                + "仍缺头像 \(remaining.count) 人")
+    }
+
+    /// 补姓名去重封顶: 归一化键去重、空名丢弃,
+    /// 至多 20 人 (防源整表灌入撑爆演职行)
+    private static func dedupActorNames(
+        _ names: [String]
+    ) -> [String] {
+        var seen = Set<String>()
+        return Array(names.filter {
+            let key = actorNameKey($0)
+            return !key.isEmpty
+                && seen.insert(key).inserted
+        }.prefix(20))
     }
 
     /// 维基百科人物图（build272 全补）：中
@@ -1373,7 +1484,7 @@ struct DramaDetailView: View {
     /// 本身是模糊的，靠描述/后缀双保险）。
     /// 失败静默回已找到的部分
     private static func fetchWikipediaActorPhotos(
-        names: [String]
+        names: [String], deadline: Date
     ) async -> [String: String] {
         // 查询名用归一化本体（摘饰演备注/空白）
         var queryNames: [String: String] = [:]
@@ -1387,7 +1498,8 @@ struct DramaDetailView: View {
         let keys = Array(queryNames.keys)
         var index = 0
         while index < keys.count {
-            if Task.isCancelled { break }
+            if Task.isCancelled
+                || Date() >= deadline { break }
             let batch = Array(
                 keys[index..<min(index + 20, keys.count)])
             index += 20
@@ -1404,7 +1516,8 @@ struct DramaDetailView: View {
         where found[display] == nil
             && key.unicodeScalars.contains(
                 where: { $0.value > 0x2E7F }) {
-            if Task.isCancelled { break }
+            if Task.isCancelled
+                || Date() >= deadline { break }
             if let photo = await fetchWikipediaSearch(
                 name: key) {
                 found[display] = photo
@@ -1414,7 +1527,8 @@ struct DramaDetailView: View {
         let stillKeys = queryNames.filter {
             found[$0.value] == nil
         }.map(\.key)
-        if !stillKeys.isEmpty, !Task.isCancelled {
+        if !stillKeys.isEmpty, !Task.isCancelled,
+           Date() < deadline {
             let enFound = await fetchWikipediaExact(
                 host: "en.wikipedia.org",
                 names: stillKeys)
@@ -2666,8 +2780,9 @@ struct DramaDetailView: View {
                 ) else { return nil }
                 PlaybackEngine.warmVariantGate(for: request)
                 LocalFileServer.shared.warmProxyFull(for: request)
+                // 日记脱敏: 不记剧名, 只留源+集数
                 DiaryStore.shared.add(
-                    "入口预热：《\(drama.title)》"
+                    "入口预热：源=\(warmProvider.manifest.id) "
                         + "第 \(chapter.episodeLabel) 集已取址，"
                         + "门控与整流预下已在后台进行"
                 )
@@ -2877,7 +2992,7 @@ struct DramaDetailView: View {
                                 }) else {
                                 DiaryStore.shared.add(
                                     "共用源画质：\(other.manifest.name)"
-                                        + " 没有《\(sessionDrama.title)》，不显示")
+                                        + " 没有同剧，不显示")
                                 continue
                             }
                             detail = try await other
@@ -3584,7 +3699,7 @@ struct DramaDetailView: View {
         // 点按先留痕：之后无论被哪道守卫拦下，
         // 日记都能分清「没点到」还是「点了被拦」
         DiaryStore.shared.add(
-            "点播放按钮：《\(displayDrama.title)》"
+            "点播放按钮：源=\(provider.manifest.id) "
                 + "第 \(chapter.episodeLabel) 集"
                 + (chapter.paidBadge.isEmpty
                    ? "" : "（\(chapter.paidBadge)）"))
@@ -3686,7 +3801,7 @@ struct DramaDetailView: View {
                     let routeSuffix = ext.route.isEmpty
                         ? "" : " 路线\(ext.route)"
                     var webDiary =
-                        "本地/网页播放取址：《\(displayDrama.title)》"
+                        "本地/网页播放取址：源=\(provider.manifest.id) "
                     webDiary +=
                         "第 \(chapter.episodeLabel) 集"
                     webDiary += platformSuffix
@@ -3717,7 +3832,7 @@ struct DramaDetailView: View {
                         DiaryStore.shared.add(
                             "试看集直达官方页：跳过本地"
                                 + "取流串行等待 平台="
-                                + ext.accountId)
+                                + ext.platform)
                     }
                     var localAttempt: PlaybackRequest?
                     if !chapter.webTrialOnly {
@@ -3808,7 +3923,7 @@ struct DramaDetailView: View {
         // 点按先记一条，之后播放页打开、取址开始各有
         // 一条，三条一对就知道冻在哪一段
         DiaryStore.shared.add(
-            "点播放：《\(displayDrama.title)》第 \(chapter.episodeLabel) 集"
+            "点播放：源=\(provider.manifest.id) 第 \(chapter.episodeLabel) 集"
                 + "，续播点 \(safeSecondsInt(start)) 秒"
         )
         let session = makeSession(startIndex: index)
