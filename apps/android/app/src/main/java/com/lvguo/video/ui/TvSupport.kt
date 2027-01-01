@@ -116,14 +116,19 @@ fun resolveDisplayMode(
     displayMode: String,
     autoIsTv: Boolean,
     smallestScreenWidthDp: Int,
-): Pair<Boolean, Boolean> = when (displayMode) {
-    "television" -> true to false
-    "phone" -> false to false
-    "pad" -> false to true
-    else -> if (autoIsTv) {
-        true to false
-    } else {
-        false to (smallestScreenWidthDp >= 600)
+    isTvFlavor: Boolean = BuildConfig.FLAVOR == "tv",
+    hasHinge: Boolean = false,
+): Pair<Boolean, Boolean> {
+    // TV 单独包恒 TV 界面；手机包界面模式无电视档，
+    // 旧 television 存量值迁移为折叠手机（宽屏布局）。
+    if (isTvFlavor) return true to false
+    return when (displayMode) {
+        "foldable", "television" -> false to true
+        "phone" -> false to false
+        "pad" -> false to true
+        // 自动识别：折叠屏展开/平板最小宽>=600 走宽屏，
+        // 折叠屏合上/手机走手机布局，随展开合上切换。
+        else -> false to (smallestScreenWidthDp >= 600)
     }
 }
 
@@ -131,9 +136,18 @@ fun resolveDisplayMode(
 @Composable
 fun rememberDisplayMode(displayMode: String): Pair<Boolean, Boolean> {
     val autoIsTv = rememberIsTv()
+    val context = LocalContext.current
+    val hasHinge = remember(context) {
+        context.packageManager.hasSystemFeature(
+            "android.hardware.sensor.hinge_angle",
+        )
+    }
     val smallestWidth = LocalConfiguration.current.smallestScreenWidthDp
-    return remember(displayMode, autoIsTv, smallestWidth) {
-        resolveDisplayMode(displayMode, autoIsTv, smallestWidth)
+    return remember(displayMode, autoIsTv, smallestWidth, hasHinge) {
+        resolveDisplayMode(
+            displayMode, autoIsTv, smallestWidth,
+            hasHinge = hasHinge,
+        )
     }
 }
 

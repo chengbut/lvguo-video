@@ -125,9 +125,6 @@ data class ModuleManifest(
         // 平台槽位无域声明：按根域过滤 manifest.hosts，
         // 绝不把另两家域一起清/导出
         val root = when (accountId) {
-            "tencent" -> "qq.com"
-            "iqiyi" -> "iqiyi.com"
-            "youku" -> "youku.com"
             else -> ""
         }
         if (root.isNotEmpty()) {

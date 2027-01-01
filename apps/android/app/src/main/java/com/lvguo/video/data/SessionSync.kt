@@ -368,7 +368,7 @@ class SessionSyncKeyStore(
     companion object {
         /** 爱优腾三平台（511 起一家一源）。 */
         val WEB_PLATFORMS =
-            setOf("tencent", "iqiyi", "youku")
+            emptySet<String>()
         private const val WRAP_ALIAS = "lvguo-session-sync-wrap"
 
         /** 跨实例互斥：认领/采纳/清账号不并发串槽。 */

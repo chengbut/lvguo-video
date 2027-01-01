@@ -409,7 +409,7 @@ class LvguoSyncClient(context: Context) {
     ): Pair<String, String> {
         if (source != "triple") return source to dramaId
         val head = dramaId.substringBefore(':', "")
-        return if (head in setOf("tencent", "iqiyi", "youku") &&
+        return if (head in emptySet<String>() &&
             dramaId.length > head.length + 1
         ) {
             head to dramaId
@@ -422,7 +422,7 @@ class LvguoSyncClient(context: Context) {
         if (!id.startsWith("triple:")) return id
         val sourceId = id.removePrefix("triple:")
         val head = sourceId.substringBefore(':', "")
-        return if (head in setOf("tencent", "iqiyi", "youku") &&
+        return if (head in emptySet<String>() &&
             sourceId.length > head.length + 1
         ) {
             "$head:$sourceId"

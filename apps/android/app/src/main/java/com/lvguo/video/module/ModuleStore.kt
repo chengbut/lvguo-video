@@ -172,8 +172,11 @@ class ModuleStore(context: Context) {
         val manifestData = extractEntry(data, prefix + "manifest.json", ModuleManifest.MANIFEST_LIMIT)
         val manifest = ModuleManifest.parse(manifestData)
         // 511 旧 triple 已下线，拒绝装回
-        if (manifest.id == "triple") {
-            throw ModuleException("爱优腾旧模块已下线，请安装腾讯视频/爱奇艺/优酷")
+        if (manifest.id in setOf(
+                "triple", "tencent", "iqiyi", "youku",
+            )
+        ) {
+            throw ModuleException("该模块已下线")
         }
         val codeData = extractEntry(data, prefix + "main.js", ENTRY_LIMIT)
         val directory = File(modulesDirectory, manifest.id)

@@ -287,9 +287,6 @@ private fun followSourceLabel(
         entry.source
     }
     return when (platform) {
-        "tencent" -> "腾讯视频"
-        "iqiyi" -> "爱奇艺"
-        "youku" -> "优酷"
         "triple" -> "爱优腾"
         else -> platform
     }
@@ -5249,7 +5246,7 @@ fun MineScreen(
         // 切源才看得到登录态（一端登录三端共用）
         if (isTv) {
             modules.filter {
-                it.id in setOf("tencent", "iqiyi", "youku") &&
+                it.id in emptySet<String>() &&
                     it.id != currentModule?.id
             }.forEach { m ->
                 androidx.compose.runtime.key(m.id) {
@@ -5641,7 +5638,7 @@ fun MineScreen(
                 "teal" -> "青绿"; "blue" -> "海蓝"; "violet" -> "蓝紫"
                 else -> "暖橙"
             } + " · " + when (settings.displayMode) {
-                "television" -> "电视"; "phone" -> "手机"
+                "foldable", "television" -> "折叠手机"; "phone" -> "手机"
                 "pad" -> "平板"; else -> "自动"
             },
             expanded = expandedSection == "外观",
@@ -5748,18 +5745,13 @@ fun MineScreen(
             // 相同属假开关已删；手机手动切电视时保留此行
             // 作切回手机的出口
             if (!isTvDevice) ChoiceRow("界面模式", when (settings.displayMode) {
-                "television" -> "电视"; "phone" -> "手机"; "pad" -> "平板"
+                "foldable", "television" -> "折叠手机"
+                "phone" -> "手机"; "pad" -> "平板"
                 else -> "自动识别设备"
-            }, if (isTvDevice) {
-                listOf(
-                    "auto" to "自动识别设备", "television" to "电视",
-                )
-            } else {
-                listOf(
-                    "auto" to "自动识别设备", "television" to "电视",
-                    "phone" to "手机", "pad" to "平板",
-                )
-            }) { onSettingsChange(settings.copy(displayMode = it)) }
+            }, listOf(
+                "auto" to "自动识别设备", "phone" to "手机",
+                "pad" to "平板", "foldable" to "折叠手机",
+            )) { onSettingsChange(settings.copy(displayMode = it)) }
             // 298 界面方向：只管非播放界面；播放界面横版默认
             // 竖屏可切横屏、竖版锁竖屏，不受这里控制。
             // TV 恒横屏，此项隐藏

@@ -182,7 +182,7 @@ private data class HistorySyncOutcome(
 /** 424 librarySync 单条写只认这三个平台段
  *  （sourceId 冒号前段），其余条目跳过不发。 */
 private val LIBRARY_SYNC_PLATFORMS =
-    setOf("tencent", "iqiyi", "youku")
+    emptySet<String>()
 /** 截流切原生结果登记：首帧=成功、终局失败=失败。
  *  防横跳锁只锁失败/秒退回网页，不锁成功后正常重进
  *  （旧版发布即锁 3 分钟，不分成功失败）。只在内存
@@ -254,7 +254,7 @@ class AppState(context: Context) {
 
     /** 爱优腾三平台（511 起一家一源，旧 triple 已删）。 */
     private val webPlatforms =
-        setOf("tencent", "iqiyi", "youku")
+        emptySet<String>()
 
     /** 511 18+ 站源门（密码/首选源/指纹开关）。 */
     val adultGate = AdultGate(appContext)
@@ -1646,7 +1646,7 @@ class AppState(context: Context) {
                         // 走 UiVariant.playlistText 内存供给，
                         // 不落盘；Referer 作相对分片解析基准
                         effectiveUrl = headers["Referer"]
-                            ?: "https://www.iqiyi.com/"
+                            ?: ""
                         durationSec = extinf
                         attachedPlaylist = playlistText
                     }
@@ -2709,9 +2709,6 @@ class AppState(context: Context) {
     private fun displayModuleName(id: String, name: String): String =
         when (id) {
             // catalog 名仍是英文 id，商店/胶囊显本家名
-            "tencent" -> "腾讯视频"
-            "iqiyi" -> "爱奇艺"
-            "youku" -> "优酷"
             else -> name
         }
 
@@ -8220,7 +8217,7 @@ class AppState(context: Context) {
                     isDefault = true,
                     webPlayUrl = web.url,
                     webPlatform = if (webAccountId in
-                        setOf("tencent", "iqiyi", "youku")
+                        emptySet<String>()
                     ) {
                         webPlatformDisplayName(webAccountId)
                     } else {
