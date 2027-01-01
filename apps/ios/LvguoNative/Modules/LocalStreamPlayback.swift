@@ -4,7 +4,7 @@ import Foundation
 /// resolveMedia 零请求只下发 localStream 契约，
 /// 用户点定集后宿主调 accountEntry("localStream")
 /// 由源认 VIP 取官方整集流；成功宿主本地播放器
-/// 播，失败/试看/DRM 一律回网页线（优酷同样
+/// 播，失败/试看/DRM 一律回网页线（官方源同样
 /// 先本地、网页备选，源契约 enabled 决定是否
 /// 尝试，宿主不写死平台）。不伪造签名、不截流
 /// 猜流；日记只记平台/时长/画质/失败原因，
@@ -168,7 +168,7 @@ struct LocalStreamContract: Equatable {
     }
 }
 
-/// 一条流的传输形态（腾讯源 1.1.10 起逐条标
+/// 一条流的传输形态（官方源源 1.1.10 起逐条标
 /// scheme/cleartext/requiresCleartextProxy/
 /// hostKind）：全是可选字段，旧源没标就按地址
 /// 本身推，推法与源同口径。宿主据它排线
@@ -231,8 +231,8 @@ struct LocalStreamTransport: Equatable {
 }
 
 /// 同档 CDN 备份的归组：源一次给的流里同画质
-/// 多条是同档备份（腾讯 4 条全 1080P 共用同一
-/// 个 fn/fvkey），不是清晰度阶梯。旧版把它们
+/// 多条是同档备份（官方源 4 条全 1080P 共用同一
+/// 个 分片名），不是清晰度阶梯。旧版把它们
 /// 全塞成并列变体、backupUrls 恒空，首条死了
 /// 引擎没线可切；现在同画质归成一个变体，首
 /// 条当主线、其余按序当备用线路，引擎恢复链
@@ -385,15 +385,8 @@ enum LocalStreamPlayback {
         guard let contract = ext.localStream,
               contract.enabled, !contract.webOnly
         else { return nil }
-        // ext.accountId 已归一三平台，优先用它，
-        // 契约里中文名不让 cookie 作用域错位
-        let knownPlatforms = ["tencent", "iqiyi",
-                              "youku"]
-        let accountId = knownPlatforms
-            .contains(ext.accountId)
-            ? ext.accountId
-            : (contract.accountId.isEmpty
-               ? ext.accountId : contract.accountId)
+        let accountId = contract.accountId.isEmpty
+            ? ext.accountId : contract.accountId
         var vid = contract.vid
         if vid.isEmpty {
             vid = JSON.dictString(
@@ -715,9 +708,9 @@ enum LocalStreamPlayback {
         // 对本地流生效，红果等原生源的 403 掷骰
         // 子等待节奏不受影响
         request.isLocalStreamAttempt = true
-        // 源声明软件内核（腾讯 1.1.20 起 kernel=software/
+        // 源声明软件内核（官方源 1.1.20 起 kernel=software/
         // preferSoftwareKernel/forceSoftwareDecode，老板定）：
-        // 系统内核接腾讯 http/IP mp4 涓流转圈黑屏，声明在场
+        // 系统内核接官方源 http/IP mp4 涓流转圈黑屏，声明在场
         // 直接软解起播，不等失败恢复链
         let kernelDeclared =
             JSON.dictString(data["kernel"]) == "software"
@@ -741,7 +734,7 @@ enum LocalStreamPlayback {
         }
         let prepared = request.applyingHost403Preference(
             logContext: "localStream起播")
-        // 涓流记忆把关（227 腾讯）：同平台同形
+        // 涓流记忆把关（227 官方源）：同平台同形
         // 态一小时内涓流过，点集直接回网页，不
         // 再装进播放器白等 4 秒加恢复链。形态按
         // 最终选线算（403 偏好换过线就认换后的
@@ -854,7 +847,6 @@ enum LocalStreamPlayback {
             let keys = ["status", "httpStatus",
                         "ret", "code", "errCode",
                         "reason", "charge", "exem",
-                        "hasVkey", "vkeyPresent",
                         "vipKnown", "isVip",
                         "trial", "durationSec",
                         "streamCount", "msg",

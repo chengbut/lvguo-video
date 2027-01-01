@@ -1,6 +1,6 @@
 import Foundation
 
-/// nativeHints 注入脚本（爱优腾 1.0.3）：整包
+/// nativeHints 注入脚本（多账号源 1.0.3）：整包
 /// hints 经 JSON 编码传参（选择器不拼进 JS 字符串，
 /// 防模块输入跳出脚本）；CSS 每条选择器独立成规则，
 /// 一条失效不拖垮整表；JS 逐个 try 容错，选不到
@@ -38,9 +38,8 @@ enum WebNativeHintsScript {
         if let host = target.fallbackURL?.host {
             hosts.insert(host.lowercased())
         }
-        for domain in WebStreamCapture.domains(
-            for: target.accountId) {
-            hosts.insert(domain)
+        for domain in target.cookieDomains {
+            hosts.insert(domain.lowercased())
         }
         if includeLines {
             for line in target.lines {
@@ -74,7 +73,7 @@ enum WebNativeHintsScript {
         payload["closeSelectors"] = hints.closeSelectors
         payload["fillCss"] = hints.fillCss
         payload["autoPlay"] = hints.autoPlay
-        // 210 优酷彻底关系统全屏，222 腾讯同层：
+        // 210 官方源彻底关系统全屏，222 官方源同层：
         // 只网页播+宿主底栏，hints 自动全屏对
         // inline 平台集合恒关（effectiveHints 已
         // 关过，这里再卡一道）
@@ -169,10 +168,8 @@ enum WebNativeHintsScript {
         let script: String = hints.injectScript
             .trimmingCharacters(
                 in: .whitespacesAndNewlines)
-        let platforms: [String] = [
-            "tencent", "iqiyi", "youku"]
         let platformOK: Bool =
-            platforms.contains(target.accountId)
+            !target.accountId.isEmpty
         let hintsPlatformOK: Bool =
             hints.platform.isEmpty
             || hints.platform == target.accountId
@@ -196,25 +193,8 @@ enum WebNativeHintsScript {
         result = result.replacingOccurrences(
             of: "__HOSTS_JSON__", with: hostsJSON)
         result = result.replacingOccurrences(
-            of: "__NEUTRALIZER__",
-            with: neutralizer(accountId: target.accountId))
-        result = result.replacingOccurrences(
             of: "__INJECT_SCRIPT__", with: script)
         return result
-    }
-
-    /// inline 平台页中和全屏抢占（204 优酷，
-    /// 222 腾讯）：源 injectScript 执行前再封
-    /// 一次 requestFullscreen/webkitEnterFullscreen，
-    /// 封堵脚本虽已最先装，源脚本不许把它顶回去
-    private static func neutralizer(
-        accountId: String
-    ) -> String {
-        guard WebPlaybackTarget
-            .inlineHostControlPlatforms
-            .contains(accountId) else { return "" }
-        let guardJS: String = "try{Element.prototype.requestFullscreen=function(){return Promise.resolve();};if(window.HTMLVideoElement)HTMLVideoElement.prototype.webkitEnterFullscreen=function(){try{window.webkit.messageHandlers.lvguoNativeHints.postMessage({event:'fullscreen-blocked',detail:''});}catch(e){}};}catch(e){}"
-        return guardJS
     }
 
     private static let injectTemplate: String = """
@@ -227,7 +207,6 @@ enum WebNativeHintsScript {
     if(!allowed)return;
     window.__lvguoHintsInject=1;
     try{
-    __NEUTRALIZER__
     __INJECT_SCRIPT__
     }catch(e){}
     }catch(e){}})();

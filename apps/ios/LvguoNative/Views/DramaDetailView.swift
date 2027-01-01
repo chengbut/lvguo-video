@@ -117,7 +117,7 @@ struct DramaDetailView: View {
     /// 清掉再走，不让用户对着死按钮干点
     @State private var resolvingSince: Date?
     /// 全屏呈现单值：播放页（修复轮 34 单值
-    /// 启动）与内嵌网页播放（爱优腾）共用一个
+    /// 启动）与内嵌网页播放（多账号源）共用一个
     /// fullScreenCover，见 DetailLaunch 注释
     @State private var detailLaunch: DetailLaunch?
     /// 258 退出播放白屏：背景 drawingGroup 光栅层被全屏播放盖住后不重绘，关页 bump 强制重建背景
@@ -676,13 +676,6 @@ struct DramaDetailView: View {
             let header = payload["cookie"] as? String ?? ""
             box.discard()
             guard !header.isEmpty else { return }
-            // 已判失效的那组 cookie 别交回源复活
-            // （SessionSync 死账，关键 cookie 换值自动放行）
-            if SessionSyncCoordinator.shared
-                .shouldSuppressWebSessionReport(
-                    moduleId: target.moduleId,
-                    platform: target.accountId,
-                    cookieHeader: header) { return }
             let fingerprint = SHA256.hash(
                 data: Data(header.utf8))
                 .map { String(format: "%02x", $0) }
@@ -1201,7 +1194,7 @@ struct DramaDetailView: View {
     ///    顶掉整表（displayDrama 已改逐人并）；
     /// 2) 共用源补图多加了「当前源必须在勾
     ///    选集里」一道门，从未勾选源（聚合/
-    ///    爱优腾等）进详情时共用源一路全被
+    ///    多账号源等）进详情时共用源一路全被
     ///    跳过，只剩维基百科碰运气——现只认
     ///    「被查的源在勾选集里」，当前源是谁
     ///    不影响向勾选源查公开演职照片，不合
@@ -1233,6 +1226,10 @@ struct DramaDetailView: View {
         // 姓名), 本源自带姓名/头像照显
         guard provider.manifest.adult != true
         else { return }
+        // 1.0.9 保播放: 本源无演职姓名时不向共用源
+        // 补姓名抢模块桥 (点播取址排队嫌疑), 已有
+        // 姓名的补头像保留
+        guard !drama.actors.isEmpty else { return }
         let deadline = Date().addingTimeInterval(30)
         func knownNames() -> [String] {
             var seen = Set<String>()
@@ -3151,7 +3148,7 @@ struct DramaDetailView: View {
         // 源预期时长（198）可信时不被计划/历史
         // 覆盖：源 chapter 真值优先于文案估算
         // 202：只认 >420 可信预期。计划/历史
-        // 时长可能是分段值（优酷 196 秒），旧版
+        // 时长可能是分段值（官方源 196 秒），旧版
         // 拿它覆盖源预期后 effectiveExpected
         // 判不可信归零，截流报无预期佐证。逐个
         // 候选取第一个 >420，都不可信留 0
@@ -3295,7 +3292,7 @@ struct DramaDetailView: View {
             if let ext = plan.external {
                 // 211 学红果：选集/连播/刷新同样
                 // 先 localStream 本地播，失败才
-                // 回网页线（优酷网页备选）。
+                // 回网页线（官方源网页备选）。
                 // 本轮补契约的另一半（fallback:
                 // "web"、只重取一次）：旧版刷新时
                 // 无条件再取流，源缓存原样回同一
@@ -3705,12 +3702,12 @@ struct DramaDetailView: View {
                    ? "" : "（\(chapter.paidBadge)）"))
         // 源不交叉：锁集只提示已锁定，不去别的源
         // 找同剧；播放路径零弹窗、不弹解锁。例外：
-        // 网页播放源（爱优腾）会员集同样进官方网页，
+        // 网页播放源（多账号源）会员集同样进官方网页，
         // 权益由官方页决定，宿主不先拦死
         // 230 点 SVIP 集先给反馈，231 加密集即提示
-        // （日记 585：新 VIP/SVIP 集腾讯 DRM 加密，
+        // （日记 585：新 VIP/SVIP 集官方源 DRM 加密，
         // iPhone 网页官方仅试看约 5 分钟、SVIP 无
-        // 试看，70013069.4 类）：源标 webTrialOnly
+        // 试看，DRM错误码 类）：源标 webTrialOnly
         // 或 SVIP 徽标的集，点下先说清再进官方页，
         // 不让主人等几十秒才发现。提示后仍进官方
         // 页，权益由官方决定，宿主不先拦死、不绕
@@ -3720,7 +3717,7 @@ struct DramaDetailView: View {
                 || chapter.paidBadge == "SVIP"),
            provider.manifest.hasOffHostPlayback {
             let notice = chapter.playbackNotice.isEmpty
-                ? "该集需 SVIP，腾讯加密集在 iPhone 网页官方可能仅试看或无试看"
+                ? "该集需会员，网页官方可能仅试看或无试看"
                 : chapter.playbackNotice
             showMessage(notice)
             DiaryStore.shared.add(
@@ -3735,7 +3732,7 @@ struct DramaDetailView: View {
         // 防连点：取址在途不并发第二集，后到覆盖；
         // 被拦给提示、卡死自愈（见守卫注释）
         guard resolvingGateAllowsPlay() else { return }
-        // 外部/内嵌网页播放源（爱优腾）：先取址判
+        // 外部/内嵌网页播放源（多账号源）：先取址判
         // external/web，命中带官方播放页地址就全屏
         // 内嵌无感播放（与登录共用 cookie 库、已登
         // 录会员画质，官方 App 深链只作页内兜底按
@@ -3820,7 +3817,7 @@ struct DramaDetailView: View {
                     // 源认 VIP 取流本地播，成功进
                     // 本地播放器（选集/连播/刷新走
                     // captured 会话），失败回网页线
-                    // （优酷同样先本地、网页备选）
+                    // （官方源同样先本地、网页备选）
                     // 236 试看线直达：源已标
                     // webTrialOnly（DRM 加密集）时
                     // 本地取流注定 drm/no-stream

@@ -179,12 +179,7 @@ struct HistoryView: View {
     }
 
     private func platformName(_ platform: String) -> String {
-        switch platform {
-        case "tencent": return "腾讯视频"
-        case "iqiyi": return "爱奇艺"
-        case "youku": return "优酷"
-        default: return platform
-        }
+        platform
     }
 
     /// 网页播放关页回传会话（180）：与详情页同
@@ -575,7 +570,7 @@ struct HistoryView: View {
         // 源预期时长（198）可信时不被计划/历史
         // 覆盖：源 chapter 真值优先于文案估算
         // 202 同详情页：只认 >420 可信预期，
-        // 历史分段时长不冒充预期（优酷续播
+        // 历史分段时长不冒充预期（官方源续播
         // 入口预期被 196 秒分段污染归零）
         if target.expectedDuration <= 420 {
             let planDur = Double(plan.durationMs) / 1000
@@ -955,8 +950,8 @@ struct HistoryView: View {
     }
 
     private func resumeStation(_ rawEntry: StationHistoryEntry) {
-        // 续播路由归一（193）：旧 triple 条目
-        // 单源已装时走单源详情/播放，不回 triple
+        // 续播路由归一（193）：旧 旧多账号源 条目
+        // 单源已装时走单源详情/播放，不回 旧多账号源
         var entry = rawEntry.canonicalized()
         // build262 共用源自适应起播选优（一期）：
         // 当前源在勾选集且同键共用源有原始条目时
@@ -1065,7 +1060,7 @@ struct HistoryView: View {
             let start = StationPlaybackFactory.resumeStart(
                 chapters: chapters, index: index, entry: entry
             )
-            // 网页播放源（爱优腾）续播走官方网页，
+            // 网页播放源（多账号源）续播走官方网页，
             // 不进原生播放页取流报「没有可播放的地
             // 址」（170 真机日记 #430）
             if provider.manifest.hasOffHostPlayback {

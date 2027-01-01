@@ -2183,7 +2183,7 @@ final class FFmpegDiaryLogHandler: LogHandler {
     /// 明此限制）
     private var hardwareDecodeErrorCount = 0
     /// 本会话 FFmpeg http 类日志行数与末行分类
-    /// （227 腾讯取证）：info 封顶与折叠会把传
+    /// （227 官方源取证）：info 封顶与折叠会把传
     /// 输行压没，计数在节流之前做，引擎终局时
     /// 一行报清「FFmpeg 自己 http 到底走到了
     /// 哪一步」。末行只留分类，原文不另存

@@ -22,7 +22,7 @@ enum LoginResultInterpreter {
         accountId: String = ""
     ) -> Outcome {
         if let dict = result as? [String: Any] {
-            // 213 腾讯1.1.6 harvestOnly：已登录只补回收VIP cookie，不重登
+            // 213 官方源1.1.6 harvestOnly：已登录只补回收VIP cookie，不重登
             let harvestOnly = JSON.dictBool(dict["harvestOnly"])
                 && JSON.dictBool(dict["shouldOpen"])
             if !harvestOnly,
@@ -93,7 +93,7 @@ enum LoginResultInterpreter {
                         dict["harvestCookieNames"]
                         ?? harvest["harvestCookieNames"])
                 target.session.settleUrl = settleUrl
-                // 215 腾讯1.1.7三页harvest：visitUrls须真加载，queryUrls只是查询键
+                // 215 官方源1.1.7三页harvest：visitUrls须真加载，queryUrls只是查询键
                 let rawVisitUrls = JSON.dictStringArray(
                     dict["harvestVisitUrls"]
                     ?? harvest["harvestVisitUrls"]
@@ -1187,24 +1187,6 @@ struct ResourcesView: View {
                 payload: payload)
             if (session?["loggedIn"] as? Bool) == true {
                 Haptics.success()
-                // 222 与我的页同口径：真登录记原始
-                // 过期旁账、销死会话账，从资源页登
-                // 录也不漏
-                let slotId = payload?["accountId"]
-                    as? String ?? ""
-                if !wasHarvestOnly, !slotId.isEmpty {
-                    SessionSyncCoordinator.shared
-                        .noteRawCookieExpiry(
-                            moduleId: moduleId,
-                            platform: slotId,
-                            structuredCookies:
-                                payload?["cookies"]
-                                    as? [[String: Any]] ?? [])
-                    SessionSyncCoordinator.shared
-                        .clearDeadSession(
-                            moduleId: moduleId,
-                            platform: slotId)
-                }
                 // 改动8：登录页关闭后不再自动同步
                 // 历史，源账号同步只手动触发（我的
                 // 页/资源页「同步历史」按钮）
@@ -2190,7 +2172,7 @@ final class ModuleLoginSessionBox {
     /// 所属模块 id：退出登录时按模块清 cookie 用，
     /// 各源隔离、互不清对方的
     let moduleId: String
-    /// 多账号平台 id（爱优腾）：关页 pullSession 必
+    /// 多账号平台 id（多账号源）：关页 pullSession 必
     /// 须带回，缺了源抛「缺少有效 accountId」、登
     /// 录存不进去、状态永远未登录只能反复登
     var accountId: String = ""
@@ -2359,7 +2341,7 @@ final class ModuleLoginSessionBox {
             }
         }
         // cookie 不分叉：同名+同域+同路径只留最后
-        // 一条（最新值）；旧版只按名字去重，爱优腾
+        // 一条（最新值）；旧版只按名字去重，多账号源
         // 同名 cookie 不同域会被误删一家
         var seen: Set<String> = []
         var deduped: [[String: Any]] = []
@@ -2487,7 +2469,7 @@ struct ModuleLoginWebTarget: Identifiable {
     let title: String
     let session: ModuleLoginSessionBox
     let control = ModuleLoginControl()
-    /// 登录二维码提示（爱优腾 1.0.5 qrHints）：
+    /// 登录二维码提示（多账号源 1.0.5 qrHints）：
     /// 调用方已过能力+平台+域名三重门控才传，
     /// 登录页注入自动调出二维码放大居中；
     /// 无 hints 旧源为 nil，登录页行为不变
@@ -2783,7 +2765,7 @@ struct ModuleLoginPopupView: View {
     }
 }
 
-/// 登录二维码注入脚本（爱优腾 1.0.5 qrHints）：
+/// 登录二维码注入脚本（多账号源 1.0.5 qrHints）：
 /// 整包 hints 经 JSON 编码传参（选择器不拼进 JS
 /// 字符串，防模块输入跳出脚本）；只在登录页域名/
 /// cookie 域名内生效，跳去其他域名不注入。流程：
@@ -2915,7 +2897,7 @@ enum LoginQrHintsScript {
             // 带真实坐标（React 组件常读 clientX）
             // 只发 pointer/mouse/click 一条链：
             // 旧版 touchend+click 双触发，toggle
-            // 型扫码钮（优酷 #YT-qrbtn）被点开
+            // 型扫码钮（官方源 #YT-qrbtn）被点开
             // 又切回去，二维码不出；桌面 UA 页
             // 本就不该有触摸序列
             ['pointerdown','mousedown','pointerup',
@@ -2969,7 +2951,7 @@ enum LoginQrHintsScript {
           return false;
         }
         function clickTriggerByText(texts){
-          // 入口文案兜底（爱奇艺顶栏「立即登录/
+          // 入口文案兜底（官方源顶栏「立即登录/
           // 登录」）：只认精确文案、优先页面上部
           // 小按钮，防点到页脚/正文里的「登录」
           var cands=[];
@@ -3061,7 +3043,7 @@ enum LoginQrHintsScript {
         function genericQr(){
           // 选择器全 miss 兜底（同安卓 390）：
           // 近方形 img/canvas/iframe 且类名/id/
-          // src 带 qr/scan/ptlogin 特征取最大者
+          // src 带 qr/scan/登录 特征取最大者
           var best=null,bestScore=-1;
           try{
             document.querySelectorAll(
@@ -3078,7 +3060,7 @@ enum LoginQrHintsScript {
                 +(el.getAttribute('src')||'')+' '
                 +((el.parentElement
                   &&el.parentElement.className)||'');
-              if(!/qr|qrcode|scan|ptlogin|qrconnect/i
+              if(!/qr|qrcode|scan|qrconnect/i
                   .test(hint))return;
               var sc=r.width*r.height;
               if(sc>bestScore){
@@ -3159,7 +3141,7 @@ enum LoginQrHintsScript {
         var overlayDropped=false;
         function ensureOverlay(){
           if(overlayDropped)return null;
-          // 只显示登录界面（用户定，爱优腾都
+          // 只显示登录界面（用户定，多账号源都
           // 这样）：整页盖不透明深色遮罩，登录
           // 卡片钉到遮罩之上居中放大，首页/广告/
           // 推荐等其他内容一律不露。遮罩挡点按
@@ -3308,7 +3290,7 @@ enum LoginQrHintsScript {
           return best;
         }
         function applyViewport(){
-          // 源给桌面视口宽（爱奇艺/腾讯 1280）：
+          // 源给桌面视口宽（官方源/官方源 1280）：
           // 桌面布局下顶栏登录按钮/扫码 tab 才
           // 存在；二维码调出后 enlarge 切设备宽
           if(!H.viewportWidth)return;
@@ -3381,7 +3363,7 @@ enum LoginQrHintsScript {
             var size=Math.min(
               Math.round(innerWidth*0.72),320);
             setImportant(target,'width',size+'px');
-            // 腾讯 ptlogin iframe 内含扫码+切换
+            // 官方源 登录 iframe 内含扫码+切换
             // 区，按 loginCss 的 420:520 比例给
             // 高，方形会裁掉下半截
             setImportant(target,'height',
@@ -3715,44 +3697,6 @@ enum LoginQrHintsScript {
             }
           }
         }
-        var lastSourceDiag='';
-        function pollSourceDiag(){
-          // 诊断回报（1.1.2）：只读源脚本写
-          // 的 __tripleQr/__tripleLoginDiag，
-          // 状态变化才回报，只带白名单字段
-          // （不带完整 URL/UA，宿主记 host/
-          // path/桌面UA 布尔）
-          try{
-            var d=window.__tripleLoginDiag;
-            var state=window.__tripleQr||'';
-            if(!d&&!state)return;
-            d=d||{};
-            var key=state+'|'+(d.qrState||'')
-              +'|'+(d.triggerFound?1:0)
-              +(d.dialogFound?1:0)
-              +(d.tabFound?1:0)
-              +(d.iframeFound?1:0);
-            if(key===lastSourceDiag)return;
-            lastSourceDiag=key;
-            report({event:'sourceDiag',
-              qrVisible:state==='found',
-              sourceState:String(state||''),
-              qrState:String(d.qrState||''),
-              triggerFound:!!d.triggerFound,
-              triggerClicked:!!d.triggerClicked,
-              dialogFound:!!d.dialogFound,
-              tabFound:!!d.tabFound,
-              tabClicked:!!d.tabClicked,
-              agreeFound:!!d.agreeFound,
-              agreeClicked:!!d.agreeClicked,
-              iframeFound:!!d.iframeFound,
-              innerWidth:innerWidth,
-              finalHost:host,
-              finalPath:location.pathname||'',
-              desktopUa:/Windows NT|Macintosh/
-                .test(navigator.userAgent||'')});
-          }catch(e){}
-        }
         // 原生方式栏点选（181）：通用官方选项
         // 文案点按，宿主不写平台逻辑；点了就
         // 停自动点按，用户选择优先。页面没有
@@ -3783,12 +3727,12 @@ enum LoginQrHintsScript {
           window.__lvguoChooseFirst=on?1:0;
           if(on)passOverlay();
         };
-        tick();pollSourceDiag();
+        tick();
         var timer=setInterval(function(){
           if(Date.now()-startedAt>15*60*1000){
             clearInterval(timer);return;
           }
-          tick();pollSourceDiag();
+          tick();
         },800);
         var moTimer=null;
         try{
@@ -3941,7 +3885,7 @@ struct ModuleLoginWebView: UIViewRepresentable {
         // 桌面 UA（1.1.2）：qrHints 登录页源
         // 给的 UA 优先；源没给/给移动 UA 时
         // 固定桌面 UA，移动 UA 会被重定向
-        // 移动站（爱奇艺无扫码 tab）。固定
+        // 移动站（官方源无扫码 tab）。固定
         // 值不轮换，只占一个网页终端名额
         if qrHints != nil,
            !session.userAgent.contains("Windows NT"),

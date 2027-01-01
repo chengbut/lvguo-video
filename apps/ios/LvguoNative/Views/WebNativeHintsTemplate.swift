@@ -58,38 +58,31 @@ extension WebNativeHintsScript {
       curLine=looseLines[0];
     if(curLine&&curLine.route)ROUTE=curLine.route;
     // 官方重定向改址（199 核验 P1）：落点
-    // 不在表内时 ROUTE 也要跟上——爱奇艺
+    // 不在表内时 ROUTE 也要跟上——官方源
     // lite 重定向到 www 官方页还顶 lite
     // 名，fillCss 不跳过会顶偏半屏（196）；
     // embed 重定向到官方播放页路径
-    // （腾讯 /x/、优酷 /v_show/）按 page。
-    // 腾讯 embed 在 txp 内重定向仍保安全
+    // （官方源 /x/、官方源 /v_show/）按 page。
+    // 官方源 embed 在 官方播放器 内重定向仍保安全
     // 模式（191/196 定口径，不放宽）
     if(!curLine&&!onMainRoute){
       if(ROUTE==='lite'
          &&host!==H.targetHost)ROUTE='page';
-      else if(ROUTE==='embed'
-         &&(location.pathname.indexOf('/x/')===0
-           ||location.pathname
-             .indexOf('/v_show/')===0))
-        ROUTE='page';
     }
-    // 201 B 只认 embed 安全模式：源给
+    // B 只认 embed 安全模式：源给
     // lite/page 标 borderless 时旧版 B=true，
     // 不点中央/关 observer/不全屏，播放钮
     // 选择器 miss 就没人点、播放器出不来
     var B=(curLine?!!curLine.borderless
       :(!!H.borderless&&!onFallback
         &&(onMainRoute
-          ||(H.platform==='tencent'
-            &&ROUTE==='embed'))))
+          )))
       &&(ROUTE==='embed'||ROUTE==='');
-    // 229 腾讯桌面原页判据一处：撤遮挡/点按
+    // 229 官方源桌面原页判据一处：撤遮挡/点按
     // 纪律/藏边框先行/减负都只认这条线，
     // lite/embed 与另两家形态分毫不动
-    function txPage(){
-      return H.platform==='tencent'
-        &&ROUTE==='page'&&!B;}
+    function pageLine(){
+      return ROUTE==='page'&&!B;}
     window.__lvguoSetLine=function(route,bl){
       if(route)ROUTE=route;
       B=!!bl;
@@ -98,10 +91,10 @@ extension WebNativeHintsScript {
       // P1）：embed→page 纠正后要装
       // observer 藏晚挂载边框、清 fsDone
       // 闩锁才能自动全屏；page→embed
-      // 纠正后卸 observer 防 txp 重排
+      // 纠正后卸 observer 防 官方播放器 重排
       // 循环（191 #487）
       try{
-        if(B&&H.platform!=='youku')
+        if(B)
           stopObserver();
         else if(!window.__lvguoBare)
           startObserver();
@@ -114,17 +107,17 @@ extension WebNativeHintsScript {
     function startObserver(){
       if(observer||window.__lvguoBare)return;
       // 229 起播满 20 秒退役的 observer 不被
-      // setLine 重新武装（腾讯 page；晚挂载
+      // setLine 重新武装（官方源 page；晚挂载
       // 靠源静态表+藏边框表兜，不再常驻重排）
-      if(obsRetired&&txPage())return;
+      if(obsRetired&&pageLine())return;
       try{
         observer=new MutationObserver(function(){
           if(obsTimer)return;
-          // 229 腾讯 page 未起播节流 300→1500：
-          // txp 初始化 DOM 高频变动，每 300ms
+          // 229 官方源 page 未起播节流 300→1500：
+          // 官方播放器 初始化 DOM 高频变动，每 300ms
           // 全量 applyCSS 是给 WebContent 常驻
           // 加压；tryPlay 仍 400ms 不拖起播
-          var delay=(txPage()&&!wasPlaying)
+          var delay=(pageLine()&&!wasPlaying)
             ?1500:300;
           obsTimer=setTimeout(function(){
             obsTimer=null;applyCSS();},delay);
@@ -263,7 +256,7 @@ extension WebNativeHintsScript {
         &&st.opacity!=='0'
         &&st.pointerEvents!=='none';}
     function clickEl(el){
-      // 同安卓 390：txp 控件常只认 pointer/
+      // 同安卓 390：官方播放器 控件常只认 pointer/
       // touch 序列，裸 click 点了没反应
       try{
         ['pointerdown','mousedown','touchstart',
@@ -282,7 +275,7 @@ extension WebNativeHintsScript {
         catch(e2){return false;}
       }
     }
-    // 229 藏边框 CSS 先行（只腾讯 page）：
+    // 229 藏边框 CSS 先行（只官方源 page）：
     // document-start 静态表逐条成规则，边框
     // 元素一挂载就被藏，不用等 applyCSS 轮询
     // 逐个改 inline（那正是起播期重排大头）。
@@ -292,7 +285,7 @@ extension WebNativeHintsScript {
     // 失效只丢自己那条；含花括号/分号之类能
     // 跳出规则的声明直接丢弃，不拼进样式表
     function installHideCss(){
-      if(!txPage()||window.__lvguoHideCss
+      if(!pageLine()||window.__lvguoHideCss
          ||window.__lvguoBare||H.needsRelogin)
         return;
       if(loginPage())return;
@@ -318,27 +311,7 @@ extension WebNativeHintsScript {
       }catch(e){}
     }
     try{installHideCss();}catch(e){}
-    // 229 页内 preconnect（腾讯 v.qq.com）：
-    // 取流域和静态资源域在官方 JS 发请求前先
-    // 暖连接。pbaccess 带和不带 crossOrigin
-    // 各一条——带 CORS 的请求和不带的连接不
-    // 通用，少一条就有一路还得现握手
-    try{
-      if(H.platform==='tencent'
-         &&host==='v.qq.com'){
-        [['https://pbaccess.video.qq.com',1],
-         ['https://pbaccess.video.qq.com',0],
-         ['https://ltsyz.gtimg.com',0]]
-        .forEach(function(pair){
-          var l=document.createElement('link');
-          l.rel='preconnect';l.href=pair[0];
-          if(pair[1])l.crossOrigin='anonymous';
-          (document.head
-            ||document.documentElement)
-            .appendChild(l);});
-      }
-    }catch(e){}
-    // 229 起播分段计时（只腾讯）：17.5 秒到底
+    // 229 起播分段计时（只官方源）：17.5 秒到底
     // 慢在页面、播放器挂载、取流还是首帧，
     // 以前只有总耗时。页内记 video 首次出现/
     // loadstart/元数据/canplay/playing、点按
@@ -348,12 +321,11 @@ extension WebNativeHintsScript {
     var bootMarks={},bootClicks=[],bootHosts={};
     var bootReported=false;
     function bootMark(name){
-      if(H.platform!=='tencent')return;
       if(!(name in bootMarks))
         bootMarks[name]=Math.round(
           performance.now());}
     try{
-      if(H.platform==='tencent'){
+      {
         ['loadstart','loadedmetadata','canplay']
         .forEach(function(ev){
           document.addEventListener(ev,
@@ -373,8 +345,7 @@ extension WebNativeHintsScript {
       }
     }catch(e){}
     function reportBootTiming(){
-      if(bootReported
-         ||H.platform!=='tencent')return;
+      if(bootReported)return;
       bootReported=true;
       try{
         var marks=['video','loadstart',
@@ -425,10 +396,10 @@ extension WebNativeHintsScript {
     }
     var lastResizeAt=0,lastResizeSig='';
     function fillGeneric(){
-      // 腾讯 txp 小窗展开（同安卓 390）：内层
+      // 官方源 官方播放器 小窗展开（同安卓 390）：内层
       // 容器/iframe 强制铺满清 max，video 祖先
       // 清 mini/小窗类名与 transform 钉死，
-      // 尺寸变了发 resize 让 txp 按新容器重排
+      // 尺寸变了发 resize 让 官方播放器 按新容器重排
       try{
         var css='html,body{width:100%!important;'
           +'height:100%!important;margin:0!important;'
@@ -438,12 +409,10 @@ extension WebNativeHintsScript {
           +'object-fit:contain!important;background:#000!important}'
           +'iframe{width:100%!important;height:100%!important;'
           +'border:0!important}'
-          +'.txp_video_container,.txp_video,'
-          +'.txp_player,.main-player-wrapper,'
+          +'.main-player-wrapper,'
           +'.main-player-container,.container-player,'
-          +'#player,.youku-player,.youku-player-container,'
-          +'.player-container,.player-wrap,.iqp-player,'
-          +'.iqp-player-container,.m-player,.video-player'
+          +'#player,.player-container,.player-wrap,'
+          +'.m-player,.video-player'
           +'{width:100%!important;'
           +'height:100%!important;'
           +'max-width:none!important;'
@@ -462,27 +431,22 @@ extension WebNativeHintsScript {
         document.querySelectorAll('iframe')
           .forEach(function(fr){
             var r=fr.getBoundingClientRect();
-            // 229 腾讯 page 只撑像播放器的
+            // 229 官方源 page 只撑像播放器的
             // iframe（面积过半，或 src 带
-            // txp/player）：统计/广告小 iframe
+            // 官方播放器/player）：统计/广告小 iframe
             // 一律不动，旧版见 iframe 就撑满，
             // 既白重排也可能撑出一张盖画面的
-            // 纸。优酷 embed 的播放器 iframe
-            // 形态不动，所以只收腾讯 page
-            if(txPage()){
+            // 纸。官方源 embed 的播放器 iframe
+            // 形态不动，所以只收官方源 page
+            if(pageLine()){
               var src=String(fr.src||'');
               var big=r.width*r.height
                 >0.5*(window.innerWidth||1)
                   *(window.innerHeight||1);
-              if(!big&&!/txp|player/i.test(src))
+              if(!big&&!/player/i.test(src))
                 return;
             }
             if(r.width>40&&r.height>40){
-              if(H.platform==='youku'){
-                setImp(fr,'position','fixed');
-                setImp(fr,'inset','0');
-                setImp(fr,'z-index','2147483000');
-              }
               setImp(fr,'width','100%');
               setImp(fr,'height','100%');
               setImp(fr,'border','0');
@@ -508,35 +472,26 @@ extension WebNativeHintsScript {
             setImp(n,'max-width','none');
             setImp(n,'max-height','none');
             setImp(n,'transform','none');
-            // 优酷 embed 铺满（196 截图）：播放器
+            // 官方源 embed 铺满（196 截图）：播放器
             // 容器按桌面尺寸缩在画面中央、上下
-            // 大黑边且网页控件外露。优酷/爱奇艺
+            // 大黑边且网页控件外露。官方源/官方源
             // 官方页把 video 祖先链钉满视口；
-            // 腾讯 embed 安全模式不加此干预
-            if(H.platform==='youku'
-               ||(H.platform==='iqiyi'&&!B)){
-              setImp(n,'position','fixed');
-              setImp(n,'inset','0');
-              setImp(n,'width','100vw');
-              setImp(n,'height','100dvh');
-              setImp(n,'margin','0');
-              setImp(n,'background','#000');
-            }
+            // 官方源 embed 安全模式不加此干预
             n=n.parentElement;
           }
           // embed 不发合成 resize（191 日记
-          // #487 腾讯 embed 加载完约 1.7 秒
-          // EXC_BREAKPOINT 闪退）：txp 按合成
+          // #487 官方源 embed 加载完约 1.7 秒
+          // EXC_BREAKPOINT 闪退）：官方播放器 按合成
           // resize 反复重排播放器是高危干预，
           // embed 本身铺满不需要；原页小窗
           // 展开仍发
-          // 229 腾讯 page 只在 video 尺寸真变
+          // 229 官方源 page 只在 video 尺寸真变
           // 时发合成 resize：旧版每 1.5 秒无
-          // 条件发，txp 每收到一次就整器重排，
+          // 条件发，官方播放器 每收到一次就整器重排，
           // 播着也常驻加压（WebContent 异常
-          // 退出嫌疑之一）。爱奇艺节奏原样，
+          // 退出嫌疑之一）。官方源节奏原样，
           // 它能播的形态不顺手改
-          if(!B&&txPage()){
+          if(!B&&pageLine()){
             var vr=v.getBoundingClientRect();
             var sig=Math.round(vr.width)+'x'
               +Math.round(vr.height)+'@'
@@ -597,7 +552,7 @@ extension WebNativeHintsScript {
     }
     function revealVideo(){
       try{
-        if(!txPage()||window.__lvguoBare
+        if(!pageLine()||window.__lvguoBare
            ||H.needsRelogin||loginPage())return;
         var v=null,bestArea=-1;
         document.querySelectorAll('video')
@@ -620,8 +575,7 @@ extension WebNativeHintsScript {
         }catch(e){}
         q((H.playerSelectors||[]).concat([
           '.mod_player_section','.mod_player',
-          '#video_container','.txp_player',
-          '.txp_videos_container',
+          '#video_container',
           '.main-player-container',
           '.main-player-wrapper',
           '.container-player','.player__container',
@@ -660,7 +614,7 @@ extension WebNativeHintsScript {
             // 登录/付费墙/广告层不许当黑纸藏：
             // 撤的是无内容的黑底容器，官方摆出
             // 来的墙和贴片原样留着
-            if(/txp_ad|ad-container|preroll|login|pay|vip|trial/i
+            if(/ad-container|preroll|login|pay|vip|trial/i
                 .test(sig))return;
             // 文案护栏只认短文本的墙/弹窗：大容
             // 器里偶然带一句开通不算墙，黑纸该撤
@@ -695,7 +649,7 @@ extension WebNativeHintsScript {
         ||!!document.querySelector(
           'input[type="password"]');}
     function applyCSS(){
-      // 裸开兜底（198 腾讯无画面）：宿主置
+      // 裸开兜底（198 官方源无画面）：宿主置
       // __lvguoBare 后停藏边框/铺满干预，
       // 官方页原样呈现先出画面
       if(window.__lvguoBare)return;
@@ -704,21 +658,16 @@ extension WebNativeHintsScript {
       // （181）：登录入口与付费墙要能点能滚；
       // 无边框 embed 照常铺满防缩角落
       if(H.needsRelogin)return;
-      // 222 腾讯 fullscreen 已关（inline定版），
+      // 222 官方源 fullscreen 已关（inline定版），
       // 这道门若还认它，hideChrome/lockScroll
       // 都没声明的 hints 会连藏边框铺满一起丢
       if(!H.hideChrome&&!H.lockScroll
-         &&!H.fullscreen&&!B
-         &&H.platform!=='youku'
-         &&H.platform!=='tencent'
-         &&H.platform!=='iqiyi')return;
-      // 爱奇艺 fill 纠偏（196）：源 fillCss 多
+         &&!H.fullscreen&&!B)return;
+      // 官方源 fill 纠偏（196）：源 fillCss 多
       // 按桌面 embed 容器写死偏移，回退官方
       // 页再套会把画面顶偏半屏；官方页只用
       // 通用铺满，embed 主路线照常认源表
-      if(!(H.platform==='iqiyi'
-         &&ROUTE!=='embed'))
-        applyFillCss();
+      applyFillCss();
       fillGeneric();
       // inline style 逐元素设，不拼样式表文本
       // （防选择器 CSS 注入）；藏之前跳过视频
@@ -743,7 +692,7 @@ extension WebNativeHintsScript {
       // 197 先保证能播：官方页播放器常晚挂载
       // video，藏边框先到时容器内还没有
       // video，只查 video 会把播放器容器整
-      // 个藏掉、播放钮永远不出现（腾讯 page
+      // 个藏掉、播放钮永远不出现（官方源 page
       // 路线加载完黑屏不播嫌疑）。含
       // iframe/canvas 或命中/包含播放器选择
       // 器的容器一律不藏，边框藏不干净也
@@ -760,7 +709,7 @@ extension WebNativeHintsScript {
           if(!protect){
             var ident=String(el.className||'')
               +' '+String(el.id||'');
-            if(/player|txp|iqp/i.test(ident))
+            if(/player/i.test(ident))
               protect=true;
           }
           if(!protect)
@@ -782,13 +731,13 @@ extension WebNativeHintsScript {
           setImp(el,'display','none');
         }catch(e){}});}
       // 同安卓 390 真机结论：embed 也要铺满
-      // ——txp 内层容器按原始尺寸钉死缩在
+      // ——官方播放器 内层容器按原始尺寸钉死缩在
       // 角落，只靠 fillCss（旧源无）不够；
       // 播放器 fixed 铺满+video 100% 通用兜底
       if(H.hideChrome||H.fullscreen||B)
       q(H.playerSelectors).forEach(function(el){
         try{
-          // 201 腾讯/爱奇艺播放器出不来：空
+          // 201 官方源/官方源播放器出不来：空
           // 播放器容器（video 晚挂载）先被
           // fixed 铺满+黑底钉死，盖住页面上
           // 真正的封面/播放钮，播放器永远出
@@ -869,7 +818,7 @@ extension WebNativeHintsScript {
         if(a>bestArea){bestArea=a;best=v;}
       });
       if(best)return best;
-      // video 藏同源 iframe 里（腾讯 txp）进去
+      // video 藏同源 iframe 里（官方源 官方播放器）进去
       // 找；跨域取不到靠 fillGeneric 放大 iframe
       var frames=document.querySelectorAll('iframe');
       for(var j=0;j<frames.length;j++){
@@ -898,7 +847,7 @@ extension WebNativeHintsScript {
     }
     var playClicks=0,lastPlayClickAt=0;
     var mutedTried=false;
-    // 静音所有权（201 优酷无声）：宿主静音
+    // 静音所有权（201 官方源无声）：宿主静音
     // 起播的元素打标记，播稳后宿主负责开声
     // （muted+volume 一起恢复、多次重试），
     // 用户自己静音的不抢。旧版只恢复 muted
@@ -920,7 +869,7 @@ extension WebNativeHintsScript {
     // 只点可见、文案不带开通/登录/试看的，
     // 不点付费墙/登录入口冒充播放
     var genericPlaySelectors=[
-      '.txp_btn_play','[class*="btn_play"]',
+      '[class*="btn_play"]',
       '[class*="play_btn"]','[class*="play-btn"]',
       '[class*="playBtn"]','[class*="btn-play"]',
       '[class*="play-button"]',
@@ -947,35 +896,34 @@ extension WebNativeHintsScript {
       }
       return null;
     }
-    var txVideoClicks=0;
+    var pageVideoClicks=0;
     function noteBootClick(v,el,what){
-      if(H.platform!=='tencent')return;
       bootClicks.push([Math.round(performance.now()),
         !!v,el?elSig(el).slice(0,40):what]);}
     function clickPlayTarget(v){
       if(playClicks>=24
          ||Date.now()-lastPlayClickAt<=1200)
         return;
-      // 229 点按纪律（只腾讯 page）：无 video
+      // 229 点按纪律（只官方源 page）：无 video
       // 按 1.2 秒积极点封面没问题，video 挂
       // 载后只补点一次、再点隔 5 秒——
-      // .txp_btn_play 是开关钮，初始化期间每
+      // .play_btn 是开关钮，初始化期间每
       // 1.2 秒反复拨有把播放器拨重启的嫌疑，
       // 起播 17.5 秒可能有一截是我们自己点的
-      if(txPage()&&v&&txVideoClicks>=1
+      if(pageLine()&&v&&pageVideoClicks>=1
          &&Date.now()-lastPlayClickAt<5000)
         return;
       var btn=playButton();
       if(btn&&clickEl(btn)){
         playClicks++;
-        if(txPage()&&v)txVideoClicks++;
+        if(pageLine()&&v)pageVideoClicks++;
         lastPlayClickAt=Date.now();
         noteBootClick(v,btn,'button');
         report('playclick','button');
         return;
       }
       // embed 不合成点中央（191 #487）：
-      // txp 中央合成 pointer/touch 序列
+      // 官方播放器 中央合成 pointer/touch 序列
       // 可能触发手势层异常；embed 靠
       // v.play()+官方播放钮+源 injectScript
       if(B)return;
@@ -994,7 +942,7 @@ extension WebNativeHintsScript {
         if(hit&&!paywallText(hit)
            &&clickEl(hit)){
           playClicks++;
-          if(txPage()&&v)txVideoClicks++;
+          if(pageLine()&&v)pageVideoClicks++;
           lastPlayClickAt=Date.now();
           noteBootClick(v,hit,'center');
           report('playclick','center');
@@ -1006,7 +954,7 @@ extension WebNativeHintsScript {
          ||window.__lvguoUserPaused
          ||loginPage())return;
       var v=videoEl();
-      // 197 腾讯 page 路线根因：官方页先摆
+      // 197 官方源 page 路线根因：官方页先摆
       // 封面/播放钮、点了才创建 video，旧版
       // 无 video 直接 return，播放钮永远没
       // 人点、截流零候选、16/25 秒看守摆
@@ -1014,18 +962,18 @@ extension WebNativeHintsScript {
       // 先保证能播，其他再修
       if(!v){clickPlayTarget(null);return;}
       bootMark('video');
-      // 229 空 video 不调 v.play()（只腾讯
+      // 229 空 video 不调 v.play()（只官方源
       // page）：无 src 的壳 play() 只会让官方
       // 初始化多一个竞争者，出画靠点播放目标
-      // 让 txp 自己装流。爱奇艺空壳点按逻辑
+      // 让 官方播放器 自己装流。官方源空壳点按逻辑
       // 在下面，原样不碰
-      if(txPage()&&!v.currentSrc
+      if(pageLine()&&!v.currentSrc
          &&!(v.getAttribute
              &&v.getAttribute('src'))
          &&!(v.querySelector
              &&v.querySelector('source'))){
         clickPlayTarget(v);return;}
-      // 227 爱奇艺桌面页空壳：video 在场、没
+      // 227 官方源桌面页空壳：video 在场、没
       // 暂停标记，却 readyState=0 又无
       // currentSrc，旧版当「正在播」早退，播
       // 放钮永远没人点。真在播要么有数据要么
@@ -1161,270 +1109,18 @@ extension WebNativeHintsScript {
       }
       return false;
     }
-    // 229 txp 专用选清（只腾讯）：通用选清要
-    // 菜单可见，txp 控制条播起来就淡出，档位
-    // 节点永远不可见——228 真机停 480P、选清
-    // 一行回报都没有，就是这么来的。新逻辑直
-    // 接点 DOM 档位节点不看可见性，门控改靠
-    // 档位文案本身：菜单带「登录即享/登录后/
-    // 登录观看」=官方按匿名发流，一档不点（点
-    // 了只弹登录框，还可能被当异常操作），35
-    // 秒内复看等会话认上，到时记一行收工。认
-    // 了登录从高往低试，客户端/SVIP/试看/开
-    // 通/升级永不点，每档只点一次；点后盯大
-    // 弹窗收口，3.5 秒后验选中档/videoHeight
-    // 再定成败，失败回落下一档。日记报清点了
-    // 什么、弹窗有没有、结果如何
-    var txQFirstAt=0,txQBusy=false;
-    var txQTried=[],txQMenuClickAt=0;
-    var txQAnonSeen=false;
-    function txQualityItems(){
-      var items=q(H.qualityItemSelectors);
-      return items.filter(function(el){
-        var t=String(el.textContent||'')
-          .replace(/\s+/g,'');
-        return t.length>0&&t.length<=32;});
-    }
-    function txItemText(el){
-      return String(el.textContent||'')
-        .replace(/\s+/g,'').slice(0,32);
-    }
-    function txItemSelected(el){
-      var cls=String(el.className||'')
-        .toLowerCase();
-      return cls.indexOf('selected')>=0
-        ||cls.indexOf('active')>=0
-        ||cls.indexOf('current')>=0
-        ||(el.getAttribute
-           &&el.getAttribute('aria-selected')
-             ==='true');
-    }
-    function txCloseQualityPopups(){
-      var found='';
-      try{
-        q(['[class*="dialog"]','[class*="popup"]',
-           '[class*="modal"]','[class*="login"]',
-           '[class*="vip"]','[class*="pay"]'])
-        .forEach(function(el){
-          if(found)return;
-          try{
-            var r=el.getBoundingClientRect();
-            if(r.width<200||r.height<120)return;
-            var st=getComputedStyle(el);
-            if(st.display==='none'
-               ||st.visibility==='hidden'
-               ||Number(st.opacity||1)<=0.05)
-              return;
-            // 画质菜单自己也叫 popup：文案门控
-            // 把它挡在外面，只收登录/开通类大框
-            var t=String(el.textContent||'')
-              .slice(0,300);
-            if(!/登录|开通|扫码|会员|客户端/
-                .test(t))return;
-            if(el.querySelector
-               &&el.querySelector('video'))return;
-            found=elSig(el);
-            var close=null;
-            if(el.querySelectorAll){
-              el.querySelectorAll(
-                '[class*="close"],[aria-label*="关闭"],'
-                +'[class*="Close"]')
-              .forEach(function(c){
-                if(close)return;
-                var cr=c.getBoundingClientRect();
-                if(cr.width>0&&cr.width<=80
-                   &&cr.height>0&&cr.height<=80)
-                  close=c;});
-            }
-            if(close)clickEl(close);
-            else setImp(el,'display','none');
-          }catch(e){}});
-      }catch(e){}
-      if(found){
-        // 弹窗收口后把播放还回去：官方弹框时
-        // 常顺手暂停，用户不该为选清丢播放
-        try{
-          var v=videoEl();
-          if(v&&v.paused&&!userPaused
-             &&!window.__lvguoUserPaused){
-            var p=v.play();
-            if(p&&p.catch)p.catch(function(){});}
-        }catch(e){}
-      }
-      return found;
-    }
-    function txQualityHeightOK(label,h){
-      if(!h)return false;
-      var w=String(label).toLowerCase();
-      if(w.indexOf('2160')>=0
-         ||w.indexOf('4k')>=0)return h>=1400;
-      if(w.indexOf('1440')>=0)return h>=1200;
-      if(w.indexOf('1080')>=0)return h>=900;
-      if(w.indexOf('720')>=0)return h>=600;
-      if(w.indexOf('480')>=0)return h>=420;
-      return false;
-    }
-    function tryTxpQuality(){
-      if(qualityDone||txQBusy)return;
-      // 腾讯时限放宽 120 秒（起播本身可能十几
-      // 秒，通用 90 秒从脚本启动算太紧）；超时
-      // 真收工置 done，不让 timer 空转到寿命尽
-      if(Date.now()-qualityStartAt>120000){
-        qualityDone=true;
-        report('quality','txp选清120秒时限到收工'
-          +(txQAnonSeen?'(菜单一直是匿名文案)':''));
-        return;}
-      var v=videoEl();
-      var dur=v&&isFinite(v.duration)?v.duration:0;
-      // 贴片广告不跑：广告的档位菜单不是正片
-      // 的，点了白点还可能弹框；正片时长到了
-      // 下一轮自然开跑
-      if(dur>0&&dur<120)return;
-      if(!txQFirstAt)txQFirstAt=Date.now();
-      var items=txQualityItems();
-      if(!items.length){
-        // 菜单还没挂 DOM：点一次清晰度钮让 txp
-        // 把菜单建出来（同样不看可见性），4 秒
-        // 至多一次，不反复拨
-        if(Date.now()-txQMenuClickAt>4000){
-          txQMenuClickAt=Date.now();
-          var btn=q(H.qualitySelectors)[0];
-          if(btn)clickEl(btn);
-        }
-        return;
-      }
-      var menuText=items.map(txItemText).join('|');
-      try{
-        var scope=items[0].parentElement;
-        if(scope)menuText+='|'+String(
-          scope.textContent||'').slice(0,400);
-      }catch(e){}
-      if(/登录即享|登录后|登录观看/.test(menuText)){
-        txQAnonSeen=true;
-        if(Date.now()-txQFirstAt>35000){
-          qualityDone=true;
-          report('quality','txp菜单匿名文案'
-            +'(登录即享类)35秒复看未变，一档没点'
-            +' 档位=['+items.map(txItemText)
-              .join('/').slice(0,110)+']');
-        }
-        return;
-      }
-      var labels=H.qualityLabels||[];
-      for(var i=0;i<labels.length;i++){
-        var label=labels[i];
-        var want=String(label).replace(/\s+/g,'')
-          .toLowerCase();
-        // 前缀命中优先于包含：「1080P」别先抢
-        // 到「臻彩1080P」那一档头上
-        var cand=null;
-        for(var pass=0;pass<2&&!cand;pass++){
-          for(var j=0;j<items.length;j++){
-            var el=items[j];
-            if(txQTried.indexOf(el)>=0)continue;
-            var raw=txItemText(el);
-            var text=raw.toLowerCase();
-            if(pass===0?text.indexOf(want)!==0
-               :text.indexOf(want)<0)continue;
-            // 永不点的文案：客户端专属/SVIP/试
-            // 看/开通/升级，点了不是弹下载就是
-            // 弹付费墙，画质不会变
-            if(/客户端|SVIP|试看|开通|升级/i
-                .test(raw))continue;
-            var cls=String(el.className||'')
-              .toLowerCase();
-            if(el.disabled
-               ||(el.getAttribute
-                  &&el.getAttribute('aria-disabled')
-                    ==='true')
-               ||cls.indexOf('disabled')>=0)
-              continue;
-            cand=el;break;
-          }
-        }
-        if(!cand)continue;
-        if(txItemSelected(cand)){
-          // 走到选中档说明更高的档要么没有、要
-          // 么试过了没成，停在这里别往低点
-          qualityDone=true;
-          var sv=videoEl();
-          report('quality','txp已在'+txItemText(cand)
-            +' videoHeight='
-            +(sv?(sv.videoHeight||0):0)
-            +' 试过'+txQTried.length+'档');
-          return;
-        }
-        txQTried.push(cand);
-        txQBusy=true;
-        qualityClickAt=Date.now();
-        var clickedText=txItemText(cand);
-        var clickedLabel=label;
-        clickEl(cand);
-        var popup='';
-        setTimeout(function(){
-          popup=txCloseQualityPopups();},900);
-        setTimeout(function(){
-          txQBusy=false;
-          if(!popup)popup=txCloseQualityPopups();
-          var now=txQualityItems();
-          var sel=null;
-          now.forEach(function(el){
-            if(!sel&&txItemSelected(el))sel=el;});
-          var vv=videoEl();
-          var h=vv?(vv.videoHeight||0):0;
-          var ok=false,why='';
-          if(popup){why='弹了大弹窗已收口';}
-          else if(sel
-              &&txItemText(sel)===clickedText){
-            ok=true;why='选中态对上';}
-          else if(sel
-              &&txQualityHeightOK(clickedLabel,h)
-              &&txItemText(sel).toLowerCase()
-                  .indexOf(String(clickedLabel)
-                    .replace(/\s+/g,'')
-                    .toLowerCase())>=0){
-            ok=true;why='选中态+高度对上';}
-          else if(!sel
-              &&txQualityHeightOK(clickedLabel,h)){
-            ok=true;why='无选中态可读,高度达标';}
-          else if(!sel&&!h){
-            ok=true;
-            why='无选中态无高度可验,认点击生效'
-              +'(不盲目回落低档)';}
-          else{why='没验过,回落下一档';}
-          report('quality','txp点了'+clickedText
-            +'(档'+clickedLabel+') 结果='
-            +(ok?'成':'不成')+' '+why
-            +' 选中='+(sel?txItemText(sel):'无')
-            +' videoHeight='+h
-            +(popup?' 弹窗='+popup:''));
-          if(ok)qualityDone=true;
-        },3500);
-        return;
-      }
-      // 名单里的档都试完/都不可点
-      qualityDone=true;
-      var fv=videoEl();
-      report('quality','txp档位试完无可点'
-        +' 试过'+txQTried.length+'档 档位=['
-        +items.map(txItemText).join('/')
-          .slice(0,90)+'] videoHeight='
-        +(fv?(fv.videoHeight||0):0));
-    }
     function tryQuality(){
       if(window.__lvguoBare)return;
       if(loginPage())return;
       // 开播稳定 6 秒后才选清（191 #487）：
       // 旧版 tick6/15 未播就点清晰度菜单，
-      // 腾讯 embed 加载完约 1.7 秒闪退正落
+      // 官方源 embed 加载完约 1.7 秒闪退正落
       // 在这个窗口；先给截流切原生窗口，
       // 截不到再选最高清，画质不丢
       if(!wasPlaying||!playingAt
          ||Date.now()-playingAt<6000)return;
-      // 229 腾讯分流 txp 专用选清（不看可见
+      // 229 官方源分流 官方播放器 专用选清（不看可见
       // 性）；起播满 6 秒起跑这道门两边共用
-      if(H.platform==='tencent'){
-        tryTxpQuality();return;}
       // 轮次只数真点了菜单的尝试（181）：旧
       // 版每 400ms 空转也计数，12 轮 5 秒就
       // 收工，菜单晚挂载永远选不上；改 90
@@ -1509,14 +1205,11 @@ extension WebNativeHintsScript {
       // UI 进程全屏控制器是闪退高危路径；
       // 真播放器靠截流切原生，用户也可点
       // 官方全屏钮。原页/lite 照常
-      // 210 优酷彻底不进系统播放器，222 腾讯
+      // 210 官方源彻底不进系统播放器，222 官方源
       // 照走：embed/page/lite 都只网页播，操控
-      // 走宿主底栏。爱奇艺不进这支，形态不动。
-      // 模板里优酷的铺满/observer 专属分支不
+      // 走宿主底栏。官方源不进这支，形态不动。
+      // 模板里官方源的铺满/observer 专属分支不
       // 跟着扩，这里只扩自动全屏这一层
-      if(H.platform==='youku'
-         ||H.platform==='tencent'){
-        fsDone=true;return;}
       if(B){
         fsDone=true;return;}
       if(!H.fullscreen||fsDone||userPaused)return;
@@ -1524,7 +1217,7 @@ extension WebNativeHintsScript {
       if(!qualityDone&&qualityRounds<2)return;
       var v=videoEl();
       if(!v||v.paused||v.ended)return;
-      // 201 优酷：静音态不进系统全屏（进去
+      // 201 官方源：静音态不进系统全屏（进去
       // 继承静音、声音调不了），先开声下一轮
       // 再全屏；分段短时长（<=420 且预期更长
       // 或未知）不进系统播放器，进去只显示
@@ -1608,11 +1301,11 @@ extension WebNativeHintsScript {
           'hide='+q(H.hideSelectors).length);});
     var obsTimer=null,observer=null;
     // embed 不装 MutationObserver（191
-    // #487）：txp 播放器 DOM 高频变动，
+    // #487）：官方播放器 播放器 DOM 高频变动，
     // 观察器+applyCSS 改样式形成重排
     // 循环；embed 铺满靠 fillCss 静态表
     // +前几轮 applyCSS，不需要观察器
-    if(!B||H.platform==='youku')
+    if(!B)
       startObserver();
     var tick=0;
     var timer=setInterval(function(){
@@ -1624,24 +1317,23 @@ extension WebNativeHintsScript {
       var slow=tick>75;
       if(slow&&tick%5!==0)return;
       // 229 起播满 20 秒停 applyCSS observer
-      // （只腾讯 page）：画面定型后 txp 的弹
+      // （只官方源 page）：画面定型后 官方播放器 的弹
       // 幕/控件 DOM 变动不该再触发全量样式
       // 干预，晚挂载边框靠源静态表和藏边框
       // 表兜。原 timer 的 applyCSS 也早在
       // slow 档停了，这一步补的是 observer
-      if(txPage()&&playingAt&&!obsRetired
+      if(pageLine()&&playingAt&&!obsRetired
          &&Date.now()-playingAt>20000){
         obsRetired=true;stopObserver();}
       // embed 只前 10 轮 applyCSS（191
       // #487）：铺满定型后不再每 400ms
-      // 改 txp 播放器样式防重排循环。
-      // 229 腾讯 page 未起播同理收节奏：前
+      // 改 官方播放器 播放器样式防重排循环。
+      // 229 官方源 page 未起播同理收节奏：前
       // 10 轮全跑抢定型，之后每 2 秒一轮，
       // tryPlay 保持 400ms 不拖起播
-      var txSlowCss=txPage()&&!wasPlaying
+      var pageSlowCss=pageLine()&&!wasPlaying
         &&tick>10&&tick%5!==0;
-      if(!slow&&!txSlowCss&&(!B||tick<=10
-         ||H.platform==='youku')){
+      if(!slow&&!pageSlowCss&&(!B||tick<=10)){
         applyCSS();closePopups();}
       tryPlay();
       // 同安卓 390 节奏：400ms 轮询，一播就

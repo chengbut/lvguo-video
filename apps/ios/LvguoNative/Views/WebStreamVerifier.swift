@@ -46,7 +46,7 @@ enum WebStreamVerifier {
         url: URL?, playlistText: String,
         headers: [String: String], referer: URL
     ) async -> CapturedStreamCandidate? {
-        // 爱奇艺内嵌清单文本：EXTINF 总时长验正片，
+        // 官方源内嵌清单文本：EXTINF 总时长验正片，
         // 变体 url 作相对分片解析基准（官方页地址）
         if playlistText.contains("#EXTM3U") {
             // 清单文本试看标记绝不切本地（桥入口
@@ -55,7 +55,7 @@ enum WebStreamVerifier {
             guard !WebStreamCapture.hasTrialMarker(
                 url: url, playlist: playlistText)
             else { return nil }
-            // JSON 转义还原（185 爱奇艺）：清单在
+            // JSON 转义还原（185 官方源）：清单在
             // JSON 里换行是字面 \n，不还原整表
             // 是一行注释、切本地必黑屏横跳
             let playlistText = playlistText
@@ -84,7 +84,7 @@ enum WebStreamVerifier {
                 // 独立音轨组（198）：候选播 master
                 // 清单本体（绝对化），播放器按
                 // AUDIO 组配音轨；拆最高变体单播
-                // 会丢音轨或拼错轨（优酷实证）。
+                // 会丢音轨或拼错轨（官方源实证）。
                 // 无独立音轨才拆变体直达最高档
                 let audio = audioPairing(
                     in: playlistText, variant: best)

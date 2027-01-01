@@ -54,7 +54,7 @@ enum ModuleWebDataStore {
     }
 
     /// 退出登录整库清空（cookie/缓存/本地存储全清）。
-    /// 只许单账号源/卸载用：爱优腾三平台共用一个
+    /// 只许单账号源/卸载用：多账号源三平台共用一个
     /// 模块库，退一家走 clear(moduleId:cookieDomains:)
     /// 只清本平台，整库清会把另两家一起踢掉
     static func clear(moduleId: String) {

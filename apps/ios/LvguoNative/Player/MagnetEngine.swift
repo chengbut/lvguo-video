@@ -581,6 +581,7 @@ final class MagnetPlaybackCoordinator {
         // #838: addTorrent 前再认代次，退出/
         // 切集已停的 prepare 不许把任务加回去
         try checkGeneration(gen)
+        DiaryStore.shared.add("磁力引擎：addTorrent前")
         guard let handle = session.addTorrent(magnet)
         else {
             throw MagnetPlaybackError.sessionFailed(
@@ -617,9 +618,18 @@ final class MagnetPlaybackCoordinator {
         DiaryStore.shared.add(
             "磁力引擎：任务已加（顺序+头尾优先，"
                 + "tracker \(trackerCount) 个），等元数据")
-        // #838 系统网络 announce 兜底
-        announceViaSystemNetwork(
-            magnetURI: magnetURI, handle: handle, gen: gen)
+        // 1.0.10 安全版系统announce: #851实锤
+        // 停用后节点0/tracker更新中26全卡非标准
+        // 端口。串行逐个tracker、全局去重封顶30、
+        // 逐个查代次+间隔注入, 不再三路并发回调
+        // 同时connectPeer (1.0.7闪退嫌疑面)
+        DiaryStore.shared.add(
+            "磁力引擎：系统announce安全版启动(串行限量)")
+        Task { [weak self] in
+            await self?.announceViaSystemNetwork(
+                magnetURI: magnetURI,
+                handle: handle, gen: gen)
+        }
 
         // 等元数据（文件清单）：上限 120 秒，
         // 每 0.5 秒刷快照报节点数；无节点长
@@ -628,6 +638,7 @@ final class MagnetPlaybackCoordinator {
         var snapshot: TorrentHandle.Snapshot?
         var lastPeers = 0
         var lastAnnounceBucket = 0
+        var systemAnnounceRetried = false
         // 1.0.5：120 秒只算前台时间，切后台
         // 回来不误杀（墙钟旧版回前台即超时）
         let metadataStartedAt = Date()
@@ -670,11 +681,17 @@ final class MagnetPlaybackCoordinator {
                    waited == 45 || waited == 90 {
                     handle.forceReannounce()
                 }
-                if lastPeers == 0,
-                   waited == 45 || waited == 90 {
-                    announceViaSystemNetwork(
-                        magnetURI: magnetURI,
-                        handle: handle, gen: gen)
+                // 1.0.10: 30秒仍0节点串行重试一次
+                if lastPeers == 0, waited >= 30,
+                   !systemAnnounceRetried {
+                    systemAnnounceRetried = true
+                    Task { [weak self] in
+                        await self?
+                            .announceViaSystemNetwork(
+                                magnetURI: magnetURI,
+                                handle: handle,
+                                gen: gen)
+                    }
                 }
                 DiaryStore.shared.add(
                     "磁力引擎：等元数据 \(waited) 秒，"
@@ -964,9 +981,11 @@ final class MagnetPlaybackCoordinator {
     private func announceViaSystemNetwork(
         magnetURI: String,
         handle: TorrentHandle, gen: Int
-    ) {
+    ) async {
         guard let infoHash = Self.infoHashBytes(magnetURI)
         else { return }
+        // 80/443 与网页同路优先; 串行逐个问,
+        // 任一拿到够量节点即停, 不并发注入
         let trackers = [
             "https://tracker.opentrackr.org:443/announce",
             "http://tracker.opentrackr.org:80/announce",
@@ -976,72 +995,81 @@ final class MagnetPlaybackCoordinator {
             (0..<12).map { _ in
                 Character(String(Int.random(in: 0...9)))
             })
+        var seenPeers = Set<String>()
+        var injected = 0
         for tracker in trackers {
-            var comps = URLComponents(string: tracker)
-            comps?.percentEncodedQuery =
+            if injected >= 30 { break }
+            lock.lock()
+            let current = generation == gen
+            lock.unlock()
+            guard current else { return }
+            // 1.0.11: 不用 percentEncodedQuery
+            // setter (非法字符 fatal 不可 catch),
+            // 手动拼串 + URL(string:) 失败跳过
+            let query =
                 "info_hash=" + Self.percentEncode(infoHash)
                 + "&peer_id=" + peerID
                 + "&port=6881&uploaded=0&downloaded=0"
                 + "&left=100000000&compact=1"
                 + "&event=started&numwant=100"
-            guard let url = comps?.url else { continue }
+            guard let url = URL(
+                string: tracker + "?" + query)
+            else { continue }
+            DiaryStore.shared.add(
+                "磁力引擎：系统announce请求 "
+                    + (URL(string: tracker)?.host
+                        ?? "tracker"))
             var request = URLRequest(url: url)
             request.timeoutInterval = 12
             request.setValue(
                 "libtorrent/2.0",
                 forHTTPHeaderField: "User-Agent")
-            URLSession.shared.dataTask(with: request) {
-                [weak self] data, _, error in
-                guard let self else { return }
-                self.lock.lock()
-                let current = self.generation == gen
-                self.lock.unlock()
-                guard current else { return }
-                if let error {
-                    DiaryStore.shared.add(
-                        "磁力引擎：系统announce失败 "
-                            + "\(URL(string: tracker)?.host ?? "tracker") "
-                            + "错误码\((error as NSError).code)")
-                    return
-                }
-                guard let data,
-                      let peers = Self.parseCompactPeers(data),
-                      !peers.isEmpty
+            let host = URL(string: tracker)?.host
+                ?? "tracker"
+            do {
+                let (data, _) = try await URLSession
+                    .shared.data(for: request)
+                guard let peers =
+                    Self.parseCompactPeers(data),
+                    !peers.isEmpty
                 else {
                     DiaryStore.shared.add(
                         "磁力引擎：系统announce无节点 "
-                            + "\(URL(string: tracker)?.host ?? "tracker")")
-                    return
+                            + host)
+                    continue
                 }
                 DiaryStore.shared.add(
                     "磁力引擎：系统announce拿到"
-                        + "\(peers.count)个节点，开始注入 "
-                        + "\(URL(string: tracker)?.host ?? "tracker")")
-                // 1.0.8: 去重封顶 20, 逐个查代次,
-                // 退出/stop 后立即停注入, 不与
-                // removeTorrent 竞态 (1.0.7 闪退嫌疑)
-                var seenPeers = Set<String>()
-                for peer in peers where seenPeers.count < 20 {
+                        + "\(peers.count)个节点，串行注入 "
+                        + host)
+                for peer in peers {
+                    if injected >= 30 { break }
                     let key = peer.host + ":\(peer.port)"
                     guard seenPeers.insert(key).inserted
                     else { continue }
-                    self.lock.lock()
+                    lock.lock()
                     let stillCurrent =
-                        self.generation == gen
-                    self.lock.unlock()
+                        generation == gen
+                    lock.unlock()
                     guard stillCurrent else { return }
-                    // 无条件注入：MAGNET_PIECE_DEADLINES
-                    // 全树无定义（ci-build/pbxproj 均未设），
-                    // 原守卫使 connectPeer 成死代码、拿到
-                    // 节点也注入不进去。同桥 setPieceDeadline
-                    // 本就无条件调用，connectPeer 照此。
+                    // 桥内 is_valid+try/catch 已护
+                    // (1.0.8); 这里再串行+间隔,
+                    // 不与 removeTorrent 并发竞态
                     handle.connectPeer(
                         peer.host, port: peer.port)
+                    injected += 1
+                    try? await Task.sleep(
+                        nanoseconds: 50_000_000)
                 }
                 DiaryStore.shared.add(
-                    "磁力引擎：系统announce节点注入完成 "
-                        + "\(URL(string: tracker)?.host ?? "tracker")")
-            }.resume()
+                    "磁力引擎：系统announce注入完成 "
+                        + "累计\(injected)个 " + host)
+            } catch {
+                DiaryStore.shared.add(
+                    "磁力引擎：系统announce失败 "
+                        + host + " 错误码"
+                        + "\((error as NSError).code)")
+            }
         }
     }
 
@@ -1095,13 +1123,26 @@ final class MagnetPlaybackCoordinator {
     private static func percentEncode(
         _ bytes: [UInt8]
     ) -> String {
+        // 1.0.11 根因修复 (#854 atos 符号化+
+        // Mac 复现): CharacterSet.alphanumerics
+        // 含非 ASCII 字母 (0xAA ª/0xB5 µ/0xBA º),
+        // infohash 含此类字节时旧版原样输出,
+        // percentEncodedQuery setter 对非法字符
+        // 直接 fatal SIGTRAP (1.0.7/1.0.10 同崩)。
+        // 只认 ASCII 字母数字与 -._~, 其余 %XX
         bytes.map { byte in
-            let scalar = UnicodeScalar(byte)
-            if CharacterSet.alphanumerics.contains(scalar)
-                || "-._~".unicodeScalars.contains(scalar) {
-                return String(scalar)
+            let isASCIIAlnum =
+                (byte >= 48 && byte <= 57)
+                || (byte >= 65 && byte <= 90)
+                || (byte >= 97 && byte <= 122)
+            if isASCIIAlnum
+                || byte == 45 || byte == 46
+                || byte == 95 || byte == 126 {
+                return String(
+                    UnicodeScalar(byte))
             }
-            return String(format: "%%%02X", byte)
+            return String(
+                format: "%%%02X", Int(byte))
         }.joined()
     }
 
@@ -1195,37 +1236,31 @@ final class MagnetPlaybackCoordinator {
     private static func enrichTrackers(
         _ uri: String
     ) -> String {
+        // 1.0.10: 源magnet自带一堆非标准端口
+        // tracker (1337/6969等) 在Loon TUN下全卡
+        // 更新中 (#851 更新中26/节点0), 还拖住
+        // announce队列。剥掉源tr, 只留80/443
+        // 同网页路 + 少数UDP公共口, 短名单快完成
         let trackers = [
-            // #838: 1.0.5 真机 tracker 更新中24/
-            // 已知0，非标准端口(1337/6969)TCP+
-            // UDP 在 Loon TUN/运营商下全被拦。
-            // 80 口 HTTP 与普通网页同路，实测
-            // announce 返回 200+节点，放最前
             "http://tracker.opentrackr.org:80/announce",
             "http://tracker.dler.org:80/announce",
-            "http://tracker.opentrackr.org:1337/announce",
-            "http://tracker.bittor.pw:1337/announce",
-            "http://tracker.dler.org:6969/announce",
-            "udp://tracker.opentrackr.org:1337/announce",
             "udp://open.stealth.si:80/announce",
             "udp://tracker.torrent.eu.org:451/announce",
-            "udp://tracker.bittor.pw:1337/announce",
-            "udp://public.popcorn-tracker.org:6969/announce",
-            "udp://tracker.dler.org:6969/announce",
-            "udp://tracker.openbittorrent.com:6969/announce",
-            "udp://exodus.desync.com:6969/announce",
-            "udp://tracker.moeking.me:6969/announce",
-            "udp://explodie.org:6969/announce",
+            "udp://tracker.opentrackr.org:1337/announce",
         ]
-        var out = uri
+        var parts = uri.split(
+            separator: "&", omittingEmptySubsequences: false
+        ).map(String.init).filter {
+            !$0.hasPrefix("tr=")
+        }
+        if parts.isEmpty { parts = [uri] }
+        var out = parts.joined(separator: "&")
         for tracker in trackers {
             let encoded = tracker.addingPercentEncoding(
                 withAllowedCharacters:
                     .alphanumerics
                     .union(CharacterSet(
                         charactersIn: "-._~"))) ?? tracker
-            if out.contains(tracker)
-                || out.contains(encoded) { continue }
             out += "&tr=" + encoded
         }
         return out

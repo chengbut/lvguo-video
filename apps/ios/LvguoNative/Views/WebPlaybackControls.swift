@@ -291,7 +291,7 @@ struct WebPressButtonStyle: ButtonStyle {
 /// 拖动中只写本地 scrubFrac（滑块、时间标签、
 /// 居中气泡跟手），松手才发一次 seekFrac；轨道
 /// 轻点按落点比例跳（系统 Slider 点轨道不跳转，
-/// 原生同口径补的 SpatialTapGesture）。优酷分段
+/// 原生同口径补的 SpatialTapGesture）。官方源分段
 /// 时 pos/dur 本就是本段口径，这里不换算
 private struct WebScrubRow: View {
     @Binding var pos: Double

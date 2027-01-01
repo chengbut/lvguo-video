@@ -1,6 +1,6 @@
 import Foundation
 
-/// 内嵌网页播放呈现目标（爱优腾 webPlayback）：
+/// 内嵌网页播放呈现目标（多账号源 webPlayback）：
 /// 官方播放页地址 + 标题/平台 + 官方 App 深链
 /// （兜底按钮用，默认不跳）
 struct WebPlaybackTarget: Identifiable {
@@ -11,14 +11,14 @@ struct WebPlaybackTarget: Identifiable {
     let moduleId: String
     var appURL: URL? = nil
     /// 多账号平台 id + cookie 域名 + 需重登标记
-    /// （爱优腾 1.0.2）：需重登时页内提示，关页把
+    /// （多账号源 1.0.2）：需重登时页内提示，关页把
     /// 页内新登录会话 pullSession 回传源，状态才
     /// 能从失效变已登录，不反复提示
     var accountId: String = ""
     var cookieDomains: [String] = []
     var needsRelogin: Bool = false
     var userAgent: String = ""
-    /// 原生化提示（爱优腾 1.0.3 nativeHints）：
+    /// 原生化提示（多账号源 1.0.3 nativeHints）：
     /// 有则注入藏边框/最高清/全屏脚本，无则旧行为
     var nativeHints: WebNativeHints? = nil
     /// 无边框路线（1.0.4）：url 是主路线（embed/
@@ -62,11 +62,11 @@ struct WebPlaybackTarget: Identifiable {
     /// 只认源取流出口，网页兜底时禁止宿主自行
     /// 截流猜流切原生（源契约 intercept=false）
     var suppressCapture: Bool = false
-    /// 236 官方试看集（源 webTrialOnly，腾讯
+    /// 236 官方试看集（源 webTrialOnly，官方源
     /// SVIP/付费 DRM 集）：试看就是官方给的
     /// 全部权益，试看开播不算卡死——不调度
     /// 30 秒试看久等切线/唤顶栏，不误切误拦；
-    /// 页内报 70013069 且无画面时无画面超时
+    /// 页内报 DRM错误码 且无画面时无画面超时
     /// 收紧到 12 秒，早切官方试看备线不干等
     /// 30 秒（日记 585 第 10 集）。不绕 DRM、
     /// 不补签名，权益仍由官方页决定
@@ -93,33 +93,12 @@ struct WebPlaybackTarget: Identifiable {
             && episodeLabels.indices
                 .contains(episodeIndex)
     }
-    /// inline + 宿主自绘控件的平台集合（204 优酷
-    /// 定版，222 腾讯照走）：这层只管 allowsInline/
-    /// hints.fullscreen/全屏与 PiP 封堵/模板自动全屏。
-    /// 优酷三处分段专属（试看过滤、关页补报、分段
-    /// 进度累计）不在这层，腾讯整集时长不跟着扩；
-    /// 爱奇艺不在集合里，它能播的形态一项不动
-    static let inlineHostControlPlatforms:
-        Set<String> = ["youku", "tencent"]
+    var usesInlineHostControls: Bool { false }
 
-    var usesInlineHostControls: Bool {
-        Self.inlineHostControlPlatforms
-            .contains(accountId)
-    }
-
-    /// 截流开关：只爱优腾三平台、非需重登（页内
-    /// 登录中途不许被切走）、调用方已接回调才装
     var captureEnabled: Bool {
-        // 204 调研结论：优酷网页流本就是分段下发，
-        // 整集 master 清单不一定在网页里出现，死等
-        // 截流切原生只会截到几分钟短段。优酷定版
-        // 留网页播全段+宿主自绘控件（203 底栏），
-        // 不再装截流；腾讯/爱奇艺 top-level 官方页
-        // 截流照常，验过整集主流才切原生
-        ["tencent", "iqiyi"].contains(accountId)
-            && !needsRelogin
-            && !suppressCapture
+        !needsRelogin && !suppressCapture
             && onCaptured != nil
+            && !cookieDomains.isEmpty
     }
 
     /// 生效 UA：deviceFingerprint UA 优先（固定
@@ -137,43 +116,6 @@ struct WebPlaybackTarget: Identifiable {
             : (userAgent.isEmpty
                 ? ModuleHostBridge.defaultUserAgent
                 : userAgent)
-        // 爱奇艺形态分线（日记 #558）：196 为修
-        // 半屏空白把 lite 和 page 一律纠偏成移动
-        // UA，www 原页带桌面 UA 从没真加载过，恒
-        // 落 m 站，m 站对免费集也只给 6 分钟试看。
-        // 现在只纠偏 lite/m（m 页吃桌面 UA 按桌面
-        // 宽排版、再被 fill fixed 顶偏半屏，那件
-        // 还在）；www 的 page 线放行源声明桌面 UA，
-        // 视口由播放层按线路声明注 1280（见
-        // iqiyiDesktopViewportWidth）。196 半屏的
-        // 另一半成因——源 fillCss 写死桌面 embed
-        // 偏移——模板早已对爱奇艺非 embed 跳过、
-        // 只走通用铺满，这次不再叠着。embed 桌面
-        // 契约不动；会话 cookie 同库，不因 UA
-        // 切换丢登录
-        let routeText = route.isEmpty
-            ? (hints?.route ?? "") : route
-        if accountId == "iqiyi" {
-            if Self.isIqiyiMobileLine(
-                route: routeText, url: url) {
-                return Self.isDesktopUserAgent(declared)
-                    ? ModuleHostBridge.defaultUserAgent
-                    : declared
-            }
-            if Self.isIqiyiDesktopPageLine(
-                route: routeText, url: url),
-               !Self.isDesktopUserAgent(declared) {
-                // 首载归一自 lite 时顶层 UA 可能还
-                // 是 lite 的移动串、指纹又没到场：
-                // 按源 uaPrecedence=line.userAgent
-                // 捞 page 线声明的桌面 UA，不硬编
-                // 宿主自己的，免得跟登录指纹分叉；
-                // 源一处桌面 UA 都没给才照旧用
-                // declared，日记形态行会如实报移动
-                let desktop = iqiyiDeclaredDesktopUserAgent
-                if !desktop.isEmpty { return desktop }
-            }
-        }
         return declared
     }
 
@@ -200,101 +142,6 @@ struct WebPlaybackTarget: Identifiable {
         return "未知"
     }
 
-    /// 爱奇艺移动线：lite 路线或 m 站主机，任一
-    /// 命中就是移动形态（page 路线名顶在 m 站
-    /// 地址上也算移动，主机为准不认标签）
-    static func isIqiyiMobileLine(
-        route: String, url: URL
-    ) -> Bool {
-        route == "lite"
-            || url.host?.lowercased() == "m.iqiyi.com"
-    }
-
-    /// 爱奇艺 www 桌面线：主机是 www（或裸域）且
-    /// 路线是 page/未声明。embed 不进这条——它
-    /// 自己的桌面契约照旧，宿主不替它注视口；
-    /// passport/vip 等子域也不进，登录/付费页
-    /// 不是播放桌面线
-    static func isIqiyiDesktopPageLine(
-        route: String, url: URL
-    ) -> Bool {
-        let host = url.host?.lowercased() ?? ""
-        return (host == "www.iqiyi.com"
-            || host == "iqiyi.com")
-            && (route == "page" || route.isEmpty)
-    }
-
-    /// 源声明过的桌面 UA（爱奇艺 www 线捞 UA
-    /// 用）：指纹优先（固定身份，跟登录同一
-    /// 串），其次 www page 线自带，再其次顶层
-    /// 显式 UA；一处桌面串都没有回空，宿主不
-    /// 硬编自己的桌面 UA 占第二个终端形态
-    var iqiyiDeclaredDesktopUserAgent: String {
-        let hints = effectiveHints
-        let candidates: [String] = [
-            hints?.deviceFingerprint?.userAgent ?? "",
-            hints?.sessionWarmDeviceFingerprint?
-                .userAgent ?? "",
-        ] + lines.filter {
-            Self.isIqiyiDesktopPageLine(
-                route: $0.route, url: $0.url)
-        }.map(\.userAgent) + [userAgent]
-        return candidates.first {
-            Self.isDesktopUserAgent($0)
-        } ?? ""
-    }
-
-    /// 爱奇艺 www 桌面线视口宽：www page 线声明
-    /// 的 viewportWidth 优先（源恒 1280），其次
-    /// 指纹视口；都缺或给的是移动宽（<800）才
-    /// 落 1280——桌面 UA 配设备宽窄视口，官方
-    /// 多半按窄屏排版，等于桌面线只放行一半
-    var iqiyiDesktopViewportWidth: Int {
-        let lineWidth = lines.first {
-            Self.isIqiyiDesktopPageLine(
-                route: $0.route, url: $0.url)
-                && $0.viewportWidth >= 800
-        }?.viewportWidth ?? 0
-        if lineWidth >= 800 { return lineWidth }
-        let hints = effectiveHints
-        let fingerprintWidth = hints?
-            .deviceFingerprint?.viewportWidth
-            ?? hints?.sessionWarmDeviceFingerprint?
-                .viewportWidth ?? 0
-        return fingerprintWidth >= 800
-            ? fingerprintWidth : 1280
-    }
-
-    /// 爱奇艺某条线该用的 UA（首载之外的切线/
-    /// 回退原页/新窗共用这一口径，防三处各写
-    /// 一份再漂移）：移动线只认移动串（线自带
-    /// 移动串用自带，否则默认移动 UA），www
-    /// page 线只认桌面串（线自带桌面串用自带，
-    /// 否则捞源声明），其余（embed、passport
-    /// 等子域）回 nil，调用方保持它原来的
-    /// 逻辑不动
-    func iqiyiUserAgent(
-        route: String, url: URL,
-        lineUserAgent: String = ""
-    ) -> String? {
-        guard accountId == "iqiyi" else { return nil }
-        if Self.isIqiyiMobileLine(route: route, url: url) {
-            return !lineUserAgent.isEmpty
-                && !Self.isDesktopUserAgent(lineUserAgent)
-                ? lineUserAgent
-                : ModuleHostBridge.defaultUserAgent
-        }
-        if Self.isIqiyiDesktopPageLine(
-            route: route, url: url) {
-            if Self.isDesktopUserAgent(lineUserAgent) {
-                return lineUserAgent
-            }
-            let desktop = iqiyiDeclaredDesktopUserAgent
-            return desktop.isEmpty ? nil : desktop
-        }
-        return nil
-    }
-
     /// 生效 hints：平台与账号槽位对不上时整段不认
     /// （防串平台选择器），对得上/未声明平台才注入。
     /// 注入、顶栏自动隐藏、横屏请求共用这一口径
@@ -310,7 +157,7 @@ struct WebPlaybackTarget: Identifiable {
               scheme == "https" || scheme == "http"
         else { return nil }
         // 189 认源直给 embed（源 1.1.9）：185 改道
-        // 原官方页后腾讯 VIP 没认、只给 720P 试看；
+        // 原官方页后官方源 VIP 没认、只给 720P 试看；
         // embed 是官方播放器本体，加载前注入会话
         // （beginInitialLoad 等 SessionSync 恢复）
         // 即认 VIP 最高清，截流 hook 照常装在
@@ -347,8 +194,8 @@ struct WebPlaybackTarget: Identifiable {
                     + "，线路表忽略"
                     + " 平台=" + ext.accountId)
         }
-        // 204 调研定版（GitHub/网上核过）：腾讯/
-        // 爱奇艺 VIP 内容 embed 是分享外嵌壳，受限
+        // 204 调研定版（GitHub/网上核过）：官方源/
+        // 官方源 VIP 内容 embed 是分享外嵌壳，受限
         // 剧集恒 400/只给试看，且 iOS ITP 拦跨站
         // iframe 第三方 cookie，会话注入了服务端也
         // 收不到、判未登录。唯一正路是官方页
@@ -368,84 +215,9 @@ struct WebPlaybackTarget: Identifiable {
         var primaryFallback = routeAllowed
             ? ext.fallbackURL : nil
         var normalizedLines = gatedLines
-        let isTencentOrIqiyi: Bool =
-            platformId == "tencent"
-            || platformId == "iqiyi"
-        if isTencentOrIqiyi {
-            for index in normalizedLines.indices
-            where normalizedLines[index].route
-                == "embed" {
-                normalizedLines[index].playable = false
-            }
-            // page 线优先、lite 次之、其余垫后，
-            // 组内保持源 priority 顺序
-            let pageLines = normalizedLines.filter {
-                $0.route == "page"
-            }
-            let liteLines = normalizedLines.filter {
-                $0.route == "lite"
-            }
-            let otherLines = normalizedLines.filter {
-                $0.route != "page" && $0.route != "lite"
-            }
-            normalizedLines = pageLines + liteLines
-                + otherLines
-            let primaryIsEmbedOrLite: Bool =
-                primaryRoute == "embed"
-                || primaryRoute == "lite"
-            if primaryIsEmbedOrLite {
-                let pageLine = pageLines.first {
-                    $0.playable
-                }
-                if let fallback = primaryFallback {
-                    // lite 原主线留作切线备选：线路表
-                    // 里没有就补一条，www 页无数据时
-                    // 203 空 video 切线还能切回 m 页
-                    if primaryRoute == "lite",
-                       !normalizedLines.contains(
-                           where: { $0.url == web }) {
-                        normalizedLines.append(
-                            WebPlaybackLine(
-                                route: "lite", url: web,
-                                priority: 90,
-                                playable: true))
-                    }
-                    primaryURL = fallback
-                    primaryRoute = "page"
-                    primaryBorderless = false
-                    primaryFallback = nil
-                } else if let pageLine {
-                    primaryURL = pageLine.url
-                    primaryRoute = "page"
-                    primaryBorderless = false
-                }
-                if primaryRoute == "page" {
-                    DiaryStore.shared.add(
-                        "top-level官方页首载 平台="
-                            + platformId
-                            + " 原路线=" + borderlessRoute
-                            + " embed线已排除")
-                } else {
-                    // 无 fallback/无可播 page 线只能
-                    // 保留原主线：记日记分清是源没给
-                    // 官方页，不是归一没生效
-                    DiaryStore.shared.add(
-                        "top-level归一无官方页可换 平台="
-                            + platformId
-                            + " 保留路线=" + primaryRoute)
-                }
-            }
-        }
         let extRouteEmbedOrLite: Bool =
             ext.route == "embed"
             || ext.route == "lite"
-        if isTencentOrIqiyi, !routeAllowed,
-           extRouteEmbedOrLite {
-            DiaryStore.shared.add(
-                "top-level归一被能力门控拦 平台="
-                    + platformId
-                    + " 源路线=" + ext.route)
-        }
         let expectedAllowed =
             provider.manifest.hasExpectedDuration
         // 切线 hints（199）：主线无边框时旧版把
@@ -527,10 +299,6 @@ struct WebPlaybackTarget: Identifiable {
             hints.qualityLabels = fallbackQualityLabels
             gatedHints = hints
         }
-        if isTencentOrIqiyi {
-            gatedHints?.route = primaryRoute
-            gatedHints?.borderless = primaryBorderless
-        }
         // 207 init 内三元先落带标注变量
         let slotId: String = provider.manifest
             .singleAccountSlot?.id ?? ""
@@ -570,19 +338,6 @@ struct WebPlaybackTarget: Identifiable {
         target.suppressCapture =
             ext.localStream?.enabled == true
             && ext.localStream?.webOnly != true
-        // 202 预期时长留痕：优酷截流报无预期
-        // 佐证时分不清源没给/能力门控拦/调用方
-        // 覆盖，进页先记一笔（只记秒数不记地址）
-        if ["tencent", "iqiyi", "youku"]
-            .contains(target.accountId) {
-            var diaryMsg: String =
-                "网页播放预期时长 平台=" + target.accountId
-            diaryMsg += " 源预期=\(Int(ext.expectedDuration))秒"
-            diaryMsg += " 门控后=\(Int(target.expectedDuration))秒"
-            diaryMsg += " 主流门槛=\(Int(target.minMainDuration))秒"
-            diaryMsg += " 线路=\(target.lines.count)"
-            DiaryStore.shared.add(diaryMsg)
-        }
         return target
     }
 
@@ -595,11 +350,7 @@ struct WebPlaybackTarget: Identifiable {
         platformId: String,
         hasPlayableEmbedOrLiteLine: Bool
     ) -> Bool {
-        let pagePlatform: Bool =
-            primaryRoute == "page"
-            && (platformId == "tencent"
-                || platformId == "iqiyi"
-                || platformId == "youku")
+        let pagePlatform: Bool = primaryRoute == "page"
         let embedOrLiteRoute: Bool =
             borderlessRoute == "embed"
             || borderlessRoute == "lite"
@@ -653,11 +404,11 @@ struct WebPlaybackTarget: Identifiable {
             hints.borderless = true
             if hints.route.isEmpty { hints.route = route }
         }
-        // 204 优酷定版网页播+宿主自绘控件，222
-        // 腾讯照走：关 hints 自动全屏，不进系统
+        // 204 官方源定版网页播+宿主自绘控件，222
+        // 官方源照走：关 hints 自动全屏，不进系统
         // 播放器抢走快进/拖进度/倍速底栏；横屏
         // 由宿主 wantsLandscape 请求，画面照样
-        // 铺满。爱奇艺不在集合里，形态不动
+        // 铺满。官方源不在集合里，形态不动
         if usesInlineHostControls {
             hints.fullscreen = false
         }
@@ -746,12 +497,12 @@ enum WebEpisodeResolution {
 /// 页内播放回报（223）：协调器判完正片/试看/
 /// 分段再报给视图，视图据此做续播跳转、ended
 /// 自动连播和手势层状态，不在视图里再判一遍
-/// 时长口径。pos/dur 与控件口径一致——优酷分段
+/// 时长口径。pos/dur 与控件口径一致——官方源分段
 /// 时是本段位置/时长，整集时是整集值；
 /// isMainContent 是 noteWebProgress 的正片判定
 /// （时长吻合预期、非试看嫌疑、非短广告），
 /// trial 是页内试看标记原文，segmentMode 是
-/// 优酷分段下发（分段 ended 是段尾不是集尾，
+/// 官方源分段下发（分段 ended 是段尾不是集尾，
 /// 分段里 seekFrac 也到不了整集位置，连播和
 /// 续播跳转都得让开）
 struct WebPlaybackReport {

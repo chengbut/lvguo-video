@@ -76,7 +76,7 @@ struct ModuleManifest: Equatable {
     var shortVideoActions: [String] = []
     /// manifest.settings 开关项（源设置，宿主渲染）
     var settingItems: [ModuleSettingItem] = []
-    /// 爱优腾源配套：externalPlayback（resolveMedia
+    /// 多账号源源配套：externalPlayback（resolveMedia
     /// 回官方 App/网页跳转而非流地址）与 multiAccount
     /// （一个源多个平台账号同时登录）。manifest 可写
     /// externalPlayback:{entry} / multiAccount:{accounts:
@@ -102,7 +102,7 @@ struct ModuleManifest: Equatable {
         capabilities.contains("webPlayback")
             || !webPlaybackEntry.isEmpty
     }
-    /// 网页原生化提示（爱优腾 1.0.3 webNativeHints）：
+    /// 网页原生化提示（多账号源 1.0.3 webNativeHints）：
     /// resolveMedia 的 webPlayback.nativeHints 宿主
     /// 已消费（藏边框/最高清/全屏/预连接/只注入
     /// cookie 不探活）；未声明的源回 hints 也照常
@@ -110,7 +110,7 @@ struct ModuleManifest: Equatable {
     var hasWebNativeHints: Bool {
         capabilities.contains("webNativeHints")
     }
-    /// 无边框播放路线（爱优腾 1.0.4
+    /// 无边框播放路线（多账号源 1.0.4
     /// borderlessPlayback）：resolveMedia 主 url 切
     /// 官方 embed/lite，route/borderless 标明路线，
     /// fallbackUrl/originalPageUrl 留原官方播放页
@@ -121,7 +121,7 @@ struct ModuleManifest: Equatable {
     var hasBorderlessPlayback: Bool {
         capabilities.contains("borderlessPlayback")
     }
-    /// 登录二维码提示（爱优腾 1.0.5 qrLoginHints）：
+    /// 登录二维码提示（多账号源 1.0.5 qrLoginHints）：
     /// loginPage.qrHints/loginQrHints 给登录入口/
     /// 扫码切换/二维码/刷新选择器，宿主登录页注入
     /// 自动调出二维码放大居中、只观察 DOM/cookie
@@ -130,7 +130,7 @@ struct ModuleManifest: Equatable {
     var hasQrLoginHints: Bool {
         capabilities.contains("qrLoginHints")
     }
-    /// 先认 VIP（爱优腾 1.1.6 vipStatus/
+    /// 先认 VIP（多账号源 1.1.6 vipStatus/
     /// memberStatus）：status/playback 带
     /// vip/member 对象，unknown 不猜不探活
     var hasVipSelfHealQuery: Bool {
@@ -229,7 +229,7 @@ struct ModuleManifest: Equatable {
     /// moduleId==platform 且槽位含 platform）
     /// 时，归属映射到单账号源——只映射不删
     /// 数据；单源没装时原样归旧源。去重键
-    /// 用映射后的 canonical id，triple 与
+    /// 用映射后的 canonical id，旧多账号源 与
     /// 三源共存时同一条不重复显示
     static func canonicalModuleId(
         source: String, platform: String
@@ -280,7 +280,7 @@ struct ModuleManifest: Equatable {
         Self.slotIdsByModule[id] = accountSlots.map(\.id)
         Self.slotRegistryLock.unlock()
     }
-    /// 会话同步契约（源 sessionSync 声明，triple
+    /// 会话同步契约（源 sessionSync 声明，旧多账号源
     /// 1.1.0 起）：export/import 动作名由源声明，
     /// 宿主只提供通用加密/同步/注入接口，不写源
     /// 专属逻辑。capabilities 含 sessionSync 或
@@ -389,7 +389,7 @@ struct ModuleManifest: Equatable {
         // 续命（我的页已消费），登记后不再记
         // 未知能力日记
         "longLogin",
-        // 爱优腾 1.1.5/1.1.6 声明、宿主已消费：
+        // 多账号源 1.1.5/1.1.6 声明、宿主已消费：
         // librarySync/loginVerify（官方库对账/
         // 登录核验）、vipStatus/memberStatus
         // （先认 VIP）、fixedDeviceFingerprint
@@ -402,7 +402,7 @@ struct ModuleManifest: Equatable {
         "fixedDeviceFingerprint",
         "officialPlaybackInfo", "originalPagePlayback",
         "memberPlayback", "antiRisk",
-        // 爱优腾 1.1.9 声明、189 宿主已消费：
+        // 多账号源 1.1.9 声明、189 宿主已消费：
         // embedPlayback（embed 主路线认 VIP）、
         // trialMarking（试看标记过滤）；登记后
         // 不再记未知能力日记（#484 实证刷屏）
@@ -761,7 +761,7 @@ struct ModuleSettingItem: Identifiable, Equatable {
     }
 }
 
-/// 多账号槽位（爱优腾：腾讯/爱奇艺/优酷各一个）：
+/// 多账号槽位（多账号源：官方源/官方源/官方源各一个）：
 /// id 是回传源的 accountId/platform，name 只展示
 struct ModuleAccountSlot: Identifiable, Equatable {
     var id: String = ""
@@ -771,7 +771,7 @@ struct ModuleAccountSlot: Identifiable, Equatable {
     /// 平台账号头像（status.accounts avatar）：
     /// 每平台行显示头像+昵称，源给才显示
     var avatarURL: URL?
-    /// 会话失效被动标记（爱优腾 1.0.2）：源 status
+    /// 会话失效被动标记（多账号源 1.0.2）：源 status
     /// 只读本地会话、不探活，cookie 在但已失效时
     /// loggedIn=false 并带这三字段；宿主据此显示
     /// 「登录已失效/重新登录」，不误报未登录、也
@@ -817,7 +817,7 @@ struct ModuleAccountSlot: Identifiable, Equatable {
             guard let dict = entry as? [String: Any] else {
                 return nil
             }
-            // 爱优腾 status.accounts 形状 {id, name,
+            // 多账号源 status.accounts 形状 {id, name,
             // loggedIn, nickname}（另双写 accountId/
             // platform/accountName）：逐键取第一个非空，
             // 空串/null 不能遮蔽后面的真值（旧版 ?? 链

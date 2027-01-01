@@ -5,7 +5,7 @@ import WebKit
 import CryptoKit
 import Network
 
-/// 网页播放容器（227 爱奇艺真视口）：226 的
+/// 网页播放容器（227 官方源真视口）：226 的
 /// meta viewport 路 WebKit 没吃——日记实测
 /// innerWidth=750、meta=width=1280 明明在场，
 /// 官方 JS 读到的仍是设备宽，桌面线等于只换
@@ -23,7 +23,7 @@ final class WebPlaybackContainerView: UIView {
     private(set) var desktopWidth: CGFloat = 0
     /// 正片确认后已撤缩放（229 画面嫌疑 B）：
     /// transform 缩放呈现路径从没在真机上证明
-    /// 能出画，228 腾讯整集时长认了却有声黑屏。
+    /// 能出画，228 官方源整集时长认了却有声黑屏。
     /// 桌面 bounds 的活儿是让官方按桌面排版、
     /// 认正片，活儿干完就回 identity 用真尺寸
     /// 呈现，不让缩放路径陪跑全集
@@ -161,7 +161,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
     func makeUIView(
         context: Context
     ) -> WebPlaybackContainerView {
-        // 201 优酷无声音量键无反应：网页播放从
+        // 201 官方源无声音量键无反应：网页播放从
         // 未激活音频会话（启动只配 category，
         // 激活只在原生播放器路径），直达继续播
         // 放时会话未激活、音量键无反应。进网页
@@ -172,7 +172,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         // 直接带进播放页
         configuration.websiteDataStore =
             ModuleWebDataStore.store(for: target.moduleId)
-        // 系统原生播放器体验：有 hints 的爱优腾
+        // 系统原生播放器体验：有 hints 的多账号源
         // 网页播放不走页内小窗，一播即进 iOS
         // 原生全屏播放器；无 hints 旧源页内播放。
         // 截流开启/需重登必须允许 inline（181）：
@@ -184,40 +184,24 @@ struct WebPlaybackWebView: UIViewRepresentable {
             effectiveHints == nil
             || target.captureEnabled
             || target.needsRelogin
-            // 204 优酷留页内播，222 腾讯照走：
+            // 204 官方源留页内播，222 官方源照走：
             // 宿主底栏控件才在场，禁 inline 会被
             // 系统全屏接管（只有暂停/±10秒/进度，
             // 倍速拖进度全没有，退出来还剩黑屏和
-            // 两条把手，日记 #546）。爱奇艺不在
+            // 两条把手，日记 #546）。官方源不在
             // 集合里，能播形态不动
             || target.usesInlineHostControls
         configuration.allowsPictureInPictureMediaPlayback =
             !target.usesInlineHostControls
         // 无感自动播放：不要求用户手势才出声出画
         configuration.mediaTypesRequiringUserActionForPlayback = []
-        // 爱奇艺脚本错误环形缓冲（227）：226 的
-        // meta viewport 注入已删——日记实测
-        // innerWidth=750 而 meta=width=1280 在
-        // 场，WebKit 没吃，视口改走容器真 bounds
-        // （WebPlaybackContainerView）。document-
-        // start 最先装错误监听，官方 JS 早期抛的
-        // 错才抓得住；综合探针读前 3 条，消息截
-        // 断、文件名只留主机，完整地址不进缓冲。
-        // 228 腾讯桌面线同装：桌面页不出正片时
-        // 官方 JS 早期抛没抛错以前只有爱奇艺看得
-        // 见。脚本自己按主机收口，m.v.qq.com 不
-        // 装环，lite 线形态分毫不动
-        if target.accountId == "iqiyi"
-            || target.accountId == "tencent" {
-            configuration.userContentController
-                .addUserScript(WKUserScript(
-                    source: Coordinator
-                        .iqiyiErrorRingJS,
-                    injectionTime: .atDocumentStart,
-                    forMainFrameOnly: true))
-        }
-        // 210 优酷封堵最先装（injectScript之前），
-        // 222 扩到 inline 平台集合（优酷+腾讯）：
+        configuration.userContentController
+            .addUserScript(WKUserScript(
+                source: Coordinator.errorRingJS,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true))
+        // inline 封堵最先装（injectScript之前），
+        // 222 扩到 inline 平台集合（官方源+官方源）：
         // playsinline+封全屏/PiP全frame，官方播放
         // 器自己抢全屏也抢不走宿主底栏
         if target.usesInlineHostControls {
@@ -278,15 +262,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
             if let fallback = target.fallbackURL {
                 warmUrls.append(fallback.absoluteString)
             }
-            // 229 腾讯取流/静态域一并暖 DNS+TLS
-            // （只握手不打接口），页内 preconnect
-            // 是另一层，两层不重复干活
-            if target.accountId == "tencent" {
-                warmUrls += [
-                    "https://pbaccess.video.qq.com",
-                    "https://ltsyz.gtimg.com",
-                ]
-            }
             WebPreconnect.warm(urls: warmUrls)
             // 207 三元拼接链拆变量，防 type-check 超时
             let diaryPlatform: String =
@@ -311,7 +286,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         }
         if target.captureEnabled {
             // 截流 hook：document-start 进每 frame
-            // （含跨域 iframe，腾讯 txp/优酷播放器
+            // （含跨域 iframe，官方源 官方播放器/官方源播放器
             // 常在子 frame 发取流请求），赶在官方
             // JS 发请求前装好；JS 侧只进本平台域，
             // 原生桥再按账号槽位验 frame origin
@@ -321,7 +296,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             configuration.userContentController
                 .addUserScript(WKUserScript(
                     source: WebStreamCaptureScript.source(
-                        accountId: target.accountId),
+                        domains: target.cookieDomains),
                     injectionTime: .atDocumentStart,
                     forMainFrameOnly: false))
             DiaryStore.shared.add(
@@ -375,7 +350,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             webView: webView)
         context.coordinator.containerView = container
         context.coordinator.loadedToken = reloadToken
-        // 首载走 beginInitialLoad（189）：爱优腾
+        // 首载走 beginInitialLoad（189）：多账号源
         // 先等会话注入再加载 embed 认 VIP 最高清；
         // 形态在里面 load() 前定（227 真 bounds）
         context.coordinator.beginInitialLoad(
@@ -539,7 +514,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// nil=仍在主线，JS 自行判定不干预
         private var hintsLineRoute: String? = nil
         private var lineSwitching = false
-        /// 切线宽限（212 腾讯误报）：切线/回退
+        /// 切线宽限（212 官方源误报）：切线/回退
         /// load 后旧导航的中断错误晚到，
         /// lineSwitching 已同步置回 false，
         /// cancelled/帧框中断/连接中断被当真
@@ -594,7 +569,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 推进令牌，旧线的 8/16 秒探针不许落到
         /// 新页上记账
         private var desktopShapeActive = false
-        private var iqiyiProbeToken = 0
+        private var desktopProbeToken = 0
         /// 当前线本体（228）：无画面超时和桌面视
         /// 口都按线声明走，光靠线路名不够。首载/
         /// 切线/回退原页三处定线时同步写，新窗导
@@ -609,14 +584,14 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private var emptyTimeoutDeferScheduled = false
 
         /// 当前线无画面超时（秒，228）：源声明
-        /// noVideoTimeoutMs（腾讯 page 线 20000），
+        /// noVideoTimeoutMs（官方源 page 线 20000），
         /// 没声明/无线表回落旧 8 秒，行为不变
         private var noVideoTimeoutSeconds: Double {
             let declared = currentLine?
                 .noVideoTimeoutMs ?? 0
             let base = declared > 0
                 ? Double(declared) / 1000 : 8
-            // 236 试看集+官方已报 70013069：
+            // 236 试看集+官方已报 DRM错误码：
             // 桌面线物理上出不了画面（日记 585
             // 第 10 集 video=0 干等满 30 秒），
             // 12 秒落锤切官方试看备线/摆出口；
@@ -651,21 +626,13 @@ struct WebPlaybackWebView: UIViewRepresentable {
             } ?? sameRoute.first
         }
 
-        /// 平台日记名（228 泛化探针/视口共用）：
-        /// 爱奇艺沿用 227 的行首，老日记对照不断
         private var platformDisplayName: String {
-            switch target?.accountId ?? "" {
-            case "iqiyi": return "爱奇艺"
-            case "tencent": return "腾讯"
-            case "youku": return "优酷"
-            default:
-                return target?.accountId ?? "网页"
-            }
+            target?.accountId ?? "网页"
         }
         var loadedToken = 0
         var autoplayInjected = false
         var hasNativeHints = false
-        /// 当前页实际 UA（196）：爱奇艺按线分
+        /// 当前页实际 UA（196）：官方源按线分
         /// 桌面/移动形态后，截流验流/本地播放头
         /// 必须跟当前页一致，不拿桌面指纹头去
         /// 拉移动页签出的流，反过来也一样
@@ -677,7 +644,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         var target: WebPlaybackTarget?
         private var capturedCandidates:
             [CapturedStreamCandidate] = []
-        /// 去重键 -> 上次验流时刻（202）：优酷
+        /// 去重键 -> 上次验流时刻（202）：官方源
         /// 同址清单随分段推进长大，旧版一址只验
         /// 一次，196 秒短流验过后整集主流同址
         /// 再到被去重吞掉。30 秒后同键可重验
@@ -712,12 +679,12 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private var lastProgressPos = -1.0
         private var lastProgressAt = Date.distantPast
         private var stallNotified = false
-        /// 看守触发账本（202 腾讯看守沉默）：
+        /// 看守触发账本（202 官方源看守沉默）：
         /// 三档看守各自记已触发，周期兜底据此
         /// 补触发漏掉的档位，不重复摆错误
         private var noVideoProbeDone = false
         private var stallErrorDone = false
-        /// 空 video 候选账本（203 爱奇艺 www
+        /// 空 video 候选账本（203 官方源 www
         /// 页 video=1 ready=0 dur=-1 不切 lite）：
         /// 12 秒首探命中空壳只记候选，16 秒复探
         /// 仍全空才判无画面切线，慢网缓冲不误切
@@ -740,7 +707,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 探针收集箱、切线次数与最近切线原因
         private var currentLineName = ""
         private var officialErrorSeen = false
-        /// 236 本页官方报错含 70013069（DRM
+        /// 236 本页官方报错含 DRM错误码（DRM
         /// 不支持加密播放）：试看集无画面超时
         /// 据此收紧，见 noVideoTimeoutSeconds
         private var drmOfficialErrorSeen = false
@@ -748,7 +715,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private var loginObservationLogged = false
         /// 本页记过的登录探针状态组合（登录钮/试看
         /// 墙/头像）：每种组合记一行，轮次再多也
-        /// 就几行。#558 爱奇艺一条观察没报，日记
+        /// 就几行。#558 官方源一条观察没报，日记
         /// 分不清是没登录钮、没认出墙还是头像一票
         /// 否决了——这行就是来分这个的
         private var loginProbeStates = Set<String>()
@@ -766,7 +733,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private static var capturePublishedAt:
             [String: Date] = [:]
 
-        /// 210 优酷全frame封系统接管，222 腾讯
+        /// 210 官方源全frame封系统接管，222 官方源
         /// 同层共用：playsinline 盯新video+封
         /// 全屏/PiP/presentationMode。只封呈现
         /// 方式，不碰登录入口和试看限制
@@ -794,8 +761,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// （target 是元素）只记标签与主机。环上限
         /// 12 条，综合探针读前 3 条——早期错最有
         /// 定性价值，后面的连锁错不刷日记
-        static let iqiyiErrorRingJS: String = #"""
-        (function(){try{if(window.__lvguoErrRing)return;if(location.hostname==='m.v.qq.com')return;window.__lvguoErrRing=[];
+        static let errorRingJS: String = #"""
+        (function(){try{if(window.__lvguoErrRing)return;window.__lvguoErrRing=[];
         function hostOf(u){try{return new URL(u,location.href).hostname||'?';}catch(e){return '?';}}
         function push(s){try{var r=window.__lvguoErrRing;if(r.length<12)r.push(String(s).slice(0,160));}catch(e){}}
         window.addEventListener('error',function(e){try{
@@ -815,7 +782,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         try{var po=new PerformanceObserver(function(list){
           list.getEntries().forEach(function(e){try{
             if(window.__lvguoAuthRes.length>=20)return;
-            if(!/pbaccess|getvinfo|vinfo|userinfo|login/i.test(e.name))return;
+            if(!/userinfo|login/i.test(e.name))return;
             var u=new URL(e.name);
             var p=u.pathname.replace(/[A-Za-z0-9_\-]{16,}/g,'#').slice(0,90);
             var st=(e.responseStatus==null||e.responseStatus===0)?'?':e.responseStatus;
@@ -837,55 +804,44 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 线），UA 在各调用点已先按线定好；源一
         /// 处桌面 UA 都没给时日记形态行会如实报
         func applyLineShape(url: URL, route: String) {
-            iqiyiProbeToken += 1
+            desktopProbeToken += 1
             guard let target else {
                 desktopShapeActive = false
                 containerView?.applyDesktopWidth(0)
                 return
             }
-            // 228 泛化口径：爱奇艺走 227 原判据逐
+            // 228 泛化口径：官方源走 227 原判据逐
             // 字不变（www page 线、声明缺失也落
             // 1280，它能播的形态不许改坏）；其余平
             // 台只认源真声明过的桌面线——page 路线
             // （新窗路线为空时认同主机当前 page 线）、
             // 线路 viewportWidth>=800、线或当前 UA
-            // 是桌面串，三样齐才给真 bounds。腾讯
+            // 是桌面串，三样齐才给真 bounds。官方源
             // page 线（桌面 UA+1280）正中这条：以前
             // 桌面 UA 顶着手机宽，官方按窄屏排版，
             // 等于桌面线只放行一半。embed 不进（优
-            // 酷 embed 能播形态不动，腾讯 embed 已
+            // 酷 embed 能播形态不动，官方源 embed 已
             // 排除），lite/m 站不进，声明没给不编宽
             var desktopWidth = 0
-            if target.accountId == "iqiyi" {
-                if WebPlaybackTarget
-                    .isIqiyiDesktopPageLine(
-                        route: route, url: url) {
-                    desktopWidth = target
-                        .iqiyiDesktopViewportWidth
-                }
-            } else {
-                let host = url.host?.lowercased() ?? ""
-                let mobileHost = host.hasPrefix("m.")
-                var line = resolveLine(url: url, route: route)
-                if line == nil, route.isEmpty,
-                   let current = currentLine,
-                   current.route == "page",
-                   current.url.host?.lowercased() == host {
-                    // 桌面页点出的同主机新窗还是桌面
-                    // 形态，别一开窗就打回手机宽
-                    line = current
-                }
-                if !mobileHost, route != "lite",
-                   route != "embed", let line,
-                   line.route == "page",
-                   line.viewportWidth >= 800,
-                   WebPlaybackTarget.isDesktopUserAgent(
-                       line.userAgent)
-                       || WebPlaybackTarget
-                           .isDesktopUserAgent(
-                               currentUserAgent) {
-                    desktopWidth = line.viewportWidth
-                }
+            let host = url.host?.lowercased() ?? ""
+            let mobileHost = host.hasPrefix("m.")
+            var line = resolveLine(url: url, route: route)
+            if line == nil, route.isEmpty,
+               let current = currentLine,
+               current.route == "page",
+               current.url.host?.lowercased() == host {
+                line = current
+            }
+            if !mobileHost, route != "lite",
+               route != "embed", let line,
+               line.route == "page",
+               line.viewportWidth >= 800,
+               WebPlaybackTarget.isDesktopUserAgent(
+                   line.userAgent)
+                   || WebPlaybackTarget
+                       .isDesktopUserAgent(
+                           currentUserAgent) {
+                desktopWidth = line.viewportWidth
             }
             guard desktopWidth > 0 else {
                 if desktopShapeActive {
@@ -930,7 +886,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 文本、报错/登录钮可见与被藏两档、脚本
         /// 错误前 3 条、资源按主机计数。cookie 与
         /// 完整 URL 不进日记，页面文本过脱敏
-        private static let iqiyiDesktopProbeJS: String = #"""
+        private static let desktopProbeJS: String = #"""
         (function(){try{
         var o={};
         function txt(el,n){try{return String((el&&(el.innerText||el.textContent))||'').replace(/\s+/g,' ').trim().slice(0,n||80);}catch(e){return '';}}
@@ -985,7 +941,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         var hosts=Object.keys(counts).sort(function(a,b){return counts[b]-counts[a];}).slice(0,8);
         o.perf=hosts.length?hosts.map(function(h){return h+'='+counts[h];}).join(','):'无';
         // 229 呈现现场（有声黑屏定性，去平台门控
-        // 的探针两家都多记这些字段，爱奇艺判据一
+        // 的探针两家都多记这些字段，官方源判据一
         // 处不动、只是日记更全）：视口/meta/滚动、
         // video 父链 8 层逐层矩形与样式、画面中
         // 心叠了什么、video 在不在视口内。黑纸盖
@@ -1088,9 +1044,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
 
         /// 228 去平台门控：谁在桌面形态谁有实况
         /// 行，容器选择器按平台——源 hints
-        /// playerSelectors 恒排前，爱奇艺兜底表
-        /// 逐字保留，腾讯补 txp 兜底（源声明
-        /// #video_container/.txp_player 在 hints
+        /// playerSelectors 恒排前，官方源兜底表
+        /// 逐字保留，官方源补 官方播放器 兜底（源声明
+        /// #video_container/.player 在 hints
         /// 里，hints 被门控丢掉时兜底还认得出）。
         /// completion 必达：切线前 await 回报靠它
         /// 排序，探针没回报也得放行切线不许卡死
@@ -1106,35 +1062,15 @@ struct WebPlaybackWebView: UIViewRepresentable {
             }
             var selectors = target.effectiveHints?
                 .playerSelectors ?? []
-            switch target.accountId {
-            case "tencent":
-                selectors += [
-                    "#video_container", ".txp_player",
-                    ".mod_player_section",
-                    "[class*=\"txp_player\"]",
-                    "#player", "[id*=\"player\"]",
-                    "[class*=\"player\"]",
-                ]
-            case "iqiyi":
-                selectors += [
-                    "#player", "#flashbox",
-                    "#iqiyiPlayer", ".iqp-player",
-                    "[id*=\"player\"]",
-                    "[class*=\"player-wrap\"]",
-                    "[class*=\"player-container\"]",
-                    "[class*=\"Player\"]",
-                ]
-            default:
-                selectors += [
-                    "#player", "[id*=\"player\"]",
-                    "[class*=\"player\"]",
-                ]
-            }
+            selectors += [
+                "#player", "[id*=\"player\"]",
+                "[class*=\"player\"]",
+            ]
             let selectorsJSON = (try? JSONSerialization
                 .data(withJSONObject: selectors))
                 .flatMap { String(data: $0, encoding: .utf8) }
                 ?? "[]"
-            let script = Self.iqiyiDesktopProbeJS
+            let script = Self.desktopProbeJS
                 .replacingOccurrences(
                     of: "__SELECTORS__",
                     with: selectorsJSON)
@@ -1211,7 +1147,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 // 229 呈现现场与登录取证，见探针 JS
                 // 注释。签名在 JS 侧已截断、路径已脱
                 // 敏，这里只卡长度——文案脱敏会把
-                // txp_videos_container 这类正经类名
+                // player_container 这类正经类名
                 // 当长串抹掉，探针就白探了
                 line += " meta=" + s("meta")
                 line += " dpr=\((o["dpr"] as? NSNumber)?.doubleValue ?? 0)"
@@ -1248,13 +1184,13 @@ struct WebPlaybackWebView: UIViewRepresentable {
         ) {
             guard desktopShapeActive else { return }
             probeDesktopLine(webView, timing: "didFinish")
-            let token = iqiyiProbeToken
+            let token = desktopProbeToken
             for seconds in [8.0, 16.0] {
                 DispatchQueue.main.asyncAfter(
                     deadline: .now() + seconds
                 ) { [weak self, weak webView] in
                     guard let self, let webView,
-                          token == self.iqiyiProbeToken,
+                          token == self.desktopProbeToken,
                           self.desktopShapeActive,
                           !self.dismantled
                     else { return }
@@ -1262,110 +1198,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
                         webView,
                         timing: "\(Int(seconds))秒")
                 }
-            }
-        }
-
-        /// 爱奇艺线路形态日记·拟载（日记 #558）：
-        /// 每次首载/切线/回退原页/新窗加载前记一
-        /// 行宿主打算用什么形态打——UA 只记桌面/
-        /// 移动不记整串，视口记注入宽或设备宽。
-        /// 加载根本没完成时也有这行，分得清是宿主
-        /// 没放行还是官方没回
-        private func logIqiyiPlannedShape(
-            _ what: String, url: URL, routeText: String
-        ) {
-            guard let target,
-                  target.accountId == "iqiyi"
-            else { return }
-            let userAgent = currentUserAgent.isEmpty
-                ? target.effectiveUserAgent
-                : currentUserAgent
-            // 227：视口形态只认线路（同
-            // applyLineShape），UA 形态单列一栏，
-            // 两件分开报不互相遮
-            let desktop = WebPlaybackTarget
-                .isIqiyiDesktopPageLine(
-                    route: routeText, url: url)
-            var line: String = "爱奇艺线路形态(拟载)："
-            line += what
-            line += " 线路=" + lineDisplayName
-            line += " 路线="
-                + (routeText.isEmpty ? "未声明" : routeText)
-            line += " 地址=" + (url.host ?? "?") + url.path
-            line += " UA形态="
-                + WebPlaybackTarget
-                    .userAgentShape(userAgent)
-            line += desktop
-                ? " 视口=真bounds\(target.iqiyiDesktopViewportWidth)"
-                : " 视口=设备宽(identity)"
-            DiaryStore.shared.add(line)
-        }
-
-        /// 爱奇艺线路形态日记·实测：didFinish 在
-        /// 页面里读真落点、navigator UA 形态和
-        /// innerWidth。桌面线真加载的判据是三件
-        /// 齐——落点 www、UA 桌面、innerWidth
-        /// >=1000（227 真 bounds 生效时就是
-        /// 1280，横竖屏都不变，meta 那栏只剩官
-        /// 方自己的）；缺哪件日记直接写明，
-        /// 试看再出现时不用猜是没放行、被重定向
-        /// m 站还是视口没钉住
-        private static let iqiyiShapeProbeJS: String = #"""
-        (function(){try{var m=document.querySelector('meta[name="viewport"]');var c=((m&&m.getAttribute('content'))||'无').slice(0,60).replace(/\|/g,'/');var ua=navigator.userAgent||'';var shape=/Windows NT|Macintosh/.test(ua)?'桌面':(/iPhone|iPad|Android|Mobile/.test(ua)?'移动':'未知');return [location.hostname,(location.pathname||'').slice(0,120).replace(/\|/g,'/'),window.innerWidth||0,window.innerHeight||0,c,shape,document.querySelectorAll('video').length].join('|');}catch(e){return 'probeErr';}})()
-        """#
-
-        private func probeIqiyiLineShape(
-            _ webView: WKWebView
-        ) {
-            guard let target,
-                  target.accountId == "iqiyi"
-            else { return }
-            let lineName = lineDisplayName
-            let routeText = route
-            let declared = target.iqiyiDesktopViewportWidth
-            webView.evaluateJavaScript(
-                Self.iqiyiShapeProbeJS
-            ) { result, _ in
-                guard let text = result as? String,
-                      text != "probeErr"
-                else { return }
-                let parts = text.split(
-                    separator: "|",
-                    omittingEmptySubsequences: false
-                ).map(String.init)
-                guard parts.count >= 7 else { return }
-                let host = parts[0].lowercased()
-                let innerWidth = Int(parts[2]) ?? 0
-                let shape = parts[5]
-                let onWww = host == "www.iqiyi.com"
-                    || host == "iqiyi.com"
-                let verdict: String
-                if onWww, shape == "桌面",
-                   innerWidth >= 1000 {
-                    verdict = "是"
-                } else if onWww, shape == "桌面" {
-                    verdict = "UA桌面但视口没生效"
-                } else if onWww {
-                    verdict = "否(www但UA不是桌面)"
-                } else if host == "m.iqiyi.com" {
-                    verdict = "否(落m站)"
-                } else {
-                    verdict = "否(落点不是www)"
-                }
-                var line: String = "爱奇艺线路形态(实测)："
-                line += "线路=" + lineName
-                line += " 路线="
-                    + (routeText.isEmpty
-                        ? "未声明" : routeText)
-                line += " 落点=" + parts[0] + parts[1]
-                line += " UA形态=" + shape
-                line += " innerWidth=\(innerWidth)"
-                line += " innerHeight=" + parts[3]
-                line += " meta=" + parts[4]
-                line += " 线路声明视口=\(declared)"
-                line += " video=" + parts[6]
-                line += " 桌面页真加载=" + verdict
-                DiaryStore.shared.add(line)
             }
         }
 
@@ -1558,7 +1390,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             if dur >= Self.fullDurationFloor {
                 return true
             }
-            // 201 优酷时长几分钟：420–900 无预期
+            // 201 官方源时长几分钟：420–900 无预期
             // 不切。旧版拿网页时长互证放行，但优
             // 酷网页时长与截流时长同是分段值，同
             // 源互证必然吻合，几分钟分段被当正片
@@ -1567,7 +1399,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             return false
         }
 
-        /// 试看久等出口（197 爱奇艺只播一小段）：
+        /// 试看久等出口（197 官方源只播一小段）：
         /// 试看开播解除 16/25 秒看守，30 秒仍无
         /// 正片时长确认记日记+唤顶栏给刷新出口，
         /// 不摆错误盖画面、不自动重载招风控。
@@ -1605,7 +1437,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 else { return }
                 // 多线路（198）：当前线小段风险且
                 // 有未试全段线，试看久等切下一线
-                // （爱奇艺 lite 小段→www 全段），
+                // （官方源 lite 小段→www 全段），
                 // 不干等试看播完；无可切线才唤顶栏
                 // 222 切走前先抓试看/开通文案与
                 // 登录态观察，试看页正是付费墙在场
@@ -1658,13 +1490,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 当正片写历史+当截流佐证抢切）一律
             // 只记试看时长，不进续播点/历史
             let trialSuspect: Bool
-            if target?.accountId == "youku" {
-                // 204 优酷定版网页播：分段时长是正片
-                // 下发形态不是试看，进度必须落历史，
-                // 否则关页续播永远停在进页那一刻；
-                // 页内真试看标记仍走下面试看过滤
-                trialSuspect = false
-            } else if trial, dur < Self.fullDurationFloor {
+            if trial, dur < Self.fullDurationFloor {
                 // 页内试看标记 + 中短时长：即使与
                 // 预期容差内吻合也按试看（短集试看
                 // 不写历史、不作截流佐证）
@@ -1690,7 +1516,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                             + (target?.accountId ?? ""))
                 }
                 // 试看久等只认页内试看标记（198）：
-                // 优酷全段播时网页时长报分段短值
+                // 官方源全段播时网页时长报分段短值
                 // 旧版误报试看唤顶栏；无标记短时长
                 // 不调度、不误判
                 if trial { scheduleTrialStallIfNeeded() }
@@ -1754,8 +1580,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 关页也不补写历史
             guard captureWebDuration > 100,
                   captureWebDuration
-                    > Self.trialDurationCap
-                    || target?.accountId == "youku",
+                    > Self.trialDurationCap,
                   captureWebPosition > 0,
                   let onWebProgress = target?.onWebProgress
             else { return }
@@ -1833,7 +1658,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     .doubleValue ?? 0
                 let seekEnd = (body["seekEnd"]
                     as? NSNumber)?.doubleValue ?? 0
-                // 208 优酷进度同步：seekable整集
+                // 208 官方源进度同步：seekable整集
                 // 优先；分段下发时位置回落=新段，
                 // 累计段偏移，历史进度只前进
                 var dur = rawDur
@@ -1842,19 +1667,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 }
                 var effPos = pos
                 var segmentMode = false
-                if target?.accountId == "youku",
-                   rawDur > 60, rawDur <= 420,
-                   seekEnd <= rawDur + 5 {
-                    segmentMode = true
-                    // 只认段尾回落近0为新段，
-                    // 回拖/ctlAck不误判累加
-                    if event != "ctlAck", pos < 10,
-                       lastRawDur > 60,
-                       lastRawPos > lastRawDur - 30 {
-                        progressOffset += lastRawDur
-                    }
-                    effPos = progressOffset + pos
-                }
                 if rawDur > 60 {
                     lastRawPos = pos
                     lastRawDur = rawDur
@@ -1906,7 +1718,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     notePlaying()
                 }
                 // 控件状态回报（203）：不走试看过滤
-                // ——优酷分段时长 196 秒在 noteWeb
+                // ——官方源分段时长 196 秒在 noteWeb
                 // Progress 被判试看早退，底栏拿不到
                 // 位置/时长就永远不显示。但短广告
                 // （<=60 秒，控件不接管同口径）不
@@ -1954,7 +1766,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                         || event == "ended",
                     trial: trialFlag,
                     historyDuration: historyDur)
-                // 229 正片确认后撤缩放（只腾讯桌面
+                // 229 正片确认后撤缩放（只官方源桌面
                 // 线）：桌面 bounds 已让官方认了正片，
                 // 呈现回 identity 真尺寸，不让从没证
                 // 明能出画的 transform 路径陪跑。
@@ -1962,13 +1774,12 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 // 态账本还认这条线；撤后 2 秒拍一拍，
                 // atCenter/父链和撤前对照
                 if isMain,
-                   target?.accountId == "tencent",
                    desktopShapeActive,
                    containerView?
                        .releaseDesktopPresentation()
                        == true {
                     DiaryStore.shared.add(
-                        "腾讯视口：正片已确认（时长"
+                        "桌面视口：正片已确认（时长"
                             + "\(safeSecondsInt(dur))秒），"
                             + "撤 transform 缩放回"
                             + " identity 真尺寸呈现，"
@@ -2039,7 +1850,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 return
             }
             // playclick（197）：自动播到底点了播放
-            // 钮还是中央进日记，腾讯不播时分得清
+            // 钮还是中央进日记，官方源不播时分得清
             // 是没点、点了没反应还是选择器全 miss
             guard event == "quality"
                     || event == "fullscreen"
@@ -2114,13 +1925,14 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // origin 按当前平台收窄（cookie/截流
             // 隔离）：别家 frame/base 一律不认，
             // 旧版三家域全放行可串台截流
+            let scopeDomains = target.cookieDomains
+                + [target.url.host ?? ""]
             guard WebStreamCapture.hostInScope(
-                      frameHost,
-                      accountId: target.accountId),
+                      frameHost, domains: scopeDomains),
                   let base = body["base"] as? String,
                   WebStreamCapture.hostInScope(
                       URL(string: base)?.host,
-                      accountId: target.accountId)
+                      domains: scopeDomains)
             else { return }
             let pos = (body["pos"] as? NSNumber)?
                 .doubleValue ?? 0
@@ -2426,9 +2238,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
         private func publishCaptured(
             target: WebPlaybackTarget
         ) {
-            // 210 优酷彻底关截流切系统（双保险）
-            guard target.accountId != "youku",
-                  !capturePublished,
+            // 210 官方源彻底关截流切系统（双保险）
+            guard !capturePublished,
                   let onCaptured = target.onCaptured
             else { return }
             // 发布再过试看总闸（入池后试看标记/
@@ -2536,7 +2347,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 sourceId: target.moduleId,
                 // 内核记忆分平台（181 合并核验）：
                 // 三平台共用模块 id，不填 platformId
-                // 腾讯播成功的内核会被爱奇艺/优酷套用
+                // 官方源播成功的内核会被官方源/官方源套用
                 platformId: target.accountId,
                 expectedDuration: bestDur
             ).applyingHost403Preference(
@@ -2673,7 +2484,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         }
 
         /// 打开回退官方页统一入口（196）：其余
-        /// 平台保持指纹 UA 认 VIP。爱奇艺按落点
+        /// 平台保持指纹 UA 认 VIP。官方源按落点
         /// 分形态（日记 #558）——www 原页是桌面
         /// 线，用源声明桌面 UA+1280 视口，旧版
         /// 一律切移动 UA 等于回退也恒落 m 站试看；
@@ -2694,18 +2505,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
             currentLineName = "原官方页"
             currentLine = resolveLine(
                 url: url, route: "page")
-            if let target, target.accountId == "iqiyi" {
-                // iqiyiUserAgent 只认 www 桌面线和
-                // m 站；回退地址落在别的子域时保持
-                // 当前 UA，不擅自换终端形态
-                if let userAgent = target.iqiyiUserAgent(
-                    route: "page", url: url) {
-                    currentUserAgent = userAgent
-                    webView.customUserAgent = userAgent
-                }
-                logIqiyiPlannedShape(
-                    "回退原页", url: url, routeText: "page")
-            }
             applyLineShape(url: url, route: "page")
             autoplayInjected = false
             webView.load(URLRequest(url: url))
@@ -2738,7 +2537,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
 
         /// 多线路聚合切线（198）：按 priority
         /// 串行试下一条 playable 线，每线只试
-        /// 一次、playable=false 永不试（腾讯受
+        /// 一次、playable=false 永不试（官方源受
         /// 限 embed 恒 400 不硬打），每线用自带
         /// UA 不混身份。自动切线受回退冷却门控
         /// 防反复打官方招风控；手动重试绕冷却。
@@ -2754,14 +2553,14 @@ struct WebPlaybackWebView: UIViewRepresentable {
             if playingSeen, token != "trialSegment" {
                 return false
             }
-            // 201 腾讯/爱奇艺播放器出不来死门一：
+            // 201 官方源/官方源播放器出不来死门一：
             // 旧版全段线保护——当前线标全段预期
-            // 时无画面不切走。腾讯 page 线标全段
+            // 时无画面不切走。官方源 page 线标全段
             // 但页面无 video 无钮，保护把切线堵
             // 死、多线路聚合走不出去。无可见播
             // 放器已是当前线没出画面的实证（探针
             // 查可见尺寸），不再保护，切下一线；
-            // 已开播不切的门在上面，优酷能播线
+            // 已开播不切的门在上面，官方源能播线
             // 不受影响
             var eligible = target.lines.filter {
                 $0.playable
@@ -2878,8 +2677,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
             resetCapture()
             autoplayInjected = false
             stopAllMedia(in: webView)
-            // 切线 UA 不串台（201）+ 爱奇艺分形态
-            // （日记 #558）：爱奇艺先按下一线的真
+            // 切线 UA 不串台（201）+ 官方源分形态
+            // （日记 #558）：官方源先按下一线的真
             // 形态定——www page 线桌面 UA（线自带
             // 桌面串用自带，没自带或自带错形态就
             // 捞源声明，旧版没自带一律移动 UA，
@@ -2892,11 +2691,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 这条，照旧自带 UA 优先
             let nextRouteText = hintsLineRoute
                 ?? next.route
-            if let userAgent = target.iqiyiUserAgent(
-                route: nextRouteText, url: next.url,
-                lineUserAgent: next.userAgent) {
-                currentUserAgent = userAgent
-            } else if !next.userAgent.isEmpty {
+            if !next.userAgent.isEmpty {
                 currentUserAgent = next.userAgent
             } else if next.route == "embed",
                       !target.userAgent.isEmpty {
@@ -2919,9 +2714,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     + " 旧页=" + previousLine
                     + " 退出=切线"
                     + (manual ? "(手动)" : "(自动)"))
-            logIqiyiPlannedShape(
-                "切线", url: next.url,
-                routeText: nextRouteText)
             applyLineShape(
                 url: next.url, route: nextRouteText)
             onError(nil)
@@ -2934,8 +2726,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 枚举本地库很快，等它记完再 load，账
             // 才是真「切线前」不是和加载赛跑
             if next.route == "lite",
-               ["tencent", "iqiyi", "youku"]
-                   .contains(target.accountId) {
+               !target.accountId.isEmpty {
                 let moduleId = target.moduleId
                 let platform = target.accountId
                 let nextURL = next.url
@@ -2958,7 +2749,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             return true
         }
 
-        /// 裸开兜底（198 腾讯出画面优先）：无
+        /// 裸开兜底（198 官方源出画面优先）：无
         /// 可切线且页面无 video/iframe 时，撤掉
         /// 藏边框/铺满干预让官方页原样呈现并点
         /// 播放钮——藏27 误藏播放器容器是无画
@@ -2983,7 +2774,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             webView.scrollView.bounces = true
             webView.evaluateJavaScript(
                 #"""
-                (function(){try{if(window.__lvguoRestoreBare)window.__lvguoRestoreBare();window.__lvguoBare=1;['lvguo-fill-css','lvguo-generic-fill','lvguo-hide-css'].forEach(function(id){var el=document.getElementById(id);if(el)el.remove();});if(!window.__lvguoRestoreBare){document.querySelectorAll('*').forEach(function(el){try{if(el.style&&el.style.display==='none')el.style.removeProperty('display');}catch(e){}});if(document.body){document.body.style.removeProperty('overflow');}document.documentElement.style.removeProperty('overflow');document.querySelectorAll('video,iframe,canvas,[class*="player"],[class*="txp"],[class*="iqp"]').forEach(function(el){try{['position','inset','z-index','width','height','max-width','max-height','transform','margin','background'].forEach(function(pr){el.style.removeProperty(pr);});}catch(e){}});}var cands=document.querySelectorAll('.txp_btn_play,[class*="btn_play"],[class*="play_btn"],[class*="playBtn"],[aria-label*="播放"]');for(var i=0;i<cands.length;i++){var r=cands[i].getBoundingClientRect();var tx=(cands[i].innerText||cands[i].getAttribute('aria-label')||'');if(r.width>0&&r.height>0&&r.width<320&&r.height<200&&!/(登录|开通|会员|下载|App|APP)/.test(tx)){try{cands[i].click();}catch(e){}break;}}}catch(e){}})()
+                (function(){try{if(window.__lvguoRestoreBare)window.__lvguoRestoreBare();window.__lvguoBare=1;['lvguo-fill-css','lvguo-generic-fill','lvguo-hide-css'].forEach(function(id){var el=document.getElementById(id);if(el)el.remove();});if(!window.__lvguoRestoreBare){document.querySelectorAll('*').forEach(function(el){try{if(el.style&&el.style.display==='none')el.style.removeProperty('display');}catch(e){}});if(document.body){document.body.style.removeProperty('overflow');}document.documentElement.style.removeProperty('overflow');document.querySelectorAll('video,iframe,canvas,[class*="player"],').forEach(function(el){try{['position','inset','z-index','width','height','max-width','max-height','transform','margin','background'].forEach(function(pr){el.style.removeProperty(pr);});}catch(e){}});}var cands=document.querySelectorAll('[class*="btn_play"],[class*="play_btn"],[class*="playBtn"],[aria-label*="播放"]');for(var i=0;i<cands.length;i++){var r=cands[i].getBoundingClientRect();var tx=(cands[i].innerText||cands[i].getAttribute('aria-label')||'');if(r.width>0&&r.height>0&&r.width<320&&r.height<200&&!/(登录|开通|会员|下载|App|APP)/.test(tx)){try{cands[i].click();}catch(e){}break;}}}catch(e){}})()
                 """#,
                 completionHandler: nil)
             // 222 裸开撤掉藏边框后官方报错可能才
@@ -3063,10 +2854,10 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 给出口；25 秒仍未播摆重试/继续等待，
         /// 不让用户对着黑屏干等。旧版无 hints
         /// 看守不启动、16 秒只记日记
-        /// 首载（189）：爱优腾三平台先等源存档
+        /// 首载（189）：多账号源三平台先等源存档
         /// 会话注入网页库再加载，embed 首帧认
         /// VIP 最高清，不匿名开播试看 720P。注入
-        /// 6 秒封顶（197 爱奇艺只播试看小段：
+        /// 6 秒封顶（197 官方源只播试看小段：
         /// 会话没注入完就加载等于匿名开播，官方
         /// 只发试看流；先保证认 VIP 播全段，
         /// 多等几秒比试看强），超时照常加载不卡
@@ -3103,20 +2894,15 @@ struct WebPlaybackWebView: UIViewRepresentable {
             }
             currentUserAgent = target.effectiveUserAgent
             webView.customUserAgent = currentUserAgent
-            logIqiyiPlannedShape(
-                "首载", url: target.url,
-                routeText: target.route)
             // 227：首载桌面线在会话注入等待之前就
             // 预置真 bounds（容器无尺寸时 1280x720），
             // load() 那一拍页面读到的必是桌面宽
             applyLineShape(
                 url: target.url, route: target.route)
-            let needsSession = ["tencent", "iqiyi",
-                                "youku"]
-                .contains(target.accountId)
+            let needsSession = !target.accountId.isEmpty
+                && !target.cookieDomains.isEmpty
                 && !target.needsRelogin
-            guard needsSession
-                    || target.accountId == "tencent" else {
+            guard needsSession else {
                 noteLoadStarted()
                 webView.load(URLRequest(url: target.url))
                 return
@@ -3138,14 +2924,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 // 无表照常加载（编译晚到会自己挂上，
                 // 后续重载/切线吃得到），拦截永远不
                 // 许拖起播
-                var rulesTask: Task<Void, Never>?
-                if platform == "tencent" {
-                    rulesTask = Task { @MainActor in
-                        await self
-                            .installTencentContentRules(
-                                webView)
-                    }
-                }
                 if waitSession {
                     await withTaskGroup(
                         of: Void.self
@@ -3166,104 +2944,9 @@ struct WebPlaybackWebView: UIViewRepresentable {
                         group.cancelAll()
                     }
                 }
-                if let rulesTask {
-                    for _ in 0..<6
-                    where !self.contentRulesSettled {
-                        try? await Task.sleep(
-                            nanoseconds: 50_000_000)
-                    }
-                    if !self.contentRulesSettled {
-                        DiaryStore.shared.add(
-                            "腾讯资源拦截表300ms没编完，"
-                                + "无表照常加载")
-                    }
-                    _ = rulesTask
-                }
                 guard !self.dismantled else { return }
                 self.noteLoadStarted()
                 webView.load(URLRequest(url: loadURL))
-            }
-        }
-
-        private var contentRulesSettled = false
-
-        /// 腾讯资源拦截（229，只腾讯）：桌面原页
-        /// 的遥测和推荐区图片是 WebContent 内存/
-        /// CPU 的大头，播放用不上。遥测域整域拦
-        /// （if-domain v.qq.com，只在这站生效），
-        /// 图片只拦 image 类型的两个封面/社区图
-        /// 域。绝不拦 pbaccess、gtimg.cn/qpic 整
-        /// 域、cdn-go 整域、media 和广告投放域
-        /// ——取流、播放器脚本和贴片都住在那儿，
-        /// 拦错一个就是播不了。snowflake 全名没
-        /// 实测到，不猜域名
-        @MainActor
-        private func installTencentContentRules(
-            _ webView: WKWebView
-        ) async {
-            defer { contentRulesSettled = true }
-            let telemetry = [
-                "galileotelemetry.tencent.com",
-                "otheve.beacon.qq.com",
-                "h.trace.qq.com",
-                "aegis.cdn-go.cn",
-                "rpt.gdt.qq.com",
-            ]
-            let images = [
-                "community.image.video.qpic.cn",
-                "tvpic.gtimg.cn",
-            ]
-            func rule(
-                _ host: String, imageOnly: Bool
-            ) -> [String: Any] {
-                var trigger: [String: Any] = [
-                    "url-filter": "^https?://"
-                        + host.replacingOccurrences(
-                            of: ".", with: "\\.")
-                        + "[:/]",
-                    "url-filter-is-case-sensitive": false,
-                    "if-domain": ["v.qq.com"],
-                ]
-                if imageOnly {
-                    trigger["resource-type"] = ["image"]
-                }
-                return [
-                    "trigger": trigger,
-                    "action": ["type": "block"],
-                ]
-            }
-            let rules = telemetry.map {
-                rule($0, imageOnly: false)
-            } + images.map {
-                rule($0, imageOnly: true)
-            }
-            guard let data = try? JSONSerialization
-                    .data(withJSONObject: rules),
-                  let json = String(
-                      data: data, encoding: .utf8),
-                  let store = WKContentRuleListStore
-                      .default()
-            else {
-                DiaryStore.shared.add(
-                    "腾讯资源拦截表没编出来"
-                        + "（JSON/存储不可用），无表加载")
-                return
-            }
-            if let list = try? await store
-                .compileContentRuleList(
-                    forIdentifier:
-                        "lvguo-tencent-229-v1",
-                    encodedContentRuleList: json) {
-                webView.configuration
-                    .userContentController.add(list)
-                DiaryStore.shared.add(
-                    "腾讯资源拦截表已装：遥测"
-                        + "\(telemetry.count)域全拦"
-                        + "（限v.qq.com）、图片"
-                        + "\(images.count)域只拦image")
-            } else {
-                DiaryStore.shared.add(
-                    "腾讯资源拦截表编译失败，无表加载")
             }
         }
 
@@ -3290,7 +2973,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             return route.isEmpty ? "主线" : route
         }
 
-        /// 页面文案脱敏：错误码要留（70013069.4
+        /// 页面文案脱敏：错误码要留（DRM错误码
         /// 这类别再只活在截图里），账号类长数字/
         /// 邮箱/链接/长串一律抹掉，再截断。上限
         /// 220 与探针 JS 对齐（旧版 JS 给 180、
@@ -3470,7 +3153,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 综合探针回报（video 实况/脚本错误/资
         /// 源主机），再跑页面探针（收集窗放宽到
         /// 1.2 秒），两样都进日记才放行切线。旧版
-        /// 只有页面探针且无文案时静默，腾讯桌面
+        /// 只有页面探针且无文案时静默，官方源桌面
         /// 线被切走那一拍到底什么样从没留下过
         private func probeBeforeSwitchThen(
             _ webView: WKWebView?, timing: String,
@@ -3581,7 +3264,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     guard !text.isEmpty else { continue }
                     if strongMarks.contains(
                         where: { text.contains($0) }) {
-                        if text.contains("70013069") {
+                        if text.contains("加密") {
                             drmOfficialErrorSeen = true
                         }
                         if !officialErrorSeen {
@@ -3623,13 +3306,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
             guard isMain, !needsRelogin, let target,
                   frame["password"] as? Bool != true
             else { return }
-            let domains = WebStreamCapture.domains(
-                for: target.accountId)
-            let hostOK = domains.isEmpty
-                ? mainFrameHostAllowed(host)
-                : WebStreamCapture.hostInScope(
-                    host, accountId: target.accountId)
-            guard hostOK else { return }
+            guard mainFrameHostAllowed(host)
+            else { return }
             let loginBtn =
                 frame["loginBtn"] as? Bool ?? false
             let paywall = frame["paywall"]
@@ -3638,24 +3316,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 frame["trialWall"] as? Bool ?? false
             let loggedIn =
                 frame["loggedIn"] as? Bool ?? false
-            // 无信息轮（什么都没看见，页头多半被
-            // 藏边框藏了）也报：裁决侧拿它当无信
-            // 息处理，B 路不替它筛
-            let observation = WebLoginObservation(
-                moduleId: target.moduleId,
-                platform: target.accountId,
-                pageHost: host,
-                loginButtonVisible: loginBtn,
-                trialOrPaywallTextVisible:
-                    !paywall.isEmpty,
-                loggedInEvidenceVisible: loggedIn,
-                trialWallTextVisible: trialWall,
-                observedAt: Date(),
-                probePoint: timing + "/" + lineDisplayName)
-            Task { @MainActor in
-                SessionSyncCoordinator.shared
-                    .noteWebLoginObservation(observation)
-            }
             // 付费墙在场就记探针看见了什么，每种
             // 状态组合一行（#558）：强轮凑不齐时
             // 也能分清卡在登录钮、试看墙还是头像
@@ -3707,7 +3367,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     + " 文案="
                     + Self.sanitizedPageText(
                         wallText)
-                    + "（逐轮已报会话裁决，本行不下结论）")
+                    + "（本行不下结论）")
         }
 
         /// 登录/付费墙定时观察（222）：试看播起来
@@ -3734,7 +3394,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         }
 
         private func scheduleQualityProbe() {
-            // 229 8 秒保留再补 45 秒一次：txp 选清
+            // 229 8 秒保留再补 45 秒一次：官方播放器 选清
             // 从高往低试、每档验 3.5 秒，8 秒那拍
             // 多半还没定档，45 秒才是最终画质
             let token = stallToken
@@ -3899,7 +3559,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             loadStartedAt = Date()
             stallToken += 1
             let token: Int = stallToken
-            // 看守装载留痕（202）：日记 #508 腾讯
+            // 看守装载留痕（202）：日记 #508 官方源
             // 33 秒看守全程无记录，分不清没装/
             // 装了没触发。装载先记一笔，下轮对账
             DiaryStore.shared.add(
@@ -3926,16 +3586,16 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 无画面切线探针（198 多线路）：8 秒
             // 仍未播且页面无 video/iframe/密码框
             // = 当前线没出画面，切下一可播线串行
-            // 试（腾讯 page 无 video 优先出画面）；
+            // 试（官方源 page 无 video 优先出画面）；
             // 有 video 只等不切（广告/缓冲不误切，
-            // 优酷能播线不玩坏）；无线可切裸开兜底
+            // 官方源能播线不玩坏）；无线可切裸开兜底
             scheduleNoVideoProbe(token: token)
             scheduleStallProbe(token: token)
             scheduleStallError(token: token)
             scheduleWatchdogBackup(token: token)
             // 空 video 双探（203）：8 秒探针只看
             // 元素可见性，可见空壳（ready=0 无
-            // 时长）被误判有画面、爱奇艺 www 页
+            // 时长）被误判有画面、官方源 www 页
             // 白等不切 lite。12 秒候选+16 秒落
             // 锤，16 秒连元数据都没到才切下一线
             scheduleEmptyVideoProbe(
@@ -3949,7 +3609,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 任一因令牌被顶/协调器弱引用失效/主队
         /// 列延迟没触发时，每 4 秒对账补触发，
         /// 44 秒封顶。强引用协调器到兜底结束，
-        /// 拆除后只停不摆错误。腾讯不出画面时
+        /// 拆除后只停不摆错误。官方源不出画面时
         /// 8 秒切线/裸开、16 秒探针、25 秒重试
         /// 出口必达其一，不再全程沉默
         private func scheduleWatchdogBackup(token: Int) {
@@ -4012,7 +3672,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                   !playingSeen, !dismantled,
                   !noVideoProbeDone
             else { return }
-            // 228 线路超时没到不判定：腾讯 page 线
+            // 228 线路超时没到不判定：官方源 page 线
             // 声明 20 秒，8 秒先拍一轮非切线实况
             // （桌面综合探针+页面汇总）再继续等，
             // 到点才判定切线。桌面重页面播放器晚
@@ -4066,7 +3726,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                            ? " 需重登" : " 无webView"))
                 return
             }
-                // 201 腾讯/爱奇艺播放器出不来：有
+                // 201 官方源/官方源播放器出不来：有
                 // video/iframe 但不可见（0 尺寸/被
                 // 藏）也算无画面，旧版只查存在就放
                 // 过，裸开/切线永远不触发、黑屏干等
@@ -4096,7 +3756,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 guard (result as? Bool) == false
                 else { return }
                 // 222 切线前先抓官方报错：桌面线
-                // 70013069.4 就摆在页上，旧版 8 秒
+                // DRM错误码 就摆在页上，旧版 8 秒
                 // 直接切走，错误码只活在截图里。
                 // 228 全套：桌面实况 await 回报+页面
                 // 探针 1.2 秒窗，都进日记才切
@@ -4133,7 +3793,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             }
         }
 
-        /// 空 video 切线（203 爱奇艺 www 页
+        /// 空 video 切线（203 官方源 www 页
         /// video=1 ready=0 dur=-1）：12 秒首探
         /// 命中空壳只记候选，16 秒复探仍全空
         /// 判无画面切下一线（lite 至少能播）；
@@ -4296,15 +3956,15 @@ struct WebPlaybackWebView: UIViewRepresentable {
         }
 
         /// 16 秒看守（229 拆诊断和界面）：诊断探
-        /// 针照拍不耽误取证；界面这边，腾讯声明
+        /// 针照拍不耽误取证；界面这边，官方源声明
         /// 超时超过 16 秒的线等到超时再唤顶栏，
         /// 到点 video 还在拉流（有 src 且
         /// networkState=2）再宽限 4 秒一次——228
         /// 起播 17.5 秒，16 秒先弹「加载较慢」等
         /// 于在正片马上到的时候先吓主人一跳。没
-        /// 声明/短超时保持 16 秒老节奏；爱奇艺优
+        /// 声明/短超时保持 16 秒老节奏；官方源优
         /// 酷的 page 线其实也声明 20 秒，这次明确
-        /// 不动它们，所以新节奏只认腾讯。日记按
+        /// 不动它们，所以新节奏只认官方源。日记按
         /// 实际秒数写，不再写死 16
         private func fireStallProbe(token: Int) {
             guard token == stallToken,
@@ -4319,8 +3979,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             }
             let timeout = noVideoTimeoutSeconds
             let declaredLong =
-                target?.accountId == "tencent"
-                && (currentLine?.noVideoTimeoutMs ?? 0)
+                (currentLine?.noVideoTimeoutMs ?? 0)
                     > 16000
             guard declaredLong else {
                 notifyStalledInterface(age: age)
@@ -4331,7 +3990,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     stallInterfaceScheduled = true
                     DiaryStore.shared.add(
                         "网页播放已等\(Int(age))秒，"
-                            + "腾讯线路声明超时"
+                            + "线路声明超时"
                             + "\(Int(timeout))秒没到，"
                             + "诊断已拍、界面先不打扰")
                     DispatchQueue.main.asyncAfter(
@@ -4404,7 +4063,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 卡点探针（197）：只记结构计数，
             // 不读页面文案/不回传内容——video
             // 几个、readyState、paused、播放
-            // 钮可见几个、iframe 几个。腾讯
+            // 钮可见几个、iframe 几个。官方源
             // 不播时分得清无 video 没点起来、
             // 有 video 没数据、还是被藏边框
             // 藏掉，下轮不用猜
@@ -4505,7 +4164,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
         /// 非 http(s) scheme 拉起外部 App。平台
         /// 域按当前账号收窄（cookie 隔离）：旧版
         /// 三家全放行+源声明 cookie 域照单全收，
-        /// 腾讯页能主框架跳爱奇艺带会话串台
+        /// 官方源页能主框架跳官方源带会话串台
         private func mainFrameHostAllowed(
             _ host: String?
         ) -> Bool {
@@ -4514,38 +4173,19 @@ struct WebPlaybackWebView: UIViewRepresentable {
             var suffixes: [String] = []
             suffixes += ["alipay.com", "apple.com"]
             if let target {
-                suffixes += WebStreamCapture.domains(
-                    for: target.accountId)
                 if let targetHost = target.url.host {
                     suffixes.append(targetHost.lowercased())
                 }
                 if let fallbackHost = target.fallbackURL?.host {
                     suffixes.append(fallbackHost.lowercased())
                 }
-                // 三平台只认与本平台求交后的声明
-                // 域；通用单账号源声明域照认（无
-                // 串平台问题，登录常跨域）
-                if WebStreamCapture.domains(
-                    for: target.accountId).isEmpty {
-                    suffixes += target.cookieDomains.map {
-                        $0.lowercased()
-                            .trimmingCharacters(
-                                in: CharacterSet(
-                                    charactersIn: "."))
-                    }
-                } else {
-                    suffixes += WebStreamCapture
-                        .scopedCookieDomains(
-                            target.cookieDomains,
-                            accountId: target.accountId,
-                            declaredOnly: true)
+                suffixes += target.cookieDomains.map {
+                    $0.lowercased()
+                        .trimmingCharacters(
+                            in: CharacterSet(
+                                charactersIn: "."))
                 }
-                // 通用源（非三平台）：目标主机同注册
-                // 域子站放行（登录/播放常跨子域），
-                // 陌生域仍拦
-                if !["tencent", "iqiyi", "youku"]
-                    .contains(target.accountId),
-                   let targetHost = target.url.host {
+                if let targetHost = target.url.host {
                     let labels = targetHost.lowercased()
                         .split(separator: ".")
                     if labels.count >= 2 {
@@ -4581,7 +4221,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             if scheme == "http" || scheme == "https" {
                 let isMainFrame = navigationAction
                     .targetFrame?.isMainFrame ?? true
-                // 官方风控验证页（192 日记 #490 优酷
+                // 官方风控验证页（192 日记 #490 官方源
                 // _____tmd_____/punish）：识别即停，
                 // 不加载验证页、不再自动回退反复打，
                 // 记 30 分钟冷却摆手动出口
@@ -4592,7 +4232,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                     decisionHandler(.cancel)
                     return
                 }
-                // 201 爱奇艺跳注册页：非用户点击
+                // 201 官方源跳注册页：非用户点击
                 // 主框架跳 passport/register/login
                 // 且宿主不认为需重登 = 会话没认/
                 // 当前线失败，不停在注册页干等。
@@ -4602,15 +4242,13 @@ struct WebPlaybackWebView: UIViewRepresentable {
                    !needsRelogin, !playingSeen,
                    navigationAction.navigationType
                        != .linkActivated,
-                   ["tencent", "iqiyi", "youku"]
-                       .contains(target?.accountId ?? ""),
-                   url.path.lowercased().contains(
+                   (url.path.lowercased().contains(
                        "register")
                        || url.path.lowercased()
                            .contains("passport")
                        || (url.host?.lowercased()
                                .contains("passport")
-                           ?? false) {
+                           ?? false)) {
                     DiaryStore.shared.add(
                         "内嵌网页播放：跳注册/登录页"
                             + "判当前线失败切线 平台="
@@ -4836,7 +4474,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 return
             }
             // 216 主框架 4xx/5xx 先记证据再决定切不切
-            // 线：腾讯原页恒 400，旧日记只有「HTTP
+            // 线：官方源原页恒 400，旧日记只有「HTTP
             // 400」四个字，实际地址、这条请求带了多
             // 大的 Cookie 头、哪台网关拒的全没有，超
             // 长头嫌疑一直坐实不了。没备线可切时同样
@@ -4879,25 +4517,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
                let scheme = url.scheme?.lowercased(),
                scheme == "http" || scheme == "https",
                mainFrameHostAllowed(url.host) {
-                // 爱奇艺新窗按落点分形态（日记
-                // #558）：旧版凡 iqiyi.com 一律切
-                // 移动 UA，www 桌面页点出新窗就被
-                // 打回 m 站形态、之后整页都是移动。
-                // 现在路线传空串让主机说了算——www
-                // 桌面、m 站移动，passport 等子域
-                // 保持当前 UA（桌面页开登录窗不该
-                // 中途换终端）
-                if let target,
-                   target.accountId == "iqiyi" {
-                    if let userAgent = target
-                        .iqiyiUserAgent(
-                            route: "", url: url) {
-                        currentUserAgent = userAgent
-                        webView.customUserAgent = userAgent
-                    }
-                    logIqiyiPlannedShape(
-                        "新窗", url: url, routeText: "")
-                }
                 applyLineShape(url: url, route: "")
                 webView.load(URLRequest(url: url))
             }
@@ -4932,13 +4551,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
                   // 线判定（199 核验 P2）
                   let host = webView.url?.host?
                       .lowercased(),
-                  WebStreamCapture.domains(
-                      for: target?.accountId ?? "")
-                      .contains(where: {
-                          host == $0
-                              || host.hasSuffix(
-                                  "." + $0)
-                      })
+                  mainFrameHostAllowed(host)
             else { return }
             let borderless = lineRoute == "embed"
             webView.evaluateJavaScript(
@@ -4984,12 +4597,8 @@ struct WebPlaybackWebView: UIViewRepresentable {
                 "内嵌网页播放页加载完成："
                     + "\(webView.url?.host ?? "?")"
                     + "\(webView.url?.path ?? "")")
-            // 爱奇艺形态实测（日记 #558）：加载完
-            // 成紧跟着读真落点/UA 形态/innerWidth，
-            // 桌面页真加载没一行定性，不靠猜
-            probeIqiyiLineShape(webView)
             scheduleDesktopLineProbes(webView)
-            // 看守补装（202 腾讯不出画面）：页面
+            // 看守补装（202 官方源不出画面）：页面
             // 加载完成却未播、且本轮看守已过期
             // （装载距今 >44 秒兜底已收工或从未
             // 装过），重新装一轮看守。SPA 页内
@@ -5064,7 +4673,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 加载完 15 秒仍无 video 元素不再自动
             // 回退官方页——无视频可能是慢启动/广告/
             // 播放器晚挂载，自动再打一次官方页等于
-            // 同集双倍请求自己招风控（优酷 punish
+            // 同集双倍请求自己招风控（官方源 punish
             // 就是这么招来的）。只置待手动回退摆
             // 重试/继续等待，用户点重试才直达官方
             // 页。需重登时不看守（用户可能正在页
@@ -5116,14 +4725,14 @@ struct WebPlaybackWebView: UIViewRepresentable {
             // 只靠 hints 脚本，官方页重定向/选择器
             // 全 miss 就黑屏等点。回退页额外注入
             // 通用补播，截流照常等主流
-            // 197 腾讯 page 主路线同理：官方页就
+            // 197 官方源 page 主路线同理：官方页就
             // 是主路线、没走回退，旧门控
             // （!hasNativeHints||fallbackTried）
             // 把通用补播挡死，只剩 hints 一条路，
             // 选择器 miss 即黑屏。page/无路线官方
             // 页放行通用补播双路承接；embed/lite
-            // 有 hints 不叠加（优酷 embed 能播、
-            // 爱奇艺 lite 能播小段，不扰动现行
+            // 有 hints 不叠加（官方源 embed 能播、
+            // 官方源 lite 能播小段，不扰动现行
             // 路线，先保证能播）
             guard !needsRelogin,
                   !autoplayInjected,
@@ -5134,7 +4743,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             autoplayInjected = true
             // 自动播放兜底：官方页播放器就绪后补
             // play（已在播则无害），无 video 时点
-            // 通用播放钮（腾讯官方页点了才创建
+            // 通用播放钮（官方源官方页点了才创建
             // video），同源 iframe 内 video 一并
             // 找；用户暂停即停不抢播，20 秒封顶
             let script = """
@@ -5174,7 +4783,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             if(!window.__lvguoNativeHints\
             &&clicks<6&&n%3===1){\
             var cands=document.querySelectorAll(\
-            '.txp_btn_play,[class*="btn_play"],'\
+            '[class*="btn_play"],'\
             +'[class*="play_btn"],'\
             +'[class*="play-btn"],'\
             +'[class*="playBtn"],'\
@@ -5204,9 +4813,6 @@ struct WebPlaybackWebView: UIViewRepresentable {
             if(!best.paused&&!best.ended){was=true;}\
             if(was&&best.paused){\
             clearInterval(t);return;}\
-            if(location.hostname==='v.qq.com'\
-            &&!best.currentSrc\
-            &&!best.getAttribute('src'))return;\
             try{var p=best.play();\
             if(p&&p.catch){p.catch(function(){});}}\
             catch(e){}},500);})();
@@ -5324,7 +4930,7 @@ struct WebPlaybackWebView: UIViewRepresentable {
             didFail navigation: WKNavigation!,
             withError error: Error
         ) {
-            // 帧框加载已中断（195 腾讯截图）：cancelled
+            // 帧框加载已中断（195 官方源截图）：cancelled
             // 是导航被新导航/拦截取代，不是真失败，
             // 不摆错误页、不自动回退打官方页；真卡住
             // 由 16/25 秒看守给出口（与 provisional

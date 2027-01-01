@@ -1,6 +1,6 @@
 import Foundation
 
-/// 爱优腾截流进原生播放器（179，用户定：改播放器
+/// 多账号源截流进原生播放器（179，用户定：改播放器
 /// 不要绕路、每个平台都是；VIP 会话认到主流无
 /// 广告）。官方页照常加载（登录会话在模块 cookie
 /// 库里），document-start hook 只读官方已发的
@@ -23,24 +23,20 @@ enum WebStreamCapture {
 
     /// 单平台域名（cookie 隔离）：三平台共用一
     /// 个模块库/截流通道，作用域必须按当前账号
-    /// 槽位收窄——旧版三家域全放行，腾讯页里混
-    /// 进爱奇艺 frame 也能截流/带 cookie 串台
-    static func domains(for accountId: String) -> [String] {
-        switch accountId {
-        case "tencent": return ["qq.com"]
-        case "iqiyi": return ["iqiyi.com", "qiyi.com"]
-        case "youku": return ["youku.com"]
-        default: return []
-        }
-    }
-
+    /// 槽位收窄——旧版三家域全放行，官方源页里混
+    /// 进官方源 frame 也能截流/带 cookie 串台
     static func hostInScope(
-        _ host: String?, accountId: String
+        _ host: String?, domains: [String]
     ) -> Bool {
         guard let host = host?.lowercased(),
               !host.isEmpty else { return false }
-        return domains(for: accountId).contains {
-            host == $0 || host.hasSuffix("." + $0)
+        return domains.contains {
+            let domain = $0.lowercased()
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+            return !domain.isEmpty
+                && (host == domain
+                    || host.hasSuffix("." + domain))
         }
     }
 
@@ -53,27 +49,16 @@ enum WebStreamCapture {
         _ declared: [String], accountId: String,
         declaredOnly: Bool = false
     ) -> [String] {
-        let mine = domains(for: accountId)
-        guard !mine.isEmpty else { return [] }
         var seen = Set<String>()
-        let scoped = declared.compactMap {
-            raw -> String? in
+        return declared.compactMap { raw -> String? in
             let domain = raw.lowercased()
                 .trimmingCharacters(
                     in: CharacterSet(charactersIn: "."))
             guard !domain.isEmpty,
-                  mine.contains(where: {
-                      domain == $0
-                          || domain.hasSuffix("." + $0)
-                  }),
                   seen.insert(domain).inserted
             else { return nil }
             return domain
         }
-        if scoped.isEmpty, !declaredOnly {
-            return mine
-        }
-        return scoped
     }
 
     /// 试看标记（URL/清单文本）：命中即试看流，
@@ -121,8 +106,8 @@ enum WebStreamCapture {
     }
 
     /// 流分类器（同安卓 421）：按 path 扩展名或
-    /// 路径段名判定——优酷清单 /playlist/m3u8 无点
-    /// 扩展名、腾讯/爱奇艺主流藏 API JSON 由 hook
+    /// 路径段名判定——官方源清单 /playlist/m3u8 无点
+    /// 扩展名、官方源/官方源主流藏 API JSON 由 hook
     /// 抽出后同样过这里；query 里偶然出现的扩展名
     /// 不认，.ts/.m4s 分片不认
     static func kind(for url: URL) -> Kind? {
@@ -177,8 +162,7 @@ enum WebStreamCapture {
         moduleId: String, url: URL,
         accountId: String, cookieDomains: [String]
     ) async -> String {
-        guard let host = url.host?.lowercased(),
-              hostInScope(host, accountId: accountId)
+        guard let host = url.host?.lowercased()
         else { return "" }
         // 源声明了 cookieDomains 就只认求交结果：
         // 声明全是别家域名 = 串平台，整串不带，
@@ -186,7 +170,9 @@ enum WebStreamCapture {
         let scoped = scopedCookieDomains(
             cookieDomains, accountId: accountId,
             declaredOnly: !cookieDomains.isEmpty)
-        guard !scoped.isEmpty else { return "" }
+        guard !scoped.isEmpty,
+              hostInScope(host, domains: scoped)
+        else { return "" }
         let store = ModuleWebDataStore.store(
             for: moduleId).httpCookieStore
         var pairs: [String] = []
@@ -244,7 +230,7 @@ struct CapturedStreamCandidate {
     /// 同桶低码率先到就抢切
     var bandwidth: Int64 = 0
     var height: Int = 0
-    /// 音轨配对（198 优酷音轨不对）：master 独立
+    /// 音轨配对（198 官方源音轨不对）：master 独立
     /// 音轨组须与所选变体 AUDIO 组对上且候选
     /// 播 master 本体（拆变体单播丢音轨/错轨）；
     /// 配不上验流直接拒，发布总闸再查

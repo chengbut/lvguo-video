@@ -55,7 +55,7 @@ enum StallPolicy {
     /// 冻结 10 秒且近 6 秒无供给：线路无供给。
     /// 还在供数则延长观察，冻结满 20 秒封顶进
     /// 恢复链，绝不无声无限转圈（慢启动/慢供给
-    /// 不被固定超时误杀，腾讯桌面页 17.5 秒起播
+    /// 不被固定超时误杀，官方源桌面页 17.5 秒起播
     /// 是网页线口径，原生线同理给供数留活路）
     static let noSupplyFrozenSeconds: Double = 10
     static let frozenCapSeconds: Double = 20

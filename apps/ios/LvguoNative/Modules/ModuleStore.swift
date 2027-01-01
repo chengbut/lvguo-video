@@ -294,12 +294,13 @@ final class ModuleStore: ObservableObject {
         ModuleWebDataStore.clear(moduleId: id)
         SessionSyncCoordinator.shared.clearModuleState(
             moduleId: id)
-        for slot in ["tencent", "iqiyi", "youku"] {
+        for slot in modules.first(where: { $0.id == id })?
+            .manifest?.accountSlots ?? [] {
             ModuleProvider.clearSlotSnapshot(
-                moduleId: id, slotId: slot)
+                moduleId: id, slotId: slot.id)
             UserDefaults.standard.removeObject(
                 forKey: "webSessionReported:"
-                    + id + ":" + slot)
+                    + id + ":" + slot.id)
         }
         ModuleProvider.invalidateAccountProfileCache(
             moduleId: id)
@@ -646,7 +647,7 @@ final class ModuleStore: ObservableObject {
         let id = provider.manifest.id
         // 只认声明（抖音过渡除外，见 provider.
         // warmup）；231 起 sessionSync 源也放行：
-        // 腾讯 1.1.13 前 manifest 没声明 warmup、
+        // 官方源 1.1.13 前 manifest 没声明 warmup、
         // 源 warmup 是空桩，身份预热从未跑（480P
         // 网页未认登录嫌疑），宿主侧先把预热跑起
         // 来不等源更新。本版本已失败记账则停试

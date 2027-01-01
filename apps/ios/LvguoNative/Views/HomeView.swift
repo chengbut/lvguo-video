@@ -543,7 +543,7 @@ struct HomeView: View {
         if store.currentModule?.manifest?.gridOnlyHome == true
             || store.currentModule?.manifest?
                 .hasOffHostPlayback == true {
-            // 网页播放源（爱优腾）无流可沉浸播，
+            // 网页播放源（多账号源）无流可沉浸播，
             // 强制网格，点条目进详情走官方网页，
             // 不进推荐流原生引擎报无地址
             stationMode = .grid
@@ -2721,7 +2721,7 @@ stickyCategoryBar
         loading = true
         errorText = nil
         defer { if generation == firstPageGeneration { loading = false } }
-        // 冷却期停刷（196 爱奇艺风云榜截图）：
+        // 冷却期停刷（196 官方源风云榜截图）：
         // 源说暂停约73秒，宿主下拉/重试/切回/
         // 冷启动都不再打，只显缓存/落盘旧榜+
         // 剩余秒数；到期下一次进页自动放行
@@ -2771,7 +2771,7 @@ stickyCategoryBar
                 await fillGridFirstScreen()
                 return
             }
-            // 源冷却/失败回空+警告（195 爱奇艺风云
+            // 源冷却/失败回空+警告（195 官方源风云
             // 榜分类截图）：192 只修了榜单页，首页
             // 分类仍拿空结果覆盖已有条目整页空白、
             // 还把空条目落盘污染冷启动缓存。现保留
@@ -3746,7 +3746,7 @@ enum PageDataCache {
 
     /// 源更新/卸载后失效该源全部页面缓存：旧版分类/
     /// 详情/搜索结果不许顶上新源（网飞猫旧推荐分类、
-    /// 爱优腾旧选集就是这么残留的），下次进页按新
+    /// 多账号源旧选集就是这么残留的），下次进页按新
     /// 源重拉；只清内存，不打网络
     static func invalidate(moduleId: String) {
         let prefix = moduleId + "|"
@@ -3870,7 +3870,7 @@ enum PageDataCache {
         var dict = UserDefaults.standard.dictionary(
             forKey: "pageCacheCooldown")
             as? [String: Double] ?? [:]
-        // cat/rank/triple/单源同榜冷却互通（196
+        // cat/rank/旧多账号源/单源同榜冷却互通（196
         // 核验）：迁移候选键全记，任一入口记的
         // 冷却另一入口都看得见；只延长不缩短
         let until = Date().timeIntervalSince1970 + seconds
@@ -3908,52 +3908,8 @@ enum PageDataCache {
         }
     }
 
-    /// 缓存键迁移候选（196 三源拆分）：旧
-    /// triple 的分类/榜单缓存迁到单源键——
-    /// module triple→tencent/iqiyi/youku，
-    /// 分类 iqiyi:rank↔rank、cat↔rank 互认。
-    /// 只读迁移不删旧键，triple 共存仍可用
     static func migratedKeys(for key: String) -> [String] {
-        var out = [key]
-        let parts = key.split(
-            separator: "|", maxSplits: 2,
-            omittingEmptySubsequences: false)
-            .map(String.init)
-        guard parts.count == 3 else { return out }
-        let moduleId = parts[0]
-        let kind = parts[1]
-        let name = parts[2]
-        guard ["tencent", "iqiyi", "youku"]
-            .contains(moduleId),
-              kind == "cat" || kind == "rank"
-        else { return out }
-        var names = [name]
-        if name.hasPrefix(moduleId + ":") {
-            names.append(String(
-                name.dropFirst(moduleId.count + 1)))
-        } else {
-            names.append(moduleId + ":" + name)
-        }
-        let isRankName = ["rank", moduleId + ":rank",
-                          "风云榜"].contains(name)
-        if isRankName {
-            names += ["rank", moduleId + ":rank",
-                      "风云榜"]
-        }
-        for legacyModule in [moduleId, "triple"] {
-            for legacyKind in isRankName
-                ? [kind, kind == "cat" ? "rank" : "cat"]
-                : [kind] {
-                for legacyName in names {
-                    let candidate = legacyModule + "|"
-                        + legacyKind + "|" + legacyName
-                    if !out.contains(candidate) {
-                        out.append(candidate)
-                    }
-                }
-            }
-        }
-        return out
+        [key]
     }
     /// 落盘旧榜兜底（192 榜单页/195 首页分类）：
     /// 第一页成功即落盘最小字段，冷启动/源冷却

@@ -40,7 +40,7 @@ struct OwnSyncTombstone: Equatable {
               let deletedAt = AppData.parseISODate(dict["deletedAt"])
         else { return nil }
         return OwnSyncTombstone(
-            // 墓碑键归一（193）：旧 triple 墓碑
+            // 墓碑键归一（193）：旧 旧多账号源 墓碑
             // 与新源条目同键，删除不复活不误杀
             dramaId: ModuleManifest
                 .canonicalDramaId(dramaId),

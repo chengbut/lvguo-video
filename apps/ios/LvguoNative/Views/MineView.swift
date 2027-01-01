@@ -35,11 +35,11 @@ struct MineView: View {
     /// 示的头像 + 账号名；多个模块时取第一个已登录
     /// 的，都没登录时为 nil
     @State private var loggedInProfile: ModuleAccountProfile?
-    /// 多账号槽位（爱优腾）：当前源各平台登录态，
+    /// 多账号槽位（多账号源）：当前源各平台登录态，
     /// refreshLoginProfile 从 status.accounts 填
     @State private var accountSlots: [ModuleAccountSlot] = []
     @State private var busyAccountId: String?
-    /// 正在刷新同步的平台槽位 id（爱优腾逐平台）
+    /// 正在刷新同步的平台槽位 id（多账号源逐平台）
     @State private var syncingAccountId: String?
     /// 账号资料刷新单飞：onAppear/切源/源更新/登录
     /// 关页可并发触发，status 只发一轮；在途时新请
@@ -105,7 +105,7 @@ struct MineView: View {
          slotId: String, slotName: String)?
     /// 头像昵称缺失已强制重试过的源（181 防循环）
     @State private var profileRetrySourceId: String?
-    /// 214 腾讯补回收自动触发防循环：每模块版本
+    /// 214 官方源补回收自动触发防循环：每模块版本
     /// 本次进页只自动开一次个人中心补回收，
     /// VIP 仍未知也不反复弹页打官方
     @State private var autoHarvestAttempted: Set<String> = []
@@ -409,7 +409,7 @@ struct MineView: View {
         }
         if ownAccount.isLoggedIn,
            sessionSync.needsKeyAlignment {
-            return "爱优腾免登待对齐，点开输入密码对齐"
+            return "多账号源免登待对齐，点开输入密码对齐"
         }
         if ownAccount.isLoggedIn {
             if let last = ownAccount.state.lastSyncAt {
@@ -686,7 +686,7 @@ struct MineView: View {
         }
     }
 
-    /// 多账号源账号区（爱优腾）：一行源名 + 逐
+    /// 多账号源账号区（多账号源）：一行源名 + 逐
     /// 平台行。状态未确认时用 manifest 声明的槽
     /// 位先摆行（头像/昵称待 status），但不摆登录
     /// 按钮——已登录平台不能在确认前误显「登录」
@@ -889,7 +889,7 @@ struct MineView: View {
             // 同步历史只认 history 能力（用户定：只有
             // 绿果/抖音带账号同步，其他源不显示）；
             // 抖音补声明 history 后显示
-            // 多账号源（爱优腾）不摆整源刷新同步行：
+            // 多账号源（多账号源）不摆整源刷新同步行：
             // 刷新同步+同步历史分到三平台各自统一
             if module.manifest?.hasHistoryCapability == true,
                module.manifest?.hasAccountSlots != true {
@@ -1060,20 +1060,6 @@ struct MineView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            // 原始过期旁账提示（222）：本地 cookie
-            // 垫到 180 天永远不过期，官方有效期到
-            // 了只能靠旁账说一声。只提示、入口就在
-            // 右边菜单里，不标失效不误杀
-            if slot.loggedIn,
-               let hint = SessionSyncCoordinator.shared
-                   .rawExpiryHint(
-                       moduleId: module.id,
-                       platform: slot.id) {
-                Text(hint)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-            }
         }
     }
 
@@ -1183,7 +1169,7 @@ struct MineView: View {
                 .exportAndPush(provider: provider)
         }
         // 无 history 能力的源不打 history 动作
-        // （181 triple『未知的账号操作：history』）：
+        // （181 旧多账号源『未知的账号操作：history』）：
         // 只刷新资料+推会话，明说不冒充同步历史
         guard module.manifest?.hasHistoryCapability == true
         else {
@@ -1738,19 +1724,6 @@ struct MineView: View {
             // 销死会话账（新关键 cookie 不该被旧账
             // 挡）；重新登录暂扣无论成败都在这结束
             // ——登上了推新会话，没登上补推墓碑
-            if loggedIn, !wasHarvestOnly, !slotId.isEmpty {
-                SessionSyncCoordinator.shared
-                    .noteRawCookieExpiry(
-                        moduleId: module.id,
-                        platform: slotId,
-                        structuredCookies:
-                            payload?["cookies"]
-                                as? [[String: Any]] ?? [])
-                SessionSyncCoordinator.shared
-                    .clearDeadSession(
-                        moduleId: module.id,
-                        platform: slotId)
-            }
             SessionSyncCoordinator.shared.endReloginHold(
                 moduleId: module.id, platform: slotId,
                 provider: provider)

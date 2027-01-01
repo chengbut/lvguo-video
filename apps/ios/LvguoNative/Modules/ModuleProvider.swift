@@ -14,7 +14,7 @@ struct ModuleAccountProfile {
     var followerCount: Int = 0
     var hasFollowingCount: Bool = false
     var hasFollowerCount: Bool = false
-    /// 多账号槽位状态（爱优腾）：status.accounts
+    /// 多账号槽位状态（多账号源）：status.accounts
     /// 与 manifest 声明合并后的结果
     var accounts: [ModuleAccountSlot] = []
 
@@ -676,7 +676,7 @@ struct ModuleProvider {
     /// refreshVip 结果一行日记（216）：旧版账号页
     /// 把返回值整段丢掉、点集前只记「已返回」，会
     /// 员查询到底是负缓存、官方拒了还是真查到，日
-    /// 记里分不出来。腾讯 1.1.8 的 refreshVip 走
+    /// 记里分不出来。官方源 1.1.8 的 refreshVip 走
     /// vipStatusFor，顶层 vipQuery 带 attempted/
     /// result/cat/httpStatus，宿主这侧拿得到，不用
     /// 源再补回传。cat/result 只留短标识字符，源给
@@ -758,7 +758,7 @@ struct ModuleProvider {
               dict["message"] == nil else { return nil }
         let loggedIn = (dict["loggedIn"] as? Bool) ?? false
         let count = (dict["historyCount"] as? Int) ?? 0
-        // 爱优腾 1.0.7：交回 cookie 无整组证据
+        // 多账号源 1.0.7：交回 cookie 无整组证据
         // 时源回 pending=true、loggedIn 不置真，
         // 日记明说待证据，不冒充登录成功
         let pending = (dict["pending"] as? Bool) ?? false
@@ -891,7 +891,7 @@ struct ModuleProvider {
     /// 该字段也按未实现处理。解包沿用 accountProfile
     /// 的方式（{ok,data} 信封或直接字典）
     /// 官方库源（193）：声明 librarySync 的源
-    /// （三单源/triple）账号动作是
+    /// （三单源/旧多账号源）账号动作是
     /// history/favorites 列表读 +
     /// setFavorite/progress 单条写回；
     /// 按能力判定不写死模块 id
@@ -1007,7 +1007,7 @@ struct ModuleProvider {
 
     /// 官方收藏拉取（193）：声明 favorites
     /// 能力的源才调 accountEntry("favorites")，
-    /// 不支持的源（腾讯/优酷）如实跳过不打
+    /// 不支持的源（官方源/官方源）如实跳过不打
     func officialFavorites(
         accountId: String = ""
     ) async -> Any? {
@@ -2004,7 +2004,7 @@ struct ModuleProvider {
             forKey: "accountSlots." + moduleId + "." + slotId)
     }
 
-    /// VIP/会员信号解析（triple 1.1.6 契约）：
+    /// VIP/会员信号解析（旧多账号源 1.1.6 契约）：
     /// 走 MemberVipInfo 统一口径（vip/member
     /// 对象优先、平铺别名补空，unknown/非会员/
     /// 过期绝不误判 VIP）。known=false 即
@@ -2064,7 +2064,7 @@ struct ModuleProvider {
     private func accountProfileUncached(
         accountPageIntent: Bool = false
     ) async -> ModuleAccountProfile? {
-        // 213 腾讯1.1.6：进账号页带intent，源才串行自愈查VIP；无intent零请求
+        // 213 官方源1.1.6：进账号页带intent，源才串行自愈查VIP；无intent零请求
         let statusPayload: [String: Any]? =
             accountPageIntent && manifest.hasVipSelfHealQuery
             ? ["intent": "accountPage"] : nil
@@ -2094,7 +2094,7 @@ struct ModuleProvider {
         if !statusSlots.isEmpty || !manifest.accountSlots.isEmpty {
             // status 原始槽位字典（VIP 对象纠正用）：
             // parseList 只认布尔 vip+非空 vipLabel，
-            // triple 的 vip/member 对象与「未知/非
+            // 旧多账号源 的 vip/member 对象与「未知/非
             // 会员」标签会被误判，这里按契约重判
             var statusRawById: [String: [String: Any]] = [:]
             for entry in (data["accounts"]
@@ -2291,7 +2291,7 @@ struct ModuleProvider {
                 }
                 merged[0] = slot
             }
-            // 先认 VIP（triple 1.1.6）：status 刷新
+            // 先认 VIP（旧多账号源 1.1.6）：status 刷新
             // 后对已登录槽位串行调 vipStatus，只读
             // 源本地缓存、不探活、不扇出；known 才
             // 合并进槽位（随后落快照），unknown/
@@ -2520,7 +2520,7 @@ struct ModuleProvider {
            scheme == "https" || scheme == "http" {
             profile.avatarURL = url
         }
-        // 多账号顶层头像缺失（爱优腾 status 顶层
+        // 多账号顶层头像缺失（多账号源 status 顶层
         // avatar 恒空、头像在槽位）：用首个已登录
         // 槽位头像补顶部卡，不编造
         if profile.avatarURL == nil,

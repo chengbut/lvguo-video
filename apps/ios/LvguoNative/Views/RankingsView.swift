@@ -342,7 +342,7 @@ struct RankingsView: View {
             let fresh = HomeView.deduped(result.items)
             if fresh.isEmpty, !items.isEmpty {
                 // 源冷却/失败回空列表+警告（192 日记
-                // #490 爱奇艺榜单）：保留缓存旧榜只
+                // #490 官方源榜单）：保留缓存旧榜只
                 // 摆警告横幅，绝不拿空结果覆盖缓存
                 // 整页空白；警告记日记留痕
                 if !result.warning.isEmpty {

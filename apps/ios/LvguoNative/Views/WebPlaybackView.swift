@@ -48,7 +48,7 @@ struct WebPlaybackView: View {
     @State private var chromeToken = 0
     @State private var toast: String?
     @State private var toastToken = 0
-    /// 宿主播放控件（203 优酷快进等正常操作
+    /// 宿主播放控件（203 官方源快进等正常操作
     /// 没有）：官方控件被 hints 藏掉、截流切
     /// 不进原生时底栏驱动页内 video，暂停/
     /// 快进退/拖进度/倍速齐全；状态由进度
@@ -137,7 +137,7 @@ struct WebPlaybackView: View {
     /// 页内播放（223）：与 WebView 的
     /// allowsInlineMediaPlayback 同一口径。选集/
     /// 连播/续播跳转只在这层开——系统全屏接管
-    /// 时（爱奇艺有 hints 且不截流）宿主在底下
+    /// 时（官方源有 hints 且不截流）宿主在底下
     /// 换集/seek 只会跟系统播放器打架，它能播
     /// 的形态一项不动
     private var inlinePlayback: Bool {
@@ -384,7 +384,7 @@ struct WebPlaybackView: View {
         if dur > 0, abs(webDur - dur) >= 0.5 {
             let firstDur = webDur <= 0
             webDur = dur
-            // 208 优酷底栏接通：时长晚到时
+            // 208 官方源底栏接通：时长晚到时
             // 整行再亮4秒，不等把手被发现；
             // 自动连播/锁定态不弹（223）
             if firstDur, !quietStart, !locked {
@@ -519,7 +519,7 @@ struct WebPlaybackView: View {
     /// 试看嫌疑）等 2.5 秒让官方先续——官方已续
     /// 到接近历史位或更远就不跳，别来回打架；
     /// 还停在开头附近才 seek 一次并记日记。分段
-    /// 下发（优酷）让开：seekFrac 只能跳本段，
+    /// 下发（官方源）让开：seekFrac 只能跳本段，
     /// 跳了也不是整集位置。试看标记 + 中短时长
     /// 双保险不跳（试看不写进度也不续播）
     private func maybeScheduleResume(
@@ -572,7 +572,7 @@ struct WebPlaybackView: View {
     /// 集尾自动连播（223，照原生口径）：设置
     /// autoAdvance 开着才连，最后一集不弹失败
     /// 式提示只唤控件。试看 ended 不连播（进度
-    /// 本就没写历史），分段 ended 是优酷段尾、
+    /// 本就没写历史），分段 ended 是官方源段尾、
     /// 官方播放器自己接下一段，宿主不插手。
     /// 位置离片尾太远的 ended 按误报丢（页面
     /// 可伪造；官方重置位置时拿本集最远位置
@@ -1128,7 +1128,7 @@ struct WebPlaybackView: View {
 /// 零尺寸子控制器的 viewDidAppear 等转场结束才来，
 /// 形态照 EdgeSwipeBackInstaller 的现成写法（它
 /// 同样靠 viewDidAppear 装边缘手势），不发明新桥。
-/// 系统全屏播放器（爱奇艺系统接管那层）盖住本页
+/// 系统全屏播放器（官方源系统接管那层）盖住本页
 /// 再退回来也会再走一次 viewDidAppear，横屏顺势
 /// 要回来；播放形态/线路/inline 一概不碰，这里
 /// 只报「本页又成顶层了」这一件事

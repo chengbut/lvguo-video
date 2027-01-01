@@ -2,7 +2,7 @@ import Foundation
 import Security
 import WebKit
 
-/// 网页 cookie 保守去重（216，腾讯原页恒 400 的
+/// 网页 cookie 保守去重（216，官方源原页恒 400 的
 /// 头号嫌疑是库越积越多）：源契约明说 required
 /// 只是校验名单、注入要全部已存 cookie，所以
 /// 这里绝不按名单删唯一名，只删两类浏览器本就
@@ -14,26 +14,6 @@ import WebKit
 /// cookie 的名+域+路径+值，少了或变了立刻从备份
 /// 恢复。cookie 值只进钥匙串和内存，日记只记条数
 enum WebCookieSlim {
-    /// 受保护名：腾讯源 1.1.8 txSlimCookieHeader
-    /// 的会话/设备名单 + vqq_ 前缀。源还没把这份
-    /// 名单声明成宿主契约字段，所以它在这里只当
-    /// 「删后必须逐条核对」的保护名单用，不当删除
-    /// 白名单；名单过时也只会少核对几条，不会多删
-    static let tencentProtectedNames: Set<String> = [
-        "main_login", "uin", "skey", "p_uin", "p_skey",
-        "pt2gguin", "ptcz", "ptisp", "ptui_loginuin",
-        "guid", "video_guid", "tvfe_boss_uuid",
-        "pgv_pvid", "pgv_info", "pgv_si",
-        "_qpsvr_localtk", "vqq_vuserid",
-        "vqq_access_token", "vqq_vusession",
-        "vqq_openid", "vqq_appid", "vqq_vupay",
-    ]
-
-    static func isProtected(_ name: String) -> Bool {
-        tencentProtectedNames.contains(name)
-            || name.hasPrefix("vqq_")
-    }
-
     /// 一条 cookie 的可恢复快照（只进钥匙串）
     struct Snapshot: Codable {
         var name: String

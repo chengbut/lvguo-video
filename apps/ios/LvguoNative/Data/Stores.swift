@@ -822,7 +822,7 @@ struct StationHistoryEntry: Identifiable {
     var dramaId: String = ""       // "source:sourceId"
     var source: String = ""        // 模块 id
     var sourceId: String = ""
-    /// 多账号平台（爱优腾 tencent/iqiyi/youku）：
+    /// 多账号平台（多账号源 各平台）：
     /// 历史/收藏按源+平台区分，同剧不同平台
     /// 各记各的
     var platform: String = ""
@@ -1014,8 +1014,8 @@ struct StationHistoryEntry: Identifiable {
     }
 
     /// 平台派生：播放/收藏建记录时没显式带
-    /// platform，从源内 id 前缀认（爱优腾
-    /// tencent:/iqiyi:/youku:），历史收藏按
+    /// platform，从源内 id 前缀认（多账号源
+    /// platform:/platform:/platform:），历史收藏按
     /// 源+平台区分不靠调用方逐处传
     mutating func normalizePlatform() {
         guard platform.isEmpty else { return }
@@ -1035,7 +1035,7 @@ struct StationHistoryEntry: Identifiable {
     /// 旧多账号记录归一（193）：source=旧源、
     /// platform/sourceId 前缀=某平台且该平台
     /// 单源已装时，source/dramaId 映射到单源
-    /// （triple:tencent:raw → tencent:tencent:
+    /// （旧多账号源:platform:raw → platform:platform:
     /// raw）。只映射归属不删字段；单源没装
     /// 原样保留，续播仍回旧源
     mutating func normalizeLegacySource() {
@@ -1143,7 +1143,7 @@ enum ModuleHistorySync {
             if sourceId.isEmpty { sourceId = "title:" + title }
             // 按源+平台区分：平台取条目声明或本次
             // 同步的平台；源内 id 没带平台前缀时补
-            // 上（爱优腾口径 tencent:<rawId>），同剧
+            // 上（多账号源口径 platform:<rawId>），同剧
             // 不同平台不串历史/收藏
             let declared = [
                 JSON.dictString(dict["platform"]),
@@ -1619,10 +1619,10 @@ final class HistoryStore: ObservableObject {
         self.dataDirectory = dataDirectory
         file = dataDirectory.appendingPathComponent("history.json")
         if let rows = AppData.readJSON(file) as? [Any] {
-            // 加载归一（193）：旧 triple 记录映射
+            // 加载归一（193）：旧 旧多账号源 记录映射
             // 到已装单源，与新源条目同键合并去重
             // （新者为准、收藏/最远进度取并集），
-            // triple 共存不重复显示、不丢收藏续播
+            // 旧多账号源 共存不重复显示、不丢收藏续播
             var byId: [String: StationHistoryEntry] = [:]
             for var entry in rows.compactMap({
                 ($0 as? [String: Any])
@@ -2413,7 +2413,7 @@ enum HistorySyncRunner {
         }
         // 共存防重复打官方（193）：多账号源的
         // 某平台已有单源装好时，该平台官方
-        // 历史只走单源一份，triple 跳过不双打
+        // 历史只走单源一份，旧多账号源 跳过不双打
         if let manifest = module.manifest,
            manifest.hasMultiAccount,
            !accountId.isEmpty,
@@ -2528,7 +2528,7 @@ enum HistorySyncRunner {
                 }
             }
             // 官方收藏追加一拉（193）：声明
-            // favorites 能力的源（爱奇艺）把
+            // favorites 能力的源（官方源）把
             // 官方收藏 favorite=true 合并进
             // 本机收藏；不支持的源 provider 内
             // 如实跳过不打接口。收藏条目零进度

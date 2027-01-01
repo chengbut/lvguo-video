@@ -2,8 +2,8 @@ import Foundation
 
 /// document-start 截流 hook（每 frame，含跨域
 /// iframe；JS 侧先按三家域收窄才装）：fetch/XHR
-/// 只读官方已发响应抽主流（优酷 m3u8_url、腾讯
-/// ul+fn+vkey 逐档配对、爱奇艺内嵌 #EXTM3U 清单
+/// 只读官方已发响应抽主流（官方源 m3u8_url、官方源
+/// ul+fn+vkey 逐档配对、官方源内嵌 #EXTM3U 清单
 /// 文本），clone 门控只扫小文本/JSON/清单；
 /// video src/MutationObserver/PerformanceObserver
 /// 补漏；广告守护递归静音本 frame 全部
@@ -13,9 +13,7 @@ enum WebStreamCaptureScript {
     /// 按当前平台生成 hook（cookie/截流隔离）：
     /// 只进本平台域 frame，别家 frame 不装 hook、
     /// 不回报流；原生桥再按账号槽位复验
-    static func source(accountId: String) -> String {
-        let domains = WebStreamCapture.domains(
-            for: accountId)
+    static func source(domains: [String]) -> String {
         let list = domains.map { "'\($0)'" }
             .joined(separator: ",")
         return template.replacingOccurrences(
@@ -39,7 +37,7 @@ function trialHere(){
   // 继续等正片。只回布尔，不回页面内容
   try{
     var scopes=document.querySelectorAll(
-      '[class*="player"],[class*="txp"],'+
+      '[class*="player"],'+
       '[id*="player"],[class*="pay"],'+
       '[class*="vip"],[class*="trial"]');
     for(var j=0;j<scopes.length&&j<24;j++){
@@ -84,7 +82,7 @@ function report(url,playlist){
     var key=(url||'')+'|'+(playlist
       ?playlist.length+':'+hashText(playlist):0);
     // 202 同址清单长大可重报：30 秒内去重，
-    // 过后重报给宿主重验整集主流（优酷分段
+    // 过后重报给宿主重验整集主流（官方源分段
     // 清单同址推进，旧版一址只报一次）
     var nowMs=Date.now();
     if(seen[key]&&nowMs-seen[key]<30000)return;
@@ -128,62 +126,13 @@ function scan(raw){
         }
       }
     }
-    // 腾讯 getvinfo 配对（181）：优先同对象内
-    // ul+fn+vkey 配对（按 },{ 切对象段逐段找），
-    // 三组独立正则同序配对在别处也出现 ul/fn
-    // 时会错位拼出假流；对象内配不到且三组数
-    // 量严格相等时才退同序配对，数量不等宁可
-    // 不拼（留网页，不拿错流切原生）
-    var paired=0;
-    var chunks=t.split(/\}\s*,\s*\{/);
-    for(var ci=0;ci<chunks.length&&paired<16;ci++){
-      var seg=chunks[ci];
-      if(seg.length>4000)continue;
-      var mu=/"ul"\s*:\s*"([^"]+)"/.exec(seg);
-      var mf=/"fn"\s*:\s*"([^"]+\.(?:mp4|m3u8))"/
-        .exec(seg);
-      if(!mu||!mf)continue;
-      var mv=/"(?:vkey|fvkey)"\s*:\s*"([^"]+)"/
-        .exec(seg);
-      var joined0=clean(mu[1]).replace(/\/?$/,'/')+
-        clean(mf[1]).replace(/^\//,'');
-      if(mv)joined0+=(joined0.indexOf('?')>=0
-        ?'&':'?')+'vkey='+clean(mv[1]);
-      if(/^https?:\/\//i.test(joined0)){
-        report(joined0,'');paired++;}
-    }
-    if(!paired){
-      var uls=[],fns=[],vks=[],mm;
-      var reUl=/"ul"\s*:\s*"([^"]+)"/g;
-      while((mm=reUl.exec(t))&&uls.length<16)
-        uls.push(mm[1]);
-      var reFn=/"fn"\s*:\s*"([^"]+\.(?:mp4|m3u8))"/g;
-      while((mm=reFn.exec(t))&&fns.length<16)
-        fns.push(mm[1]);
-      var reVk=/"(?:vkey|fvkey)"\s*:\s*"([^"]+)"/g;
-      while((mm=reVk.exec(t))&&vks.length<16)
-        vks.push(mm[1]);
-      if(uls.length&&uls.length===fns.length
-         &&(!vks.length||vks.length===fns.length)){
-        for(var ti=0;ti<uls.length;ti++){
-          var base=clean(uls[ti]),file=clean(fns[ti]);
-          var joined=base.replace(/\/?$/,'/')+
-            file.replace(/^\//,'');
-          if(vks[ti])joined+=
-            (joined.indexOf('?')>=0?'&':'?')+
-            'vkey='+clean(vks[ti]);
-          if(/^https?:\/\//i.test(joined))
-            report(joined,'');
-        }
-      }
-    }
   }catch(e){}
 }
 function relevant(u){
   var low=String(u||'').toLowerCase();
   // 分片/图片大响应不 clone 扫描，防拖垮播放与内存
   if(/\.(ts|m4s|m4a|aac|jpg|jpeg|png|webp|gif|woff2?)(\?|$)/.test(low))return false;
-  return /getvinfo|dash|ups|playlist|m3u8|vod|play|video|stream/.test(low);
+  return /dash|playlist|m3u8|vod|play|video|stream/.test(low);
 }
 try{
   var origFetch=window.fetch;
@@ -306,8 +255,8 @@ try{
 function adHere(){
   try{
     var els=document.querySelectorAll(
-      '[class*="txp_ad"],[class*="ad-container"],'+
-      '[class*="preroll"],[class*="iqp-ad"],'+
+      '[class*="ad-container"],'+
+      '[class*="preroll"],'+
       '[class*="player-ad"],[class*="video-ad"]');
     var adVis=false;
     for(var i=0;i<els.length;i++){
@@ -319,7 +268,7 @@ function adHere(){
     // 里出现「剩余x秒」就误判广告静音正片，
     // 且每 300ms 全页取文本拖帧
     var scopes=document.querySelectorAll(
-      '[class*="player"],[class*="txp"],'+
+      '[class*="player"],'+
       '[class*="ad"],[id*="player"]');
     for(var j=0;j<scopes.length&&j<24;j++){
       var tx=(scopes[j].innerText||'').slice(0,600);
@@ -334,7 +283,7 @@ function inAdContainer(el){
   var n=el;
   for(var i=0;i<6&&n;i++){
     var cls=String(n.className||'');
-    if(/txp_ad|ad-container|preroll|iqp-ad|player-ad|video-ad/
+    if(/ad-container|preroll|player-ad|video-ad/
         .test(cls))return true;
     n=n.parentElement;
   }
@@ -348,7 +297,7 @@ function muteOne(el,m,level){
   var dur=el.duration;
   if(m){
     if(dur&&isFinite(dur)&&dur>300)return;
-    // 201 优酷无声主因：旧版 knownShort
+    // 201 官方源无声主因：旧版 knownShort
     // （分段时长<=300）绕过 ad 容器/面积
     // 检查，全屏大画面正片只要 adHere 误判
     // 就被 muted+volume=0，且 volumechange
@@ -555,7 +504,7 @@ function trialHere(){
 function trialScan(){
   try{
     var scopes=document.querySelectorAll(
-      '[class*="player"],[class*="txp"],'+
+      '[class*="player"],'+
       '[id*="player"],[class*="pay"],'+
       '[class*="vip"],[class*="trial"]');
     for(var j=0;j<scopes.length&&j<24;j++){
@@ -623,7 +572,7 @@ setInterval(function(){
 },1000);
 // 229 seek 串行化+缓冲回报：旧版 seekBy/
 // seekFrac 直接写 currentTime，连拖几次就
-// 有几个远跳同时在途，txp 拉流层被叠着打，
+// 有几个远跳同时在途，官方播放器 拉流层被叠着打，
 // 228 真机拖到 14:40 后无声、WebContent 异
 // 常退出就在这个窗口。现一次在途、只留最
 // 新目标，seeked/canplay 清在途再发留下的
@@ -692,7 +641,7 @@ document.addEventListener('canplay',function(e){
 },true);
 try{
   window.addEventListener('message',function(e){
-    // 宿主控件通道（203 优酷快进等正常操作
+    // 宿主控件通道（203 官方源快进等正常操作
     // 没有）：官方控件被 hints 藏掉、截流切
     // 不进原生时宿主底栏驱动页内 video。
     // 只认本脚本的 lvguoCtl: 前缀，短广告
@@ -780,7 +729,7 @@ try{
 }
 
 /// 页面诊断探针（222 B 路日志补齐）：每 frame 装
-/// （腾讯 txp/优酷播放器常在子 frame，主框架探针
+/// （官方源 官方播放器/官方源播放器常在子 frame，主框架探针
 /// 读不到跨域内层，216 的画质自动选清没回报过
 /// 就是这个嫌疑）。宿主发 lvguoDiagReq:<kind>:<id>，
 /// 各 frame 自查并转发子 frame，结果经 lvguoDiag
@@ -846,7 +795,7 @@ function errScore(t){
   if(/试看|开通/.test(t))return 50;
   return 10;
 }
-// 命中文案常只是半句（#556/#558 爱奇艺恒报
+// 命中文案常只是半句（#556/#558 官方源恒报
 // 「试看6分钟，看完整版请」）：后半句在兄弟
 // 按钮里，父容器子节点多/太长又被上面的过滤
 // 挡掉。不是截断长度的问题，那行才 12 字。
@@ -947,7 +896,7 @@ function errorSnippets(){
 }
 // 登录钮观察（保守）：可见、文案整段就是登录
 // 入口的可点元素才算。旧版只认「登录/立即
-// 登录」，爱奇艺试看墙的按钮若写「登录观看/
+// 登录」，官方源试看墙的按钮若写「登录观看/
 // 登录/注册」就永远凑不成强轮（#556/#558 一条
 // 观察没报）；补这几个整段等值的入口文案，
 // 仍不做子串匹配——简介/评论里带登录二字的
@@ -986,7 +935,7 @@ function loginButtonSeen(){
 // 头像随后出来就能把误判掐掉。只认头像类
 // 节点和明确文案，「我的」这种导航词不算
 // 228 出处：判据本身没动（认哪些节点、尺寸门槛
-// 与 227 逐字同），但回报不再只有一个布尔。腾讯
+// 与 227 逐字同），但回报不再只有一个布尔。官方源
 // 桌面页评论区一排头像也能命中图片路，日记只记
 // 「头像=有」分不清是页头真登录还是评论头像一票
 // 否决了登录钮。现在带路（图片/文案）、命中总数、
@@ -1062,7 +1011,7 @@ function pageProbe(){
   o.errors=errs;
   o.paywall=pay;
   // 试看墙专属标记（「试看6分钟」这类带时长/
-  // 已结束的），跟泛付费墙分开报：爱奇艺强轮
+  // 已结束的），跟泛付费墙分开报：官方源强轮
   // 只认它，活会话非 VIP 页上的「开通会员」
   // 横幅不算试看墙，裁决侧拿它收紧判据
   o.trialWall=errs.some(function(t){
@@ -1198,7 +1147,7 @@ window.addEventListener('message',function(e){
   }catch(err){}
 });
 // 全屏进出（222）：inline 平台本应被封堵，
-// 爱奇艺走系统全屏，日志两边都记，行为不变。
+// 官方源走系统全屏，日志两边都记，行为不变。
 // video 事件走捕获，document 事件补网页全屏
 function fs(detail){
   var o=frameInfo();

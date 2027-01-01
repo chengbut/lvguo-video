@@ -409,9 +409,9 @@ struct OwnAccountView: View {
     /// 码重新登录一次即自动对齐并拉会话，之后免登
     private var keyAlignContent: some View {
             VStack(alignment: .leading, spacing: 8) {
-                Text("爱优腾跨端免登待对齐")
+                Text("多账号源跨端免登待对齐")
                     .font(.body.weight(.semibold))
-                Text("其他设备已登录的爱优腾会话还没同步到本机。输入绿果账号密码对齐一次，即可自动免登，之后不用再输。")
+                Text("其他设备已登录的多账号源会话还没同步到本机。输入绿果账号密码对齐一次，即可自动免登，之后不用再输。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 SecureField("绿果账号密码", text: $alignPassword)
@@ -448,7 +448,7 @@ struct OwnAccountView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("旧的跨端免登会话将作废，其他设备需重新登录腾讯/爱奇艺/优酷；本机已登录的不受影响。需先在上方输入绿果密码。")
+                Text("旧的跨端免登会话将作废，其他设备需重新登录各源账号；本机已登录的不受影响。需先在上方输入绿果密码。")
             }
     }
 
@@ -498,11 +498,11 @@ struct OwnAccountView: View {
             if aligned {
                 Haptics.success()
                 showNotice(
-                    "已对齐，爱优腾会话已同步，打开即免登",
+                    "已对齐，多账号源会话已同步，打开即免登",
                     isError: false)
             } else {
                 showNotice(
-                    "对齐未完成，爱优腾会话还没同步到本机，请重试",
+                    "对齐未完成，多账号源会话还没同步到本机，请重试",
                     isError: true)
             }
         } catch {

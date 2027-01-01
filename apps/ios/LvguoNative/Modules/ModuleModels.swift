@@ -109,7 +109,7 @@ struct DramaItem: Identifiable, Equatable {
     var id: String = ""        // "source:sourceId"
     var source: String = ""
     var sourceId: String = ""
-    /// 多账号平台（180 爱优腾 tencent/iqiyi/youku）
+    /// 多账号平台（180 多账号源 各平台）
     var platform: String = ""
     var title: String = ""
     var desc: String = ""
@@ -462,8 +462,8 @@ struct ChapterItem: Identifiable {
     /// 无标记为空串，选集格子据此挂徽标
     var paidBadge: String = ""
     /// 231 加密/试看标记（源透传，只标识不绕过）：
-    /// webTrialOnly=网页仅试看/无试看（腾讯 SVIP/
-    /// 付费集，DRM 加密 70013069.4 类），点集先
+    /// webTrialOnly=网页仅试看/无试看（官方源 SVIP/
+    /// 付费集，DRM 加密 DRM错误码 类），点集先
     /// 提示再进官方页；playbackNotice 是源给的
     /// 提示文案，空则宿主按徽标兜底。普通 VIP 集
     /// 源只标风险不标此项，不拿提示吓退
@@ -634,7 +634,7 @@ struct MediaVariant {
     }
 }
 
-/// 固定设备指纹（爱优腾 1.1.6 deviceFingerprint）：
+/// 固定设备指纹（多账号源 1.1.6 deviceFingerprint）：
 /// 每平台同一 deviceId 随绿果账号同步采纳，三端
 /// 共用同一桌面 UA/语言/时区/1280 视口，只占一个
 /// 网页终端名额。宿主只原样复用源给的指纹字段，
@@ -751,7 +751,7 @@ struct DeviceFingerprint: Equatable {
     }
 }
 
-/// 会员档位认到结果（爱优腾 1.1.6 先认 VIP）：
+/// 会员档位认到结果（多账号源 1.1.6 先认 VIP）：
 /// 源只认本地真信号缓存 24 小时，无真信号回
 /// tier="unknown"/known=false，宿主不猜、不探活。
 /// status 槽位/playbackInfo/webPlayback 的
@@ -1039,7 +1039,7 @@ struct MemberVipInfo: Equatable {
     }
 }
 
-/// 网页播放原生化提示（爱优腾 1.0.3 webNativeHints）：
+/// 网页播放原生化提示（多账号源 1.0.3 webNativeHints）：
 /// 源按平台给选择器，宿主在内嵌官方页注入 CSS/JS
 /// （藏导航/推荐/评论/下载横幅、自动播放、最高清、
 /// 全屏，只剩视频画面）+ preloadUrls 预连接 +
@@ -1068,7 +1068,7 @@ struct WebNativeHints: Equatable {
     var playerSelectors: [String] = []
     var videoSelectors: [String] = []
     var closeSelectors: [String] = []
-    /// 铺满 CSS（爱优腾 1.0.6 nativeHints.fillCss）：
+    /// 铺满 CSS（多账号源 1.0.6 nativeHints.fillCss）：
     /// 源给整段样式表（播放器容器 fixed 铺满 +
     /// video 100% contain），宿主 document-start
     /// 以 style 元素注入，防视频缩角落大面积黑屏。
@@ -1341,7 +1341,7 @@ struct WebNativeHints: Equatable {
     }
 }
 
-/// 登录二维码提示（爱优腾 1.0.5 qrLoginHints）：
+/// 登录二维码提示（多账号源 1.0.5 qrLoginHints）：
 /// loginPage.qrHints（loginQrHints 同内容别名）
 /// 给登录入口/扫码切换/二维码/刷新选择器 +
 /// 成功/失效文案与成功 cookie 候选名，宿主登录
@@ -1362,7 +1362,7 @@ struct LoginQrHints: Equatable {
     var enlargeQr: Bool = false
     var loginTriggerSelectors: [String] = []
     /// 入口选择器全 miss 时按文案找可点元素兜底
-    /// （爱优腾 1.0.8 爱奇艺 loginTriggerTexts：
+    /// （多账号源 1.0.8 官方源 loginTriggerTexts：
     /// 顶栏「立即登录/登录」，此前宿主没透传，
     /// 选择器对不上时弹窗永远打不开、二维码不出）
     var loginTriggerTexts: [String] = []
@@ -1372,7 +1372,7 @@ struct LoginQrHints: Equatable {
     var qrSelectors: [String] = []
     /// 二维码图/iframe 专用选择器（1.0.6 起源
     /// 已给，此前宿主没解析）：qrSelectors 全
-    /// miss 时兜底（腾讯 ptlogin iframe、爱奇艺
+    /// miss 时兜底（官方源 登录 iframe、官方源
     /// _qrImage_ 图）
     var qrImgSelectors: [String] = []
     var qrIframeSelectors: [String] = []
@@ -1393,11 +1393,11 @@ struct LoginQrHints: Equatable {
     /// 且须与成功文案或二维码消失综合判，
     /// 不凭单个 cookie 存在判登录（匿名态也可能有）
     var successCookieNames: [String] = []
-    /// 登录成功关键 cookie 整组证据（爱优腾
+    /// 登录成功关键 cookie 整组证据（多账号源
     /// 1.0.7 successHints.requiredCookieGroups）：
     /// 任一整组 cookie 全部在位且值为真实令牌
     /// 才算登录证据；单个关键 cookie、设备/
-    /// 统计 cookie（优酷 cookie2/__ysuid 等）
+    /// 统计 cookie（官方源 cookie2/__ysuid 等）
     /// 出现不算成功、不关页。源声明了整组
     /// 要求时，自动关页判定必须有整组证据，
     /// 成功文案/二维码消失只作互证不单独成立
@@ -1407,13 +1407,13 @@ struct LoginQrHints: Equatable {
     /// cookie 证据永不成立，只剩手动关页，
     /// 不回落旧宽松判定防假阳性）
     var requiredCookieGroupsDeclared: Bool = false
-    /// 登录弹窗放大 CSS（爱优腾 1.0.6
-    /// qrHints.loginCss）：腾讯桌面登录弹窗
+    /// 登录弹窗放大 CSS（多账号源 1.0.6
+    /// qrHints.loginCss）：官方源桌面登录弹窗
     /// 整页缩小，源给样式表把弹窗居中放大、
     /// iframe 定尺寸；宿主注入 style 元素。
     /// 清洗口径同 fillCss（WebNativeHints.cssText）
     var loginCss: String = ""
-    /// 源声明注入脚本（爱优腾 1.1.2
+    /// 源声明注入脚本（多账号源 1.1.2
     /// qrHints.injectScript，顶层同名别名）：
     /// 宿主只在登录页、且过 gated 三重门控
     /// （能力+域名+平台）+ autoOpenQr 显式
@@ -1448,7 +1448,7 @@ struct LoginQrHints: Equatable {
     /// 只认通用登录文案，不写平台专属逻辑
     var isGeneric: Bool = false
     /// 源 hints 没被采纳的原因（通用兜底时才有，
-    /// 只进日记）：日记 #558 爱奇艺写 version=2
+    /// 只进日记）：日记 #558 官方源写 version=2
     /// 整份被静默丢掉，主人三次登录页没二维码，
     /// 日记只看得见一排 0，分不清源没给还是宿主
     /// 拒了。只记门控结论与版本号这类标量，不记
@@ -1748,7 +1748,7 @@ struct LoginQrHints: Equatable {
         expectedPlatform: String
     ) -> (hints: LoginQrHints?, rejection: String) {
         // 认 version 1 和 2，与播放 hints 同口径
-        // （日记 #558：爱奇艺/腾讯 qrHints 写 2，
+        // （日记 #558：官方源/官方源 qrHints 写 2，
         // 这里只认 1 就把选择器/注入脚本/视口/
         // 整组证据全丢了，主人三次登录页没二维
         // 码；2 的字段就是本函数已解析的这套，
@@ -1916,7 +1916,7 @@ struct LoginQrHints: Equatable {
 /// 多线路聚合一条线（源 playbackLines 契约）：
 /// 源给有序自包含线路表，宿主按 priority 串行
 /// 试、每线用自带 UA、playable=false 排除线
-/// 绝不试（腾讯受限 embed 恒 400），switchOn
+/// 绝不试（官方源受限 embed 恒 400），switchOn
 /// 命中（http>=400/noVideo/trialSegment/
 /// shortSegment）切下一线，别并行探活防风控
 struct WebPlaybackLine: Equatable {
@@ -1933,13 +1933,13 @@ struct WebPlaybackLine: Equatable {
     /// 本线声明视口宽（源每线 viewportWidth/
     /// viewport.width，钳 320–2560，0=没给）。
     /// 旧宿主只读每线 userAgent、视口整段丢掉，
-    /// 爱奇艺 www 线声明的 1280 从没进过页面；
+    /// 官方源 www 线声明的 1280 从没进过页面；
     /// 现在解析留下来，用不用、哪条线用由
     /// 播放层按平台门控（见 WebPlaybackTarget
-    /// 的爱奇艺桌面线口径），其余平台不消费
+    /// 的官方源桌面线口径），其余平台不消费
     var viewportWidth: Int = 0
     /// 本线无画面超时（源每线 noVideoTimeoutMs，
-    /// 228）：腾讯/爱奇艺/优酷非 embed 线恒声明
+    /// 228）：官方源/官方源/官方源非 embed 线恒声明
     /// 20000，宿主全仓以前没读、硬编码 8 秒且从
     /// 发起加载起算，桌面重页面从没被给够时间就
     /// 被切走。0=没声明，播放层回落 8000；声明
@@ -1959,21 +1959,21 @@ struct ExternalPlayback: Equatable {
     var platform: String = ""
     var qualityLabel: String = ""
     var message: String = ""
-    /// 多账号平台 id（爱优腾 webPlayback.accountId）：
+    /// 多账号平台 id（多账号源 webPlayback.accountId）：
     /// 网页内重登后关页 pullSession 回传靠它，缺了
     /// 源会抛「缺少有效 accountId」、登录存不进去
     var accountId: String = ""
-    /// 该平台 cookie 域名（爱优腾 cookieDomains）：
+    /// 该平台 cookie 域名（多账号源 cookieDomains）：
     /// 回传会话时只交本平台 cookie，不把三家混交
     var cookieDomains: [String] = []
-    /// 会话已失效/需重登（爱优腾 1.0.2 被动标记）：
+    /// 会话已失效/需重登（多账号源 1.0.2 被动标记）：
     /// 页内提示 + 关页回传新会话，不后台探活
     var needsRelogin: Bool = false
     /// 官方页 UA（源 webPlayback.userAgent）：与登
     /// 录页同一 UA，cookie 指纹不分叉；源没给时宿
     /// 主用默认 UA
     var userAgent: String = ""
-    /// 原生化提示（爱优腾 1.0.3 nativeHints）：
+    /// 原生化提示（多账号源 1.0.3 nativeHints）：
     /// 内嵌页藏边框/自动播放/最高清/全屏，旧源 nil
     var nativeHints: WebNativeHints? = nil
     /// 无边框路线（1.0.4 borderlessPlayback）：
@@ -2008,7 +2008,7 @@ struct ExternalPlayback: Equatable {
     var localStream: LocalStreamContract? = nil
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
-        // 爱优腾源形状：顶层 type/playbackType="external"
+        // 多账号源源形状：顶层 type/playbackType="external"
         // + pageUrl/fallbackWebUrl，externalPlayback 对象
         // 内另给一份 webUrl/platform 等。对象在时以对象
         // 为主、顶层同名字段补空（对象内 appUrl 为空串
@@ -2135,7 +2135,7 @@ struct ExternalPlayback: Equatable {
                           "deeplink", "schemeUrl", "openUrl",
                           "iosScheme"])
         if ext.appURL == nil {
-            // app 子对象（爱优腾 app:{iosScheme,...}）
+            // app 子对象（多账号源 app:{iosScheme,...}）
             for source in dicts {
                 guard let app = source["app"] as? [String: Any]
                 else { continue }
@@ -2232,25 +2232,6 @@ struct ExternalPlayback: Equatable {
             ext.accountId = JSON.dictString(
                 hints["platform"] ?? hints["accountId"])
         }
-        // accountId 归一（185）：源给中文展示名/
-        // 别名时映射回槽位 id，截流门控精确匹配
-        // 不再静默不装 hook
-        if !["tencent", "iqiyi", "youku"]
-            .contains(ext.accountId) {
-            let raw = (ext.accountId + " " + ext.platform)
-                .lowercased()
-            if raw.contains("tencent") || raw.contains("腾讯")
-                || raw.contains("qq") {
-                ext.accountId = "tencent"
-            } else if raw.contains("iqiyi")
-                || raw.contains("qiyi")
-                || raw.contains("爱奇艺") {
-                ext.accountId = "iqiyi"
-            } else if raw.contains("youku")
-                || raw.contains("优酷") {
-                ext.accountId = "youku"
-            }
-        }
         ext.userAgent = firstText(["userAgent"])
         // cookieDomains 在 webPlayback 对象与顶层各
         // 给一份，取第一份非空；域名归一小写去点
@@ -2315,7 +2296,7 @@ struct ExternalPlayback: Equatable {
         // 预期时长（源 1.0.3 expectedDurationSec/
         // streamInfo/mainStream）：逐份候选认第一
         // 个正值，封顶 6 小时防脏数据钉死判定。
-        // 202 优酷无预期佐证：源字段名/单位漂移
+        // 202 官方源无预期佐证：源字段名/单位漂移
         // 时旧版只认整数秒两键，浮点串/毫秒值/
         // durationSec 别名全漏，预期到不了宿主。
         // 现认浮点与数字串，>6 小时且 <=6 小时
@@ -2406,14 +2387,7 @@ struct ExternalPlayback: Equatable {
         // 校验 http(s)+本平台域（accountId 已归一，
         // 异平台线剔除防 cookie 串台），priority
         // 排序（无 priority 按表序），去重封顶 6
-        let lineDomains: [String] = {
-            switch ext.accountId {
-            case "tencent": return ["qq.com"]
-            case "iqiyi": return ["iqiyi.com", "qiyi.com"]
-            case "youku": return ["youku.com"]
-            default: return []
-            }
-        }()
+        let lineDomains = ext.cookieDomains
         for source in dicts where ext.lines.isEmpty {
             for key in ["playbackLines", "lines",
                         "playLines"] {
@@ -2572,7 +2546,7 @@ struct MediaPlan {
     /// 锁集信息（DOUYIN_LOCKED）：有值即该集被锁，
     /// 播放路径零弹窗、只简短提示，不装载本计划
     var lockedInfo: LockedEpisodeInfo? = nil
-    /// 外部播放（爱优腾官方 App 路线）：源不给流，
+    /// 外部播放（多账号源官方 App 路线）：源不给流，
     /// 给官方 App 深链 + 网页兜底，宿主跳转打开，
     /// 画质/会员权益由官方 App 决定
     var external: ExternalPlayback? = nil
