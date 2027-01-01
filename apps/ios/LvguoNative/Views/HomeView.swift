@@ -1242,21 +1242,10 @@ stickyCategoryBar
         if !matched.isEmpty {
             hero = Array((matched + unmatched).prefix(10))
         } else {
-            // 1.0.7 评分先算一遍查表: 旧版比较器
-            // 内每比一次解析一遍 ratingText,
-            // O(n log n) 次字符串扫描
-            let scores = items.map(sourceScore)
-            hero = Array(items.enumerated()
-                .sorted { left, right in
-                    let leftScore = scores[left.offset]
-                    let rightScore = scores[right.offset]
-                    if leftScore != rightScore {
-                        return leftScore > rightScore
-                    }
-                    return left.offset < right.offset
-                }
-                .map(\.element)
-                .prefix(10))
+            // 1.0.8: 无豆瓣热度命中时按源自身
+            // 列表顺序 (源的热度序), 不再按源内
+            // 评分排序 (老板: 评分太假)
+            hero = Array(items.prefix(10))
         }
         let heroIds = Set(hero.map(\.id))
         let grid = matched.isEmpty
@@ -1956,37 +1945,6 @@ stickyCategoryBar
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.white.opacity(0.92))
                     .lineLimit(1)
-            }
-            // 评分徽章有才显不编：源评分与豆瓣评
-            // 分（build267 源内匹配才有）并排，
-            // 两者皆无整行不出
-            if !item.ratingText.isEmpty
-                || matchedRates[item.id] != nil {
-                HStack(spacing: 6) {
-                    if !item.ratingText.isEmpty {
-                        HStack(spacing: 4) {
-                            Image(systemName: "star.fill")
-                            Text(item.ratingText)
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 28)
-                        .background(
-                            Color.black.opacity(0.42),
-                            in: Capsule())
-                    }
-                    if let rate = matchedRates[item.id] {
-                        Text("豆瓣 "
-                            + String(
-                                format: "%.1f", rate))
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 28)
-                            .background(
-                                Color.green.opacity(0.85),
-                                in: Capsule())
-                    }
-                }
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
             }
             if !item.desc.isEmpty {
                 Text(item.desc)
@@ -3518,7 +3476,7 @@ private struct DramaCell: View, Equatable {
     private var subtitle: String {
         if wide {
             if !item.desc.isEmpty { return item.desc }
-            return [item.ratingText, item.year]
+            return [item.year]
                 .filter { !$0.isEmpty }
                 .joined(separator: " · ")
         }
@@ -3583,35 +3541,11 @@ private struct DramaCell: View, Equatable {
     /// 瓣优先）：豆瓣匹配评分绿徽章、否则源给
     /// 评分才显，压封面左上；两者皆无不占位
     /// 不假造
+    // 1.0.8 老板定: 评分太假, 封面评分徽章
+    // 摘掉, 推荐只按热度序
     @ViewBuilder
     private var ratingBadge: some View {
-        if let doubanRate {
-            Text("豆瓣 "
-                + String(format: "%.1f", doubanRate))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                    Color.green.opacity(0.85),
-                    in: RoundedRectangle(cornerRadius: 6))
-                .padding(8)
-                .allowsHitTesting(false)
-        } else if !item.ratingText.isEmpty {
-            HStack(spacing: 2) {
-                Image(systemName: "star.fill")
-                Text(item.ratingText)
-            }
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                Color.black.opacity(0.45),
-                in: RoundedRectangle(cornerRadius: 6))
-            .padding(8)
-            .allowsHitTesting(false)
-        }
+        EmptyView()
     }
 
     private var titleText: some View {
@@ -4201,7 +4135,7 @@ enum DoubanRecommend {
     private static let ratesKey = "doubanRecommendRates.v1"
     private static let savedAtKey =
         "doubanRecommendRatesSavedAt.v1"
-    private static let ttl: TimeInterval = 6 * 3600
+    private static let ttl: TimeInterval = 30 * 60
 
     /// 6 小时内缓存（冷启动种子同步读）
     static func freshCachedRates() -> [String: Double]? {
@@ -4285,15 +4219,18 @@ enum DoubanRecommend {
               let subjects = root["subjects"]
                 as? [[String: Any]]
         else { return nil }
+        // 1.0.8 老板定: 推荐按最新热度, 不按
+        // 评分。豆瓣热门榜顺序即热度序, 名次
+        // 换算热度分 (越靠前越高), 评分字段
+        // 不再参与排序也不展示
         var rates: [String: Double] = [:]
-        for subject in subjects {
-            guard let title = subject["title"] as? String,
-                  let rateText = subject["rate"] as? String,
-                  let rate = Double(rateText), rate > 0
+        for (index, subject) in subjects.enumerated() {
+            guard let title = subject["title"] as? String
             else { continue }
             let key = SharedLibrary.normalizeTitle(title)
             guard !key.isEmpty else { continue }
-            rates[key] = max(rates[key] ?? 0, rate)
+            let heat = Double(subjects.count - index)
+            rates[key] = max(rates[key] ?? 0, heat)
         }
         return rates.isEmpty ? nil : rates
     }

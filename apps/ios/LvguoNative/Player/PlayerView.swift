@@ -2213,7 +2213,7 @@ struct PlayerPage: View {
             // 比例改胶囊后首屏内容大幅变矮，初始档位
             // 由 .medium 降到 0.45 高，其余区段上滑
             // 到 .large 看全
-            .presentationDetents([.fraction(0.45), .large])
+            .presentationDetents([.fraction(0.38), .large])
             .onAppear {
                 Haptics.tap()
                 loadSharedVariantsIfNeeded()
@@ -7035,19 +7035,19 @@ struct PlaybackSettingsSheet: View {
                         ForEach(
                             qualityOptionGroups(qualityOptions)
                         ) { group in
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 if !group.sourceName.isEmpty {
                                     Text(group.sourceName)
-                                        .font(.title3.weight(.semibold))
+                                        .font(.footnote.weight(.semibold))
                                         .lineLimit(1)
                                 }
                                 LazyVGrid(
                                     columns: [
-                                        GridItem(.flexible(), spacing: 8),
-                                        GridItem(.flexible(), spacing: 8),
-                                        GridItem(.flexible(), spacing: 8),
+                                        GridItem(.flexible(), spacing: 6),
+                                        GridItem(.flexible(), spacing: 6),
+                                        GridItem(.flexible(), spacing: 6),
                                     ],
-                                    spacing: 8
+                                    spacing: 6
                                 ) {
                                     ForEach(group.options) { option in
                                         chipButton(
@@ -7060,8 +7060,8 @@ struct PlaybackSettingsSheet: View {
                                 }
                             }
                             .listRowInsets(EdgeInsets(
-                                top: 8, leading: 16,
-                                bottom: 8, trailing: 16))
+                                top: 4, leading: 16,
+                                bottom: 4, trailing: 16))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                         }
@@ -7099,7 +7099,7 @@ struct PlaybackSettingsSheet: View {
                             : "A \(clockText(engine.abA ?? 0))") {
                             engine.setPointA()
                         }
-                        .frame(minWidth: 64, minHeight: 44)
+                        .frame(minWidth: 64, minHeight: 36)
                         .contentShape(Rectangle())
                         Spacer()
                         Button(engine.abB == nil
@@ -7107,7 +7107,7 @@ struct PlaybackSettingsSheet: View {
                             : "B \(clockText(engine.abB ?? 0))") {
                             engine.setPointB()
                         }
-                        .frame(minWidth: 64, minHeight: 44)
+                        .frame(minWidth: 64, minHeight: 36)
                         .contentShape(Rectangle())
                         .disabled(engine.abA == nil)
                         // 未设 A 点时 B 点禁用须看得出来
@@ -7119,7 +7119,7 @@ struct PlaybackSettingsSheet: View {
                             Button("清除", role: .destructive) {
                                 engine.clearAB()
                             }
-                            .frame(minWidth: 64, minHeight: 44)
+                            .frame(minWidth: 64, minHeight: 36)
                             .contentShape(Rectangle())
                         }
                     }
@@ -7132,7 +7132,7 @@ struct PlaybackSettingsSheet: View {
                         Text("截图")
                             .frame(
                                 maxWidth: .infinity,
-                                minHeight: 44,
+                                minHeight: 36,
                                 alignment: .leading
                             )
                             .contentShape(Rectangle())
@@ -7151,7 +7151,7 @@ struct PlaybackSettingsSheet: View {
                         Text("无可用字幕")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
-                            .frame(minHeight: 44)
+                            .frame(minHeight: 36)
                     } else {
                         ForEach(engine.subtitleOptions) { option in
                             checkRow(title: option.title, checked: option.selected) {
@@ -7165,7 +7165,7 @@ struct PlaybackSettingsSheet: View {
                 }
                 Section("弹幕") {
                     Toggle("显示弹幕", isOn: $danmakuPreferences.enabled)
-                        .frame(minHeight: 44)
+                        .frame(minHeight: 36)
                     // 本集无弹幕数据时明示：旧版开关照常
                     // 可拨、画面毫无变化，像开关坏了。
                     // 开关本身保留可拨（它是跨集偏好，
@@ -7180,7 +7180,7 @@ struct PlaybackSettingsSheet: View {
                         )
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .frame(minHeight: 44)
+                        .frame(minHeight: 36)
                     }
                     Button {
                         showDanmakuSettings = true
@@ -7188,7 +7188,7 @@ struct PlaybackSettingsSheet: View {
                         Text("弹幕设置…")
                             .frame(
                                 maxWidth: .infinity,
-                                minHeight: 44,
+                                minHeight: 36,
                                 alignment: .leading
                             )
                             .contentShape(Rectangle())
@@ -7204,7 +7204,7 @@ struct PlaybackSettingsSheet: View {
                         Text("无可用音轨")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
-                            .frame(minHeight: 44)
+                            .frame(minHeight: 36)
                     } else {
                         ForEach(engine.audioOptions) { option in
                             checkRow(title: option.title, checked: option.selected) {
@@ -7248,7 +7248,7 @@ struct PlaybackSettingsSheet: View {
                         Label("小窗播放", systemImage: "pip.enter")
                             .frame(
                                 maxWidth: .infinity,
-                                minHeight: 44,
+                                minHeight: 36,
                                 alignment: .leading
                             )
                             .contentShape(Rectangle())
@@ -7259,7 +7259,7 @@ struct PlaybackSettingsSheet: View {
                         Label("锁定屏幕", systemImage: "lock")
                             .frame(
                                 maxWidth: .infinity,
-                                minHeight: 44,
+                                minHeight: 36,
                                 alignment: .leading
                             )
                             .contentShape(Rectangle())
@@ -7308,7 +7308,7 @@ struct PlaybackSettingsSheet: View {
                 .font(.callout.monospacedDigit())
                 .frame(width: 40, alignment: .trailing)
         }
-        .frame(minHeight: 44)
+        .frame(minHeight: 36)
     }
 
     /// 选项胶囊组（优化轮 ⑳）：倍速/清晰度/画面比
@@ -7320,15 +7320,15 @@ struct PlaybackSettingsSheet: View {
     ) -> some View {
         LazyVGrid(
             columns: [
-                GridItem(.adaptive(minimum: 72), spacing: 8)
+                GridItem(.adaptive(minimum: 62), spacing: 6)
             ],
             alignment: .leading,
-            spacing: 8,
+            spacing: 6,
             content: content
         )
         .listRowInsets(
             EdgeInsets(
-                top: 8, leading: 16, bottom: 8, trailing: 16
+                top: 4, leading: 16, bottom: 4, trailing: 16
             )
         )
         .listRowBackground(Color.clear)
@@ -7340,11 +7340,11 @@ struct PlaybackSettingsSheet: View {
     ) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.subheadline.weight(
+                .font(.footnote.weight(
                     selected ? .semibold : .regular
                 ))
                 .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .frame(maxWidth: .infinity, minHeight: 36)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -7373,7 +7373,7 @@ struct PlaybackSettingsSheet: View {
                         .fontWeight(.semibold)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(maxWidth: .infinity, minHeight: 36)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

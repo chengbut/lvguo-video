@@ -1582,7 +1582,6 @@ struct DramaDetailView: View {
             ("年份", drama.year),
             ("类型", drama.typeName),
             ("时长", drama.durationText),
-            ("评分", drama.ratingText),
             ("集数", drama.totalEpisodes > 0
                 ? "共 \(drama.totalEpisodes) 集" : ""),
             ("来源", provider.manifest.name),

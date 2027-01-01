@@ -988,7 +988,23 @@ final class MagnetPlaybackCoordinator {
                             + "\(tracker)")
                     return
                 }
-                for peer in peers.prefix(100) {
+                DiaryStore.shared.add(
+                    "磁力引擎：系统announce拿到"
+                        + "\(peers.count)个节点，开始注入 "
+                        + "\(tracker)")
+                // 1.0.8: 去重封顶 20, 逐个查代次,
+                // 退出/stop 后立即停注入, 不与
+                // removeTorrent 竞态 (1.0.7 闪退嫌疑)
+                var seenPeers = Set<String>()
+                for peer in peers where seenPeers.count < 20 {
+                    let key = peer.host + ":\(peer.port)"
+                    guard seenPeers.insert(key).inserted
+                    else { continue }
+                    self.lock.lock()
+                    let stillCurrent =
+                        self.generation == gen
+                    self.lock.unlock()
+                    guard stillCurrent else { return }
                     // 无条件注入：MAGNET_PIECE_DEADLINES
                     // 全树无定义（ci-build/pbxproj 均未设），
                     // 原守卫使 connectPeer 成死代码、拿到
@@ -998,8 +1014,7 @@ final class MagnetPlaybackCoordinator {
                         peer.host, port: peer.port)
                 }
                 DiaryStore.shared.add(
-                    "磁力引擎：系统announce拿到"
-                        + "\(peers.count)个节点已注入 "
+                    "磁力引擎：系统announce节点注入完成 "
                         + "\(tracker)")
             }.resume()
         }
@@ -1088,6 +1103,11 @@ final class MagnetPlaybackCoordinator {
                 var sawDigit = false
                 while idx < bytes.count,
                       bytes[idx] >= 48, bytes[idx] <= 57 {
+                    // 1.0.8: 长度数字过长会 Int 溢出
+                    // 直接闪退，超 9 位判坏响应
+                    guard length < 100_000_000 else {
+                        return []
+                    }
                     length = length * 10
                         + Int(bytes[idx] - 48)
                     sawDigit = true

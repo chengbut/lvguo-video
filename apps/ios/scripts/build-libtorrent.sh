@@ -224,8 +224,16 @@ addition = """- (void)setPieceDeadline:(NSInteger)piece deadlineMs:(NSInteger)de
     [self performOperation:@"connectPeer" action:^(lt::torrent_handle const &handle) {
         boost::system::error_code ec;
         auto addr = boost::asio::ip::make_address(hostStr, ec);
-        if (ec) { return; }
-        handle.connect_peer(lt::tcp::endpoint(addr, static_cast<unsigned short>(port)));
+        if (ec || port <= 0 || port > 65535) { return; }
+        // 1.0.8: connect_peer on a removed/invalid
+        // handle throws lt::system_error; uncaught
+        // C++ exception across ObjC = instant crash
+        // (boss 1.0.7 tap-play crash suspect). Never
+        // let it escape.
+        try {
+            if (!handle.is_valid()) { return; }
+            handle.connect_peer(lt::tcp::endpoint(addr, static_cast<unsigned short>(port)));
+        } catch (...) { }
     }];
 }
 
