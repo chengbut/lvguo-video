@@ -81,36 +81,6 @@
       "size": 21131
     },
     {
-      "id": "tencent",
-      "name": "腾讯视频",
-      "version": "1.1.22",
-      "description": "腾讯源1.1.17 cKey测试版:getinfo带离线cKey(encryptVer=7.1)+tm+appver,固定指纹,defn封顶fhd,diag带ckKey标记。含1.1.16全部。device-unverified待真机验。",
-      "adult": false,
-      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/tencent.zip",
-      "sha256": "f3ba652b12b56ae5475cea541df8484b55fc463b8ce365fc29d799c55336fa55",
-      "size": 142168
-    },
-    {
-      "id": "iqiyi",
-      "name": "iqiyi",
-      "version": "1.1.4",
-      "description": "爱奇艺源 1.1.4（日记 #557/#558）：qrHints version 改回 1，iOS 登录页才有二维码可扫；退出墓碑先比时刻，续期只在关键 cookie 变化时打版本，治旧会话被同步复活。device-unverified。",
-      "adult": false,
-      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/iqiyi.zip",
-      "sha256": "a43cbcaf8b250ced141623e9b7245c46fa5635caae9eb94665bca2665625440b",
-      "size": 118403
-    },
-    {
-      "id": "youku",
-      "name": "youku",
-      "version": "1.1.3",
-      "description": "优酷源 1.1.2 诊断版：本地流从没成功过，这版给点播本来就发的那一次取流请求装上诊断行（官方错误码/流字段/逐集权益/负缓存标记，零新增探测、请求形态没改），修登录提示 version 改回 1、cookie 七域膨胀、逐集 VIP、失效同步、墓碑复活、原页节目上下文、试看守卫。能播的 embed 线一项没动，不承诺本地正片。device-unverified。",
-      "adult": false,
-      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/youku.zip",
-      "sha256": "dc6b8c9f5f90fb49b76e73f9de7c96b4dc9adfaebb220f316207d7d79527896a",
-      "size": 115169
-    },
-    {
       "id": "dsxys",
       "name": "大师兄影视",
       "version": "1.0.1",
