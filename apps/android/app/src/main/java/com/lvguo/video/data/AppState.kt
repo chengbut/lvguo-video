@@ -4242,8 +4242,10 @@ class AppState(context: Context) {
         val results: List<Pair<List<DramaItem>, Boolean>?> =
             coroutineScope {
             members.map { member ->
-                async(Dispatchers.IO) {
-                    runCatching {
+                async<Pair<List<DramaItem>, Boolean>?>(
+                    Dispatchers.IO,
+                ) {
+                    runCatching<Pair<List<DramaItem>, Boolean>?> {
                         val profile = SourceProfiles.of(member)
                         withTimeoutOrNull(profile.timeoutMs) {
                             val engine = moduleStore
@@ -4251,7 +4253,7 @@ class AppState(context: Context) {
                                 ?: return@withTimeoutOrNull
                                     emptyList<DramaItem>() to false
                             val cats = runCatching {
-                                engine.categories()
+                                engine?.categories() ?: emptyList()
                             }.getOrDefault(emptyList())
                             val targets = if (unified == "全部") {
                                 listOfNotNull(
@@ -4328,7 +4330,7 @@ class AppState(context: Context) {
         page: Int, kind: String,
     ): Pair<List<UiDrama>, Boolean> {
         if (kind == "热门榜单") {
-            val ranked = coroutineScope {
+            val ranked: List<UiDrama> = coroutineScope {
                 activeGroupMembers().map { member ->
                     async(Dispatchers.IO) {
                         runCatching {
@@ -4347,7 +4349,7 @@ class AppState(context: Context) {
                                         cacheAndMap(it.drama)
                                     }
                             } ?: emptyList()
-                        }.getOrDefault(emptyList())
+                        }.getOrDefault(emptyList<UiDrama>())
                     }
                 }.map { it.await() }.flatten()
             }
