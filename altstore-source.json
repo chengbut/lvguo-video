@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "292",
+          "date": "2027-01-02",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.21-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.21(292)：磁力节点轮换注入未试批次。Mac本地编直传。真机未验",
+          "size": 17866078,
+          "version": "1.0.21"
+        },
+        {
           "buildVersion": "291",
           "date": "2027-01-02",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.20-ios-unsigned-noext.ipa",
