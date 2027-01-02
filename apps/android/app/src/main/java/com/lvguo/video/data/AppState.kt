@@ -4222,7 +4222,8 @@ class AppState(context: Context) {
         }
         val members = activeGroupMembers()
         if (members.isEmpty()) return emptyList<UiDrama>() to false
-        val results = coroutineScope {
+        val results: List<Pair<List<DramaItem>, Boolean>?> =
+            coroutineScope {
             members.map { member ->
                 async(Dispatchers.IO) {
                     runCatching {
@@ -4230,7 +4231,8 @@ class AppState(context: Context) {
                         withTimeoutOrNull(profile.timeoutMs) {
                             val engine = moduleStore
                                 .engineFor(member)
-                                ?: return@withTimeoutOrNull null
+                                ?: return@withTimeoutOrNull
+                                    emptyList<DramaItem>() to false
                             val cats = runCatching {
                                 engine.categories()
                             }.getOrDefault(emptyList())
