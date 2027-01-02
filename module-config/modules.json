@@ -103,12 +103,12 @@
     {
       "id": "magnetagg",
       "name": "磁力聚合",
-      "version": "1.0.14",
+      "version": "1.0.15",
       "description": "磁力聚合源 1.0.14：搜索/首页封面修复，中转条目直带封面+中文名、封面全走中转域名、补图扩到前48卡、清旧无图缓存。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "7cdc3cd9b6c56b56de0f895372c72e03627036cd0f512089242fc5419babf6d6",
-      "size": 42450
+      "sha256": "b13622a9463ebe1f731af81a0f98ec30401d7fdbc26a1d8ef1684b6841bd02c5",
+      "size": 42617
     }
   ]
 }
