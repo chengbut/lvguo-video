@@ -109,6 +109,16 @@
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
       "sha256": "e6107a837616cbe595b95445986982c5cb7016272739c9cb4cc2777cec3d3603",
       "size": 42964
+    },
+    {
+      "id": "omofun",
+      "name": "动漫共和国",
+      "version": "1.0.0",
+      "description": "动漫共和国源 1.0.0：日漫/国漫/动画/剧场/特摄/美漫分类、搜索、详情多线路取流，免登录。真机未验。",
+      "adult": false,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/omofun.zip",
+      "sha256": "6f915870762a87689e58cdfd357d501b33680304626dd749e5a2a4434adabdfc",
+      "size": 7971
     }
   ]
 }
