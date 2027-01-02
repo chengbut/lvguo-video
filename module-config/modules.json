@@ -103,12 +103,12 @@
     {
       "id": "magnetagg",
       "name": "磁力聚合",
-      "version": "1.0.12",
-      "description": "磁力聚合源 1.0.12：修搜索/首页站序（BitSearch已死移出、BT4G提前、Nyaa限额防灌满）；简体中文名、全站聚合、最高画质封面。真机未验。",
+      "version": "1.0.13",
+      "description": "磁力聚合源 1.0.13：服务器聚合中转代查9站（新接TorrentCSV/蜜柑计划）、中文名转英文搜索、多站标注不再只显海盗湾。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "3f587afe3091f57fbd4be774cfa4d72fdd1bfaf12285ee109303ad7c970f75cd",
-      "size": 41617
+      "sha256": "1e5b72a87ab1178dab244c408b652d81bbd475846787f5bba7f03d111cfad255",
+      "size": 42417
     }
   ]
 }
