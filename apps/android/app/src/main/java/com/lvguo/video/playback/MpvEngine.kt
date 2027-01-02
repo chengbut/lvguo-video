@@ -397,6 +397,14 @@ class MpvEngine private constructor(
         setOption("deinterlace", "no")
         setOption("hdr-compute-peak", "no")
         setOption("ao", "audiotrack")
+        // 杜比直通全景声：spdif 直通 AC3/EAC3/DTS，
+        // 设备不支持 mpv 自动回落解码
+        if (PlaybackTuning.dolbyPassthrough) {
+            setOption(
+                "audio-spdif", "ac3,eac3,dts,dts-hd,truehd",
+            )
+            setOption("audio-channels", "auto-safe")
+        }
         setOption("audio-buffer", "0.5")
         // 不走 curl 流：其 TLS CA 包在 Android 上不可靠，
         // FFmpeg lavf 的 http/https 已够用
@@ -1302,6 +1310,21 @@ class MpvEngine private constructor(
      */
     private fun applyCacheProfile(preload: Boolean) {
         when {
+            // 原盘大缓存流畅：120s/256MiB 深垫子
+            // （低端机减半防 OOM）
+            !preload && PlaybackTuning.remuxMode -> {
+                if (lowEndCache) {
+                    setOption("cache-secs", "60")
+                    setOption("demuxer-max-bytes", "96MiB")
+                    setOption("demuxer-max-back-bytes", "8MiB")
+                    setOption("demuxer-readahead-secs", "60")
+                } else {
+                    setOption("cache-secs", "120")
+                    setOption("demuxer-max-bytes", "256MiB")
+                    setOption("demuxer-max-back-bytes", "16MiB")
+                    setOption("demuxer-readahead-secs", "120")
+                }
+            }
             preload -> {
                 setOption("cache-secs", "5")
                 setOption("demuxer-max-bytes", "8MiB")
@@ -1490,6 +1513,15 @@ class MpvEngine private constructor(
             mpv.setPropertyInt("brightness", brightness)
             mpv.setPropertyInt("contrast", contrast)
             mpv.setPropertyInt("saturation", saturation)
+            // 527 超分锐化：mpv vf unsharp 轻锐化，
+            // 关则摘滤镜；失败静默不挡播
+            if (PlaybackTuning.superResolutionSharpen) {
+                mpv.setPropertyString(
+                    "vf", "lavfi=[unsharp=5:5:0.8:5:5:0.0]",
+                )
+            } else {
+                mpv.setPropertyString("vf", "")
+            }
         }
     }
 

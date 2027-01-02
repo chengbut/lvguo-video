@@ -273,6 +273,22 @@ data class UiSettings(
     /** 506 共用历史与收藏勾选源（默认网飞猫+大师兄）。 */
     val sharedHistorySources: Set<String> =
         setOf("ncat", "dsxys"),
+    /** 527 合并源分组：当前分组 video/short，一键切换。 */
+    val activeSourceGroup: String = "video",
+    /** 分组一「绿果视频」成员（资源界面设置可改）。 */
+    val groupVideoSources: List<String> =
+        listOf("ncat", "dsxys", "omofun"),
+    /** 分组二「绿果短剧」成员（资源界面设置可改）。 */
+    val groupShortSources: List<String> =
+        listOf("lvguo", "xifan"),
+    /** 画质超分锐化开关（播放器画面增强，默认关）。 */
+    val superResolutionSharpen: Boolean = false,
+    /** 缓冲档位 auto/fast/balanced/deep（借 guoapp 思路）。 */
+    val bufferTier: String = "auto",
+    /** 原盘优先：同剧优先原盘/蓝光/4K 线路。 */
+    val remuxPriority: Boolean = true,
+    /** 杜比直通全景声：优先 AC3/EAC3/Atmos 音轨直通。 */
+    val dolbyPassthrough: Boolean = true,
 )
 
 /** iOS 截图同款浅灰大卡底色（亮 #E9E9EE 量级、暗提一档保层次）。 */
@@ -1263,7 +1279,7 @@ fun HistoryScreen(
             ) {
                 if (sourceName.isNotBlank()) {
                     Text(
-                        "当前源：$sourceName", fontSize = 12.sp,
+                        "当前分组：$sourceName", fontSize = 12.sp,
                         color = tvSubColor(),
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -5373,7 +5389,7 @@ fun MineScreen(
         // 取消勾选只拆分显示不删记录，重新勾选恢复。
         MineEntryCard(
             modifier = tvCardOffsetModifier("共用"),
-            kind = "appearance", title = "共用历史与收藏",
+            kind = "appearance", title = "合并源分组（共用历史与收藏）",
             subtitle = if (settings.sharedHistorySources.isEmpty()) {
                 "未勾选，各源历史与收藏严格隔离"
             } else {
@@ -5388,7 +5404,7 @@ fun MineScreen(
         ) {
             SectionTitle("勾选共用的源（可多选）")
             Text(
-                "勾选的源之间共用历史与收藏（含进度），换源可见同剧记录；" +
+                "分组设置在「资源」页；此处勾选为旧共用口径，历史/收藏现按当前分组合并显示；" +
                     "未勾选的源严格隔离。取消勾选不会删除记录。",
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -5442,6 +5458,47 @@ fun MineScreen(
                     if (expandedSection == "播放") null else "播放"
             },
         ) {
+            SwitchRow(
+                "原盘优先",
+                "同剧优先原盘/蓝光/4K 线路，原盘大缓存保流畅",
+                settings.remuxPriority,
+            ) {
+                onSettingsChange(settings.copy(remuxPriority = it))
+            }
+            SwitchRow(
+                "杜比直通全景声",
+                "优先杜比 AC3/EAC3/Atmos 音轨直通输出（设备支持时）",
+                settings.dolbyPassthrough,
+            ) {
+                onSettingsChange(
+                    settings.copy(dolbyPassthrough = it),
+                )
+            }
+            SwitchRow(
+                "画质超分锐化",
+                "开启后播放画面做锐化增强（低清源更清晰，耗电略增）",
+                settings.superResolutionSharpen,
+            ) {
+                onSettingsChange(
+                    settings.copy(superResolutionSharpen = it),
+                )
+            }
+            SectionTitle("缓冲档位")
+            listOf(
+                "auto" to "自动（按设备）",
+                "fast" to "快速起播（垫子薄）",
+                "balanced" to "均衡",
+                "deep" to "深缓冲防卡（垫子厚）",
+            ).forEach { (tier, label) ->
+                SwitchRow(
+                    label, "",
+                    settings.bufferTier == tier,
+                ) {
+                    if (it) onSettingsChange(
+                        settings.copy(bufferTier = tier),
+                    )
+                }
+            }
             // 播放内核按流自动分工、不可选（255 起）：带密钥
             // MP4 走 libmpv 解密，其余走系统内核。旧内核偏好/
             // 记忆/失败换核已删，这里只摆说明不摆假开关
@@ -7660,6 +7717,14 @@ fun ResourcesScreen(
     // sharedHistorySources = appState.settings.sharedHistorySources
     // 才能跟随用户在设置里的改勾选。
     sharedHistorySources: Set<String> = setOf("ncat", "dsxys"),
+    /** 527 合并源分组设置（资源界面设置）。 */
+    activeSourceGroup: String = "video",
+    groupVideoSources: List<String> =
+        listOf("ncat", "dsxys", "omofun"),
+    groupShortSources: List<String> = listOf("lvguo", "xifan"),
+    onSwitchGroup: (String) -> Unit = {},
+    onToggleGroupMember: (String, String, Boolean) -> Unit =
+        { _, _, _ -> },
 ) {
     val isTv = LocalIsTv.current
     var showStore by remember { mutableStateOf(false) }
@@ -8105,6 +8170,68 @@ fun ResourcesScreen(
                     ) {
                         showStore = true
                         onRefreshCatalog()
+                    }
+                }
+            }
+            // 527 分组设置：两组一键切换+成员勾选，
+            // 源后台全自动（缺失默认源自动安装）
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column {
+                    ModuleGroupTitle("合并源分组")
+                    listOf(
+                        Triple(
+                            "video", "绿果视频", groupVideoSources,
+                        ),
+                        Triple(
+                            "short", "绿果短剧", groupShortSources,
+                        ),
+                    ).forEach { (gid, gname, members) ->
+                        SwitchRow(
+                            gname,
+                            if (activeSourceGroup == gid) {
+                                "当前分组 · 成员 " +
+                                    members.size + " 个源"
+                            } else {
+                                "点按切换到此分组"
+                            },
+                            activeSourceGroup == gid,
+                        ) { if (it) onSwitchGroup(gid) }
+                        modules.filter {
+                            !isAdultModule(it)
+                        }.forEach { m ->
+                            SwitchRow(
+                                "　" + m.name.ifEmpty { m.id },
+                                if (m.id in members) {
+                                    "已加入$gname"
+                                } else {
+                                    "未加入$gname"
+                                },
+                                m.id in members,
+                            ) { checked ->
+                                onToggleGroupMember(
+                                    gid, m.id, checked,
+                                )
+                            }
+                        }
+                        members.filter { id ->
+                            modules.none { it.id == id }
+                        }.forEach { id ->
+                            Text(
+                                "　" + when (id) {
+                                    "ncat" -> "网飞猫"
+                                    "dsxys" -> "大师兄"
+                                    "omofun" -> "动漫共和国"
+                                    "lvguo" -> "绿果视频"
+                                    "xifan" -> "西饭短剧"
+                                    else -> id
+                                } + "（未安装，将自动安装）",
+                                fontSize = 13.sp,
+                                color = MaterialTheme
+                                    .colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .padding(horizontal = 20.dp),
+                            )
+                        }
                     }
                 }
             }

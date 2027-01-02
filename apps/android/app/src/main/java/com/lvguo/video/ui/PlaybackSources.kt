@@ -235,10 +235,26 @@ fun sanitizeHeaders(
 fun usesMpvKernel(variant: UiVariant): Boolean =
     // 375 IP 证书 HLS 不再走 libmpv：Exo 数据源单连接
     // 放行证书（见 mediaSourceFor），与 iOS 系统内核同路；
-    // libmpv 只留带密钥 progressive MP4。
-    variant.decryptionKeyHex.isNotBlank() &&
+    // libmpv 留带密钥 progressive MP4 + 全格式兜底：
+    // mkv/avi/flv/wmv/rmvb/ts/m2ts/vob 等 Exo 弱支持
+    // 容器直接走 libmpv（FFmpeg 全格式解封装）。
+    (variant.decryptionKeyHex.isNotBlank() &&
         !isHlsOrDash(variant) &&
-        mpvKeyHex(variant) != null
+        mpvKeyHex(variant) != null) ||
+        isExoticContainer(variant)
+
+/** Exo 弱支持容器判定（全格式走 libmpv）。 */
+fun isExoticContainer(variant: UiVariant): Boolean {
+    val url = variant.url.substringBefore('?').lowercase()
+    val label = (variant.label + " " + variant.lineName)
+        .lowercase()
+    return listOf(
+        ".mkv", ".avi", ".flv", ".wmv", ".rmvb", ".rm",
+        ".m2ts", ".mts", ".vob", ".iso", ".divx", ".f4v",
+    ).any { url.endsWith(it) } ||
+        listOf("mkv", "avi", "flv", "wmv", "rmvb")
+            .any { it in label }
+}
 
 /** 变体密钥归一为 32 位小写 hex（mpv decryption_key 用）；
  * 非法返回 null。密钥只在内存流转，不落盘不进日志。 */

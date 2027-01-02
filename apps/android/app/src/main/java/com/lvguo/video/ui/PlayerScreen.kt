@@ -1453,6 +1453,13 @@ fun PlayerScreen(
     LaunchedEffect(variant?.url, chapterIndex) {
         videoWidthPx = 0
         videoHeightPx = 0
+        // 原盘大缓存口径随当前变体
+        com.lvguo.video.playback.PlaybackTuning.remuxMode =
+            variant?.let {
+                it.quality >= 1440 ||
+                    com.lvguo.video.playback.PlaybackTuning
+                        .isRemuxLabel(it.label + " " + it.lineName)
+            } ?: false
     }
     // 525 切集画质恢复：手动档延续（同档最稳线、
     // 无同档取不高于它的最高档），未手动每集默认
@@ -1697,7 +1704,7 @@ fun PlayerScreen(
     // 等它——当前源组先秒显，共用组到了再合并补
     // 上。切集后旧集结果只进缓存不串显新集。
     suspend fun loadSharedQuality(chapter: Int) {
-        if (isTv || request.chapterVariants.isNotEmpty()) {
+        if (request.chapterVariants.isNotEmpty()) {
             return
         }
         sharedQualityCache[chapter]?.let { cached ->
@@ -1757,7 +1764,7 @@ fun PlayerScreen(
     // 切集/重装取消本轮（AppState 后台请求不中断，
     // 结果进其缓存），同集只查一轮靠缓存+在途集
     LaunchedEffect(chapterIndex, firstFrameSeen, isTv) {
-        if (isTv || !firstFrameSeen) return@LaunchedEffect
+        if (!firstFrameSeen) return@LaunchedEffect
         if (request.chapterVariants.isNotEmpty()) {
             return@LaunchedEffect
         }
@@ -1844,7 +1851,7 @@ fun PlayerScreen(
                     Spacer(Modifier.height(12.dp))
                 }
                 Text(
-                    group.sourceName.ifBlank { group.sourceId },
+                    if (groupIndex == 0) sourceName.ifBlank { "自动线路" } else "备用线路",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
@@ -2304,6 +2311,45 @@ fun PlayerScreen(
                     recoveryText = "正在切换备用线路"
                     reloadWith(earlyAlternative, keepPos)
                     break
+                }
+                // 失败自动换源（老板批准）：本源无异主机
+                // 备线或已试一轮仍失败时，查同组其他源
+                // 同剧同集变体自动切过去（进度保留），
+                // 不等恢复链穷尽才落失败页
+                if (attempts >= 2 ||
+                    hostOf(variant?.url ?: "") in deadHosts
+                ) {
+                    runCatching {
+                        loadSharedQuality(recoveryChapter)
+                    }
+                    if (stale()) break
+                    val otherSource = sharedQualityGroups
+                        .filter {
+                            it.sourceId != request.drama.source
+                        }
+                        .flatMap { it.variants }
+                        .filter {
+                            it.isPlayable &&
+                                it.url.isNotBlank() &&
+                                it.url !in excludedUrls &&
+                                hostOf(it.url) !in deadHosts &&
+                                it.probeReachable != false
+                        }
+                        .maxByOrNull {
+                            com.lvguo.video.data.LineSpeedCache
+                                .score(hostOf(it.url)) * 1000 +
+                                it.quality
+                        }
+                    if (otherSource != null) {
+                        DiaryStore.add(
+                            "失败自动换源：切到同组其他源线路" +
+                                "（主机 ${hostOf(otherSource.url)}" +
+                                " ${otherSource.label}）",
+                        )
+                        recoveryText = "正在切换其他源线路"
+                        reloadWith(otherSource, keepPos)
+                        break
+                    }
                 }
                 if (current403) {
                     DiaryStore.add("恢复链：上轮为 403/5xx 明确拒绝，跳过退避立即重取址")
@@ -2885,14 +2931,23 @@ fun PlayerScreen(
         player.playWhenReady = intentPlaying
     }
     // 画面 EQ：全零摘除滤镜走直通（对齐 iOS）
-    LaunchedEffect(player, mpvEngine, eqBrightness, eqContrast, eqSaturation) {
+    val sharpenOn = com.lvguo.video.playback
+        .PlaybackTuning.superResolutionSharpen
+    LaunchedEffect(
+        player, mpvEngine, eqBrightness, eqContrast,
+        eqSaturation, sharpenOn,
+    ) {
+        // 527 超分锐化（Exo 路径）：对比/饱和轻增强
+        // 叠加用户 EQ；mpv 路径走 vf unsharp
+        val effContrast = eqContrast + if (sharpenOn) 12 else 0
+        val effSaturation = eqSaturation + if (sharpenOn) 8 else 0
         mpvEngine?.setPictureEq(eqBrightness, eqContrast, eqSaturation)
         runCatching {
-            if (eqBrightness == 0 && eqContrast == 0 && eqSaturation == 0) {
+            if (eqBrightness == 0 && effContrast == 0 && effSaturation == 0) {
                 player.setVideoEffects(emptyList())
             } else {
                 player.setVideoEffects(
-                    listOf(PictureEqEffect(eqBrightness, eqContrast, eqSaturation))
+                    listOf(PictureEqEffect(eqBrightness, effContrast, effSaturation))
                 )
             }
         }.onFailure {

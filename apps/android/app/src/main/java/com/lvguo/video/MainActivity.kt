@@ -1721,10 +1721,8 @@ fun LvguoApp(
                             // 521 共用画质：手机开画质面板
                             // 才调（PlayerScreen 内 !isTv
                             // 门控），本地下载不查共用源
-                            sourceName = appState.modules
-                                .firstOrNull {
-                                    it.id == req.drama.source
-                                }?.name ?: req.drama.source,
+                            // 逐页自查：播放页只显分组名
+                            sourceName = appState.currentSourceName,
                             onLoadSharedQuality = { idx, label ->
                                 if (req.chapterVariants.isEmpty()) {
                                     appState.sharedQualityVariants(
@@ -1872,6 +1870,33 @@ fun LvguoApp(
                         ResourcesScreen(
                         modules = appState.modules,
                         sharedHistorySources = appState.settings.sharedHistorySources,
+                        activeSourceGroup = appState.settings.activeSourceGroup,
+                        groupVideoSources = appState.settings.groupVideoSources,
+                        groupShortSources = appState.settings.groupShortSources,
+                        onSwitchGroup = { appState.switchSourceGroup(it) },
+                        onToggleGroupMember = { gid, id, checked ->
+                            val st = appState.settings
+                            appState.updateSettings(
+                                if (gid == "short") {
+                                    st.copy(
+                                        groupShortSources = if (checked) {
+                                            (st.groupShortSources + id).distinct()
+                                        } else {
+                                            st.groupShortSources - id
+                                        },
+                                    )
+                                } else {
+                                    st.copy(
+                                        groupVideoSources = if (checked) {
+                                            (st.groupVideoSources + id).distinct()
+                                        } else {
+                                            st.groupVideoSources - id
+                                        },
+                                    )
+                                },
+                            )
+                            appState.refreshHome(userRefresh = true)
+                        },
                         onBack = {
                             if (exitingKey == null) {
                                 exitingKey = "resources"
@@ -2008,9 +2033,8 @@ fun LvguoApp(
                                 appState.modules.any {
                                     it.id == detail.source && it.enabled
                                 },
-                            sourceName = appState.modules
-                                .firstOrNull { it.id == detail.source }
-                                ?.name ?: detail.source,
+                            // 逐页自查：详情页只显分组名
+                            sourceName = appState.currentSourceName,
                             requestedSourceId = detail.sourceId.ifEmpty {
                                 detail.id.substringAfter(':', detail.id)
                             },
@@ -2163,6 +2187,14 @@ fun LvguoApp(
                             onToggleBlur = { appState.toggleCoverBlur() },
                             hasModule = appState.modules.any { it.isCurrent },
                             onOpenResources = { showResources = true },
+                            onSwitchGroup = {
+                                appState.switchSourceGroup(
+                                    if (appState.settings
+                                            .activeSourceGroup ==
+                                        "short"
+                                    ) "video" else "short",
+                                )
+                            },
                             onOpenSettings = { tab = Tab.MINE },
                             // 推荐流暂停仲裁：首页 tab 且无子页覆盖才播
                             // 286 小窗在播时 feed 不许抢播双声：
@@ -2371,8 +2403,7 @@ fun LvguoApp(
                                 },
                             currentSourceId = appState.modules
                                 .firstOrNull { it.isCurrent }?.id ?: "",
-                            sharedSources = appState.settings
-                                .sharedHistorySources,
+                            sharedSources = appState.activeGroupMemberSet(),
                             onToggleFavorite = {
                                 appState.toggleHistoryFavorite(it)
                             },
@@ -2392,8 +2423,7 @@ fun LvguoApp(
                                 favoritesOnly = true,
                                 currentSourceId = appState.modules
                                     .firstOrNull { it.isCurrent }?.id ?: "",
-                                sharedSources = appState.settings
-                                    .sharedHistorySources,
+                                sharedSources = appState.activeGroupMemberSet(),
                                 onToggleFavorite = {
                                     appState.toggleHistoryFavorite(it)
                                 },
@@ -2426,8 +2456,7 @@ fun LvguoApp(
                                     },
                                 currentSourceId = appState.modules
                                     .firstOrNull { it.isCurrent }?.id ?: "",
-                                sharedSources = appState.settings
-                                    .sharedHistorySources,
+                                sharedSources = appState.activeGroupMemberSet(),
                                 onToggleFavorite = {
                                     appState.toggleHistoryFavorite(it)
                                 },

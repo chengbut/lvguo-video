@@ -55,6 +55,8 @@ object VariantGate {
         val kidHex: String = "",
         /** schm scheme_type（如 cenc/cbc1），只记方案名进日记。 */
         val scheme: String = "",
+        /** 探针耗时（线路测速缓存记账用）。 */
+        val latencyMs: Long = 0L,
     )
 
     /**
@@ -148,6 +150,8 @@ object VariantGate {
         val byRank = compareBy<Int>(
             { scoreOf(variants[it], probes[it]) },
             { if (variants[it].isDefault) 0 else 1 },
+            // 线路测速缓存：同档快线优先
+            { -LineSpeedCache.score(probes[it].host) },
             // 同分带已拉好列表文本者优先：起播少拉一遍列表
             // （taiav 主 variant），不压过评分/默认选择
             { if (variants[it].playlistText.isNotBlank()) 0 else 1 },
@@ -260,9 +264,20 @@ object VariantGate {
                     deadline - System.nanoTime(),
                 )
                 if (remainingMs <= 0) return@map unknownOf(variant)
+                val startedAt = System.currentTimeMillis()
                 val future = pool.submit(Callable { probe(variant, sourceId) })
                 try {
-                    future.get(remainingMs, TimeUnit.MILLISECONDS)
+                    val result = future.get(
+                        remainingMs, TimeUnit.MILLISECONDS,
+                    )
+                    val latency =
+                        System.currentTimeMillis() - startedAt
+                    // 线路测速缓存：探针结论记账供下次选线
+                    LineSpeedCache.record(
+                        result.host, latency,
+                        result.reachable == true,
+                    )
+                    result.copy(latencyMs = latency)
                 } catch (e: Exception) {
                     // 超时/中断/探测内部异常：记未知，绝不阻断播放
                     future.cancel(true)

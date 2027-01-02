@@ -2701,9 +2701,55 @@ class AppState(context: Context) {
         },
     )
 
+    /** 527 首页不显源名：只显当前合并分组名。 */
     val currentSourceName: String
-        get() = modules.firstOrNull { it.isCurrent }
-            ?.let { displayModuleName(it.id, it.name) } ?: ""
+        get() = SourceGroups.nameOf(settings.activeSourceGroup)
+
+    /** 当前分组可用成员（已装+启用+非18+，按设置序）。 */
+    fun activeGroupMembers(): List<String> {
+        val wanted = if (
+            SourceGroups.normalizeGroup(settings.activeSourceGroup) ==
+            SourceGroups.SHORT
+        ) settings.groupShortSources else settings.groupVideoSources
+        val usable = moduleStore.modules
+            .filter { it.isUsable && it.enabled && it.manifest?.adult != true }
+            .map { it.id }.toSet()
+        return wanted.filter { it in usable }
+            .ifEmpty { wanted }
+    }
+
+    /** 一键切换分组：历史/收藏/搜索/首页全随分组。 */
+    fun switchSourceGroup(groupId: String) {
+        val next = SourceGroups.normalizeGroup(groupId)
+        if (next == settings.activeSourceGroup &&
+            categories.isNotEmpty()
+        ) return
+        updateSettings(settings.copy(activeSourceGroup = next))
+        // 当前源对齐到新组首个可用成员（详情/取流底座），
+        // 界面仍只显分组名
+        activeGroupMembers().firstOrNull()?.let { first ->
+            if (first != moduleStore.currentSourceId) {
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        moduleStore.setCurrent(first)
+                    }
+                    publishModules()
+                }
+            }
+        }
+        selectedCategoryId = "group:全部"
+        // 不同分组不同界面：短剧竖屏流/视频网格
+        if (!tvDevice) {
+            homeMode = if (SourceProfiles.groupHomeMode(next) ==
+                "feed"
+            ) HomeMode.FEED else HomeMode.GRID
+        }
+        homeItems = emptyList()
+        searchResults = emptyList()
+        searchQuery = ""
+        publishHistory()
+        refreshHome(userRefresh = true)
+    }
 
     /** 三平台源用 manifest 本家名（腾讯视频/爱奇艺/优酷）。 */
     private fun displayModuleName(id: String, name: String): String =
@@ -3479,7 +3525,17 @@ class AppState(context: Context) {
         }
         startFollowPeriodicCheck()
         CoverLoader.init(appContext)
+        LineSpeedCache.init(appContext)
         settings = readSettings()
+        com.lvguo.video.playback.PlaybackTuning.bufferTier =
+            settings.bufferTier
+        com.lvguo.video.playback.PlaybackTuning
+            .superResolutionSharpen =
+            settings.superResolutionSharpen
+        com.lvguo.video.playback.PlaybackTuning.remuxPriority =
+            settings.remuxPriority
+        com.lvguo.video.playback.PlaybackTuning
+            .dolbyPassthrough = settings.dolbyPassthrough
         if (blurLegacyMigrated) {
             // 旧单开关迁移落盘新键，之后不再走迁移分支
             settingsStore.put("blurCoversButton", settings.blurCoversButton)
@@ -4074,6 +4130,386 @@ class AppState(context: Context) {
      * 有缓存时分类刷新与第一页刷新并行（模块引擎单实例串行执行，
      * 结构上并行、实际排队，见清单 8.5）。
      */
+    // ===== 527 合并源分组首页/搜索（两组同一界面）=====
+    private var groupHomePage = 0
+
+    private fun groupCategories(): List<UiCategory> {
+        val base = SourceGroups.UNIFIED_CATEGORIES.map {
+            UiCategory(id = "group:$it", name = it, group = "合并源")
+        }
+        // 绿果短剧分组专属：上新日历+热门榜单
+        return if (SourceGroups.normalizeGroup(
+                settings.activeSourceGroup,
+            ) == SourceGroups.SHORT
+        ) {
+            base + listOf(
+                UiCategory(
+                    id = "group:上新日历", name = "上新日历",
+                    group = "短剧",
+                ),
+                UiCategory(
+                    id = "group:热门榜单", name = "热门榜单",
+                    group = "短剧",
+                ),
+            )
+        } else base
+    }
+
+    private fun selectedUnified(): String =
+        selectedCategoryId.removePrefix("group:")
+            .takeIf {
+                it in SourceGroups.UNIFIED_CATEGORIES ||
+                    it in listOf("上新日历", "热门榜单")
+            }
+            ?: "全部"
+
+    /** 同剧多源只留一张卡：健康分高优先，其次有封面/
+     *  评分/集数全者（自动选最佳线路的卡片口径，
+     *  播放时共用画质再跨源选最优线）。 */
+    private fun mergeGroupItems(
+        items: List<UiDrama>,
+    ): List<UiDrama> {
+        val byKey = LinkedHashMap<String, UiDrama>()
+        for (item in items) {
+            val key = SharedLibrary.normalizeTitle(item.title)
+                .ifEmpty { item.id }
+            val old = byKey[key]
+            if (old == null) {
+                byKey[key] = item
+            } else {
+                fun rank(d: UiDrama): Int =
+                    sourceHealth.score(d.source) * 10 +
+                        (if (d.coverUrl.isNotBlank()) 30 else 0) +
+                        (d.score.toDoubleOrNull()
+                            ?.times(5)?.toInt() ?: 0) +
+                        minOf(d.totalEpisodes, 50) +
+                        if (com.lvguo.video.playback
+                                .PlaybackTuning.remuxPriority &&
+                            com.lvguo.video.playback
+                                .PlaybackTuning.isRemuxLabel(
+                                    d.title + " " +
+                                        d.tags.joinToString(" "),
+                                )
+                        ) 200 else 0
+                if (rank(item) > rank(old)) byKey[key] = item
+            }
+        }
+        return byKey.values.toList()
+    }
+
+    private suspend fun loadGroupPage(
+        page: Int, unified: String,
+    ): Pair<List<UiDrama>, Boolean> {
+        if (unified == "上新日历" || unified == "热门榜单") {
+            return loadShortSpecialPage(page, unified)
+        }
+        val members = activeGroupMembers()
+        if (members.isEmpty()) return emptyList<UiDrama>() to false
+        val results = coroutineScope {
+            members.map { member ->
+                async(Dispatchers.IO) {
+                    runCatching {
+                        val profile = SourceProfiles.of(member)
+                        withTimeoutOrNull(profile.timeoutMs) {
+                            val engine = moduleStore
+                                .engineFor(member)
+                                ?: return@withTimeoutOrNull null
+                            val cats = runCatching {
+                                engine.categories()
+                            }.getOrDefault(emptyList())
+                            val targets = if (unified == "全部") {
+                                listOfNotNull(
+                                    cats.firstOrNull()?.id,
+                                ).ifEmpty { listOf("") }
+                            } else {
+                                cats.filter {
+                                    SourceGroups.unifiedOf(
+                                        it.name, it.group,
+                                    ) == unified
+                                }.take(profile.maxCategories)
+                                    .map { it.id }
+                                    .ifEmpty {
+                                        // 不同源不同分类：
+                                        // 强项分类对不上表
+                                        // 时用首类兜底
+                                        if (profile.strongCategory ==
+                                            unified
+                                        ) {
+                                            listOfNotNull(
+                                                cats.firstOrNull()?.id,
+                                            )
+                                        } else emptyList()
+                                    }
+                            }
+                            if (targets.isEmpty()) {
+                                return@withTimeoutOrNull
+                                    emptyList<DramaItem>() to false
+                            }
+                            var hasMore = false
+                            val items = ArrayList<DramaItem>()
+                            for (catId in targets) {
+                                val p = runCatching {
+                                    engine.catalogPage(page, catId)
+                                }.getOrNull() ?: continue
+                                items += p.items
+                                hasMore = hasMore || p.hasMore
+                            }
+                            items to hasMore
+                        }
+                    }.getOrNull()
+                }
+            }.map { it.await() }
+        }
+        var hasMore = false
+        val all = ArrayList<UiDrama>()
+        // 按成员序交错混排（同一首页不按源分块）
+        val perMember = results.map { r ->
+            if (r != null) hasMore = hasMore || r.second
+            r?.first.orEmpty().map { cacheAndMap(it) }
+        }
+        // 逐源优化：强项源排前（动漫类动漫共和国先、
+        // 短剧类绿果/西饭先），分类简洁不分块
+        val orderedMembers = members.indices.sortedByDescending {
+            if (SourceProfiles.of(members[it]).strongCategory ==
+                unified
+            ) 1 else 0
+        }
+        val orderedPerMember = orderedMembers.map { perMember[it] }
+        var i = 0
+        while (orderedPerMember.any { i < it.size }) {
+            for (list in orderedPerMember) {
+                if (i < list.size) all += list[i]
+            }
+            i++
+        }
+        return mergeGroupItems(deduped(all)) to hasMore
+    }
+
+    /** 短剧上新日历/热门榜单：组内池化短剧，
+     *  上新按年份+更新口径新→旧（日历序），
+     *  热门优先各源榜单板、兜底评分热度序。 */
+    private suspend fun loadShortSpecialPage(
+        page: Int, kind: String,
+    ): Pair<List<UiDrama>, Boolean> {
+        if (kind == "热门榜单") {
+            val ranked = coroutineScope {
+                activeGroupMembers().map { member ->
+                    async(Dispatchers.IO) {
+                        runCatching {
+                            withTimeoutOrNull(12_000L) {
+                                val engine = moduleStore
+                                    .engineFor(member)
+                                    ?: return@withTimeoutOrNull
+                                        emptyList<UiDrama>()
+                                val board = engine
+                                    .rankingBoards()
+                                    .firstOrNull()
+                                    ?: return@withTimeoutOrNull
+                                        emptyList<UiDrama>()
+                                engine.rankingPage(board.id, page)
+                                    .items.map {
+                                        cacheAndMap(it.drama)
+                                    }
+                            } ?: emptyList()
+                        }.getOrDefault(emptyList())
+                    }
+                }.map { it.await() }.flatten()
+            }
+            if (ranked.isNotEmpty()) {
+                return mergeGroupItems(ranked) to true
+            }
+        }
+        val (items, hasMore) = loadGroupPage(page, "短剧")
+            .let { (list, more) ->
+                if (list.isNotEmpty()) list to more
+                else loadGroupPage(page, "全部")
+            }
+        val sorted = if (kind == "上新日历") {
+            items.sortedWith(
+                compareByDescending<UiDrama> {
+                    it.year.filter { c -> c.isDigit() }
+                        .take(4).toIntOrNull() ?: 0
+                }.thenByDescending {
+                    // 更新至N集/今日更新口径靠前
+                    Regex("[0-9]+").find(it.remark)
+                        ?.value?.toIntOrNull() ?: 0
+                }.thenByDescending {
+                    it.score.toDoubleOrNull() ?: 0.0
+                },
+            )
+        } else {
+            items.sortedByDescending {
+                (it.score.toDoubleOrNull() ?: 0.0) * 100 +
+                    minOf(it.totalEpisodes, 100)
+            }
+        }
+        return sorted to hasMore
+    }
+
+    private fun refreshGroupHome(userRefresh: Boolean) {
+        releaseColdGate("合并源首页")
+        categories = groupCategories()
+        if (!selectedCategoryId.startsWith("group:")) {
+            selectedCategoryId = "group:全部"
+        }
+        val unified = selectedUnified()
+        val generation = ++homeGeneration
+        homeCatalogJob?.cancel()
+        homeLoadMoreJob?.cancel()
+        homeWarning = ""
+        homeLoading = homeItems.isEmpty()
+        homeCatalogJob = scope.launch {
+            try {
+                val (items, hasMore) = loadGroupPage(1, unified)
+                if (generation != homeGeneration) return@launch
+                if (items.isNotEmpty() || homeItems.isEmpty()) {
+                    homeItems = items
+                }
+                groupHomePage = 1
+                homePage = 1
+                homeHasMore = hasMore && items.isNotEmpty()
+                itemsModuleId =
+                    activeGroupMembers().firstOrNull() ?: ""
+                feedSessionKey++
+                // 借 guoapp 思路：封面预加载+继续观看封面
+                // 一并预热，滚到/点开秒显
+                CoverLoader.prefetch(
+                    (homeItems.take(24) +
+                        historyItems.take(12).map { it.drama })
+                        .map { it.coverUrl },
+                )
+                // 借 guoapp 思路：继续观看秒开——首条
+                // 继续观看后台预取变体入缓存，点开直达
+                // 播放不先等取流（延后不抢首页带宽）
+                historyItems.firstOrNull {
+                    !it.finished &&
+                        (it.positionMs > 0 || it.chapterIndex > 0)
+                }?.let { cont ->
+                    scope.launch {
+                        delay(3_000L)
+                        runCatching {
+                            peekVariants(
+                                cont.drama, cont.chapterIndex,
+                            )
+                        }
+                    }
+                }
+                // 首页预加载（老板批准）：后台预拉下一
+                // 统一分类第一页封面，切分类秒显不白等
+                scope.launch {
+                    delay(4_000L)
+                    runCatching {
+                        val idx = SourceGroups
+                            .UNIFIED_CATEGORIES.indexOf(unified)
+                        val nextCat = SourceGroups
+                            .UNIFIED_CATEGORIES
+                            .getOrNull(idx + 1)
+                        if (nextCat != null) {
+                            val (pre, _) =
+                                loadGroupPage(1, nextCat)
+                            CoverLoader.prefetch(
+                                pre.take(24).map { it.coverUrl },
+                            )
+                        }
+                    }
+                }
+                DiaryStore.add(
+                    "合并源首页：${currentSourceName}·$unified " +
+                        "${items.size}条（成员" +
+                        activeGroupMembers().joinToString(",") +
+                        "）",
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == homeGeneration) {
+                    homeWarning = e.message ?: "加载失败，请重试"
+                }
+            } finally {
+                if (generation == homeGeneration) {
+                    homeLoading = false
+                }
+            }
+        }
+    }
+
+    private fun loadMoreGroupHome() {
+        if (homeLoadMoreJob?.isActive == true || !homeHasMore) {
+            return
+        }
+        val generation = homeGeneration
+        val unified = selectedUnified()
+        val nextPage = groupHomePage + 1
+        homeLoadMoreJob = scope.launch {
+            try {
+                val (items, hasMore) =
+                    loadGroupPage(nextPage, unified)
+                if (generation != homeGeneration) return@launch
+                val before = homeItems.size
+                homeItems = mergeGroupItems(homeItems + items)
+                groupHomePage = nextPage
+                homePage = nextPage
+                homeHasMore = hasMore &&
+                    homeItems.size > before
+                CoverLoader.prefetch(
+                    items.take(24).map { it.coverUrl },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == homeGeneration) {
+                    homeWarning =
+                        "加载更多失败：" + (e.message ?: "请重试")
+                }
+            }
+        }
+    }
+
+    private suspend fun searchGroupPage(
+        page: Int, query: String,
+        onPartial: ((List<UiDrama>) -> Unit)? = null,
+    ): Pair<List<UiDrama>, Boolean> {
+        val members = activeGroupMembers()
+        // 多源搜索增量去重（借 tvbox 思路）：谁先回
+        // 先上屏合并去重，不等最慢源
+        val partial = ArrayList<UiDrama>()
+        val results = coroutineScope {
+            members.map { member ->
+                async(Dispatchers.IO) {
+                    runCatching {
+                        withTimeoutOrNull(
+                            SourceProfiles.of(member).timeoutMs,
+                        ) {
+                            moduleStore.engineFor(member)
+                                ?.search(page, query)
+                        }
+                    }.getOrNull()
+                }
+            }.map { deferred ->
+                val r = deferred.await()
+                if (r != null && onPartial != null) {
+                    partial += r.items.map { cacheAndMap(it) }
+                    onPartial(
+                        mergeGroupItems(deduped(partial)),
+                    )
+                }
+                r
+            }
+        }
+        var hasMore = false
+        val all = ArrayList<UiDrama>()
+        for (r in results) {
+            if (r == null) continue
+            hasMore = hasMore || r.hasMore
+            all += r.items.map { cacheAndMap(it) }
+        }
+        // 精确标题优先，其余保成员序
+        val sorted = all.sortedByDescending {
+            it.title.equals(query, ignoreCase = true)
+        }
+        return mergeGroupItems(deduped(sorted)) to hasMore
+    }
+
     fun refreshHome(
         coldStart: Boolean = false,
         // 362 用户显式刷新（下拉/刷新钮/点已选中类别/重试）：
@@ -4087,6 +4523,9 @@ class AppState(context: Context) {
             homeLoading = false
             return
         }
+        // 527 合并源分组首页（源全自动池化不显源名）
+        refreshGroupHome(userRefresh)
+        return
         // 364 冷却期内手动刷新不真打源：提示倒计时，
         // 到期闸门自动探活一次（防3秒刷4次空转）
         if (userRefresh) {
@@ -4688,6 +5127,13 @@ class AppState(context: Context) {
 
     fun selectCategory(category: UiCategory) {
         if (category.id == selectedCategoryId) return
+        if (category.id.startsWith("group:")) {
+            selectedCategoryId = category.id
+            homeItems = emptyList()
+            feedSessionKey++
+            refreshGroupHome(userRefresh = true)
+            return
+        }
         // 用户切分类是明确意图：放独占门 + pager 会话重建
         releaseColdGate("切分类")
         // 285 旧分类取流链立即回收，不占池堵新分类首条
@@ -5152,6 +5598,8 @@ class AppState(context: Context) {
     }
 
     fun loadMoreHome() {
+        loadMoreGroupHome()
+        return
         // 防重入认在途标志不认 homeLoading：homeLoading
         // 只无内容时 true，有内容后台刷新/续拉期间为
         // false，靠它防重入会重复打模块
@@ -5942,8 +6390,8 @@ class AppState(context: Context) {
         searchError = ""
         // 307 结果先上屏：缓存命中秒显（后台刷新替换），
         // 无缓存先显首页已加载的本地命中，网络回来再换全量
-        val cacheKey = moduleStore.currentSourceId + "\n" +
-            q.lowercase()
+        val cacheKey = "group:" +
+            settings.activeSourceGroup + "\n" + q.lowercase()
         val cached = searchCache[cacheKey]
         if (cached != null &&
             System.currentTimeMillis() - cached.atMs < 300_000L
@@ -5960,18 +6408,22 @@ class AppState(context: Context) {
         }
         searchJob = scope.launch {
             try {
-                val page = runInterruptible(Dispatchers.IO) {
-                    val engine = moduleStore.currentEngine()
-                        ?: throw ModuleException(
-                            "还没有可用的站源模块，先去「资源」页安装。"
-                        )
-                    engine.search(1, q)
+                // 527 搜索按分组：组内全成员并行搜、同剧合并
+                val (merged, more) = searchGroupPage(1, q) { part ->
+                    if (generation == searchGeneration &&
+                        part.isNotEmpty()
+                    ) {
+                        searchResults = part
+                    }
                 }
                 if (generation != searchGeneration) return@launch
-                searchResults = deduped(page.items.map { cacheAndMap(it) })
+                searchResults = merged
                 searchPage = 1
-                searchHasMore = page.hasMore
-                searchError = page.warning
+                searchHasMore = more
+                searchError = ""
+                val page = DramaPage(
+                    items = emptyList(), hasMore = more,
+                )
                 searchCache[cacheKey] = SearchCacheEntry(
                     System.currentTimeMillis(),
                     searchResults, page.hasMore,
@@ -6007,20 +6459,17 @@ class AppState(context: Context) {
         scope.launch {
             try {
                 val nextPage = searchPage + 1
-                val page = withContext(Dispatchers.IO) {
-                    val engine = moduleStore.currentEngine()
-                        ?: throw ModuleException("还没有可用源模块")
-                    engine.search(nextPage, q)
-                }
+                val (merged, more) = searchGroupPage(nextPage, q)
                 if (generation != searchGeneration) return@launch
-                searchResults = deduped(
-                    searchResults + page.items.map { cacheAndMap(it) }
+                searchResults = mergeGroupItems(
+                    searchResults + merged,
                 )
                 searchPage = nextPage
-                searchHasMore = page.hasMore
-                searchError = page.warning
-                // 只预取新一页（旧页封面已预取过，同 iOS 批次 B）
-                CoverLoader.prefetch(page.items.take(12).map { it.coverURL }) // 305 预取封顶12
+                searchHasMore = more
+                searchError = ""
+                CoverLoader.prefetch(
+                    merged.take(12).map { it.coverUrl },
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -8143,6 +8592,24 @@ class AppState(context: Context) {
         }.sortedWith(
             compareBy<UiVariant>(
                 { if (it.probeReachable == true) 0 else 1 },
+                // 原盘优先：同档原盘/蓝光/杜比线先
+                {
+                    if (com.lvguo.video.playback.PlaybackTuning
+                            .remuxPriority &&
+                        com.lvguo.video.playback.PlaybackTuning
+                            .isRemuxLabel(
+                                it.label + " " + it.lineName,
+                            )
+                    ) 0 else 1
+                },
+                // 线路测速缓存同档快线优先
+                {
+                    -LineSpeedCache.score(
+                        runCatching {
+                            java.net.URL(it.url).host ?: ""
+                        }.getOrDefault(""),
+                    )
+                },
                 { if (it.isDefault) 0 else 1 },
                 { if (it.decryptionKeyHex.isBlank()) 0 else 1 },
                 { if (it.probeContainer.isNotBlank()) 0 else 1 },
@@ -9557,8 +10024,13 @@ class AppState(context: Context) {
      *  导入勾选也不进共用（设置页列表已排除，
      *  落盘值本身也要守 18+ 隔离红线）。未安装源
      *  manifest 为空保留（默认勾选装好后生效）。 */
+    fun activeGroupMemberSet(): Set<String> =
+        effectiveSharedSources()
+
     private fun effectiveSharedSources(): Set<String> =
-        settingsStore.sharedHistorySources.filter {
+        // 527 共用口径=当前合并分组全体成员（自动选最佳
+        // 线路/画质/历史收藏合并同此集），18+ 仍隔离
+        activeGroupMembers().filter {
             manifestFor(it)?.adult != true
         }.toSet()
 
@@ -9573,19 +10045,31 @@ class AppState(context: Context) {
         // 勾选源换源可见。原始条目全量保留在 store，
         // 同步/删除仍按原始条目逐条走。
         historyStore.sharedSources = effectiveSharedSources()
+        val groupMembers = effectiveSharedSources()
+        // 旧单源条目按所属分组归队（分组一优先）；不属
+        // 任一组的旧条目只在「绿果视频」组兜底可见不丢
+        val groupEntries = historyStore.entries.filter { e ->
+            val g = SourceGroups.groupOfSource(
+                e.source, settings.groupVideoSources,
+                settings.groupShortSources,
+            )
+            g == SourceGroups.normalizeGroup(
+                settings.activeSourceGroup,
+            ) || (g == null &&
+                SourceGroups.normalizeGroup(
+                    settings.activeSourceGroup,
+                ) == SourceGroups.VIDEO)
+        }
         val moduleNames = moduleStore.modules
             .associate { it.id to it.name }
         // 当前源未就绪/被卸载时不整表隐藏：回退最近
         // 一条历史的源，数据在 store 里不许假装全丢
-        val displaySource = moduleStore.currentSourceId
-            .ifEmpty {
-                historyStore.entries
-                    .maxByOrNull { it.updatedAt }?.source ?: ""
-            }
+        val displaySource = groupMembers.firstOrNull()
+            ?: moduleStore.currentSourceId
         historyItems = SharedLibrary.mergeForDisplay(
-            historyStore.entries,
+            groupEntries,
             displaySource,
-            effectiveSharedSources(),
+            groupMembers.ifEmpty { setOf(displaySource) },
         ).map { entry ->
             UiHistoryItem(
                 drama = entry.toDramaItem().toUi(watched = true),
@@ -9603,15 +10087,10 @@ class AppState(context: Context) {
                 source = entry.source,
                 // 源名显示：三平台源显本家名；511 变换
                 // 后仍剩的无平台段旧条目标爱优腾
-                sourceName = when {
-                    entry.source in webPlatforms ->
-                        WebPlatformAdapter
-                            .forPlatform(entry.source)
-                            .displayName
-                    entry.source == "triple" -> "爱优腾"
-                    else -> moduleNames[entry.source]
-                        ?: entry.source
-                },
+                // 527 历史/收藏只显分组名不显源名
+                sourceName = SourceGroups.nameOf(
+                    settings.activeSourceGroup,
+                ),
                 episodeNumber = entry.episodeNumber,
                 totalEpisodes = entry.totalEpisodes,
                 finished = entry.finished,
@@ -9833,7 +10312,40 @@ class AppState(context: Context) {
         }
         settingsStore.sharedHistorySources =
             next.sharedHistorySources
-        historyStore.sharedSources = next.sharedHistorySources
+        settingsStore.put(
+            "activeSourceGroup",
+            SourceGroups.normalizeGroup(next.activeSourceGroup),
+        )
+        settingsStore.put(
+            "groupVideoSources",
+            JSONArray(next.groupVideoSources).toString(),
+        )
+        settingsStore.put(
+            "groupShortSources",
+            JSONArray(next.groupShortSources).toString(),
+        )
+        settingsStore.put(
+            "superResolutionSharpen", next.superResolutionSharpen,
+        )
+        settingsStore.put(
+            "bufferTier",
+            next.bufferTier.takeIf {
+                it in listOf("auto", "fast", "balanced", "deep")
+            } ?: "auto",
+        )
+        com.lvguo.video.playback.PlaybackTuning.bufferTier =
+            next.bufferTier
+        com.lvguo.video.playback.PlaybackTuning
+            .superResolutionSharpen = next.superResolutionSharpen
+        settingsStore.put("remuxPriority", next.remuxPriority)
+        settingsStore.put(
+            "dolbyPassthrough", next.dolbyPassthrough,
+        )
+        com.lvguo.video.playback.PlaybackTuning.remuxPriority =
+            next.remuxPriority
+        com.lvguo.video.playback.PlaybackTuning
+            .dolbyPassthrough = next.dolbyPassthrough
+        historyStore.sharedSources = effectiveSharedSources()
         publishHistory()
         applyVolumeBalance(next.volumeBalance)
         downloadStore.wifiOnly = next.downloadWifiOnly
@@ -9945,6 +10457,20 @@ class AppState(context: Context) {
                     .getOrNull()
             },
         )
+    }
+
+    private fun readGroupSources(
+        key: String, fallback: List<String>,
+    ): List<String> {
+        val raw = settingsStore.getString(key, "")
+        if (raw.isBlank()) return fallback
+        val parsed = runCatching {
+            val a = JSONArray(raw)
+            (0 until a.length()).mapNotNull {
+                a.optString(it).ifEmpty { null }
+            }
+        }.getOrDefault(emptyList())
+        return parsed.ifEmpty { fallback }
     }
 
     private fun readSettings(): UiSettings {
@@ -10167,6 +10693,28 @@ class AppState(context: Context) {
             } ?: "standard",
         showQualityBadge = settingsStore.getBoolean("showQualityBadge", true),
         sharedHistorySources = settingsStore.sharedHistorySources,
+        activeSourceGroup = SourceGroups.normalizeGroup(
+            settingsStore.getString("activeSourceGroup", "video"),
+        ),
+        groupVideoSources = readGroupSources(
+            "groupVideoSources", SourceGroups.DEFAULT_VIDEO,
+        ),
+        groupShortSources = readGroupSources(
+            "groupShortSources", SourceGroups.DEFAULT_SHORT,
+        ),
+        superResolutionSharpen = settingsStore.getBoolean(
+            "superResolutionSharpen", false,
+        ),
+        bufferTier = settingsStore.getString("bufferTier", "auto")
+            .takeIf {
+                it in listOf("auto", "fast", "balanced", "deep")
+            } ?: "auto",
+        remuxPriority = settingsStore.getBoolean(
+            "remuxPriority", true,
+        ),
+        dolbyPassthrough = settingsStore.getBoolean(
+            "dolbyPassthrough", true,
+        ),
         versionText = VERSION_TEXT,
         )
     }
@@ -11105,6 +11653,28 @@ class AppState(context: Context) {
                             item.module,
                             isBootstrap = false,
                             isAutoUpdate = true,
+                        )
+                    }
+                }
+                // 527 源全自动：两组默认成员缺失自动
+                // 安装（非成人），用户不必先去资源页装源
+                run {
+                    val wanted = (
+                        settings.groupVideoSources +
+                            settings.groupShortSources
+                        ).distinct()
+                    val installedIds = moduleStore.modules
+                        .map { it.id }.toSet()
+                    list.filter {
+                        it.id in wanted && !it.adult &&
+                            it.id !in installedIds &&
+                            it.id !in catalogInstallingIds
+                    }.forEach { mod ->
+                        DiaryStore.add(
+                            "合并源自动安装默认源：${mod.id}",
+                        )
+                        installCatalogModule(
+                            mod, isBootstrap = false,
                         )
                     }
                 }

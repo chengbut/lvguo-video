@@ -192,6 +192,7 @@ data class UiCategory(
 /** 521 手机分类大类（固定六大类，TV 不派生不用）。 */
 private val HOME_MAJOR_CATEGORIES = listOf(
     "全部", "电影", "剧集", "综艺", "动漫", "短剧",
+    "纪录片", "原盘",
 )
 
 /**
@@ -204,6 +205,8 @@ private val HOME_MAJOR_CATEGORIES = listOf(
 private fun homeMajorOf(c: UiCategory): String? {
     val text = (c.name + " " + c.group).lowercase()
     return when {
+        listOf("原盘", "蓝光", "remux").any { it in text } -> "原盘"
+        listOf("纪录", "documentary").any { it in text } -> "纪录片"
         listOf("短剧", "微短", "竖屏", "short")
             .any { it in text } -> "短剧"
         listOf(
@@ -1430,6 +1433,8 @@ fun HomeScreen(
     /** 是否有可用当前源（无模块空态引导去资源页，对齐 iOS 1.13）。 */
     hasModule: Boolean = true,
     onOpenResources: () -> Unit = {},
+    /** 527 分组一键切换（点页头分组胶囊）。 */
+    onSwitchGroup: () -> Unit = {},
     /** TV 减负：右上角齿轮进设置（我的页）。 */
     onOpenSettings: () -> Unit = {},
     /** 推荐流可见性仲裁：切 tab/开子页时为 false，当前条暂停（对齐 iOS gate）。 */
@@ -1664,7 +1669,9 @@ fun HomeScreen(
         mutableStateOf("全部")
     }
     val visibleMajors = remember(chipCategories, isTv) {
-        if (isTv) {
+        if (isTv || chipCategories.all {
+                it.id.startsWith("group:")
+            }) {
             listOf("全部")
         } else {
             HOME_MAJOR_CATEGORIES.filter { major ->
@@ -2179,12 +2186,15 @@ fun HomeScreen(
                             RoundedCornerShape(50),
                             elevation = 2.dp, dense = true,
                         )
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .clickable { onSwitchGroup() }
                         .padding(horizontal = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         sourceName.ifBlank { "绿果视频" } + " · " +
-                            selectedCategoryName.ifBlank { "首页" },
+                            selectedCategoryName.ifBlank { "首页" } +
+                            " ⇄",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,

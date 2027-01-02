@@ -29,6 +29,35 @@ import com.lvguo.video.data.LowEndTier
  * 手写 CENC 解密层已全部删除——它们对加密 MP4 均无
  * 解密通路，留着只会误导路由。
  */
+/** 527 播放调优（设置注入）：缓冲档位+超分锐化。
+ *  缓冲档借 guoapp 思路只借概念：fast 起播快垫子薄、
+ *  balanced 均衡、deep 深垫子防卡、auto 按设备档。 */
+object PlaybackTuning {
+    @Volatile var bufferTier: String = "auto"
+    @Volatile var superResolutionSharpen: Boolean = false
+    @Volatile var remuxPriority: Boolean = true
+    @Volatile var dolbyPassthrough: Boolean = true
+    /** 当前变体是否原盘级（大缓存流畅口径）。 */
+    @Volatile var remuxMode: Boolean = false
+    fun isRemuxLabel(text: String): Boolean {
+        val t = text.lowercase()
+        return listOf(
+            "原盘", "remux", "蓝光", "bluray", "blu-ray",
+            "4k", "uhd", "2160", "杜比", "dolby", "atmos",
+            "全景声", "truehd", "dts",
+        ).any { it in t }
+    }
+    /** min/max 倍率（feed/影子不放大防抢带宽）。 */
+    fun scale(feed: Boolean, shadow: Boolean): Pair<Float, Float> =
+        when {
+            feed || shadow -> 1f to 1f
+            bufferTier == "fast" -> 0.6f to 0.5f
+            bufferTier == "deep" -> 1.5f to 2f
+            bufferTier == "balanced" -> 1f to 1.25f
+            else -> 1f to 1f
+        }
+}
+
 @UnstableApi
 object KernelPlayerFactory {
     private val decoderLogLock = Any()
@@ -62,6 +91,15 @@ object KernelPlayerFactory {
         // 超高码率仍封顶防 32 位进程 OOM/GC）。
         val constrained = !lowEnd &&
             LowEndTier.isConstrained(context)
+        val (baseMin, baseMax) =
+            PlaybackTuning.scale(feed, shadow)
+        // 原盘大缓存：原盘/4K 高码率垫子加倍保流畅
+        // （feed/影子不放大防抢带宽）
+        val remuxBoost = if (
+            PlaybackTuning.remuxMode && !feed && !shadow
+        ) 2f else 1f
+        val minScale = baseMin * remuxBoost
+        val maxScale = baseMax * remuxBoost
         return DefaultLoadControl.Builder()
             // 260 feed 限缓存：当前+下一条两引擎封顶 30 秒，
             // 不与当前页抢带宽囤 60 秒（全屏播放页仍 60 秒）
@@ -86,14 +124,14 @@ object KernelPlayerFactory {
                     lowEnd -> 12_000
                     constrained -> 20_000
                     else -> 20_000
-                },
+                }.let { (it * minScale).toInt() },
                 when {
                     shadow -> 24_000
                     feed -> 12_000
                     lowEnd -> 24_000
                     constrained -> 60_000
                     else -> 60_000
-                },
+                }.let { (it * maxScale).toInt() },
                 1_000,
                 when {
                     // 影子接管后沿用整集：旧 feed 口径
@@ -184,6 +222,20 @@ object KernelPlayerFactory {
                 if (tvForm || lowEnd) {
                     val longEdge = panelLongEdge(appContext)
                     setMaxVideoSize(longEdge, longEdge)
+                }
+                // 杜比直通全景声：优先 EAC3/AC3 音轨，
+                // 设备支持时 Media3 走 AudioTrack 直通，
+                // 不支持自动回落解码，不黑屏无声
+                if (PlaybackTuning.dolbyPassthrough) {
+                    setPreferredAudioMimeTypes(
+                        "audio/eac3", "audio/ac3",
+                        "audio/vnd.dts", "audio/truehd",
+                    )
+                }
+                // 原盘不封码率（TV 封顶只拦自适应爬坡，
+                // 原盘单变体靠 exceed 放行，见上）
+                if (PlaybackTuning.remuxMode) {
+                    setExceedRendererCapabilitiesIfNecessary(true)
                 }
             }.build()
         }

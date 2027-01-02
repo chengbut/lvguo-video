@@ -1181,6 +1181,76 @@ class SourceHealthStore(context: Context) {
     }
 }
 
+/** 线路测速缓存（老板批准）：按主机记探针延迟均值+
+ *  成功率，落盘跨会话，7 天未更新衰减回中性 50 分。
+ *  选线同档 tie-break 用它，快线优先；只记主机名。 */
+object LineSpeedCache {
+    @Volatile private var prefs:
+        android.content.SharedPreferences? = null
+    fun init(context: Context) {
+        if (prefs == null) {
+            prefs = context.applicationContext
+                .getSharedPreferences("lvguo_data", Context.MODE_PRIVATE)
+        }
+    }
+    @Synchronized
+    fun record(host: String, latencyMs: Long, ok: Boolean) {
+        val p = prefs ?: return
+        if (host.isBlank() || host == "?") return
+        val root = load()
+        val item = root.optJSONObject(host) ?: JSONObject()
+        var okCount = item.optInt("ok")
+        var failCount = item.optInt("fail")
+        if (okCount + failCount >= 50) {
+            okCount /= 2; failCount /= 2
+        }
+        if (ok) okCount++ else failCount++
+        val prev = item.optLong("lat")
+        val lat = if (ok && latencyMs > 0) {
+            if (prev > 0) (prev * 3 + latencyMs) / 4
+            else latencyMs
+        } else prev
+        item.put("ok", okCount); item.put("fail", failCount)
+        item.put("lat", lat)
+        item.put("last", System.currentTimeMillis())
+        root.put(host, item)
+        // 封顶 200 主机，摘最旧
+        while (root.length() > 200) {
+            val oldest = root.keys().asSequence().minByOrNull {
+                root.optJSONObject(it)?.optLong("last") ?: 0L
+            } ?: break
+            root.remove(oldest)
+        }
+        p.edit().putString("line_speed", root.toString()).apply()
+    }
+    @Synchronized
+    fun score(host: String): Int {
+        if (host.isBlank()) return 50
+        val item = load().optJSONObject(host) ?: return 50
+        val age = System.currentTimeMillis() -
+            item.optLong("last")
+        if (age > 7L * 24 * 3600 * 1000) return 50
+        val ok = item.optInt("ok"); val fail = item.optInt("fail")
+        if (ok + fail == 0) return 50
+        val rate = ok * 60 / (ok + fail)
+        val lat = item.optLong("lat")
+        val speed = when {
+            lat <= 0L -> 20
+            lat <= 300L -> 40
+            lat >= 3_000L -> 0
+            else -> (40 * (3_000L - lat) / 2_700L).toInt()
+        }
+        return (rate + speed).coerceIn(0, 100)
+    }
+    private fun load(): JSONObject {
+        val text = prefs?.getString("line_speed", null)
+            ?: return JSONObject()
+        return try { JSONObject(text) } catch (e: Exception) {
+            JSONObject()
+        }
+    }
+}
+
 /**
  * 应用设置：SharedPreferences + JSON 对象，键名与 iOS/Flutter LocalStore 对齐
  * （themeMode / pureBlack / themeColor / displayMode / historyTab /
