@@ -4211,7 +4211,24 @@ class AppState(context: Context) {
                 if (rank(item) > rank(old)) byKey[key] = item
             }
         }
-        return byKey.values.toList()
+        // 封面再优化：胜出卡无封面/封面差时借同剧其他源
+        // 最佳封面（https 优先），不显灰格
+        return byKey.entries.map { (key, winner) ->
+            val bestCover = items.filter {
+                SharedLibrary.normalizeTitle(it.title) == key
+            }.map { it.coverUrl }.filter { it.isNotBlank() }
+                .maxByOrNull {
+                    (if (it.startsWith("https://")) 100 else 0) +
+                        it.length.coerceAtMost(80)
+                }
+            if (bestCover != null &&
+                (winner.coverUrl.isBlank() ||
+                    (!winner.coverUrl.startsWith("https://") &&
+                        bestCover.startsWith("https://")))
+            ) {
+                winner.copy(coverUrl = bestCover)
+            } else winner
+        }
     }
 
     private suspend fun loadGroupPage(

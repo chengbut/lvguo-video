@@ -459,10 +459,28 @@ object CoverLoader {
 
     // MARK: - 网络与解码
 
-    private fun download(url: String): ByteArray? = runCatching {
+    private fun download(url: String): ByteArray? {
+        if (url.startsWith("http://")) {
+            downloadOnce("https://" + url.removePrefix("http://"))
+                ?.let { return it }
+        }
+        return downloadOnce(url)
+    }
+
+    private fun downloadOnce(url: String): ByteArray? = runCatching {
         val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 8000
+        conn.connectTimeout = 5000
         conn.readTimeout = 8000
+        conn.setRequestProperty(
+            "Accept", "image/webp,image/avif,image/*,*/*;q=0.8",
+        )
+        // 图床防盗链：带同站 Referer 提高命中率
+        runCatching {
+            val u = URL(url)
+            conn.setRequestProperty(
+                "Referer", u.protocol + "://" + u.host + "/",
+            )
+        }
         conn.instanceFollowRedirects = true
         // 部分图床拒绝 Java 默认 UA；用浏览器 UA 与 iOS URLSession 行为接近
         conn.setRequestProperty(
