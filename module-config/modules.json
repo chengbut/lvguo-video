@@ -103,12 +103,12 @@
     {
       "id": "magnetagg",
       "name": "磁力聚合",
-      "version": "1.0.10",
-      "description": "磁力聚合源 1.0.10：中文名/封面服务器中转代查+封面图中转显示，清旧负缓存；同片合并一张卡、真热度。真机未验。",
+      "version": "1.0.11",
+      "description": "磁力聚合源 1.0.11：简体中文名、全站聚合扩量（YTS/海盗湾/Nyaa/Knaben/BitSearch/BT4G配额）、最高画质封面+中转缓存预热；同片合并、真热度。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "be5c27bf720ea4ede16cfd6d3d2ab748504ab7822d315b98fc34ac4df6b7cd0e",
-      "size": 25942
+      "sha256": "b5dbe851486c131e921d0006ec59a4911f0cd4c8efa42547f6f2776e549bf00b",
+      "size": 41472
     }
   ]
 }
