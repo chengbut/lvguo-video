@@ -103,12 +103,12 @@
     {
       "id": "magnetagg",
       "name": "磁力聚合",
-      "version": "1.0.11",
-      "description": "磁力聚合源 1.0.11：简体中文名、全站聚合扩量（YTS/海盗湾/Nyaa/Knaben/BitSearch/BT4G配额）、最高画质封面+中转缓存预热；同片合并、真热度。真机未验。",
+      "version": "1.0.12",
+      "description": "磁力聚合源 1.0.12：修搜索/首页站序（BitSearch已死移出、BT4G提前、Nyaa限额防灌满）；简体中文名、全站聚合、最高画质封面。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "b5dbe851486c131e921d0006ec59a4911f0cd4c8efa42547f6f2776e549bf00b",
-      "size": 41472
+      "sha256": "3f587afe3091f57fbd4be774cfa4d72fdd1bfaf12285ee109303ad7c970f75cd",
+      "size": 41617
     }
   ]
 }
