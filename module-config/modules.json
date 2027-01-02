@@ -113,12 +113,12 @@
     {
       "id": "omofun",
       "name": "动漫共和国",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "动漫共和国源 1.0.0：日漫/国漫/动画/剧场/特摄/美漫分类、搜索、详情多线路取流，免登录。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/omofun.zip",
-      "sha256": "6f915870762a87689e58cdfd357d501b33680304626dd749e5a2a4434adabdfc",
-      "size": 7971
+      "sha256": "2f38ee6ea7c853cf485a6b5216b34d270f799df584ac3a6ffe8740f8d02a85af",
+      "size": 7997
     }
   ]
 }
