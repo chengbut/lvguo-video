@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "291",
+          "date": "2027-01-02",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.20-ios-unsigned-noext.ipa",
+          "localizedDescription": "1.0.20(291)：详情预取即点即播+后台保活+封面预取。Mac本地编直传。真机未验",
+          "size": 17863977,
+          "version": "1.0.20"
+        },
+        {
           "buildVersion": "290",
           "date": "2027-01-02",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v1.0.0.0/lvguo-1.0.19-ios-unsigned-noext.ipa",
