@@ -2316,7 +2316,10 @@ fun PlayerScreen(
                 // 备线或已试一轮仍失败时，查同组其他源
                 // 同剧同集变体自动切过去（进度保留），
                 // 不等恢复链穷尽才落失败页
-                if (attempts >= 2 ||
+                val paidEpisode = listOf(
+                    "金币", "付费", "解锁", "购买", "会员专享",
+                ).any { it in (lastReason + currentRaw) }
+                if (attempts >= 2 || paidEpisode ||
                     hostOf(variant?.url ?: "") in deadHosts
                 ) {
                     runCatching {
@@ -2346,7 +2349,7 @@ fun PlayerScreen(
                                 "（主机 ${hostOf(otherSource.url)}" +
                                 " ${otherSource.label}）",
                         )
-                        recoveryText = "正在切换其他源线路"
+                        recoveryText = if (paidEpisode) "付费集，正在跨源找免费线路" else "正在切换其他源线路"
                         reloadWith(otherSource, keepPos)
                         break
                     }

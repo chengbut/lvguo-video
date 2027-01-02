@@ -1181,6 +1181,74 @@ class SourceHealthStore(context: Context) {
     }
 }
 
+/** 第三方映射/跨源同剧映射（老板令）：规范化标题 ->
+ *  各源同剧条目（source/sourceId/title/cover），落盘
+ *  30 天。首页/搜索池化时学习，换源/付费集找免费
+ *  线路时直达免重搜。只记剧目标识不记账号信息。 */
+object CrossSourceMap {
+    @Volatile private var prefs:
+        android.content.SharedPreferences? = null
+    fun init(context: Context) {
+        if (prefs == null) prefs = context.applicationContext
+            .getSharedPreferences("lvguo_data", Context.MODE_PRIVATE)
+    }
+    data class Entry(
+        val source: String, val sourceId: String,
+        val title: String, val coverURL: String = "",
+    )
+    @Synchronized
+    fun learn(
+        key: String, entries: List<Entry>,
+    ) {
+        val p = prefs ?: return
+        if (key.isEmpty() || entries.size < 2) return
+        val root = load()
+        val obj = root.optJSONObject(key) ?: JSONObject()
+        for (e in entries) {
+            if (e.source.isEmpty() || e.sourceId.isEmpty()) {
+                continue
+            }
+            obj.put(e.source, JSONObject()
+                .put("sourceId", e.sourceId)
+                .put("title", e.title)
+                .put("cover", e.coverURL)
+                .put("ts", System.currentTimeMillis()))
+        }
+        root.put(key, obj)
+        while (root.length() > 500) {
+            root.remove(root.keys().next())
+        }
+        p.edit().putString("cross_source_map", root.toString())
+            .apply()
+    }
+    @Synchronized
+    fun lookup(key: String): List<Entry> {
+        if (key.isEmpty()) return emptyList()
+        val obj = load().optJSONObject(key) ?: return emptyList()
+        val out = ArrayList<Entry>()
+        val now = System.currentTimeMillis()
+        obj.keys().forEach { source ->
+            val e = obj.optJSONObject(source) ?: return@forEach
+            val ts = e.optLong("ts")
+            if (ts > 0 && now - ts > 30L * 24 * 3600 * 1000) {
+                return@forEach
+            }
+            out += Entry(
+                source, e.optString("sourceId"),
+                e.optString("title"), e.optString("cover"),
+            )
+        }
+        return out
+    }
+    private fun load(): JSONObject {
+        val text = prefs?.getString("cross_source_map", null)
+            ?: return JSONObject()
+        return try { JSONObject(text) } catch (e: Exception) {
+            JSONObject()
+        }
+    }
+}
+
 /** 线路测速缓存（老板批准）：按主机记探针延迟均值+
  *  成功率，落盘跨会话，7 天未更新衰减回中性 50 分。
  *  选线同档 tie-break 用它，快线优先；只记主机名。 */

@@ -3526,6 +3526,7 @@ class AppState(context: Context) {
         startFollowPeriodicCheck()
         CoverLoader.init(appContext)
         LineSpeedCache.init(appContext)
+        CrossSourceMap.init(appContext)
         settings = readSettings()
         com.lvguo.video.playback.PlaybackTuning.bufferTier =
             settings.bufferTier
@@ -4169,6 +4170,22 @@ class AppState(context: Context) {
     private fun mergeGroupItems(
         items: List<UiDrama>,
     ): List<UiDrama> {
+        // 第三方映射学习：同剧多源条目记映射表
+        items.groupBy {
+            SharedLibrary.normalizeTitle(it.title)
+        }.forEach { (key, group) ->
+            if (group.map { it.source }.distinct().size >= 2) {
+                CrossSourceMap.learn(
+                    key,
+                    group.map {
+                        CrossSourceMap.Entry(
+                            it.source, it.sourceId,
+                            it.title, it.coverUrl,
+                        )
+                    },
+                )
+            }
+        }
         val byKey = LinkedHashMap<String, UiDrama>()
         for (item in items) {
             val key = SharedLibrary.normalizeTitle(item.title)
@@ -7439,6 +7456,20 @@ class AppState(context: Context) {
                 val matchedIndex: Int
                 val cachedCandidate =
                     sharedCandidateCache[other + "#" + key]
+                        // 第三方映射直达免重搜
+                        ?: CrossSourceMap.lookup(key)
+                            .firstOrNull { it.source == other }
+                            ?.let { e ->
+                                UiDrama(
+                                    id = e.source + ":" +
+                                        e.sourceId,
+                                    source = e.source,
+                                    sourceId = e.sourceId,
+                                    title = e.title
+                                        .ifEmpty { drama.title },
+                                    coverUrl = e.coverURL,
+                                )
+                            }
                 if (other == source) {
                     candidate = drama
                     val chapters = chaptersRaw[drama.id]
@@ -7533,7 +7564,17 @@ class AppState(context: Context) {
                 raw.optString(key) == "true"
             ) return true
         }
-        return raw.optString("lockReason").isNotEmpty()
+        if (raw.optString("lockReason").isNotEmpty()) {
+            return true
+        }
+        // 付费集标记：price/coin>0 且未购
+        val price = maxOf(
+            raw.optInt("price"), raw.optInt("coin"),
+            raw.optInt("coins"), raw.optInt("gold"),
+        )
+        return price > 0 &&
+            raw.opt("purchased") != true &&
+            raw.opt("unlocked") != true
     }
 
     /** 取流错误是否锁集类（官方解锁文案绝不透传给用户，
@@ -7543,6 +7584,9 @@ class AppState(context: Context) {
         return listOf(
             "尚未解锁", "未解锁", "需在抖音内解锁",
             "解锁后观看", "解锁后回来", "付费/解锁集",
+            // MaMa 等付费集：金币/购买类一律跨源找免费
+            "金币", "付费集", "需购买", "购买后观看",
+            "付费观看", "会员专享", "解锁本集",
         ).any { text.contains(it) }
     }
 
