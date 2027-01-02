@@ -119,6 +119,16 @@
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/omofun.zip",
       "sha256": "2f38ee6ea7c853cf485a6b5216b34d270f799df584ac3a6ffe8740f8d02a85af",
       "size": 7997
+    },
+    {
+      "id": "mama",
+      "name": "MaMa短剧",
+      "version": "1.0.0",
+      "description": "MaMa短剧源 1.0.0：成人短剧独立源（18+隔离），分类/搜索/详情/多线路取流，免登录。官方付费口径：多数剧仅第1集免费，后续集金币/VIP解锁，本源只播免费集、锁定集如实报错。真机未验。",
+      "adult": true,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/mama.zip",
+      "sha256": "d90791a58c44add3a4285485d647383ae075261ea58b2aaa1fa641b5de7adbc2",
+      "size": 5948
     }
   ]
 }
