@@ -103,12 +103,12 @@
     {
       "id": "magnetagg",
       "name": "磁力聚合",
-      "version": "1.0.13",
-      "description": "磁力聚合源 1.0.13：服务器聚合中转代查9站（新接TorrentCSV/蜜柑计划）、中文名转英文搜索、多站标注不再只显海盗湾。真机未验。",
+      "version": "1.0.14",
+      "description": "磁力聚合源 1.0.14：搜索/首页封面修复，中转条目直带封面+中文名、封面全走中转域名、补图扩到前48卡、清旧无图缓存。真机未验。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/magnetagg.zip",
-      "sha256": "1e5b72a87ab1178dab244c408b652d81bbd475846787f5bba7f03d111cfad255",
-      "size": 42417
+      "sha256": "7cdc3cd9b6c56b56de0f895372c72e03627036cd0f512089242fc5419babf6d6",
+      "size": 42450
     }
   ]
 }
