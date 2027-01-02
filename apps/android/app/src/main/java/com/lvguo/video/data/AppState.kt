@@ -4685,7 +4685,7 @@ class AppState(context: Context) {
                 // 内容，不无限等模块；无任何内容才报超时可重试
                 val cats = withTimeoutOrNull(homeCallTimeoutMs) {
                     runInterruptible(Dispatchers.IO) {
-                        engine.categories()
+                        engine?.categories() ?: emptyList()
                     }
                 }
                 if (cats == null) {
@@ -8635,9 +8635,38 @@ class AppState(context: Context) {
      * 项标 isDefault 并排首，其余保序作恢复顺位；
      * 播放中卡顿由播放页自动降一档（PlayerScreen）。
      */
+    /** 真实清晰度：quality=0 时从标签/线路名/地址解析。 */
+    private fun realQualityOf(v: UiVariant): Int {
+        if (v.quality > 0) return qualityTierOf(v.quality)
+        val text = (v.label + " " + v.lineName + " " +
+            v.url.substringBefore('?')).lowercase()
+        Regex("(2160|1440|1080|720|540|480|360)\\s*p?")
+            .find(text)?.let {
+                return it.groupValues[1].toInt()
+            }
+        return when {
+            "4k" in text || "uhd" in text ||
+                "原盘" in text || "remux" in text -> 2160
+            "2k" in text -> 1440
+            "蓝光" in text || "bluray" in text ||
+                "fhd" in text || "全高清" in text -> 1080
+            "超清" in text -> 720
+            "高清" in text -> 720
+            "标清" in text -> 480
+            "流畅" in text -> 360
+            else -> 0
+        }
+    }
+
     private fun optimalSmoothDefault(
-        list: List<UiVariant>,
+        rawList: List<UiVariant>,
     ): List<UiVariant> {
+        val list = rawList.map {
+            val q = realQualityOf(it)
+            if (q > 0 && it.quality <= 0) {
+                it.copy(quality = q)
+            } else it
+        }
         if (list.size <= 1 ||
             list.any { it.isExternalOrWeb }
         ) {

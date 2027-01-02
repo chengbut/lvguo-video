@@ -232,7 +232,19 @@ private fun qualityTierOf(quality: Int): Int =
 private fun qualityOnlyLabelOf(v: UiVariant): String {
     val tier = qualityTierOf(v.quality)
     if (tier > 0) return tier.toString() + "P"
-    val raw = v.label.trim()
+    val raw = (v.label + " " + v.lineName).trim()
+    val lower = raw.lowercase()
+    val mapped = when {
+        "原盘" in raw || "remux" in lower ||
+            "uhd" in lower -> "2160P"
+        "蓝光" in raw || "bluray" in lower ||
+            "全高清" in raw || "fhd" in lower -> "1080P"
+        "超清" in raw || "高清" in raw -> "720P"
+        "标清" in raw -> "480P"
+        "流畅" in raw -> "360P"
+        else -> ""
+    }
+    if (mapped.isNotEmpty()) return mapped
     Regex("(?i)(\\d{3,4})\\s*P").find(raw)?.let {
         return qualityTierOf(
             it.groupValues[1].toInt(),
