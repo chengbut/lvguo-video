@@ -1,0 +1,49 @@
+{
+  "adult": true,
+    "api": 1,
+  "baseUrl": "https://www.xvideos.com",
+  "capabilities": [
+    "search",
+    "suggestions",
+    "recommendations",
+    "rankings",
+    "cover",
+    "catalogState"
+  ],
+  "continuousFeed": true,
+  "description": "XVideos 独立 18+ 源（由三站合一拆分）：默认亚洲/日本向减少非亚洲面孔，镜像域名轮换（国内直连自动找能通的镜像）。首页推荐/最新/热门/高清，题材日本/JAV/中文字幕/无码/素人/亚洲，搜索，详情在绿果内播放选最高可选画质。18+ 隔离，源保护限速退避不探活。",
+  "hosts": [
+    "*.xv-ru.com",
+    "*.xvideos-ar.com",
+    "*.xvideos-cdn.com",
+    "*.xvideos-india.com",
+    "*.xvideos.com",
+    "fr.xvideos.com",
+    "www.xv-ru.com",
+    "www.xvideos-ar.com",
+    "www.xvideos-india.com",
+    "www.xvideos.com",
+    "xv-ru.com",
+    "xvideos-ar.com",
+    "xvideos-cdn.com",
+    "xvideos-india.com",
+    "xvideos.com"
+  ],
+  "id": "xvideos",
+  "name": "XVideos",
+  "rankings": [
+    {
+      "description": "XVideos 热门榜",
+      "id": "xvideos-hot",
+      "name": "XVideos 热门榜"
+    },
+    {
+      "description": "XVideos 最新榜",
+      "id": "xvideos-latest",
+      "name": "XVideos 最新榜"
+    }
+  ],
+  "runtime": "js",
+  "version": "1.0.0",
+  "allowEmptyCatalog": true
+}

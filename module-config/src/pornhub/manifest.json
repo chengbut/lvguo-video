@@ -1,0 +1,45 @@
+{
+  "adult": true,
+    "api": 1,
+  "baseUrl": "https://www.pornhub.com",
+  "capabilities": [
+    "search",
+    "suggestions",
+    "recommendations",
+    "rankings",
+    "cover",
+    "catalogState"
+  ],
+  "continuousFeed": true,
+  "description": "Pornhub 独立 18+ 源（由三站合一拆分）：默认亚洲/日本向减少非亚洲面孔，镜像域名轮换（国内直连自动找能通的镜像）。首页推荐/最新/热门/高清，题材日本/JAV/中文字幕/无码/素人/亚洲，搜索，详情在绿果内播放选最高可选画质（1080P/4K 有就选）。18+ 隔离，源保护限速退避不探活。",
+  "hosts": [
+    "*.phncdn.com",
+    "*.pornhub.com",
+    "*.pornhub.org",
+    "de.pornhub.org",
+    "es.pornhub.org",
+    "fr.pornhub.org",
+    "phncdn.com",
+    "pornhub.com",
+    "pornhub.org",
+    "rt.pornhub.org",
+    "www.pornhub.com"
+  ],
+  "id": "pornhub",
+  "name": "Pornhub",
+  "rankings": [
+    {
+      "description": "Pornhub 热门榜",
+      "id": "pornhub-hot",
+      "name": "Pornhub 热门榜"
+    },
+    {
+      "description": "Pornhub 最新榜",
+      "id": "pornhub-latest",
+      "name": "Pornhub 最新榜"
+    }
+  ],
+  "runtime": "js",
+  "version": "1.0.0",
+  "allowEmptyCatalog": true
+}
